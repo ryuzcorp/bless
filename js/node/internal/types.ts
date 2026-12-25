@@ -1,5 +1,5 @@
 // What a value is, whatever its prototype and its properties say: `util.types`, which `inspect` goes by too.
-import { Buffer } from "node:buffer";
+
 
 type Look = (value: unknown) => [string, ...unknown[]] | undefined;
 /// See the native function of the same name. Not every host has it, and then the prototype has to do.
@@ -63,5 +63,4 @@ export const types = {
   isFloat64Array: _isTyped("Float64Array"), isBigInt64Array: _isTyped("BigInt64Array"), isBigUint64Array: _isTyped("BigUint64Array"),
   isKeyObject: (_value: unknown): boolean => false,
   isCryptoKey: (value: unknown): boolean => value instanceof CryptoKey,
-  isBuffer: (value: unknown): boolean => value instanceof Buffer,
 };

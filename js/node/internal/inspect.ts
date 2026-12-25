@@ -14,7 +14,7 @@
 // WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 // COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-import { Buffer } from "node:buffer";
+
 import { inspectCustom, invalidArgType, validateObject, validateString } from "node:internal/errors";
 import { look, types } from "node:internal/types";
 
@@ -46,6 +46,8 @@ const _className = (value) => {
 };
 const getOwnNonIndexProperties = (value, onlyEnumerable) => (onlyEnumerable ? Reflect.ownKeys(value).filter((key) => Object.prototype.propertyIsEnumerable.call(value, key))
   : Reflect.ownKeys(value)).filter((key) => typeof key === 'symbol' || !(String(key >>> 0) === key && key >>> 0 !== 0xffffffff));
+/// What a buffer has beside its bytes.
+export const ownNamedProperties = (value, isHiddenShown) => getOwnNonIndexProperties(value, !isHiddenShown);
 const getProxyDetails = (value, isFull) => {
   const [kind, target, handler] = look(value) ?? [];
   return kind !== 'proxy' ? undefined : isFull ? [target, handler] : target;
@@ -1870,7 +1872,7 @@ function formatArrayBuffer(ctx, value) {
   } catch {
     return [ctx.stylize('(detached)', 'special')];
   }
-  const rawString = Buffer.prototype.toString.call(new Uint8Array(buffer, 0, Math.min(ctx.maxArrayLength, buffer.byteLength)), 'hex');
+  const rawString = new Uint8Array(value, 0, Math.min(ctx.maxArrayLength, buffer.byteLength)).toHex();
   let str = '';
   let i = 0;
   for (; i < rawString.length - 2; i += 2) {

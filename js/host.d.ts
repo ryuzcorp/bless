@@ -6,6 +6,7 @@
 /// DOM library (it defines its own `Headers`, `Request`, ... globally).
 declare class TextEncoder {
   encode(input?: string): Uint8Array;
+  encodeInto(text: string, target: Uint8Array): { read: number; written: number };
 }
 interface TextDecoderOptions {
   fatal?: boolean;

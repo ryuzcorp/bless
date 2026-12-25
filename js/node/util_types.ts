@@ -7,7 +7,7 @@ export const {
   isUint32Array, isFloat32Array, isFloat64Array, isBigInt64Array, isBigUint64Array, isBoxedPrimitive,
   isAnyArrayBuffer, isArgumentsObject, isAsyncFunction, isGeneratorFunction, isGeneratorObject, isNativeError,
   isMapIterator, isSetIterator, isWeakMap, isWeakSet, isSymbolObject, isStringObject, isNumberObject,
-  isBooleanObject, isBigIntObject, isProxy, isExternal, isKeyObject, isCryptoKey, isBuffer,
+  isBooleanObject, isBigIntObject, isProxy, isExternal, isKeyObject, isCryptoKey,
 } = types;
 
 export default types;

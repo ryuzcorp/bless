@@ -314,6 +314,7 @@ E('ERR_INVALID_SYNC_FORK_INPUT',
   'Asynchronous forks do not support ' +
     'Buffer, TypedArray, DataView or string input: %s',
   TypeError);
+E('ERR_INVALID_STATE', 'Invalid state: %s', Error, TypeError, RangeError);
 E('ERR_INVALID_THIS', 'Value of "this" must be of type %s', TypeError, HideStackFramesError);
 E('ERR_INVALID_TUPLE', '%s must be an iterable %s tuple', TypeError);
 E('ERR_INVALID_TYPESCRIPT_SYNTAX', '%s', SyntaxError);
@@ -827,5 +828,5 @@ const checkRangesOrGetDefault = hideStackFrames(
 );
 
 export {
-  isInt32, isUint32, parseFileMode, validateArray, validateStringArray, validateBooleanArray, validateAbortSignalArray, validateBoolean, validateBuffer, validateDictionary, validateEncoding, validateFunction, validateInt32, validateInteger, validateNumber, validateObject, kValidateObjectNone, kValidateObjectAllowNullable, kValidateObjectAllowArray, kValidateObjectAllowFunction, kValidateObjectAllowObjects, kValidateObjectAllowObjectsAndNull, validateOneOf, validatePlainFunction, validatePort, validateSignalName, validateString, validateStringWithoutNullBytes, validateUint32, validateUndefined, validateUnion, validateAbortSignal, validateLinkHeaderValue, validateThisInternalField, validateFiniteNumber, checkRangesOrGetDefault,
+  isInt32, isUint32, normalizeEncoding, parseFileMode, validateArray, validateStringArray, validateBooleanArray, validateAbortSignalArray, validateBoolean, validateBuffer, validateDictionary, validateEncoding, validateFunction, validateInt32, validateInteger, validateNumber, validateObject, kValidateObjectNone, kValidateObjectAllowNullable, kValidateObjectAllowArray, kValidateObjectAllowFunction, kValidateObjectAllowObjects, kValidateObjectAllowObjectsAndNull, validateOneOf, validatePlainFunction, validatePort, validateSignalName, validateString, validateStringWithoutNullBytes, validateUint32, validateUndefined, validateUnion, validateAbortSignal, validateLinkHeaderValue, validateThisInternalField, validateFiniteNumber, checkRangesOrGetDefault,
 };

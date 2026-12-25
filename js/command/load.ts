@@ -50,11 +50,13 @@ const _absent = (name: string): ModuleRecord => {
 const _valuesModule = (name: string, values: Record<string, unknown>): ModuleRecord =>
   _madeModule(name, Object.keys(values), (set) => { for (const [key, value] of Object.entries(values)) set(key, value); });
 
+/// The first of a stack that is not of a built-in module.
+const _FRAME = /\n    at (?:.* \()?(?!node:)((?:file:\/)?\/[^\n]*|\[eval\]):(\d+):(\d+)\)?(?=\n|$)/;
 /// The text of `-e`, which is in no file.
 let _evalText = "";
 /// The first line of the call that a stack begins at, outside of the built-in modules.
 const _sourceExpression = (stack: string): string | undefined => {
-  const at = /\n    at (?:.* \()?(?!node:)((?:file:\/)?\/[^\n]*|\[eval\]):(\d+):(\d+)\)?(?=\n|$)/.exec(stack);
+  const at = _FRAME.exec(stack);
   if (!at) return undefined;
   let line: string | undefined;
   try { line = (at[1].endsWith("[eval]") ? _evalText : _readFile(at[1].startsWith("file:") ? _toPath(at[1]) : at[1])).split("\n")[Number(at[2]) - 1]; } catch { return undefined; }
@@ -74,7 +76,10 @@ const _made: Record<string, () => Record<string, unknown>> = {
   "async_hooks": () => _ASYNC_HOOKS_MODULE as unknown as Record<string, unknown>,
   "internal/timers": () => ({ setTimeout, setInterval, clearTimeout, setRef: (id: number, on: boolean) => { __bless_system("ref", id, on); } }),
   "internal/command": () => ({ loader: { Module: _Module, exportsOf: _builtinExports, names: _builtinNames, formatOf: _formatOfCode, registerHooks: _registerHooks, syncBuiltins: _syncBuiltins, clearUncaught: (handler: ((e: unknown) => void) | null) => { _capture = handler; }, events: _events, cwd: () => _cwd, encode: _encode, decode: _decode, ports: _ports } }),
-  "internal/source": () => ({ sourceExpression: _sourceExpression }),
+  "internal/source": () => ({
+    sourceExpression: _sourceExpression,
+    isInsidePackage: (stack: string) => _FRAME.exec(stack)?.[1].includes("/node_modules/") === true,
+  }),
   // js/node/net.ts asks for it, and says that there are no connections when one is made.
   "sockets": () => ({ connect: () => { throw new Error("Connections are not supported by Bless"); } }),
 };
