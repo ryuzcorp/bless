@@ -28,7 +28,7 @@ one() {
     options=$(sed -n 's/^\/\/ Flags: //p' "$suite/parallel/$name" | tr ' ' '\n' | grep -vE 'expose[-_](internals|gc)' || true)
     mkdir "$results/$name"
     # shellcheck disable=SC2086
-    if NODE_SKIP_FLAG_CHECK=1 NODE_TEST_KNOWN_GLOBALS=0 NODE_TEST_DIR="$results/$name" timeout 30 "$veia" $options "$suite/parallel/$name" >"$results/$name.log" 2>&1 </dev/null \
+    if TERM=xterm NODE_SKIP_FLAG_CHECK=1 NODE_TEST_KNOWN_GLOBALS=0 NODE_TEST_DIR="$results/$name" timeout 30 "$veia" $options "$suite/parallel/$name" >"$results/$name.log" 2>&1 </dev/null \
         && ! grep -q '^1..0 # Skipped' "$results/$name.log"; then
         echo "$name"
     fi
