@@ -1,0 +1,330 @@
+/// What the language has besides its core: `globalThis`, `SuppressedError` and the stacks of `using`, and what only old programs use.
+namespace ps
+
+priv const LANGUAGE_SUPPRESSED: i64 = 0
+priv const LANGUAGE_STACK_NEW: i64 = 1
+priv const LANGUAGE_STACK: i64 = 2
+priv const LANGUAGE_STACK_NEXT: i64 = 3
+priv const LANGUAGE_STACK_FAILED: i64 = 4
+priv const LANGUAGE_ACCESSOR: i64 = 5
+priv const LANGUAGE_ITERATOR: i64 = 6
+priv const LANGUAGE_HTML: i64 = 7
+priv const LANGUAGE_YEAR: i64 = 8
+
+/// The names of the language and of the web, on the global object in this order.
+priv const LANGUAGE_NAMES: [str; 98] = [
+    "Object", "Function", "Array", "Number", "Boolean", "String", "Symbol", "BigInt", "Math", "JSON", "Reflect", "Date", "RegExp",
+    "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "Promise", "Proxy", "Iterator",
+    "Error", "AggregateError", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError",
+    "ArrayBuffer", "DataView", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+    "Float16Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
+    "parseInt", "parseFloat", "isNaN", "isFinite", "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI", "escape", "unescape",
+    "globalThis", "SuppressedError", "DisposableStack", "AsyncDisposableStack", "structuredClone",
+    "Event", "EventTarget", "CustomEvent", "MessageEvent", "CloseEvent", "ErrorEvent", "DOMException", "AbortController", "AbortSignal", "MessageChannel", "MessagePort",
+    "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamDefaultController", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest", "ReadableByteStreamController",
+    "WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController",
+    "CountQueuingStrategy", "ByteLengthQueuingStrategy", "TextEncoderStream", "TextDecoderStream", "CompressionStream", "DecompressionStream",
+    "TextEncoder", "TextDecoder", "URL", "URLSearchParams", "URLPattern", "Headers", "atob", "btoa", "queueMicrotask", "reportError", "WebAssembly",
+]
+
+/// The methods of a string that put it in an element, with the element and its attribute.
+priv const HTML_METHODS: [(str, str, str); 13] = [
+    ("big", "big", ""), ("blink", "blink", ""), ("bold", "b", ""), ("fixed", "tt", ""), ("italics", "i", ""), ("small", "small", ""), ("strike", "strike", ""), ("sub", "sub", ""), ("sup", "sup", ""),
+    ("anchor", "a", "name"), ("fontcolor", "font", "color"), ("fontsize", "font", "size"), ("link", "a", "href"),
+]
+
+/// What `with` must not take from an array, because old programs have variables of these names.
+priv const UNSCOPABLES: [str; 16] = ["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"]
+
+priv fn language_data(op: i64, detail: i64) -> i64 { lib_data(LIB_LANGUAGE, op, detail) }
+
+priv fn lib_language_install(mut vm: Vm) {
+    let suppressed = language_error_class(mut vm, "SuppressedError", language_data(LANGUAGE_SUPPRESSED, 0), 3u8)
+    vm_define_global(mut vm, "SuppressedError", suppressed)
+    language_stack(mut vm, "DisposableStack", CLASS_DISPOSABLE, "dispose", SYM_DISPOSE)
+    language_stack(mut vm, "AsyncDisposableStack", CLASS_ASYNC_DISPOSABLE, "disposeAsync", SYM_ASYNC_DISPOSE)
+
+    for (name, what, length) in [("__defineGetter__", 0i64, 2u8), ("__defineSetter__", 1i64, 2u8), ("__lookupGetter__", 2i64, 1u8), ("__lookupSetter__", 3i64, 1u8)] { js_method(mut vm, vm.protos.object_proto, name, language_data(LANGUAGE_ACCESSOR, what), length, false) }
+    // Pages once relied on assigning these to an iterator of their own, although they are on the prototype: so they are accessors.
+    for (key, is_sym, name, detail) in [(ATOM_CONSTRUCTOR, false, "constructor", 0i64), (SYM_TO_STRING_TAG, true, "[Symbol.toStringTag]", 2i64)] {
+        let getter = bi_core_new_native(mut vm, "get ${name}", BI_LIB, language_data(LANGUAGE_ITERATOR, detail), 0u8, false)
+        let setter = bi_core_new_native(mut vm, "set ${name}", BI_LIB, language_data(LANGUAGE_ITERATOR, detail | 1), 1u8, false)
+        let pair = heap_alloc_accessor(mut vm.heap, getter, setter)
+        obj_define_prop(mut vm.heap, vm.protos.iter_proto, key, is_sym, Slot { raw: pair.to_u64() }, PROP_ACCESSOR)
+    }
+    let unscopables = bi_core_new_object(mut vm, -1)
+    for name in UNSCOPABLES { lib_put(mut vm, unscopables, name, SLOT_TRUE) }
+    obj_define_prop(mut vm.heap, vm.protos.array_proto, SYM_UNSCOPABLES, true, val_obj(unscopables), 0u8)
+    for i in 0..HTML_METHODS.len() { js_method(mut vm, vm.protos.string_proto, HTML_METHODS[i].0, language_data(LANGUAGE_HTML, i.to_i64()), if HTML_METHODS[i].2 == "" { 0u8 } else { 1u8 }, false) }
+    for (name, what, length) in [("getYear", 0i64, 0u8), ("setYear", 1i64, 1u8)] { js_method(mut vm, vm.protos.date_proto, name, language_data(LANGUAGE_YEAR, what), length, false) }
+    if obj_get_own(vm.heap, vm.protos.date_proto, js_key(mut vm, "toUTCString"), false) is .Some(own) { put_hidden(mut vm, val_obj(vm.protos.date_proto), "toGMTString", own.val) }
+
+    js_keep(mut vm, "Iterator", vm.globals.lookup(js_key(mut vm, "Iterator")) ?? SLOT_UNDEF)
+
+    vm_define_global(mut vm, "globalThis", val_obj(vm.global_obj))
+    for name in LANGUAGE_NAMES { if vm.globals.lookup(js_key(mut vm, name)) is .Some(value) { put_hidden(mut vm, val_obj(vm.global_obj), name, value) } }
+    for (name, value) in [("NaN", SLOT_NAN), ("Infinity", SLOT_INF), ("undefined", SLOT_UNDEF)] { obj_define_prop(mut vm.heap, vm.global_obj, js_key(mut vm, name), false, value, PROP_FIXED) }
+}
+
+/// A class of errors. Its prototype is kept under its name, for `error_new`.
+priv fn language_error_class(mut vm: Vm, name: str, data: i64, length: u8) -> Slot {
+    let above = own(mut vm, val_obj(vm.protos.error_proto), "constructor")
+    let ctor = bi_core_new_native(mut vm, name, BI_LIB, data, length, true)
+    vm.heap.objs[val_as_id(ctor)].proto = val_as_id(above).to_i32()
+    let proto = bi_core_new_object(mut vm, vm.protos.error_proto.to_i32())
+    obj_define_prop(mut vm.heap, val_as_id(ctor), ATOM_PROTOTYPE, false, val_obj(proto), PROP_FIXED)
+    obj_define_prop(mut vm.heap, proto, ATOM_CONSTRUCTOR, false, ctor, PROP_HIDDEN)
+    obj_define_prop(mut vm.heap, proto, ATOM_NAME, false, val_str(js_key(mut vm, name)), PROP_HIDDEN)
+    obj_define_prop(mut vm.heap, proto, ATOM_MESSAGE, false, val_str(ATOM_EMPTY), PROP_HIDDEN)
+    js_keep(mut vm, name, val_obj(proto))
+    ctor
+}
+
+/// What the constructor of such a class answers: with `new` or without it, and for a class that extends it.
+priv fn error_new(mut vm: Vm, name: str, args: Vec<Slot>) -> Slot needs { Js } {
+    let proto = bi_core_take_error_proto(mut vm, val_as_id(js_kept(mut vm, name)))
+    if vm.has_exception { SLOT_UNDEF } else { bi_core_make_error(mut vm, name, proto, args) }
+}
+
+priv fn language_stack(mut vm: Vm, name: str, class: u32, dispose: str, symbol: u32) {
+    let (ctor, proto) = js_class(mut vm, name, class, language_data(LANGUAGE_STACK_NEW, class.to_i64()), 0u8, SLOT_UNDEF)
+    let is_async: i64 = if class == CLASS_ASYNC_DISPOSABLE { 1 } else { 0 }
+    js_accessor(mut vm, proto, "disposed", language_data(LANGUAGE_STACK, STACK_DISPOSED << 1 | is_async), 0, false)
+    for (method, what, length) in [("use", STACK_USE, 1u8), ("adopt", STACK_ADOPT, 2u8), ("defer", STACK_DEFER, 1u8), ("move", STACK_MOVE, 0u8), (dispose.clone(), STACK_DISPOSE, 0u8)] {
+        js_method(mut vm, proto, method, language_data(LANGUAGE_STACK, what << 1 | is_async), length, false)
+    }
+    let disposer = own(mut vm, val_obj(proto), dispose)
+    obj_define_prop(mut vm.heap, proto, symbol, true, disposer, PROP_HIDDEN)
+    vm_define_global(mut vm, name, ctor)
+}
+
+priv fn lib_language(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    match op {
+        LANGUAGE_SUPPRESSED => suppressed_new(mut vm, args)
+        LANGUAGE_STACK_NEW => {
+            if !js_is_new(mut vm, is_new, if detail == CLASS_DISPOSABLE.to_i64() { "DisposableStack" } else { "AsyncDisposableStack" }) { return SLOT_UNDEF }
+            let resources = js_array(mut vm, [])
+            js_new(mut vm, detail.to_u32(), true, [resources]) ?? SLOT_UNDEF
+        }
+        LANGUAGE_STACK => stack_do(mut vm, this_val, detail >> 1, detail & 1 == 1, args)
+        LANGUAGE_STACK_NEXT => { stack_next(mut vm, first); SLOT_UNDEF }
+        LANGUAGE_STACK_FAILED => {
+            stack_failed(mut vm, first, bi_core_arg(args, 1))
+            stack_next(mut vm, first)
+            SLOT_UNDEF
+        }
+        LANGUAGE_ACCESSOR => old_accessor(mut vm, this_val, detail, args)
+        LANGUAGE_ITERATOR => iterator_name(mut vm, this_val, detail >> 1 == 1, if detail & 1 == 1 { .Some(first) } else { .None })
+        LANGUAGE_HTML => html_element(mut vm, this_val, detail.to_u64(), first)
+        _ => date_year(mut vm, this_val, detail == 1, args)
+    }
+}
+
+priv fn suppressed_new(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let made = error_new(mut vm, "SuppressedError", [bi_core_arg(args, 2)])
+    if vm.has_exception { return SLOT_UNDEF }
+    put_hidden(mut vm, made, "error", bi_core_arg(args, 0))
+    put_hidden(mut vm, made, "suppressed", bi_core_arg(args, 1))
+    made
+}
+
+// ---------------------------------------------------------------------------
+// `DisposableStack` and `AsyncDisposableStack`
+//
+// The field of a stack is undefined once it is disposed of, and a list until then. What is in it is undefined for a `use(null)`, which only makes
+// an async stack wait, and else a list: a function, its `this`, whether nobody waits for its result, and its arguments.
+// ---------------------------------------------------------------------------
+
+priv const STACK_DISPOSED: i64 = 0
+priv const STACK_USE: i64 = 1
+priv const STACK_ADOPT: i64 = 2
+priv const STACK_DEFER: i64 = 3
+priv const STACK_MOVE: i64 = 4
+priv const STACK_DISPOSE: i64 = 5
+
+/// How far disposing has come: a list of the resources that are left, the promise, whether something failed, and the error.
+priv const DISPOSING_LEFT: u64 = 0
+priv const DISPOSING_PROMISE: u64 = 1
+priv const DISPOSING_FAILED: u64 = 2
+priv const DISPOSING_ERROR: u64 = 3
+
+priv fn stack_do(mut vm: Vm, stack: Slot, what: i64, is_async: bool, args: Vec<Slot>) -> Slot needs { Js } {
+    let class = if is_async { CLASS_ASYNC_DISPOSABLE } else { CLASS_DISPOSABLE }
+    let found = js_record(vm, stack, class)
+    if found is .None && is_async && what == STACK_DISPOSE {
+        vm_throw_type(mut vm, "Illegal invocation")
+        return js_rejected(mut vm)
+    }
+    let at = found ?? js_this(mut vm, stack, class) ?? return SLOT_UNDEF
+    let resources = js_field(vm, at, 0)
+    let is_open = val_is_obj(resources)
+    let (first, on_dispose) = (bi_core_arg(args, 0), bi_core_arg(args, 1))
+    if what == STACK_DISPOSED { return val_bool(!is_open) }
+    if what == STACK_DISPOSE {
+        js_set_field(mut vm, at, 0, SLOT_UNDEF)
+        if !is_async && !is_open { return SLOT_UNDEF }
+        let left = if is_open { resources } else { js_array(mut vm, []) }
+        let promise = if is_async { val_obj(js_promise(mut vm)) } else { SLOT_UNDEF }
+        vm_hold(mut vm, promise)
+        let state = js_array(mut vm, [left, promise, SLOT_FALSE, SLOT_UNDEF])
+        vm_hold(mut vm, state)
+        stack_next(mut vm, state)
+        return promise
+    }
+    if !is_open { 
+        let name = if is_async { "AsyncDisposableStack" } else { "DisposableStack" }
+        let method = if what == STACK_USE { "use" } else if what == STACK_ADOPT { "adopt" } else if what == STACK_DEFER { "defer" } else { "move" }
+        vm_throw_err(mut vm, "ReferenceError", "Cannot call ${name}.prototype.${method} on an already-disposed ${name}")
+        return SLOT_UNDEF
+    }
+    if what == STACK_MOVE {
+        js_set_field(mut vm, at, 0, SLOT_UNDEF)
+        return js_new(mut vm, class, false, [resources]) ?? SLOT_UNDEF
+    }
+    if what == STACK_USE {
+        if val_is_nullish(first) { if is_async { array_push(mut vm, resources, SLOT_UNDEF) }; return first }
+        let entry = stack_method(mut vm, first, is_async) ?? return SLOT_UNDEF
+        array_push(mut vm, resources, entry)
+        return first
+    }
+    let run = if what == STACK_ADOPT { on_dispose } else { first }
+    if !js_is_function(vm, run) { vm_throw_type(mut vm, "${ops_describe(vm, run)} is not a function"); return SLOT_UNDEF }
+    let entry = js_array(mut vm, if what == STACK_ADOPT { [run, SLOT_UNDEF, SLOT_FALSE, first] } else { [run, SLOT_UNDEF, SLOT_FALSE] })
+    array_push(mut vm, resources, entry)
+    if what == STACK_ADOPT { first } else { SLOT_UNDEF }
+}
+
+/// The method that disposes of `value`: of an async stack also a synchronous one, whose result nobody waits for.
+priv fn stack_method(mut vm: Vm, value: Slot, is_async: bool) -> Option<Slot> needs { Js } {
+    if !val_is_obj(value) { vm_throw_type(mut vm, "An object is expected with `using` declarations"); return .None }
+    let method = js_get_key(mut vm, value, if is_async { SYM_ASYNC_DISPOSE } else { SYM_DISPOSE }, true)?
+    let is_sync = is_async && val_is_nullish(method)
+    if is_sync { method = js_get_key(mut vm, value, SYM_DISPOSE, true)? }
+    if !js_is_function(vm, method) { vm_throw_type(mut vm, "Symbol(Symbol.${if is_async { "asyncDispose" } else { "dispose" }}) is not a function"); return .None }
+    .Some(js_array(mut vm, [method, value, val_bool(is_sync)]))
+}
+
+/// Disposes of what is left, the last one first. With a promise it goes on once the promise of each is settled, and else throws the error at the end.
+priv fn stack_next(mut vm: Vm, state: Slot) needs { Js } {
+    let left = array_item(vm, state, DISPOSING_LEFT)
+    let promise = array_item(vm, state, DISPOSING_PROMISE)
+    let list = vm.heap.objs[val_as_id(left)].payload.to_u64()
+    while vm.heap.arrays[list].len() > 0 {
+        let last = vm.heap.arrays[list].len() - 1
+        let entry = vm.heap.arrays[list][last]
+        vm_hold(mut vm, entry)
+        vm.heap.arrays[list].truncate(last)
+        let returned = SLOT_UNDEF
+        if val_is_obj(entry) {
+            let parts = vm.heap.arrays[vm.heap.objs[val_as_id(entry)].payload.to_u64()].clone()
+            let answer = js_call(mut vm, parts[0], parts[1], if parts.len() > 3 { [parts[3]] } else { [] })
+            if answer is .None { stack_failed(mut vm, state, js_catch(mut vm) ?? return); continue }
+            if parts[2] == SLOT_FALSE { returned = answer ?? SLOT_UNDEF }
+        }
+        if !val_is_obj(promise) { continue }
+        vm_hold(mut vm, returned)
+        let settled = js_resolved(mut vm, returned)
+        if vm.has_exception { stack_failed(mut vm, state, js_catch(mut vm) ?? return); continue }
+        let next = js_closure(mut vm, "", language_data(LANGUAGE_STACK_NEXT, 0), [state], 1u8)
+        let failed = js_closure(mut vm, "", language_data(LANGUAGE_STACK_FAILED, 0), [state], 1u8)
+        let _ = js_then(mut vm, settled, next, failed)
+        return
+    }
+    let error = array_item(vm, state, DISPOSING_ERROR)
+    let is_failed = array_item(vm, state, DISPOSING_FAILED) == SLOT_TRUE
+    if !val_is_obj(promise) { if is_failed { vm_throw(mut vm, error) }; return }
+    if is_failed { st_prom_reject(mut vm, promise, error) } else { st_prom_resolve(mut vm, promise, SLOT_UNDEF) }
+}
+
+priv fn stack_failed(mut vm: Vm, state: Slot, error: Slot) needs { Js } {
+    vm_hold(mut vm, error)
+    let kept = if array_item(vm, state, DISPOSING_FAILED) == SLOT_TRUE { suppressed_new(mut vm, [error, array_item(vm, state, DISPOSING_ERROR)]) } else { error }
+    array_put(mut vm, state, DISPOSING_ERROR, kept)
+    array_put(mut vm, state, DISPOSING_FAILED, SLOT_TRUE)
+}
+
+// ---------------------------------------------------------------------------
+// Old programs
+// ---------------------------------------------------------------------------
+
+/// `__defineGetter__` and `__defineSetter__` for 0 and 1, `__lookupGetter__` and `__lookupSetter__` for 2 and 3.
+priv fn old_accessor(mut vm: Vm, this_val: Slot, what: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let object = val_obj(ops_to_object(mut vm, this_val) ?? return SLOT_UNDEF)
+    vm_hold(mut vm, object)
+    let given = bi_core_arg(args, 1)
+    if what < 2 && !js_is_function(vm, given) {
+        vm_throw_type(mut vm, "Object.prototype.${if what == 0 { "__defineGetter__" } else { "__defineSetter__" }}: Expecting function")
+        return SLOT_UNDEF
+    }
+    let key = bi_core_to_key(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
+    if what < 2 {
+        let accessor = js_object(mut vm)
+        vm_hold(mut vm, val_obj(accessor))
+        lib_put(mut vm, accessor, if what == 0 { "get" } else { "set" }, given)
+        for name in ["enumerable", "configurable"] { lib_put(mut vm, accessor, name, SLOT_TRUE) }
+        let _ = bi_core_apply_descriptor(mut vm, object, key.key, key.is_sym, val_obj(accessor), true)
+        return SLOT_UNDEF
+    }
+    while val_is_obj(object) {
+        let own = ops_get_own_desc(mut vm, object, key.key, key.is_sym) ?? return SLOT_UNDEF
+        if own is .Some(found) { return if !found.is_accessor { SLOT_UNDEF } else if what == 2 { found.get } else { found.set } }
+        object = ops_get_prototype_of(mut vm, object) ?? return SLOT_UNDEF
+        vm_hold(mut vm, object)
+    }
+    SLOT_UNDEF
+}
+
+/// `constructor` or the tag of `Iterator.prototype`, or what assigning to it does.
+priv fn iterator_name(mut vm: Vm, this_val: Slot, is_tag: bool, given: Option<Slot>) -> Slot needs { Js } {
+    let .Some(value) = given else { return if is_tag { js_text(mut vm, "Iterator") } else { js_kept(mut vm, "Iterator") } }
+    if !val_is_obj(this_val) || val_as_id(this_val) == vm.protos.iter_proto {
+        vm_throw_type(mut vm, "Cannot assign to '${if is_tag { "Symbol(Symbol.toStringTag)" } else { "constructor" }}' of ${ops_describe(vm, this_val)}")
+        return SLOT_UNDEF
+    }
+    let key = if is_tag { SYM_TO_STRING_TAG } else { ATOM_CONSTRUCTOR }
+    let known = ops_get_own_desc(mut vm, this_val, key, is_tag) ?? return SLOT_UNDEF
+    if known is .Some(_) { let _ = ops_set_prop(mut vm, this_val, key, is_tag, value); return SLOT_UNDEF }
+    let own = js_object(mut vm)
+    vm_hold(mut vm, val_obj(own))
+    lib_put(mut vm, own, "value", value)
+    for name in ["writable", "enumerable", "configurable"] { lib_put(mut vm, own, name, SLOT_TRUE) }
+    let _ = bi_core_apply_descriptor(mut vm, this_val, key, is_tag, val_obj(own), true)
+    SLOT_UNDEF
+}
+
+/// A string as HTML.
+priv fn html_element(mut vm: Vm, this_val: Slot, which: u64, given: Slot) -> Slot needs { Js } {
+    let (name, tag, attribute) = HTML_METHODS[which]
+    if val_is_nullish(this_val) { vm_throw_type(mut vm, "String.prototype.${name} called on null or undefined"); return SLOT_UNDEF }
+    let text = val_str(ops_to_string(mut vm, this_val) ?? return SLOT_UNDEF)
+    let opened = js_text(mut vm, "<${tag}")
+    if attribute != "" {
+        let value = val_str(ops_to_string(mut vm, given) ?? return SLOT_UNDEF)
+        let quote = js_text(mut vm, "\"")
+        let escaped = js_call_method(mut vm, value, "replaceAll", [quote, js_text(mut vm, "&quot;")]) ?? return SLOT_UNDEF
+        opened = language_join(mut vm, [opened, js_text(mut vm, " ${attribute}=\""), escaped, quote])
+    }
+    language_join(mut vm, [opened, js_text(mut vm, ">"), text, js_text(mut vm, "</${tag}>")])
+}
+
+priv fn language_join(mut vm: Vm, parts: Vec<Slot>) -> Slot {
+    let made = val_as_id(parts[0])
+    for i in 1..parts.len() { made = str_concat(mut vm.strs, made, val_as_id(parts[i])) }
+    val_str(made)
+}
+
+/// The years since 1900.
+priv fn date_year(mut vm: Vm, date: Slot, is_set: bool, args: Vec<Slot>) -> Slot needs { Js } {
+    if !is_set {
+        let year = bi_date_getter_call(mut vm, 0, date)
+        return if vm.has_exception || val_as_num(year).is_nan() { year } else { val_num(val_as_num(year) - 1900.0) }
+    }
+    let _ = bi_date_receiver(mut vm, date, "setYear") ?? return SLOT_UNDEF
+    let given = ops_to_number(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
+    if given.is_nan() { return bi_date_setter_call(mut vm, 0, date, [SLOT_NAN]) }
+    let whole = val_to_integer_or_inf(given)
+    let year = if whole >= 0.0 && whole <= 99.0 { whole + 1900.0 } else { whole }
+    // `setFullYear` counts from the start of 1970 if there is no date yet.
+    bi_date_setter_call(mut vm, 13, date, [val_num(year)])
+}

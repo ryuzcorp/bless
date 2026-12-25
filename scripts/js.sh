@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # In dependency order: a class must come after the one it extends.
-shared=(wasm web base streams form keys subtle language global names)
+shared=(web base streams form keys subtle global names)
 command=(intl command/graph command/answers command/hooks command/shared command/stack command/load command/events command/start command/close)
 guest=(command/graph guest/start)
 

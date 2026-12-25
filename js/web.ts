@@ -1,10 +1,13 @@
-/// Microtasks and clocks, and what the events of the web need of the runtime: the classes are in Blood,
-/// pkg/bless/src/lib/events.blood.
+/// The global object, the clock, and what the events of the web need of the runtime: the classes are in Blood, pkg/bless/src/lib/events.blood.
 
-/// Queues `fn` after the current work, before any timer or I/O.
-const queueMicrotask = (fn: TimerFn): void => {
-  if (typeof fn !== "function") throw new TypeError("queueMicrotask requires a function");
-  Promise.resolve().then(() => fn());
+/// The VM looks there for every name it does not know, so a program can add names and replace these.
+declare const __ps_global: Record<string, unknown>;
+const _globalThis = __ps_global;
+const _defineGlobals = (names: Record<string, unknown>): void => {
+  for (const [name, value] of Object.entries(names)) {
+    _globalThis[name] = value; // Also for a bare name that the VM has a value for.
+    Object.defineProperty(_globalThis, name, { enumerable: false });
+  }
 };
 
 /// What becomes of an error in a listener. Whoever dispatched the event does not hear of it.

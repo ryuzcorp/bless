@@ -62,6 +62,7 @@ interface MessagePort extends EventTarget {
 }
 declare const MessagePort: { readonly prototype: MessagePort };
 declare class MessageChannel { readonly port1: MessagePort; readonly port2: MessagePort }
+declare function queueMicrotask(run: () => void): void;
 declare function atob(text: string): string;
 declare function btoa(text: string): string;
 /// Base64 and hex on bytes: the VM's own, beyond TypeScript's `ESNext` library.

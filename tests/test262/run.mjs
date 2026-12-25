@@ -77,10 +77,10 @@ const include = (name) => {
 // The suite's errors are no `Error`, so the interpreter cannot name an uncaught one: each says what it is when made.
 const failures = include("sta.js").replace('this.message = message || "";', '$&\n  print("Test262Error: " + this.message);');
 
-const language = stripTypeScriptTypes(readFileSync(join(here, "../../js/language.ts"), "utf8"));
 const host = `
 const print = (line) => { console.log(line); };
 const $262 = { global: globalThis, gc() {}, detachArrayBuffer(buffer) { buffer.transfer(); } };
+const _defineGlobals = (names) => { for (const [name, value] of Object.entries(names)) Object.defineProperty(globalThis, name, { value, writable: true, configurable: true }); };
 _defineGlobals({ print, $262 });
 `;
 
@@ -105,7 +105,7 @@ const moduleProgram = (path, meta) => {
   // Modules see only globals, and what the harness declares is none.
   const names = [...parts.matchAll(/^(?:async )?(?:function\*?|var|let|const|class) +([\w$]+)/gm)].map(([, name]) => name);
   return [
-    '"use strict";', `(() => {${language}${host}globalThis._defineGlobals = _defineGlobals;})();`, parts,
+    '"use strict";', `(() => {${host}globalThis._defineGlobals = _defineGlobals;})();`, parts,
     `_defineGlobals({${[...new Set(names)].join(",")}}); delete globalThis._defineGlobals;`,
     `await (async () => {${loader}
 const _files = new Map(${JSON.stringify([...imported(path)])}), _all = new Map();
@@ -127,7 +127,7 @@ ${meta.flags.has("module")
 };
 
 const program = (path, meta, text) => meta.flags.has("module") || meta.flags.has("noStrict") || meta.features.has("dynamic-import") || /\beval\b/.test(meta.code) ? moduleProgram(path, meta) : [
-  '"use strict";', `(() => {${language}${host}})();`,
+  '"use strict";', `(() => {${host}})();`,
   include("assert.js"), failures, ...(meta.flags.has("async") ? [include("doneprintHandle.js")] : []),
   // The last value of a program is handed to its host, which takes no functions.
   ...meta.includes.map(include), body(meta, text), "void 0;",

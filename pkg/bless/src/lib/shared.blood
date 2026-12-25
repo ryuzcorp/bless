@@ -1,0 +1,182 @@
+/// `SharedArrayBuffer` and `Atomics`. There is one thread, so a buffer that is shared is an ordinary one, and everything is atomic.
+namespace ps
+
+priv const SHARED_NEW: i64 = 0
+priv const SHARED_GET: i64 = 1
+priv const SHARED_GROW: i64 = 2
+priv const SHARED_SLICE: i64 = 3
+priv const SHARED_ATOMIC: i64 = 4
+priv const SHARED_FREE: i64 = 5
+priv const SHARED_WAIT: i64 = 6
+priv const SHARED_PAUSE: i64 = 7
+
+priv const ATOMIC_ADD: i64 = 0
+priv const ATOMIC_SUB: i64 = 1
+priv const ATOMIC_AND: i64 = 2
+priv const ATOMIC_OR: i64 = 3
+priv const ATOMIC_XOR: i64 = 4
+priv const ATOMIC_EXCHANGE: i64 = 5
+priv const ATOMIC_STORE: i64 = 6
+priv const ATOMIC_COMPARE: i64 = 7
+priv const ATOMIC_LOAD: i64 = 8
+
+priv fn shared_data(op: i64, detail: i64) -> i64 { lib_data(LIB_SHARED, op, detail) }
+
+/// `sleep(ms)` stops the thread.
+priv fn lib_shared_open(mut vm: Vm, sleep: Slot) -> Slot {
+    js_keep(mut vm, "sleep", sleep)
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    let class = bi_core_new_native(mut vm, "SharedArrayBuffer", BI_LIB, shared_data(SHARED_NEW, 0), 1u8, true)
+    lib_put(mut vm, out, "SharedArrayBuffer", class)
+    let proto = js_object(mut vm)
+    obj_define_prop(mut vm.heap, val_as_id(class), ATOM_PROTOTYPE, false, val_obj(proto), PROP_FIXED)
+    obj_define_prop(mut vm.heap, proto, ATOM_CONSTRUCTOR, false, class, PROP_HIDDEN)
+    let tag = js_text(mut vm, "SharedArrayBuffer")
+    obj_define_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true, tag, 0u8)
+    js_keep(mut vm, "SharedArrayBuffer", val_obj(proto))
+    for (name, which) in [("byteLength", 0i64), ("maxByteLength", 1), ("growable", 2)] { js_accessor(mut vm, proto, name, shared_data(SHARED_GET, which), 0, false) }
+    js_method(mut vm, proto, "grow", shared_data(SHARED_GROW, 0), 1u8, false)
+    js_method(mut vm, proto, "slice", shared_data(SHARED_SLICE, 0), 2u8, false)
+
+    let atomics = js_object(mut vm)
+    lib_put(mut vm, out, "Atomics", val_obj(atomics))
+    let named = js_text(mut vm, "Atomics")
+    obj_define_prop(mut vm.heap, atomics, SYM_TO_STRING_TAG, true, named, 0u8)
+    for (name, which, length) in [("add", ATOMIC_ADD, 3u8), ("and", ATOMIC_AND, 3u8), ("compareExchange", ATOMIC_COMPARE, 4u8), ("exchange", ATOMIC_EXCHANGE, 3u8), ("load", ATOMIC_LOAD, 2u8), ("or", ATOMIC_OR, 3u8), ("store", ATOMIC_STORE, 3u8), ("sub", ATOMIC_SUB, 3u8), ("xor", ATOMIC_XOR, 3u8)] {
+        js_method(mut vm, atomics, name, shared_data(SHARED_ATOMIC, which), length, false)
+    }
+    js_method(mut vm, atomics, "isLockFree", shared_data(SHARED_FREE, 0), 1u8, false)
+    js_method(mut vm, atomics, "wait", shared_data(SHARED_WAIT, 1), 4u8, false)
+    js_method(mut vm, atomics, "notify", shared_data(SHARED_WAIT, 0), 3u8, false)
+    js_method(mut vm, atomics, "pause", shared_data(SHARED_PAUSE, 0), 0u8, false)
+    val_obj(out)
+}
+
+priv fn lib_shared(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    match op {
+        SHARED_NEW => {
+            if !js_is_new(mut vm, is_new, "SharedArrayBuffer") { return SLOT_UNDEF }
+            let made = bi_typed_ab_construct(mut vm, args, true)
+            // A class that extends this one has put its own prototype there.
+            if val_is_obj(made) && vm.heap.objs[val_as_id(made)].proto == vm.protos.array_buffer_proto.to_i32() { vm.heap.objs[val_as_id(made)].proto = shared_proto(mut vm) }
+            made
+        }
+        SHARED_GET => {
+            let at = shared_store(mut vm, this_val) ?? return SLOT_UNDEF
+            let (length, most) = (vm.heap.storages[at].data.len(), vm.heap.storages[at].max_len)
+            if detail == 2 { return val_bool(most != NOT_RESIZABLE) }
+            val_num((if detail == 0 || most == NOT_RESIZABLE { length } else { most }).to_f64())
+        }
+        SHARED_GROW => {
+            let at = shared_store(mut vm, this_val) ?? return SLOT_UNDEF
+            let length = ops_to_number(mut vm, first) ?? return SLOT_UNDEF
+            if vm.heap.storages[at].max_len == NOT_RESIZABLE { vm_throw_type(mut vm, "Method SharedArrayBuffer.prototype.grow called on incompatible receiver ${ops_describe(vm, this_val)}"); return SLOT_UNDEF }
+            if val_to_integer_or_inf(length) < vm.heap.storages[at].data.len().to_f64() || val_to_integer_or_inf(length) > vm.heap.storages[at].max_len.to_f64() {
+                vm_throw_range(mut vm, "SharedArrayBuffer.prototype.grow: Invalid length parameter")
+                return SLOT_UNDEF
+            }
+            bi_typed_ab_resize(mut vm, this_val, [val_num(length)])
+        }
+        SHARED_SLICE => {
+            let _ = shared_store(mut vm, this_val) ?? return SLOT_UNDEF
+            let part = bi_typed_ab_slice(mut vm, this_val, args)
+            if val_is_obj(part) { vm.heap.objs[val_as_id(part)].proto = shared_proto(mut vm) }
+            part
+        }
+        SHARED_ATOMIC => atomic_do(mut vm, detail, args)
+        SHARED_FREE => {
+            let size = val_to_integer_or_inf(ops_to_number(mut vm, first) ?? return SLOT_UNDEF)
+            val_bool(size == 1.0 || size == 2.0 || size == 4.0 || size == 8.0)
+        }
+        SHARED_WAIT => atomic_wait(mut vm, detail == 1, args)
+        _ => {
+            if !val_is_undef(first) && !(val_is_num(first) && val_as_num(first) == val_to_integer_or_inf(val_as_num(first))) { vm_throw_type(mut vm, "Atomics.pause expects an integer") }
+            SLOT_UNDEF
+        }
+    }
+}
+
+priv fn shared_proto(mut vm: Vm) -> i32 { val_as_id(js_kept(mut vm, "SharedArrayBuffer")).to_i32() }
+
+/// The bytes of a shared buffer. None if it is something else, and that has thrown.
+priv fn shared_store(mut vm: Vm, value: Slot) -> Option<u64> {
+    if val_is_obj(value) && vm_obj_kind(vm, val_as_id(value)) == KIND_STORAGE && clone_descends(vm, value, shared_proto(mut vm).to_u32()) { return .Some(vm.heap.objs[val_as_id(value)].payload.to_u64()) }
+    vm_throw_type(mut vm, "Receiver is not a SharedArrayBuffer")
+    .None
+}
+
+/// The view, which has to have whole numbers in it, and the element that is meant. `waits` leaves the kinds that a thread can wait for.
+priv fn atomic_at(mut vm: Vm, args: Vec<Slot>, waits: bool) -> Option<(TypedViewObj, u64)> needs { Js } {
+    let given = bi_core_arg(args, 0)
+    let found: Option<TypedViewObj> = if val_is_obj(given) { bi_typed_view_of(vm, val_as_id(given)) } else { .None }
+    let kind = if found is .Some(it) { it.elem_kind } else { ELEM_DATA_VIEW }
+    let is_whole = if waits { kind == ELEM_I32 || kind == ELEM_BIG_I64 } else { kind == ELEM_I8 || kind == ELEM_U8 || kind == ELEM_I16 || kind == ELEM_U16 || kind == ELEM_I32 || kind == ELEM_U32 || kind == ELEM_BIG_I64 || kind == ELEM_BIG_U64 }
+    if !is_whole { vm_throw_type(mut vm, "${ops_describe(vm, given)} is not an ${if waits { "int32 or BigInt64" } else { "integer" }} typed array."); return .None }
+    let view = found?
+    if atomic_gone(mut vm, view) { return .None }
+    let index = val_to_integer_or_inf(ops_to_number(mut vm, bi_core_arg(args, 1))?)
+    if index < 0.0 || index >= view.elem_len.to_f64() { vm_throw_range(mut vm, "Invalid atomic access index"); return .None }
+    .Some((view, index.to_u64()))
+}
+
+/// Throws if the bytes of a view went away, as a conversion may do.
+priv fn atomic_gone(mut vm: Vm, view: TypedViewObj) -> bool {
+    if !vm.heap.storages[view.store_id.to_u64()].detached { return false }
+    vm_throw_type(mut vm, "Cannot perform Atomics operation on a detached ArrayBuffer")
+    true
+}
+
+/// A value as an element of this kind, and what it is as a number.
+priv fn atomic_value(mut vm: Vm, kind: u8, given: Slot) -> Option<(Slot, u64)> needs { Js } {
+    if kind == ELEM_BIG_I64 || kind == ELEM_BIG_U64 {
+        let bits = bi_typed_slot_to_bits(mut vm, kind, given)?
+        return .Some((if val_is_big(given) { given } else { bi_typed_bits_to_slot(mut vm, kind, bits) }, bits))
+    }
+    // Without a sign on 0.
+    let whole = val_to_integer_or_inf(ops_to_number(mut vm, given)?) + 0.0
+    .Some((val_num(whole), bi_typed_num_bits(kind, whole)))
+}
+
+@overflow(wrap)
+priv fn atomic_do(mut vm: Vm, which: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let (view, index) = atomic_at(mut vm, args, false) ?? return SLOT_UNDEF
+    let kind = view.elem_kind
+    let (given, by) = if which == ATOMIC_LOAD { (SLOT_UNDEF, 0u64) } else { atomic_value(mut vm, kind, bi_core_arg(args, 2)) ?? return SLOT_UNDEF }
+    let next = if which == ATOMIC_COMPARE { (atomic_value(mut vm, kind, bi_core_arg(args, 3)) ?? return SLOT_UNDEF).1 } else { by }
+    if atomic_gone(mut vm, view) { return SLOT_UNDEF }
+    let store = view.store_id.to_u64()
+    let at = bi_typed_byte_index(view, index)
+    if !bi_typed_fits(vm, store, at, obj_elem_size(kind)) { vm_throw_range(mut vm, "Invalid atomic access index"); return SLOT_UNDEF }
+    let old = bi_typed_elem_bits(vm, store, at, kind)
+    // What stays is cut to the size of the element where it is stored.
+    let made = match which {
+        ATOMIC_ADD => old + by
+        ATOMIC_SUB => old - by
+        ATOMIC_AND => old & by
+        ATOMIC_OR => old | by
+        ATOMIC_XOR => old ^ by
+        ATOMIC_COMPARE => if old == by { next } else { old }
+        ATOMIC_LOAD => old
+        _ => by
+    }
+    if which != ATOMIC_LOAD { bi_typed_store_bits(mut vm, store, at, kind, made) }
+    if which == ATOMIC_STORE { given } else { bi_typed_bits_to_slot(mut vm, kind, old) }
+}
+
+/// `Atomics.wait`, which nobody could end, and `Atomics.notify`, for which nobody waits.
+priv fn atomic_wait(mut vm: Vm, is_wait: bool, args: Vec<Slot>) -> Slot needs { Js } {
+    let (view, index) = atomic_at(mut vm, args, true) ?? return SLOT_UNDEF
+    if !is_wait {
+        if !val_is_undef(bi_core_arg(args, 2)) { let _ = ops_to_number(mut vm, args[2]) }
+        return val_int(0)
+    }
+    if vm.heap.objs[view.buffer_obj.to_u64()].proto != shared_proto(mut vm) { vm_throw_type(mut vm, "${ops_describe(vm, args[0])} is not a shared typed array."); return SLOT_UNDEF }
+    let (_, wanted) = atomic_value(mut vm, view.elem_kind, bi_core_arg(args, 2)) ?? return SLOT_UNDEF
+    let given = ops_to_number(mut vm, bi_core_arg(args, 3)) ?? return SLOT_UNDEF
+    if bi_typed_elem_bits(vm, view.store_id.to_u64(), bi_typed_byte_index(view, index), view.elem_kind) != wanted { return js_text(mut vm, "not-equal") }
+    if given.is_nan() || given > 1e300 { vm_throw_err(mut vm, "Error", "Atomics.wait would wait forever: there is no other thread"); return SLOT_UNDEF }
+    let _ = js_call(mut vm, js_kept(mut vm, "sleep"), SLOT_UNDEF, [val_num(if given < 0.0 { 0.0 } else { given })]) ?? return SLOT_UNDEF
+    js_text(mut vm, "timed-out")
+}
