@@ -749,7 +749,7 @@ priv struct ScriptAlias { priv alias: str, priv table: str }
 
 /// Every UCD 16.0.0 binary property name and UAX #44 alias `\p{..}` accepts, plus the
 /// derived `ASCII`, `Any` and `Assigned` sets and the `\p{space}` alias of `UCD_SPACE`.
-priv const UCD_BINARY_ALIASES: [ScriptAlias; 124] = [
+priv const UCD_BINARY_ALIASES: [ScriptAlias; 126] = [
     ScriptAlias { alias: "ahex", table: UCD_BP_ASCII_HEX_DIGIT },
     ScriptAlias { alias: "alpha", table: UCD_BP_ALPHABETIC },
     ScriptAlias { alias: "alphabetic", table: UCD_BP_ALPHABETIC },
@@ -766,11 +766,13 @@ priv const UCD_BINARY_ALIASES: [ScriptAlias; 124] = [
     ScriptAlias { alias: "changeswhencasefolded", table: UCD_BP_CHANGES_WHEN_CASEFOLDED },
     ScriptAlias { alias: "changeswhencasemapped", table: UCD_BP_CHANGES_WHEN_CASEMAPPED },
     ScriptAlias { alias: "changeswhenlowercased", table: UCD_BP_CHANGES_WHEN_LOWERCASED },
+    ScriptAlias { alias: "changeswhennfkccasefolded", table: UCD_BP_CHANGES_WHEN_NFKC_CASEFOLDED },
     ScriptAlias { alias: "changeswhentitlecased", table: UCD_BP_CHANGES_WHEN_TITLECASED },
     ScriptAlias { alias: "changeswhenuppercased", table: UCD_BP_CHANGES_WHEN_UPPERCASED },
     ScriptAlias { alias: "ci", table: UCD_BP_CASE_IGNORABLE },
     ScriptAlias { alias: "cwcf", table: UCD_BP_CHANGES_WHEN_CASEFOLDED },
     ScriptAlias { alias: "cwcm", table: UCD_BP_CHANGES_WHEN_CASEMAPPED },
+    ScriptAlias { alias: "cwkcf", table: UCD_BP_CHANGES_WHEN_NFKC_CASEFOLDED },
     ScriptAlias { alias: "cwl", table: UCD_BP_CHANGES_WHEN_LOWERCASED },
     ScriptAlias { alias: "cwt", table: UCD_BP_CHANGES_WHEN_TITLECASED },
     ScriptAlias { alias: "cwu", table: UCD_BP_CHANGES_WHEN_UPPERCASED },
@@ -1601,4 +1603,220 @@ pub fn regex.ucd.incb_kind(c: u32) -> u8 {
     if ucd_sc_contains(UCD_INCB_LINKER, c) { return 2u8 }
     if ucd_sc_contains_chk(UCD_INCB_EXTEND, c, UCD_INCB_EXTEND_CHK_CP, UCD_INCB_EXTEND_CHK_OFF) { return 3u8 }
     0u8
+}
+
+// ---------------------------------------------------------------------------
+// Exact, case-sensitive ECMAScript `\p{...}` / `\P{...}` resolution (ECMA-262).
+// Reuses the pinned UCD 16.0.0 tables above with no duplicated range data.
+// ---------------------------------------------------------------------------
+
+/// `Script=Unknown` / `Script=Zzzz` bitmask: `Cs | Co | Cn`.
+priv const UCD_ECMA_UNKNOWN_MASK: u64 = (1u64 << 27) | (1u64 << 28) | (1u64 << 29);
+
+/// Exact case-sensitive ECMAScript `General_Category` bitmask for an unprefixed value name, or `0`.
+pub fn regex.ucd.ecma_gc_mask(name: str) -> u64 {
+    match name {
+        "C" | "Other" => 0x3E00_0000u64,
+        "Cc" | "cntrl" | "Control" => 1u64 << 25,
+        "Cf" | "Format" => 1u64 << 26,
+        "Cs" | "Surrogate" => 1u64 << 27,
+        "Co" | "Private_Use" => 1u64 << 28,
+        "Cn" | "Unassigned" => 1u64 << 29,
+        "L" | "Letter" => 0x0000_001Fu64,
+        "LC" | "Cased_Letter" => 0x0000_0007u64,
+        "Lu" | "Uppercase_Letter" => 1u64 << 0,
+        "Ll" | "Lowercase_Letter" => 1u64 << 1,
+        "Lt" | "Titlecase_Letter" => 1u64 << 2,
+        "Lm" | "Modifier_Letter" => 1u64 << 3,
+        "Lo" | "Other_Letter" => 1u64 << 4,
+        "M" | "Combining_Mark" | "Mark" => 0x0000_00E0u64,
+        "Mn" | "Nonspacing_Mark" => 1u64 << 5,
+        "Mc" | "Spacing_Mark" => 1u64 << 6,
+        "Me" | "Enclosing_Mark" => 1u64 << 7,
+        "N" | "Number" => 0x0000_0700u64,
+        "Nd" | "Decimal_Number" | "digit" => 1u64 << 8,
+        "Nl" | "Letter_Number" => 1u64 << 9,
+        "No" | "Other_Number" => 1u64 << 10,
+        "P" | "Punctuation" | "punct" => 0x0003_F800u64,
+        "Pc" | "Connector_Punctuation" => 1u64 << 11,
+        "Pd" | "Dash_Punctuation" => 1u64 << 12,
+        "Ps" | "Open_Punctuation" => 1u64 << 13,
+        "Pe" | "Close_Punctuation" => 1u64 << 14,
+        "Pi" | "Initial_Punctuation" => 1u64 << 15,
+        "Pf" | "Final_Punctuation" => 1u64 << 16,
+        "Po" | "Other_Punctuation" => 1u64 << 17,
+        "S" | "Symbol" => 0x003C_0000u64,
+        "Sm" | "Math_Symbol" => 1u64 << 18,
+        "Sc" | "Currency_Symbol" => 1u64 << 19,
+        "Sk" | "Modifier_Symbol" => 1u64 << 20,
+        "So" | "Other_Symbol" => 1u64 << 21,
+        "Z" | "Separator" => 0x01C0_0000u64,
+        "Zs" | "Space_Separator" => 1u64 << 22,
+        "Zl" | "Line_Separator" => 1u64 << 23,
+        "Zp" | "Paragraph_Separator" => 1u64 << 24,
+        _ => 0u64,
+    }
+}
+
+/// Exact case-sensitive ECMAScript `Script` table for `name` (long name or ISO 15924 code).
+priv fn ucd_ecma_script_table(name: str) -> Option<str> {
+    for i in 0..UCD_SCRIPTS.len {
+        let row: ScriptRow = UCD_SCRIPTS[i]
+        if name == row.long || name == row.code {
+            return .Some(row.table)
+        }
+    }
+    Option.None
+}
+
+/// Exact case-sensitive ECMAScript `Script_Extensions` table for `name`.
+priv fn ucd_ecma_scx_table(name: str) -> Option<str> {
+    for i in 0..UCD_SCRIPTS.len {
+        let row: ScriptRow = UCD_SCRIPTS[i]
+        if name == row.long || name == row.code {
+            return .Some(row.scx)
+        }
+    }
+    Option.None
+}
+
+/// Exact case-sensitive ECMAScript binary property table for `name` (Table 65 long and short names).
+priv fn ucd_ecma_binary_table(name: str) -> Option<str> {
+    match name {
+        "ASCII" => .Some(UCD_BP_ASCII),
+        "ASCII_Hex_Digit" | "AHex" => .Some(UCD_BP_ASCII_HEX_DIGIT),
+        "Alphabetic" | "Alpha" => .Some(UCD_BP_ALPHABETIC),
+        "Any" => .Some(UCD_BP_ANY),
+        "Assigned" => .Some(UCD_BP_ASSIGNED),
+        "Bidi_Control" | "Bidi_C" => .Some(UCD_BP_BIDI_CONTROL),
+        "Bidi_Mirrored" | "Bidi_M" => .Some(UCD_BP_BIDI_MIRRORED),
+        "Case_Ignorable" | "CI" => .Some(UCD_BP_CASE_IGNORABLE),
+        "Cased" => .Some(UCD_BP_CASED),
+        "Changes_When_Casefolded" | "CWCF" => .Some(UCD_BP_CHANGES_WHEN_CASEFOLDED),
+        "Changes_When_Casemapped" | "CWCM" => .Some(UCD_BP_CHANGES_WHEN_CASEMAPPED),
+        "Changes_When_Lowercased" | "CWL" => .Some(UCD_BP_CHANGES_WHEN_LOWERCASED),
+        "Changes_When_NFKC_Casefolded" | "CWKCF" => .Some(UCD_BP_CHANGES_WHEN_NFKC_CASEFOLDED),
+        "Changes_When_Titlecased" | "CWT" => .Some(UCD_BP_CHANGES_WHEN_TITLECASED),
+        "Changes_When_Uppercased" | "CWU" => .Some(UCD_BP_CHANGES_WHEN_UPPERCASED),
+        "Dash" => .Some(UCD_BP_DASH),
+        "Default_Ignorable_Code_Point" | "DI" => .Some(UCD_BP_DEFAULT_IGNORABLE_CODE_POINT),
+        "Deprecated" | "Dep" => .Some(UCD_BP_DEPRECATED),
+        "Diacritic" | "Dia" => .Some(UCD_BP_DIACRITIC),
+        "Emoji" => .Some(UCD_BP_EMOJI),
+        "Emoji_Component" | "EComp" => .Some(UCD_BP_EMOJI_COMPONENT),
+        "Emoji_Modifier" | "EMod" => .Some(UCD_BP_EMOJI_MODIFIER),
+        "Emoji_Modifier_Base" | "EBase" => .Some(UCD_BP_EMOJI_MODIFIER_BASE),
+        "Emoji_Presentation" | "EPres" => .Some(UCD_BP_EMOJI_PRESENTATION),
+        "Extended_Pictographic" | "ExtPict" => .Some(UCD_BP_EXTENDED_PICTOGRAPHIC),
+        "Extender" | "Ext" => .Some(UCD_BP_EXTENDER),
+        "Grapheme_Base" | "Gr_Base" => .Some(UCD_BP_GRAPHEME_BASE),
+        "Grapheme_Extend" | "Gr_Ext" => .Some(UCD_BP_GRAPHEME_EXTEND),
+        "Hex_Digit" | "Hex" => .Some(UCD_BP_HEX_DIGIT),
+        "IDS_Binary_Operator" | "IDSB" => .Some(UCD_BP_IDS_BINARY_OPERATOR),
+        "IDS_Trinary_Operator" | "IDST" => .Some(UCD_BP_IDS_TRINARY_OPERATOR),
+        "ID_Continue" | "IDC" => .Some(UCD_BP_ID_CONTINUE),
+        "ID_Start" | "IDS" => .Some(UCD_BP_ID_START),
+        "Ideographic" | "Ideo" => .Some(UCD_BP_IDEOGRAPHIC),
+        "Join_Control" | "Join_C" => .Some(UCD_BP_JOIN_CONTROL),
+        "Logical_Order_Exception" | "LOE" => .Some(UCD_BP_LOGICAL_ORDER_EXCEPTION),
+        "Lowercase" | "Lower" => .Some(UCD_BP_LOWERCASE),
+        "Math" => .Some(UCD_BP_MATH),
+        "Noncharacter_Code_Point" | "NChar" => .Some(UCD_BP_NONCHARACTER_CODE_POINT),
+        "Pattern_Syntax" | "Pat_Syn" => .Some(UCD_BP_PATTERN_SYNTAX),
+        "Pattern_White_Space" | "Pat_WS" => .Some(UCD_BP_PATTERN_WHITE_SPACE),
+        "Quotation_Mark" | "QMark" => .Some(UCD_BP_QUOTATION_MARK),
+        "Radical" => .Some(UCD_BP_RADICAL),
+        "Regional_Indicator" | "RI" => .Some(UCD_BP_REGIONAL_INDICATOR),
+        "Sentence_Terminal" | "STerm" => .Some(UCD_BP_SENTENCE_TERMINAL),
+        "Soft_Dotted" | "SD" => .Some(UCD_BP_SOFT_DOTTED),
+        "Terminal_Punctuation" | "Term" => .Some(UCD_BP_TERMINAL_PUNCTUATION),
+        "Unified_Ideograph" | "UIdeo" => .Some(UCD_BP_UNIFIED_IDEOGRAPH),
+        "Uppercase" | "Upper" => .Some(UCD_BP_UPPERCASE),
+        "Variation_Selector" | "VS" => .Some(UCD_BP_VARIATION_SELECTOR),
+        "White_Space" | "WSpace" | "space" => .Some(UCD_SPACE),
+        "XID_Continue" | "XIDC" => .Some(UCD_BP_XID_CONTINUE),
+        "XID_Start" | "XIDS" => .Some(UCD_BP_XID_START),
+        _ => .None,
+    }
+}
+
+/// Resolve an exact ECMAScript property expression (`name` or `key=value`) to either a
+/// `General_Category` bitmask (`mask != 0`) or a table constant (`table` is `.Some`).
+priv fn ucd_ecma_resolve(raw: str) -> (u64, Option<str>) {
+    let eq: u64 = raw.len
+    for i in 0..raw.len {
+        if raw.byte(i) == '=' { eq = i; break }
+    }
+    if eq < raw.len {
+        let key: str = raw[0..eq]
+        let val: str = raw[eq + 1..raw.len]
+        if key == "General_Category" || key == "gc" {
+            return (regex.ucd.ecma_gc_mask(val), .None)
+        }
+        if key == "Script" || key == "sc" {
+            if val == "Unknown" || val == "Zzzz" {
+                return (UCD_ECMA_UNKNOWN_MASK, .None)
+            }
+            return (0u64, ucd_ecma_script_table(val))
+        }
+        if key == "Script_Extensions" || key == "scx" {
+            if val == "Unknown" || val == "Zzzz" {
+                return (UCD_ECMA_UNKNOWN_MASK, .None)
+            }
+            return (0u64, ucd_ecma_scx_table(val))
+        }
+        return (0u64, .None)
+    }
+    let gc: u64 = regex.ucd.ecma_gc_mask(raw)
+    if gc != 0u64 { return (gc, .None) }
+    (0u64, ucd_ecma_binary_table(raw))
+}
+
+/// Half-open sorted `[lo, hi)` ranges for an exact ECMAScript `\p{...}` property expression.
+/// Returns `Some(empty)` for valid UTF-8-empty properties such as `Cs`, and `None` if unknown.
+pub fn regex.ucd.ecma_property_ranges(raw: str) -> Option<buf<regex.Chars>> {
+    let (mask, table): (u64, Option<str>) = ucd_ecma_resolve(raw)
+    if mask != 0u64 {
+        let tbl: buf<u64> = regex.ucd.decode_gc()
+        return .Some(regex.ucd.general_ranges_from(tbl.slice(0, tbl.len()), mask))
+    }
+    match table {
+        .Some(t) => .Some(ucd_decode_ranges(t)),
+        .None => .None,
+    }
+}
+
+/// Whether `raw` names an ECMAScript `General_Category` bitmask (`0` otherwise), handling
+/// `gc=`/`General_Category=` and `Script=Unknown`/`Script_Extensions=Zzzz`.
+pub fn regex.ucd.ecma_resolve_gc(raw: str) -> (u64, Option<str>) {
+    ucd_ecma_resolve(raw)
+}
+
+/// Decode one compact binary-property table constant returned by [[ecma_resolve_gc]].
+pub fn regex.ucd.decode_table_ranges(table: str) -> buf<regex.Chars> {
+    ucd_decode_ranges(table)
+}
+
+/// Whether scalar `c` has the UCD 16.0.0 `Cased` property (used for `Final_Sigma`).
+pub fn regex.ucd.is_cased(c: u32) -> bool {
+    if c < 128u32 {
+        return (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+    }
+    if (c >= 0x038eu32 && c <= 0x03a1u32) || (c >= 0x03a3u32 && c <= 0x03ceu32)
+        || (c >= 0x0388u32 && c <= 0x038au32) || c == 0x0386u32 || c == 0x038cu32 {
+        return true
+    }
+    ucd_sc_contains(UCD_BP_CASED, c)
+}
+
+/// Whether scalar `c` has the UCD 16.0.0 `Case_Ignorable` property (used for `Final_Sigma`).
+pub fn regex.ucd.is_case_ignorable(c: u32) -> bool {
+    if c < 128u32 {
+        return c == 39u32 || c == 46u32 || c == 58u32 || c == 94u32 || c == 96u32
+    }
+    if (c >= 0x038eu32 && c <= 0x03a1u32) || (c >= 0x03a3u32 && c <= 0x03ceu32)
+        || (c >= 0x0388u32 && c <= 0x038au32) || c == 0x0386u32 || c == 0x038cu32 {
+        return false
+    }
+    ucd_sc_contains(UCD_BP_CASE_IGNORABLE, c)
 }

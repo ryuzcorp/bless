@@ -212,6 +212,10 @@ priv struct Parser {
     priv literal_nul_at: Option<u64>,
     priv budget: BudgetMode = BudgetMode.ConstBounded,
     priv pcre_mode: bool = false,
+    /// Enforce exact, case-sensitive ECMAScript `\p{...}` / `\P{...}` rules under `pcre_mode`.
+    priv ecma_unicode: bool = false,
+    /// Under `ecma_unicode`, use Unicode Sets (`v`) folding order (fold before `\P` negation).
+    priv ecma_sets: bool = false,
     /// POSIX bracket classes name Unicode properties instead of their ASCII subsets: the
     /// Oniguruma reading jq's regex builtins use, where the alpha class matches é. ripgrep keeps
     /// the ASCII reading, so only callers that ask for it set this.
@@ -940,5 +944,34 @@ priv fn pat_folded(mut p: Parser, s: Set, u: Unicode) -> Set fails { Refused } {
         if !p.flags.unicode { pat_fold_ascii(s) } else { pat_fold_close(mut p, s, u)? }
     } else {
         s
+    }
+}
+
+/// Close half-open sorted `ranges` transitively under simple Unicode case folding (`C`/`S`).
+pub fn ecma_fold_ranges(ranges: [Chars]) -> buf<Chars> {
+    if ranges.len == 1u64 {
+        let r: Chars = ranges[0u64]
+        if r.hi <= 128u64 && r.hi - r.lo == 1u64 {
+            let c: u64 = r.lo
+            let up: u64 = if c >= 97u64 && c <= 122u64 { c - 32u64 } else { c }
+            if up >= 65u64 && up <= 90u64 {
+                let lo: u64 = up + 32u64
+                let out: buf<Chars> = std.buf.new<Chars>()
+                out.push(Chars { lo: up, hi: up + 1u64 })
+                out.push(Chars { lo, hi: lo + 1u64 })
+                if up == 83u64 { out.push(Chars { lo: 383u64, hi: 384u64 }) }
+                else if up == 75u64 { out.push(Chars { lo: 8490u64, hi: 8491u64 }) }
+                return out
+            }
+            return std.buf.one(r)
+        }
+    }
+    let cur: Set = Set { ranges: std.buf.new<Chars>() }
+    for i in 0..ranges.len { cur.ranges.push(ranges[i]) }
+    let folds: buf<regex.ucd.Fold> = regex.ucd.simple_folds()
+    loop {
+        let extra: buf<Chars> = pat_fold_step(cur, folds)
+        if extra.len() == 0 { break cur.ranges }
+        cur = pat_union(cur, pat_normalize_owned(move extra))
     }
 }

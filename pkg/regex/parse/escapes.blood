@@ -35,6 +35,53 @@ priv fn pat_property_name(mut p: Parser, from: u64) -> str fails { Refused } {
     fail Refused { from, to: p.at, why: "a property needs `}`" }
 }
 
+/// Exact ECMAScript property expression name: requires `{...}` with no unbraced form or skipped text.
+priv fn pat_ecma_property_name(mut p: Parser, from: u64) -> str fails { Refused } {
+    if pat_peek(mut p) != '{' {
+        fail Refused { from, to: p.at, why: "a property needs `{name}`" }
+    }
+    p.at += 1
+    let start: u64 = p.at
+    while p.at < p.text.len() {
+        if p.text.byte(p.at) == '}' {
+            let name: str = p.text[start..p.at].clone()
+            p.at += 1
+            if name.len == 0 {
+                fail Refused { from, to: p.at, why: "no Unicode property or script is called that" }
+            }
+            return name
+        }
+        p.at += std.text.scalar_len(p.text.byte(p.at))
+    }
+    fail Refused { from, to: p.at, why: "a property needs `}`" }
+}
+
+/// Resolve an exact ECMAScript `\p{...}` expression using the parser's cached `gc_table`.
+priv fn pat_ecma_resolve(mut p: Parser, raw: str, from: u64) -> Set fails { Refused } {
+    let (mask, table): (u64, Option<str>) = regex.ucd.ecma_resolve_gc(raw)
+    if mask != 0u64 {
+        for i in 0..p.gc_masks.len() {
+            if p.gc_masks.get(i) == mask {
+                return Set { ranges: p.gc_sets.get(i).ranges.clone() }
+            }
+        }
+        if p.gc_table is .None {
+            p.gc_table = Option.Some(regex.ucd.decode_gc())
+        }
+        let ranges: buf<Chars> = match p.gc_table {
+            .Some(tbl) => regex.ucd.general_ranges_from(tbl.slice(0, tbl.len()), mask),
+            .None => std.buf.new<Chars>(),
+        }
+        p.gc_masks.push(mask)
+        p.gc_sets.push(Set { ranges: ranges.clone() })
+        return Set { ranges }
+    }
+    match table {
+        .Some(t) => Set { ranges: regex.ucd.decode_table_ranges(t) },
+        .None => fail Refused { from, to: p.at, why: "no Unicode property or script is called that" },
+    }
+}
+
 /// An escape at the cursor, as the scalars it matches. Every general category comes from the
 /// pinned `DerivedGeneralCategory.txt`, so an unknown one is refused instead of guessed.
 /// `\p{...}`/`\P{...}` fold before negation under `(?i)` (matching standalone and `[...]`).
@@ -50,6 +97,23 @@ priv fn pat_escape(mut p: Parser, u: Unicode, fold_scalar: bool) -> ClassItem fa
     }
     p.at = p.at + 1
     if b == 112 || b == 80 {
+        if p.ecma_unicode {
+            let neg: bool = b == 80
+            let raw_name: str = pat_ecma_property_name(mut p, from)?
+            let found: Set = pat_ecma_resolve(mut p, raw_name, from)?
+            p.ascii_fast = false
+            // In `u` mode, `\P{X}` complements before case folding; in `v` mode, it folds first.
+            let out: Set = if neg {
+                if p.ecma_sets {
+                    pat_complement(pat_folded(mut p, found, u)?)
+                } else {
+                    pat_folded(mut p, pat_complement(found), u)?
+                }
+            } else {
+                pat_folded(mut p, found, u)?
+            }
+            return ClassItem { set: out, is_scalar: false }
+        }
         let pcre_mode: bool = p.pcre_mode
         // `\p{L}` and the unbraced single-letter form rg shares with PCRE2 (`\pL`, `\PN`).
         let raw_name = pat_property_name(mut p, from)?
