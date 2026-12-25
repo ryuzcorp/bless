@@ -158,7 +158,11 @@ test "builtins: array sort toSorted toReversed toSpliced and with" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let rt: Runtime = rt_new()
         assert tbi_text(mut rt, "[3,1,2].sort().join('')") == "123"
-        assert tbi_text(mut rt, "[10,9,1].sort().join(',')") == "1,9,10"
+        assert tbi_text(mut rt, "[10,9,1].sort().join(',')") == "1,10,9"
+        assert tbi_text(mut rt, "[[2],[10],{},[1]].sort().join('|')") == "1|10|2|[object Object]"
+        assert tbi_text(mut rt, "(()=>{let n=0; Array.from({length:1000},(_,i)=>i).sort((a,b)=>{n++; return a-b}); return n})()") == "999"
+        assert tbi_text(mut rt, "(()=>{class M extends Array {} const m=M.from([3,4]); return [m, m.map(x=>x), m.filter(x=>x), m.slice(), m.concat([1]), m.splice(0,1), M.of(1), m.flat()].every(x=>x instanceof M)})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const o={length:3,0:'a',2:'c'}; const cut=Array.prototype.splice.call(o,0,1); return JSON.stringify([cut,o])})()") == "[[\"a\"],{\"1\":\"c\",\"length\":2}]"
         assert tbi_text(mut rt, "['b','a','c'].sort().join(',')") == "a,b,c"
         assert tbi_text(mut rt, "['10','9','1'].sort().join(',')") == "1,10,9"
         assert tbi_text(mut rt, "[10,9,1].sort((a,b)=>a-b).join(',')") == "1,9,10"
@@ -658,8 +662,7 @@ test "builtins: regexp cached matcher test exec and snapshot roundtrip" {
         assert vm.re_cache.len() == 1u64
         assert vm.re_cache_bytes >= BI_RE_BASE_BYTES
         assert vm.re_cache_bytes <= BI_RE_CACHE_MAX_BYTES
-        let re_pidx: u64 = bi_re_payload(vm, val_as_id(re_slot))
-        vm.heap.regexps[re_pidx].last_index = val_num(2.0f64)
+        assert ops_set_prop(mut vm, re_slot, ATOM_LAST_INDEX, false, val_num(2.0f64))
         vm.program_result = re_slot
         let snap_bytes: Vec<u8> = match snap_to_bytes(vm) {
             .Ok(b) => b,
@@ -675,10 +678,9 @@ test "builtins: regexp cached matcher test exec and snapshot roundtrip" {
         let r_slot: Slot = restored.program_result
         assert bi_re_is_obj(restored, r_slot)
         let r_oid: u32 = val_as_id(r_slot)
-        let r_pidx: u64 = bi_re_payload(restored, r_oid)
         assert restored.re_cache.len() == 0u64
         assert restored.re_cache_bytes == 0u64
-        assert restored.heap.regexps[r_pidx].last_index.raw == val_num(2.0f64).raw
+        assert (bi_re_last_index(mut restored, r_slot) ?? 0u64) == 2u64
         let hay_id: u32 = str_alloc(mut restored.strs, "xxfoo")
         let hit: Option<Slot> = bi_re_exec_at(mut restored, r_oid, hay_id, 2u64)
         assert hit is .Some(_)
@@ -691,6 +693,19 @@ test "builtins: regexp cached matcher test exec and snapshot roundtrip" {
     }
 }
 
+
+test "text functions ask a regular expression for its own exec, flags and symbol methods" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, "(()=>{class R extends RegExp { exec(s) { const m=super.exec(s); if (m) m[0]=m[0].toUpperCase(); return m } } return ['aba'.match(new R('a','g')).join(''), new R('b').test('abc'), 'xax'.replace(new R('a'),'[$&]')].join('|')})()") == "AA|true|x[A]x"
+        assert tbi_text(mut rt, "(()=>{const r=/a/g; r.lastIndex=1; const d=Object.getOwnPropertyDescriptor(r,'lastIndex'); return JSON.stringify([Object.getOwnPropertyNames(r), d, RegExp.prototype.hasOwnProperty('lastIndex')])})()") == "[[\"lastIndex\"],{\"value\":1,\"writable\":true,\"enumerable\":false,\"configurable\":false},false]"
+        assert tbi_text(mut rt, "(()=>{const r=Object.freeze(/a/g); try{r.test('a');return 'no'}catch(e){return e.name}})()") == "TypeError"
+        assert tbi_text(mut rt, "RegExp.prototype[Symbol.replace].call(/(b)/y, 'abc', '-') + RegExp.prototype[Symbol.split].call(/,/, 'a,b').length") == "abc2"
+        assert tbi_text(mut rt, "'abc'.replace(/(b)/, '[$01$1$2$00]') + 'aa'.replaceAll('a', '$$$$')") == "a[bb$2$00]c$$$$"
+        assert tbi_text(mut rt, "(()=>{try{'a'.replaceAll(/a/,'');return 'no'}catch(e){return e.name}})()") == "TypeError"
+        assert tbi_text(mut rt, "[...'a1b2'.matchAll(/([a-z])(\\d)/g)].map(m=>m[2]+m[1]+m.index).join(' ')") == "1a0 2b2"
+    }
+}
 
 test "a for loop may begin with a comma list" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {

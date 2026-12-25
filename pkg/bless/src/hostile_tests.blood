@@ -201,7 +201,7 @@ test "hostile: catastrophic RegExp, malformed JSON seal, 65 paths, 129 steps, ov
     }
 }
 
-test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastIndex setter GC" {
+test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and garbage collection in the callbacks of a RegExp" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         // Per-VM PcreMatcher cache stays strictly bounded (<= 32 entries and <= cache_cap) and
         // skips caching oversized / {,n} / (?|...) / wide-class patterns without false OOM.
@@ -313,7 +313,7 @@ test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastI
         let o_lit_raw: OutcomeData = thost_run(lim_step, "return /(?-u)a/;")
         assert !o_lit_raw.ok
 
-        // Non-interned coerced receiver and replacement strings stay rooted when a lastIndex setter
+        // Non-interned coerced receiver and replacement strings stay rooted when an exec getter
         // or replacer toString() triggers GC and recycles StrId slots during replace/match.
         // Churn strings stay >= STR_GROW_MIN (64) bytes so they use dedicated reclaimable grow
         // buffers instead of inflating the shared 512 KiB short-string arena (which stays pinned
@@ -339,13 +339,7 @@ test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastI
             }
             function mkRe(src) {
                 const r = new RegExp(src, 'g');
-                Object.defineProperty(r, 'lastIndex', {
-                    get() { return 0; },
-                    set() {
-                        calls++;
-                        churn();
-                    }
-                });
+                Object.defineProperty(r, 'exec', { get() { calls++; churn(); return RegExp.prototype.exec; } });
                 return r;
             }
             const r1 = String.prototype.replace.call(123456, mkRe('234'), 789012);
@@ -355,11 +349,11 @@ test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastI
             const m1 = String.prototype.match.call(123456, mkRe('[246]'));
             return [calls, r1, r2, r3, r4, m1 ? m1.join(',') : 'null'].join('|');
         ")
-        if !o_gc.ok || o_gc.value_json != "\"5|178901256|123456|123456|1[23]456|2,4,6\"" {
+        if !o_gc.ok || o_gc.value_json != "\"10|178901256|123456|123456|1[23]456|2,4,6\"" {
             assert "o_gc:ok=${o_gc.ok}:val=${o_gc.value_json}:kind=${diag_kind_name(o_gc.error)}:${o_gc.error.message}" == ""
         }
 
-        // GC rooting across lastIndex getter/setter/valueOf, split limit valueOf, and RegExp ctor
+        // GC rooting across lastIndex valueOf, split limit valueOf, and RegExp ctor
         // flags toString() for exec, test, matchAll, split, and new RegExp.
         let lim_gc2: VmLimits = diag_limits_default()
         lim_gc2.has_max_heap_bytes = true
@@ -382,20 +376,14 @@ test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastI
             }
             function mkReGS(src) {
                 const r = new RegExp(src, 'g');
-                Object.defineProperty(r, 'lastIndex', {
-                    get() { calls++; churn(); return 0; },
-                    set() { calls++; churn(); }
-                });
+                r.lastIndex = { valueOf() { calls++; churn(); return 0; } };
                 return r;
             }
             const e1 = mkReGS('234').exec(123456);
             const t1 = mkReGS('234').test(123456);
             const t2 = mkReGS('999').test(123456);
             const rma = new RegExp('[246]', 'g');
-            Object.defineProperty(rma, 'lastIndex', {
-                get() { calls++; churn(); return { valueOf() { calls++; churn(); return 0; } }; },
-                set() { calls++; churn(); }
-            });
+            rma.lastIndex = { valueOf() { calls++; churn(); return 0; } };
             const ma1 = [...String.prototype.matchAll.call(123456, rma)];
             const sp1 = String.prototype.split.call(123456, /[24]/, { valueOf() { calls++; churn(); return 2; } });
             const sp2 = String.prototype.split.call(123456, '3', { valueOf() { calls++; churn(); return 2; } });
@@ -405,7 +393,7 @@ test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastI
             const okC = rc.source === '123456' && rc.flags === 'g' && rc.test('x123456y');
             return [calls, okE, t1, t2, okM, sp1.join(','), sp2.join(','), okC].join('|');
         ")
-        if !o_gc2.ok || o_gc2.value_json != "\"11|true|true|false|true|1,3|12,456|true\"" {
+        if !o_gc2.ok || o_gc2.value_json != "\"7|true|true|false|true|1,3|12,456|true\"" {
             assert "o_gc2:ok=${o_gc2.ok}:val=${o_gc2.value_json}:kind=${diag_kind_name(o_gc2.error)}:${o_gc2.error.message}" == ""
         }
 

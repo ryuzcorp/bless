@@ -1,0 +1,499 @@
+/// The functions of `Array.prototype` as the specification has them, step by step, for all that is no plain array: objects
+/// with a `length`, classes that extend `Array`, arrays with holes when a prototype has indices, proxies. Plain arrays have
+/// faster ones in `array.blood`, which `like_is_plain` tells apart.
+namespace ps
+
+/// Whether nothing of what `native_id` would do can be told from reading and writing the elements directly.
+priv fn like_is_plain(vm: Vm, native_id: u32, s: Slot, args: Vec<Slot>) -> bool {
+    if !val_is_obj(s) { return false }
+    let id = val_as_id(s)
+    let at = id.to_u64()
+    if vm.heap.objs[at].kind != KIND_ARRAY || (vm.heap.objs[at].flags & OBJ_SPARSE) != 0u8 { return false }
+    if like_makes_another(native_id) {
+        if vm.heap.objs[at].proto != vm.protos.array_proto.to_i32() { return false }
+        if !vm.heap.objs[at].props.is_empty() && obj_get_own(vm.heap, id, ATOM_CONSTRUCTOR, false) is .Some(_) { return false }
+        let ctor = obj_get_own(vm.heap, vm.protos.array_proto, ATOM_CONSTRUCTOR, false)
+        if !(ctor is .Some(p)) || !like_is_array_constructor(vm, p.val) { return false }
+    }
+    if native_id == BI_ARR_CONCAT { for arg in args { if val_is_obj(arg) && !like_is_plain(vm, BI_ARR_AT, arg, []) { return false } } }
+    if like_takes_places(native_id) { for i in 0..args.len() { if val_is_obj(args[i]) && like_is_place(native_id, i) { return false } } }
+    !like_has_inherited(vm)
+}
+
+/// Whether the prototypes of arrays have indices, which show through holes. The names that `Object.prototype` is made with
+/// are none.
+priv fn like_has_inherited(vm: Vm) -> bool {
+    let of_arrays = vm.protos.array_proto.to_u64()
+    if (vm.heap.objs[of_arrays].flags & OBJ_SPARSE) != 0u8 || !vm.heap.arrays[vm.heap.objs[of_arrays].payload.to_u64()].is_empty() { return true }
+    let of_objects = vm.protos.object_proto.to_u64()
+    for i in 12..vm.heap.objs[of_objects].props.len() {
+        let name = vm.heap.objs[of_objects].props[i].key
+        if !vm.heap.objs[of_objects].props[i].is_sym && str_parse_array_index(vm.strs, name) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn like_makes_another(id: u32) -> bool {
+    id == BI_ARR_MAP || id == BI_ARR_FILTER || id == BI_ARR_SLICE || id == BI_ARR_SPLICE || id == BI_ARR_CONCAT || id == BI_ARR_FLAT || id == BI_ARR_FLAT_MAP
+}
+
+/// Whether arguments are positions, which an object can say by running a function.
+priv fn like_takes_places(id: u32) -> bool {
+    id == BI_ARR_INDEX_OF || id == BI_ARR_LAST_INDEX_OF || id == BI_ARR_INCLUDES || id == BI_ARR_SLICE || id == BI_ARR_SPLICE || id == BI_ARR_TO_SPLICED || id == BI_ARR_FILL || id == BI_ARR_COPY_WITHIN || id == BI_ARR_AT || id == BI_ARR_WITH || id == BI_ARR_FLAT
+}
+
+priv fn like_is_place(id: u32, i: u64) -> bool {
+    if id == BI_ARR_INDEX_OF || id == BI_ARR_LAST_INDEX_OF || id == BI_ARR_INCLUDES { return i == 1 }
+    if id == BI_ARR_SPLICE || id == BI_ARR_TO_SPLICED { return i < 2 }
+    if id == BI_ARR_FILL { return i == 1 || i == 2 }
+    if id == BI_ARR_WITH || id == BI_ARR_AT || id == BI_ARR_FLAT { return i == 0 }
+    true
+}
+
+priv fn like_is_array_constructor(vm: Vm, s: Slot) -> bool {
+    if !val_is_obj(s) || ops_obj_kind(vm, val_as_id(s)) != KIND_NATIVE { return false }
+    vm.heap.natives[vm.heap.objs[val_as_id(s).to_u64()].payload.to_u64()].native_id == BI_ARR_CTOR
+}
+
+// ---------------------------------------------------------------------------
+// The operations of the specification
+// ---------------------------------------------------------------------------
+
+/// The largest length there is: 2^53 - 1.
+priv const LIKE_MOST: u64 = 9_007_199_254_740_991
+
+@inline
+priv fn like_key(i: u64) -> Slot { val_num(i.to_f64()) }
+
+priv fn like_length(mut vm: Vm, o: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = ops_to_number(mut vm, ops_get_prop(mut vm, o, ATOM_LENGTH, false)?) ?? return .None
+    .Some(val_to_length(n))
+}
+
+priv fn like_get(mut vm: Vm, o: Slot, i: u64) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } { ops_get_elem(mut vm, o, like_key(i)) }
+
+/// The element, or `SLOT_UNINIT` if there is none.
+priv fn like_find(mut vm: Vm, o: Slot, i: u64) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ops_in(mut vm, like_key(i), o)? { like_get(mut vm, o, i) } else { .Some(SLOT_UNINIT) }
+}
+
+priv fn like_set(mut vm: Vm, o: Slot, i: u64, v: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ops_set_elem(mut vm, o, like_key(i), v) { .Some(true) } else { .None }
+}
+
+priv fn like_set_length(mut vm: Vm, o: Slot, n: u64) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ops_set_prop(mut vm, o, ATOM_LENGTH, false, like_key(n)) { .Some(true) } else { .None }
+}
+
+priv fn like_delete(mut vm: Vm, o: Slot, i: u64) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key = ops_to_prop_key(mut vm, like_key(i))?
+    if ops_del_prop(mut vm, o, key.key, key.is_sym)? { return .Some(true) }
+    vm_throw_type(mut vm, "Cannot delete property '${i}' of ${ops_describe(vm, o)}")
+    .None
+}
+
+priv fn like_move(mut vm: Vm, o: Slot, from: u64, to: u64) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let v = like_find(mut vm, o, from)?
+    if val_is_uninit(v) { like_delete(mut vm, o, to) } else { like_set(mut vm, o, to, v) }
+}
+
+/// Defines a new property, whatever setters or fixed ones there are.
+priv fn like_create(mut vm: Vm, o: Slot, i: u64, v: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if like_is_open(vm, o) && vm.heap.arrays[bi_arr_payload(vm, o)].len() == i {
+        if !bi_arr_put(mut vm, o, i, v) { return .None }
+        return .Some(true)
+    }
+    let key = ops_to_prop_key(mut vm, like_key(i))?
+    let made = ProxyDesc { present: true, is_accessor: false, value: v, writable: true, get: SLOT_UNDEF, set: SLOT_UNDEF, enumerable: true, configurable: true }
+    if ops_define_own(mut vm, o, key.key, key.is_sym, made)? { return .Some(true) }
+    vm_throw_type(mut vm, "Cannot redefine property: ${i}")
+    .None
+}
+
+/// Whether an element can be added to it without asking anybody.
+priv fn like_is_open(vm: Vm, o: Slot) -> bool { bi_arr_is_dense(vm, o) && !bi_arr_readonly(vm, o) }
+
+/// The array for the result of a function: that of `o.constructor[Symbol.species]`.
+priv fn like_another(mut vm: Vm, o: Slot, n: u64) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor = SLOT_UNDEF
+    if bi_arr_is_array(vm, o) {
+        ctor = ops_get_prop(mut vm, o, ATOM_CONSTRUCTOR, false)?
+        if val_is_obj(ctor) {
+            ctor = ops_get_prop(mut vm, ctor, SYM_SPECIES, true)?
+            if val_is_null(ctor) { ctor = SLOT_UNDEF }
+        }
+    }
+    if val_is_undef(ctor) || like_is_array_constructor(vm, ctor) { return .Some(val_obj(bi_arr_new_len(mut vm, n)?)) }
+    if !ops_is_constructor(vm, ctor) { vm_throw_type(mut vm, "object.constructor[Symbol.species] is not a constructor"); return .None }
+    vm_construct(mut vm, ctor, [like_key(n)])
+}
+
+/// Counts the work of long loops. False if there was too much.
+@inline
+priv fn like_goes_on(mut vm: Vm, k: u64) -> bool needs { std.sys.Clock } { (k & 63) != 0 || vm_check_limits(mut vm, 256u64) }
+
+/// A position that counts from the end if it is negative, from 0 to `n`. `otherwise` if there is none.
+priv fn like_place(mut vm: Vm, s: Slot, n: u64, otherwise: u64) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_undef(s) { return .Some(otherwise) }
+    .Some(bi_arr_rel_index(like_integer(mut vm, s)?, n))
+}
+
+priv fn like_integer(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } { .Some(val_to_integer_or_inf(ops_to_number(mut vm, s)?)) }
+
+/// How many elements `splice` takes out from `start` on.
+priv fn like_taken(mut vm: Vm, args: Vec<Slot>, n: u64, start: u64) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if args.is_empty() { return .Some(0) }
+    if args.len() == 1 { return .Some(n - start) }
+    let count = like_integer(mut vm, args[1])?
+    .Some(if count <= 0.0 { 0 } else if count >= (n - start).to_f64() { n - start } else { count.to_u64() })
+}
+
+// ---------------------------------------------------------------------------
+// The functions
+// ---------------------------------------------------------------------------
+
+/// Runs `native_id` for something that is no plain array, and is neither null nor undefined.
+priv fn like_dispatch(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let o = val_obj(ops_to_object(mut vm, this_val) ?? return SLOT_UNDEF)
+    let mark = vm_held(vm)
+    vm_hold(mut vm, o)
+    for arg in args { vm_hold(mut vm, arg) }
+    let made = like_run(mut vm, native_id, o, args)
+    vm_release(mut vm, mark)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    made ?? SLOT_UNDEF
+}
+
+priv fn like_run(mut vm: Vm, id: u32, o: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if id == BI_ARR_KEYS { return .Some(bi_arr_make_iter(mut vm, o, 1u8)) }
+    if id == BI_ARR_VALUES { return .Some(bi_arr_make_iter(mut vm, o, 0u8)) }
+    if id == BI_ARR_ENTRIES { return .Some(bi_arr_make_iter(mut vm, o, 2u8)) }
+    if id == BI_ARR_JOIN { return .Some(bi_arr_join(mut vm, o, args)) }
+    if id == BI_ARR_TO_LOCALE_STRING { return .Some(bi_arr_to_locale_string(mut vm, o, args)) }
+    if id == BI_ARR_SORT { return .Some(bi_arr_sort(mut vm, o, args, false)) }
+    if id == BI_ARR_TO_SORTED { return .Some(bi_arr_sort(mut vm, o, args, true)) }
+    if id == BI_ARR_CONCAT { return like_concat(mut vm, o, args) }
+    let n = like_length(mut vm, o)?
+    let first = bi_arr_arg(args, 0u64)
+    let second = bi_arr_arg(args, 1u64)
+    if id == BI_ARR_FOR_EACH || id == BI_ARR_MAP || id == BI_ARR_FILTER || id == BI_ARR_SOME || id == BI_ARR_EVERY { return like_walk(mut vm, id, o, n, first, second) }
+    if id == BI_ARR_REDUCE || id == BI_ARR_REDUCE_RIGHT { return like_reduce(mut vm, o, n, args, id == BI_ARR_REDUCE_RIGHT) }
+    if id == BI_ARR_FIND || id == BI_ARR_FIND_INDEX { return like_search(mut vm, o, n, first, second, false, id == BI_ARR_FIND_INDEX) }
+    if id == BI_ARR_FIND_LAST || id == BI_ARR_FIND_LAST_INDEX { return like_search(mut vm, o, n, first, second, true, id == BI_ARR_FIND_LAST_INDEX) }
+    if id == BI_ARR_PUSH {
+        if n + args.len() > LIKE_MOST { vm_throw_type(mut vm, "Pushing ${args.len()} elements on an array-like of length ${n} is disallowed, as the total surpasses 2**53-1"); return .None }
+        for i in 0..args.len() { let _ = like_set(mut vm, o, n + i, args[i])? }
+        let _ = like_set_length(mut vm, o, n + args.len())?
+        return .Some(like_key(n + args.len()))
+    }
+    if id == BI_ARR_POP {
+        if n == 0 { let _ = like_set_length(mut vm, o, 0)?; return .Some(SLOT_UNDEF) }
+        let v = like_get(mut vm, o, n - 1)?
+        vm_hold(mut vm, v)
+        let _ = like_delete(mut vm, o, n - 1)?
+        let _ = like_set_length(mut vm, o, n - 1)?
+        return .Some(v)
+    }
+    if id == BI_ARR_SHIFT {
+        if n == 0 { let _ = like_set_length(mut vm, o, 0)?; return .Some(SLOT_UNDEF) }
+        let v = like_get(mut vm, o, 0)?
+        vm_hold(mut vm, v)
+        for k in 1..n { if !like_goes_on(mut vm, k) { return .None }; let _ = like_move(mut vm, o, k, k - 1)? }
+        let _ = like_delete(mut vm, o, n - 1)?
+        let _ = like_set_length(mut vm, o, n - 1)?
+        return .Some(v)
+    }
+    if id == BI_ARR_UNSHIFT {
+        let count = args.len()
+        if count > 0 {
+            if n + count > LIKE_MOST { vm_throw_type(mut vm, "Invalid array length"); return .None }
+            for back in 0..n { if !like_goes_on(mut vm, back) { return .None }; let k = n - 1 - back; let _ = like_move(mut vm, o, k, k + count)? }
+            for i in 0..count { let _ = like_set(mut vm, o, i, args[i])? }
+        }
+        let _ = like_set_length(mut vm, o, n + count)?
+        return .Some(like_key(n + count))
+    }
+    if id == BI_ARR_SPLICE { return like_splice(mut vm, o, n, args) }
+    if id == BI_ARR_SLICE {
+        let k = like_place(mut vm, first, n, 0)?
+        let end = like_place(mut vm, second, n, n)?
+        let made = like_another(mut vm, o, if end > k { end - k } else { 0 })?
+        vm_hold(mut vm, made)
+        let to = 0u64
+        while k < end {
+            if !like_goes_on(mut vm, to) { return .None }
+            let v = like_find(mut vm, o, k)?
+            if !val_is_uninit(v) { let _ = like_create(mut vm, made, to, v)? }
+            k += 1
+            to += 1
+        }
+        let _ = like_set_length(mut vm, made, to)?
+        return .Some(made)
+    }
+    if id == BI_ARR_REVERSE {
+        for low in 0..n / 2 {
+            if !like_goes_on(mut vm, low) { return .None }
+            let high = n - 1 - low
+            let mark = vm_held(vm)
+            let a = like_find(mut vm, o, low)?
+            if !val_is_uninit(a) { vm_hold(mut vm, a) }
+            let b = like_find(mut vm, o, high)?
+            if !val_is_uninit(b) { vm_hold(mut vm, b) }
+            if !val_is_uninit(b) { let _ = like_set(mut vm, o, low, b)? } else if !val_is_uninit(a) { let _ = like_delete(mut vm, o, low)? }
+            if !val_is_uninit(a) { let _ = like_set(mut vm, o, high, a)? } else if !val_is_uninit(b) { let _ = like_delete(mut vm, o, high)? }
+            vm_release(mut vm, mark)
+        }
+        return .Some(o)
+    }
+    if id == BI_ARR_FILL {
+        let k = like_place(mut vm, second, n, 0)?
+        let end = like_place(mut vm, bi_arr_arg(args, 2u64), n, n)?
+        while k < end { if !like_goes_on(mut vm, k) { return .None }; let _ = like_set(mut vm, o, k, first)?; k += 1 }
+        return .Some(o)
+    }
+    if id == BI_ARR_COPY_WITHIN {
+        let to = like_place(mut vm, first, n, 0)?
+        let from = like_place(mut vm, second, n, 0)?
+        let end = like_place(mut vm, bi_arr_arg(args, 2u64), n, n)?
+        let count = std.num.min(if end > from { end - from } else { 0 }, n - to)
+        for i in 0..count {
+            if !like_goes_on(mut vm, i) { return .None }
+            let k = if from < to && to < from + count { count - 1 - i } else { i }
+            let _ = like_move(mut vm, o, from + k, to + k)?
+        }
+        return .Some(o)
+    }
+    if id == BI_ARR_INDEX_OF || id == BI_ARR_INCLUDES {
+        if n == 0 { return .Some(if id == BI_ARR_INCLUDES { SLOT_FALSE } else { val_int(-1i32) }) }
+        let k = like_place(mut vm, second, n, 0)?
+        while k < n {
+            if !like_goes_on(mut vm, k) { return .None }
+            if id == BI_ARR_INCLUDES {
+                let v = like_get(mut vm, o, k)?
+                if bi_arr_same_zero(vm, v, first) { return .Some(SLOT_TRUE) }
+            } else {
+                let v = like_find(mut vm, o, k)?
+                if !val_is_uninit(v) && ops_strict_eq(vm, v, first) { return .Some(like_key(k)) }
+            }
+            k += 1
+        }
+        return .Some(if id == BI_ARR_INCLUDES { SLOT_FALSE } else { val_int(-1i32) })
+    }
+    if id == BI_ARR_LAST_INDEX_OF {
+        if n == 0 { return .Some(val_int(-1i32)) }
+        let from = if args.len() > 1 { like_integer(mut vm, second)? } else { (n - 1).to_f64() }
+        let last = if from >= 0.0 { std.num.min(from, (n - 1).to_f64()) } else { n.to_f64() + from }
+        if last < 0.0 { return .Some(val_int(-1i32)) }
+        let k = last.to_u64() + 1
+        while k > 0 {
+            k -= 1
+            if !like_goes_on(mut vm, k) { return .None }
+            let v = like_find(mut vm, o, k)?
+            if !val_is_uninit(v) && ops_strict_eq(vm, v, first) { return .Some(like_key(k)) }
+        }
+        return .Some(val_int(-1i32))
+    }
+    if id == BI_ARR_AT {
+        let place = bi_arr_at_index(like_integer(mut vm, first)?, n) ?? return .Some(SLOT_UNDEF)
+        return like_get(mut vm, o, place)
+    }
+    if id == BI_ARR_FLAT || id == BI_ARR_FLAT_MAP {
+        let depth = 1.0
+        if id == BI_ARR_FLAT_MAP { if !like_is_function(mut vm, first) { return .None } } else if !val_is_undef(first) { depth = like_integer(mut vm, first)? }
+        let made = like_another(mut vm, o, 0)?
+        vm_hold(mut vm, made)
+        let _ = like_flatten(mut vm, made, o, n, 0, depth, if id == BI_ARR_FLAT_MAP { first } else { SLOT_UNDEF }, second, 0u32)?
+        return .Some(made)
+    }
+    like_copy(mut vm, id, o, n, args)
+}
+
+priv fn like_is_function(mut vm: Vm, f: Slot) -> bool {
+    if ops_is_callable(vm, f) { return true }
+    vm_throw_type(mut vm, "${ops_describe(vm, f)} is not a function")
+    false
+}
+
+/// `forEach`, `map`, `filter`, `some` and `every`.
+priv fn like_walk(mut vm: Vm, id: u32, o: Slot, n: u64, f: Slot, this_arg: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !like_is_function(mut vm, f) { return .None }
+    let made = if id == BI_ARR_MAP { like_another(mut vm, o, n)? } else if id == BI_ARR_FILTER { like_another(mut vm, o, 0)? } else { SLOT_UNDEF }
+    vm_hold(mut vm, made)
+    let to = 0u64
+    for k in 0..n {
+        if !like_goes_on(mut vm, k) { return .None }
+        let v = like_find(mut vm, o, k)?
+        if val_is_uninit(v) { continue }
+        let mark = vm_held(vm)
+        vm_hold(mut vm, v)
+        let got = vm_call(mut vm, f, this_arg, [v, like_key(k), o])?
+        if id == BI_ARR_MAP { vm_hold(mut vm, got); let _ = like_create(mut vm, made, k, got)? } else if id != BI_ARR_FOR_EACH {
+            let is_true = ops_truthy(vm, got)
+            if id == BI_ARR_SOME && is_true { return .Some(SLOT_TRUE) }
+            if id == BI_ARR_EVERY && !is_true { return .Some(SLOT_FALSE) }
+            if id == BI_ARR_FILTER && is_true { let _ = like_create(mut vm, made, to, v)?; to += 1 }
+        }
+        vm_release(mut vm, mark)
+    }
+    .Some(if id == BI_ARR_SOME { SLOT_FALSE } else if id == BI_ARR_EVERY { SLOT_TRUE } else { made })
+}
+
+priv fn like_search(mut vm: Vm, o: Slot, n: u64, f: Slot, this_arg: Slot, is_last: bool, wants_index: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !like_is_function(mut vm, f) { return .None }
+    for i in 0..n {
+        if !like_goes_on(mut vm, i) { return .None }
+        let k = if is_last { n - 1 - i } else { i }
+        let v = like_get(mut vm, o, k)?
+        let mark = vm_held(vm)
+        vm_hold(mut vm, v)
+        let got = vm_call(mut vm, f, this_arg, [v, like_key(k), o])?
+        if ops_truthy(vm, got) { return .Some(if wants_index { like_key(k) } else { v }) }
+        vm_release(mut vm, mark)
+    }
+    .Some(if wants_index { val_int(-1i32) } else { SLOT_UNDEF })
+}
+
+priv fn like_reduce(mut vm: Vm, o: Slot, n: u64, args: Vec<Slot>, is_right: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let f = bi_arr_arg(args, 0u64)
+    if !like_is_function(mut vm, f) { return .None }
+    let sum = if args.len() > 1 { args[1] } else { SLOT_UNINIT }
+    for i in 0..n {
+        if !like_goes_on(mut vm, i) { return .None }
+        let k = if is_right { n - 1 - i } else { i }
+        let mark = vm_held(vm)
+        if !val_is_uninit(sum) { vm_hold(mut vm, sum) }
+        let v = like_find(mut vm, o, k)?
+        if !val_is_uninit(v) { sum = if val_is_uninit(sum) { v } else { vm_call(mut vm, f, SLOT_UNDEF, [sum, v, like_key(k), o])? } }
+        vm_release(mut vm, mark)
+    }
+    if val_is_uninit(sum) { vm_throw_type(mut vm, "Reduce of empty array with no initial value"); return .None }
+    .Some(sum)
+}
+
+priv fn like_concat(mut vm: Vm, o: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let made = like_another(mut vm, o, 0)?
+    vm_hold(mut vm, made)
+    let to = 0u64
+    for i in 0..args.len() + 1 {
+        let each = if i == 0 { o } else { args[i - 1] }
+        if bi_arr_spreadable(mut vm, each)? {
+            let n = like_length(mut vm, each)?
+            if to + n > LIKE_MOST { vm_throw_type(mut vm, "Invalid array length"); return .None }
+            for k in 0..n {
+                if !like_goes_on(mut vm, k) { return .None }
+                let v = like_find(mut vm, each, k)?
+                if !val_is_uninit(v) { let _ = like_create(mut vm, made, to + k, v)? }
+            }
+            to += n
+        } else {
+            if to >= LIKE_MOST { vm_throw_type(mut vm, "Invalid array length"); return .None }
+            let _ = like_create(mut vm, made, to, each)?
+            to += 1
+        }
+    }
+    let _ = like_set_length(mut vm, made, to)?
+    .Some(made)
+}
+
+/// Puts the elements of `from` at the end of `into`, and those of arrays among them instead of these. Answers where it is.
+priv fn like_flatten(mut vm: Vm, into: Slot, from: Slot, n: u64, start: u64, depth: f64, f: Slot, this_arg: Slot, level: u32) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if level > 512u32 { vm_throw_range(mut vm, "Maximum call stack size exceeded"); return .None }
+    let to = start
+    for k in 0..n {
+        if !like_goes_on(mut vm, k) { return .None }
+        let v = like_find(mut vm, from, k)?
+        if val_is_uninit(v) { continue }
+        let mark = vm_held(vm)
+        vm_hold(mut vm, v)
+        if !val_is_undef(f) { v = vm_call(mut vm, f, this_arg, [v, like_key(k), from])?; vm_hold(mut vm, v) }
+        if depth > 0.0 && bi_arr_is_array(vm, v) {
+            let inner = like_length(mut vm, v)?
+            to = like_flatten(mut vm, into, v, inner, to, depth - 1.0, SLOT_UNDEF, SLOT_UNDEF, level + 1u32)?
+        } else {
+            let _ = like_create(mut vm, into, to, v)?
+            to += 1
+        }
+        vm_release(mut vm, mark)
+    }
+    .Some(to)
+}
+
+priv fn like_splice(mut vm: Vm, o: Slot, n: u64, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let start = like_place(mut vm, bi_arr_arg(args, 0u64), n, 0)?
+    let count = if args.len() > 2 { args.len() - 2 } else { 0 }
+    let taken = like_taken(mut vm, args, n, start)?
+    if n + count - taken > LIKE_MOST { vm_throw_type(mut vm, "Invalid array length"); return .None }
+    let made = like_another(mut vm, o, taken)?
+    vm_hold(mut vm, made)
+    for k in 0..taken {
+        if !like_goes_on(mut vm, k) { return .None }
+        let v = like_find(mut vm, o, start + k)?
+        if !val_is_uninit(v) { let _ = like_create(mut vm, made, k, v)? }
+    }
+    let _ = like_set_length(mut vm, made, taken)?
+    let rest = n - taken - start
+    if count < taken {
+        for k in 0..rest { if !like_goes_on(mut vm, k) { return .None }; let _ = like_move(mut vm, o, start + k + taken, start + k + count)? }
+        for k in 0..taken - count { if !like_goes_on(mut vm, k) { return .None }; let _ = like_delete(mut vm, o, n - 1 - k)? }
+    } else if count > taken {
+        for back in 0..rest { if !like_goes_on(mut vm, back) { return .None }; let k = start + rest - 1 - back; let _ = like_move(mut vm, o, k + taken, k + count)? }
+    }
+    for i in 0..count { let _ = like_set(mut vm, o, start + i, args[2 + i])? }
+    let _ = like_set_length(mut vm, o, n - taken + count)?
+    .Some(made)
+}
+
+/// `toReversed`, `toSpliced` and `with`, whose result is always a plain array.
+priv fn like_copy(mut vm: Vm, id: u32, o: Slot, n: u64, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let start = n
+    let taken = 0u64
+    let added: Vec<Slot> = []
+    if id == BI_ARR_TO_SPLICED {
+        start = like_place(mut vm, bi_arr_arg(args, 0u64), n, 0)?
+        taken = like_taken(mut vm, args, n, start)?
+        for i in 2..args.len() { added.push(args[i]) }
+    } else if id == BI_ARR_WITH {
+        let place = like_integer(mut vm, bi_arr_arg(args, 0u64))?
+        start = bi_arr_at_index(place, n) ?? { vm_throw_range(mut vm, "Invalid index : ${ops_show(mut vm, val_num(place))}"); return .None }
+        taken = 1
+        added.push(bi_arr_arg(args, 1u64))
+    } else if id != BI_ARR_TO_REVERSED { return .Some(SLOT_UNDEF) }
+    let total = n - taken + added.len()
+    if total > LIKE_MOST { vm_throw_type(mut vm, "Invalid array length"); return .None }
+    if total > 4_294_967_295 || total > vm.limits.max_array_length { vm_throw_range(mut vm, "Invalid array length"); return .None }
+    let made = val_obj(bi_arr_new(mut vm))
+    vm_hold(mut vm, made)
+    for k in 0..total {
+        if !like_goes_on(mut vm, k) { return .None }
+        let v = if id == BI_ARR_TO_REVERSED { like_get(mut vm, o, n - 1 - k)? } else if k < start { like_get(mut vm, o, k)? } else if k < start + added.len() { added[k - start] } else { like_get(mut vm, o, k - added.len() + taken)? }
+        let _ = like_create(mut vm, made, k, v)?
+    }
+    .Some(made)
+}
+
+// ---------------------------------------------------------------------------
+// `Array.from` and `Array.of` of another class
+// ---------------------------------------------------------------------------
+
+/// What `items`, a plain array, is in the class `ctor`, which is asked for one of `n` elements if it has to say so.
+priv fn like_into(mut vm: Vm, ctor: Slot, items: Slot, wants_length: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let mark = vm_held(vm)
+    vm_hold(mut vm, ctor)
+    vm_hold(mut vm, items)
+    let made = like_into_held(mut vm, ctor, items, wants_length)
+    vm_release(mut vm, mark)
+    made ?? SLOT_UNDEF
+}
+
+priv fn like_into_held(mut vm: Vm, ctor: Slot, items: Slot, wants_length: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = vm.heap.arrays[bi_arr_payload(vm, items)].len()
+    let made = vm_construct(mut vm, ctor, if wants_length { [like_key(n)] } else { [] })?
+    vm_hold(mut vm, made)
+    for k in 0..n { if !like_goes_on(mut vm, k) { return .None }; let _ = like_create(mut vm, made, k, bi_arr_dense_at(vm, bi_arr_payload(vm, items), k))? }
+    let _ = like_set_length(mut vm, made, n)?
+    .Some(made)
+}
+
+/// Whether `Array.from` and `Array.of` were called on a class that is not `Array` itself.
+priv fn like_is_another(vm: Vm, this_val: Slot) -> bool { ops_is_constructor(vm, this_val) && !like_is_array_constructor(vm, this_val) }

@@ -1898,39 +1898,6 @@ priv fn ops_sparse_set_len(mut vm: Vm, id: u32, want: u64) -> bool {
 
 /// The array-length check shared by `length` writes on arrays and arguments objects: ToNumber,
 /// then ToUint32, and a RangeError unless both agree.
-/// Method-free number coercion matching Rust's `builtins::builtin_number`.
-priv fn ops_builtin_number(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if val_is_lbl(s) { return ops_builtin_number(mut vm, lbl_see_through(vm, s)) }
-    if val_is_num(s) { return .Some(val_as_num(s)) }
-    if val_is_undef(s) { return .Some(std.f64.NAN) }
-    if val_is_null(s) { return .Some(0.0) }
-    if val_is_bool(s) { return .Some(if val_as_bool(s) { 1.0 } else { 0.0 }) }
-    if val_is_str(s) { return .Some(val_str_to_f64(str_get_utf8(vm.strs, val_as_id(s)))) }
-    if val_is_sym(s) {
-        vm_throw_type(mut vm, "Cannot convert a Symbol value to a number")
-        return .None
-    }
-    if val_is_big(s) {
-        vm_throw_type(mut vm, "Cannot convert a BigInt value to a number.")
-        return .None
-    }
-    if val_is_obj(s) {
-        let oid: u32 = val_as_id(s)
-        let kind: u8 = ops_obj_kind(vm, oid)
-        if kind == KIND_DATE {
-            let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
-            if p < vm.heap.dates.len() { return .Some(vm.heap.dates[p]) }
-        }
-        if kind == KIND_NAMESPACE { return .Some(std.f64.NAN) }
-        if kind == KIND_ARRAY {
-            let txt: str = ops_key_message_inner(mut vm, s, 0u32)
-            return .Some(val_str_to_f64(txt))
-        }
-        return .Some(std.f64.NAN)
-    }
-    .Some(std.f64.NAN)
-}
-
 priv fn ops_array_len_value(mut vm: Vm, val: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n_opt: Option<f64> = ops_to_number(mut vm, val)
     if n_opt is .None { return .None }
@@ -3271,14 +3238,9 @@ priv fn ops_in(mut vm: Vm, key: Slot, obj: Slot) -> Option<bool> needs { ps.Host
         let _ = ops_ensure_fn_prototype(mut vm, oid);
         if vm.has_exception || vm.has_fatal { return .None }
     }
-    if !k.is_sym && ops_obj_kind(vm, oid) == KIND_ARRAY {
-        let ix: Option<u32> = str_parse_array_index(vm.strs, k.key)
-        if ix is .Some(x) {
-            if ops_arr_sparse(vm, oid) {
-                return .Some(obj_get_own(vm.heap, oid, k.key, false) is .Some(_))
-            }
-            return .Some(ops_dense_has(vm, oid, x.to_u64()))
-        }
+    // What a hole hides may still be on a prototype.
+    if !k.is_sym && ops_obj_kind(vm, oid) == KIND_ARRAY && !ops_arr_sparse(vm, oid) {
+        if str_parse_array_index(vm.strs, k.key) is .Some(x) && ops_dense_has(vm, oid, x.to_u64()) { return .Some(true) }
     }
     ops_has_proxied(mut vm, obj, k.key, k.is_sym)
 }
@@ -3536,6 +3498,7 @@ priv fn ops_take_new_target_proto(mut vm: Vm, fallback: u32) -> Option<u32> need
         let pv: Slot = if got is .Some(x) { x } else { SLOT_UNDEF }
         let inner: Slot = lbl_see_through(vm, pv)
         if val_is_obj(inner) { return .Some(val_as_id(inner)) }
+        if !ops_has_realm(mut vm, nt) { return .None }
     }
     .Some(fallback)
 }
@@ -4549,6 +4512,11 @@ priv fn ops_proxy_data(vm: Vm, id: u32) -> ProxyObj {
     ProxyObj { target: SLOT_UNDEF, handler: SLOT_UNDEF, revoked: true }
 }
 
+/// The usual prototype is that of the constructor's realm, which a proxy that was revoked meanwhile has not.
+priv fn ops_has_realm(mut vm: Vm, ctor: Slot) -> bool {
+    !val_is_obj(ctor) || ops_obj_kind(vm, val_as_id(ctor)) != KIND_PROXY || ops_proxy_live(mut vm, val_as_id(ctor), "construct")
+}
+
 /// A revoked proxy refuses the operation `what` names, in V8's words.
 priv fn ops_proxy_live(mut vm: Vm, id: u32, what: str) -> bool {
     let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
@@ -4635,7 +4603,7 @@ priv fn ops_is_constructor(vm: Vm, s: Slot) -> bool {
             if p >= vm.heap.closures.len() { return false }
             let pid: u64 = vm.heap.closures[p].proto_id.to_u64()
             if pid >= vm.program.protos.len() { return false }
-            return vm.program.protos[pid].class_kind != CLASS_NONE
+            return vm.program.protos[pid].class_kind != CLASS_NONE || ops_closure_constructible(vm, id)
         }
         if kind == KIND_NATIVE {
             let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
@@ -5835,7 +5803,7 @@ priv fn ops_proxy_adopt_proto(mut vm: Vm, out: Slot, new_target: Slot) -> bool n
     let got: Option<Slot> = ops_get_prop(mut vm, new_target, ATOM_PROTOTYPE, false)
     if got is .None { return false }
     let proto: Slot = if got is .Some(x) { x } else { SLOT_UNDEF }
-    if !val_is_obj(proto) { return true }
+    if !val_is_obj(proto) { return ops_has_realm(mut vm, new_target) }
     let oid: u32 = val_as_id(out)
     let want: i32 = val_as_id(proto).to_i32()
     if bi_core_proto_would_cycle(vm, oid, want) {

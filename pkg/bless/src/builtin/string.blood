@@ -193,7 +193,7 @@ priv fn bi_str_arg_text_d(mut vm: Vm, args: Vec<Slot>, i: u64, name: str) -> Opt
 /// Argument `i` as a string id; a missing argument is `undefined`.
 priv fn bi_str_arg_id(mut vm: Vm, args: Vec<Slot>, i: u64, name: str) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let s: Slot = if i < args.len() { args[i] } else { SLOT_UNDEF }
-    if bi_str_is_regexp(vm, s) {
+    if rx_is_like(mut vm, s)? {
         vm_throw_type(mut vm, "String.$name cannot take a regular expression; use String.search or a RegExp method instead.")
         return .None
     }
@@ -395,7 +395,7 @@ priv fn bi_str_m_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs 
 priv fn bi_str_m_from_char_code(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 { return val_str(ATOM_EMPTY) }
     if args.len() == 1u64 {
-        let n: Option<f64> = ops_builtin_number(mut vm, args[0])
+        let n: Option<f64> = ops_to_number(mut vm, args[0])
         let x: f64 = match n { .Some(v) => v, .None => return SLOT_UNDEF }
         let c: u32 = val_to_uint32(x) & 0xffffu32
         match vm_char_str_checked(mut vm, c.to_u16()) {
@@ -405,7 +405,7 @@ priv fn bi_str_m_from_char_code(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.
     }
     let units: Vec<u16> = Vec.with_capacity<u16>(args.len())
     for i: u64 in 0..args.len() {
-        let n: Option<f64> = ops_builtin_number(mut vm, args[i])
+        let n: Option<f64> = ops_to_number(mut vm, args[i])
         let x: f64 = match n { .Some(v) => v, .None => return SLOT_UNDEF }
         units.push((val_to_uint32(x) & 0xffffu32).to_u16())
     }
@@ -419,7 +419,7 @@ priv fn bi_str_m_from_char_code(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.
 priv fn bi_str_m_from_code_point(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let units: Vec<u16> = Vec.with_capacity<u16>(args.len())
     for i: u64 in 0..args.len() {
-        let n: Option<f64> = ops_builtin_number(mut vm, args[i])
+        let n: Option<f64> = ops_to_number(mut vm, args[i])
         let x: f64 = match n { .Some(v) => v, .None => return SLOT_UNDEF }
         if std.f64.is_nan(x) || std.f64.is_infinite(x) || x != x.trunc() || x < 0.0f64 || x > 1114111.0f64 {
             vm_throw_range(mut vm, "Arguments contain a value that is out of range of code points")
@@ -1412,15 +1412,15 @@ priv fn bi_str_expand_pattern(mut vm: Vm, mut out: Vec<u16>, repl: u32, matched:
                     let gs: Option<u32> = ops_to_string(mut vm, gv)
                     let gid: u32 = match gs { .Some(v) => v, .None => return .None }
                     bi_str_units_append(vm.strs, gid, mut out)
-                    i = close + 1u64
-                    continue
                 }
+                i = close + 1u64
+                continue
             }
             out.push(0x24u16)
             i = i + 1u64
             continue
         }
-        if d >= 0x31u16 && d <= 0x39u16 {
+        if d >= 0x30u16 && d <= 0x39u16 {
             let n1: u32 = (d - 0x30u16).to_u32()
             let n2: u32 = 0u32
             let two: bool = false
@@ -1434,7 +1434,7 @@ priv fn bi_str_expand_pattern(mut vm: Vm, mut out: Vec<u16>, repl: u32, matched:
             let cap_count: u64 = caps.len()
             let group: u32 = 0u32
             let used: u64 = 2u64
-            if two && (n1 * 10u32 + n2).to_u64() <= cap_count {
+            if two && n1 * 10u32 + n2 != 0u32 && (n1 * 10u32 + n2).to_u64() <= cap_count {
                 group = n1 * 10u32 + n2
                 used = 3u64
             } else if n1.to_u64() <= cap_count {
@@ -1783,16 +1783,6 @@ priv fn bi_str_m_split(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
     let root_mark: u64 = vm.stack.len()
     vm.stack.push(val_str(this_id))
     let sep: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
-    let splitter_opt: Option<Slot> = bi_str_sym_method(mut vm, sep, SYM_SPLIT, "Symbol.split")
-    if splitter_opt is .None { vm.stack.truncate(root_mark); return SLOT_UNDEF }
-    let splitter: Slot = if splitter_opt is .Some(v) { v } else { SLOT_UNDEF }
-    if !val_is_undef(splitter) {
-        let lim: Slot = if args.len() > 1u64 { args[1] } else { SLOT_UNDEF }
-        vm.stack.push(sep)
-        let cut: Option<Slot> = vm_call(mut vm, splitter, sep, [val_str(this_id), lim])
-        vm.stack.truncate(root_mark)
-        if cut is .Some(v) { return v } else { return SLOT_UNDEF }
-    }
     if !val_is_undef(sep) && !bi_str_is_regexp(vm, sep) {
         if !bi_str_check_data(mut vm, sep, "split", 1u64) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
     }
@@ -1802,7 +1792,15 @@ priv fn bi_str_m_split(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
     let limit_opt: Option<u32> = bi_str_split_limit(mut vm, args)
     let limit: u32 = match limit_opt { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return SLOT_UNDEF } }
     let arr: u32 = bi_str_new_array(mut vm)
-    if limit == 0u32 && !val_is_sym(sep) { vm.stack.truncate(root_mark); return val_obj(arr) }
+    let sid: u32 = ATOM_EMPTY
+    if !val_is_undef(sep) && !bi_str_is_regexp(vm, sep) {
+        sid = ops_to_string(mut vm, sep) ?? {
+            vm.stack.truncate(root_mark)
+            return SLOT_UNDEF
+        }
+        vm.stack.push(val_str(sid))
+    }
+    if limit == 0u32 { vm.stack.truncate(root_mark); return val_obj(arr) }
     if val_is_undef(sep) {
         bi_str_array_push(mut vm, arr, val_str(this_id))
         vm.stack.truncate(root_mark)
@@ -1820,9 +1818,6 @@ priv fn bi_str_m_split(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
         if !vm_heap_point_slot(mut vm, val_obj(arr)) { return SLOT_UNDEF }
         return val_obj(arr)
     }
-    let sep_opt: Option<u32> = ops_to_string(mut vm, sep)
-    let sid: u32 = match sep_opt { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return SLOT_UNDEF } }
-    vm.stack.push(val_str(sid))
     if !bi_str_charge(mut vm, str_len_utf16(vm.strs, this_id) * 2u64) {
         vm.stack.truncate(root_mark)
         return SLOT_UNDEF
@@ -2051,21 +2046,14 @@ priv fn bi_str_m_replace(mut vm: Vm, this_val: Slot, args: Vec<Slot>, all: bool)
     vm.stack.push(val_str(this_id))
     let search: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
     let repl: Slot = if args.len() > 1u64 { args[1] } else { SLOT_UNDEF }
-    let replacer_opt: Option<Slot> = bi_str_sym_method(mut vm, search, SYM_REPLACE, "Symbol.replace")
-    if replacer_opt is .None { vm.stack.truncate(root_mark); return SLOT_UNDEF }
-    let replacer: Slot = if replacer_opt is .Some(v) { v } else { SLOT_UNDEF }
-    if !val_is_undef(replacer) {
-        vm.stack.push(search)
-        vm.stack.push(repl)
-        let done: Option<Slot> = vm_call(mut vm, replacer, search, [val_str(this_id), repl])
-        if done is .None { vm.stack.truncate(root_mark); return SLOT_UNDEF }
-        let t: Option<u32> = ops_to_string(mut vm, if done is .Some(v) { v } else { SLOT_UNDEF })
-        vm.stack.truncate(root_mark)
-        if t is .None { return SLOT_UNDEF }
-        return val_str(if t is .Some(v) { v } else { ATOM_EMPTY })
-    }
+    let sid: u32 = ATOM_EMPTY
     if !bi_str_is_regexp(vm, search) {
         if !bi_str_check_data(mut vm, search, name, 1u64) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+        sid = ops_to_string(mut vm, search) ?? {
+            vm.stack.truncate(root_mark)
+            return SLOT_UNDEF
+        }
+        vm.stack.push(val_str(sid))
     }
     let is_fn: bool = prom_supported_callback(vm, repl)
     let repl_id: u32 = 0u32
@@ -2091,9 +2079,6 @@ priv fn bi_str_m_replace(mut vm: Vm, this_val: Slot, args: Vec<Slot>, all: bool)
         vm.stack.truncate(root_mark)
         return match res { .Some(v) => val_str(v), .None => SLOT_UNDEF }
     }
-    let search_opt: Option<u32> = ops_to_string(mut vm, search)
-    let sid: u32 = match search_opt { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return SLOT_UNDEF } }
-    vm.stack.push(val_str(sid))
     let res: Option<u32> = bi_str_replace_string(mut vm, this_id, sid, repl, is_fn, repl_id, all)
     vm.stack.truncate(root_mark)
     match res { .Some(v) => val_str(v), .None => SLOT_UNDEF }
@@ -2124,36 +2109,12 @@ priv fn bi_str_sym_method(mut vm: Vm, obj: Slot, sym: u32, desc: str) -> Option<
     .Some(f)
 }
 
-/// The RegExp for a match/search/split argument: one built from its text when it is not one.
-priv fn bi_str_to_regexp(mut vm: Vm, arg: Slot, flags: u8) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if bi_str_is_regexp(vm, arg) { return .Some(arg) }
-    let pat: u32 = if val_is_undef(arg) {
-        ATOM_EMPTY
-    } else {
-        let p: Option<u32> = ops_to_string(mut vm, arg)
-        match p { .Some(v) => v, .None => return .None }
-    }
-    bi_re_new(mut vm, pat, flags)
-}
-
-/// String.prototype.match.
+/// String.prototype.match with a plain RegExp.
 priv fn bi_str_m_match(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "match") { .Some(v) => v, .None => return SLOT_UNDEF }
     let root_mark: u64 = vm.stack.len()
     vm.stack.push(val_str(this_id))
-    let arg: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
-    // An object with its own matcher decides: `str.match(rx)` calls `rx[Symbol.match](str)`.
-    let matcher_opt: Option<Slot> = bi_str_sym_method(mut vm, arg, SYM_MATCH, "Symbol.match")
-    if matcher_opt is .None { vm.stack.truncate(root_mark); return SLOT_UNDEF }
-    let matcher: Slot = if matcher_opt is .Some(v) { v } else { SLOT_UNDEF }
-    if !val_is_undef(matcher) {
-        vm.stack.push(arg)
-        let called: Option<Slot> = vm_call(mut vm, matcher, arg, [val_str(this_id)])
-        vm.stack.truncate(root_mark)
-        if called is .Some(v) { return v } else { return SLOT_UNDEF }
-    }
-    let re_opt: Option<Slot> = bi_str_to_regexp(mut vm, arg, 0u8)
-    let re: Slot = match re_opt { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return SLOT_UNDEF } }
+    let re: Slot = args[0]
     let re_id: u32 = val_as_id(re)
     vm.stack.push(val_obj(re_id))
     if (bi_str_regexp_flags(vm, re_id) & 1u8) == 0u8 {
@@ -2241,92 +2202,12 @@ priv fn bi_str_m_match(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
     val_obj(arr)
 }
 
-/// String.prototype.matchAll: the matches are collected, then handed out by an array iterator.
-priv fn bi_str_m_match_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let this_id: u32 = match bi_str_this_id(mut vm, this_val, "matchAll") { .Some(v) => v, .None => return SLOT_UNDEF }
-    let root_mark: u64 = vm.stack.len()
-    vm.stack.push(val_str(this_id))
-    let out: Slot = bi_str_m_match_all_inner(mut vm, this_id, args)
-    vm.stack.truncate(root_mark)
-    if !val_is_obj(out) || vm.has_fatal || vm.has_exception { return out }
-    if !vm_heap_point_slot(mut vm, out) { return SLOT_UNDEF }
-    out
-}
-
-priv fn bi_str_m_match_all_inner(mut vm: Vm, this_id: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let arg: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
-    let all_matcher_opt: Option<Slot> = bi_str_sym_method(mut vm, arg, SYM_MATCH_ALL, "Symbol.matchAll")
-    if all_matcher_opt is .None { return SLOT_UNDEF }
-    let all_matcher: Slot = if all_matcher_opt is .Some(v) { v } else { SLOT_UNDEF }
-    if !val_is_undef(all_matcher) {
-        let root_all: u64 = vm.stack.len()
-        vm.stack.push(arg)
-        let called: Option<Slot> = vm_call(mut vm, all_matcher, arg, [val_str(this_id)])
-        vm.stack.truncate(root_all)
-        if called is .Some(v) { return v } else { return SLOT_UNDEF }
-    }
-    let re_opt: Option<Slot> = bi_str_to_regexp(mut vm, arg, 1u8)
-    let re: Slot = match re_opt { .Some(v) => v, .None => return SLOT_UNDEF }
-    let re_id: u32 = val_as_id(re)
-    vm.stack.push(val_obj(re_id))
-    if (bi_str_regexp_flags(vm, re_id) & 1u8) == 0u8 {
-        vm_throw_type(mut vm, "String.matchAll requires a regular expression with the global (g) flag.")
-        return SLOT_UNDEF
-    }
-    let arr: u32 = bi_str_new_array(mut vm)
-    vm.stack.push(val_obj(arr))
-    let n: u64 = str_len_utf16(vm.strs, this_id)
-    let scan: u64 = 0u64
-    if bi_str_is_regexp(vm, arg) {
-        let li_opt: Option<Slot> = ops_get_prop(mut vm, re, ATOM_LAST_INDEX, false)
-        if li_opt is .None { return SLOT_UNDEF }
-        let li_v: Slot = if li_opt is .Some(v) { v } else { SLOT_ZERO }
-        let li_n: Option<f64> = ops_to_number(mut vm, li_v)
-        if li_n is .None { return SLOT_UNDEF }
-        let li_f: f64 = if li_n is .Some(x) { x } else { 0.0 }
-        let li_len: u64 = val_to_length(li_f)
-        scan = if li_len > n + 1u64 { n + 1u64 } else { li_len }
-    }
-    let going: bool = true
-    let miter: u64 = 0u64
-    while going {
-        if !vm_check_limits(mut vm, 1u64) || !vm_budget_point(mut vm, miter) { return SLOT_UNDEF }
-        miter = miter + 1u64
-        let m_opt: Option<Slot> = bi_re_exec_at(mut vm, re_id, this_id, scan)
-        let m: Slot = match m_opt { .Some(v) => v, .None => return SLOT_UNDEF }
-        if val_is_null(m) { break }
-        bi_str_array_push(mut vm, arr, m)
-        if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + 3u64 * HEAP_PROPERTY_BYTES + HEAP_ELEMENT_BYTES) }
-        let mlen: u64 = bi_str_match_text_len(vm, m)
-        let mstart: u64 = bi_str_match_start(vm, m, scan)
-        let next_s: u64 = if mlen == 0u64 { mstart + 1u64 } else { mstart + mlen }; scan = if next_s <= scan { scan + 1u64 } else { next_s }
-        if scan > n { going = false }
-    }
-    let proto: i32 = vm.protos.regexp_iter_proto.to_i32()
-    let iter_id: u32 = heap_alloc_iter(mut vm.heap, proto, ITER_ARRAY, val_obj(arr))
-    val_obj(iter_id)
-}
-
 /// String.prototype.search.
 priv fn bi_str_m_search(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "search") { .Some(v) => v, .None => return SLOT_UNDEF }
-    let arg: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
+    let re: Slot = args[0]
     let re_root: u64 = vm.stack.len()
     vm.stack.push(val_str(this_id))
-    let searcher_opt: Option<Slot> = bi_str_sym_method(mut vm, arg, SYM_SEARCH, "Symbol.search")
-    if searcher_opt is .None { vm.stack.truncate(re_root); return SLOT_UNDEF }
-    let searcher: Slot = if searcher_opt is .Some(v) { v } else { SLOT_UNDEF }
-    if !val_is_undef(searcher) {
-        vm.stack.push(arg)
-        let found: Option<Slot> = vm_call(mut vm, searcher, arg, [val_str(this_id)])
-        if found is .None { vm.stack.truncate(re_root); return SLOT_UNDEF }
-        let n: Option<f64> = ops_to_number(mut vm, if found is .Some(v) { v } else { SLOT_UNDEF })
-        vm.stack.truncate(re_root)
-        if n is .None { return SLOT_UNDEF }
-        return val_num(val_to_length(if n is .Some(x) { x } else { 0.0 }).to_f64())
-    }
-    let re_opt: Option<Slot> = bi_str_to_regexp(mut vm, arg, 0u8)
-    let re: Slot = match re_opt { .Some(v) => v, .None => { vm.stack.truncate(re_root); return SLOT_UNDEF } }
     let re_id: u32 = val_as_id(re)
     vm.stack.push(val_obj(re_id))
     let m_opt: Option<Slot> = bi_re_exec_at(mut vm, re_id, this_id, 0u64)
@@ -2609,12 +2490,12 @@ priv fn bi_str_dispatch(mut vm: Vm, native_id: u32, _data: i64, this_val: Slot, 
     if native_id == BI_STR_ID_PAD_END { return bi_str_m_pad(mut vm, this_val, args, false) }
     if native_id == BI_STR_ID_IS_WELL_FORMED { return bi_str_m_is_well_formed(mut vm, this_val) }
     if native_id == BI_STR_ID_TO_WELL_FORMED { return bi_str_m_to_well_formed(mut vm, this_val) }
-    if native_id == BI_STR_ID_SPLIT { return bi_str_m_split(mut vm, this_val, args) }
-    if native_id == BI_STR_ID_REPLACE { return bi_str_m_replace(mut vm, this_val, args, false) }
-    if native_id == BI_STR_ID_REPLACE_ALL { return bi_str_m_replace(mut vm, this_val, args, true) }
-    if native_id == BI_STR_ID_MATCH { return bi_str_m_match(mut vm, this_val, args) }
-    if native_id == BI_STR_ID_MATCH_ALL { return bi_str_m_match_all(mut vm, this_val, args) }
-    if native_id == BI_STR_ID_SEARCH { return bi_str_m_search(mut vm, this_val, args) }
+    if native_id == BI_STR_ID_SPLIT { return rx_from_string(mut vm, SYM_SPLIT, "split", this_val, args) }
+    if native_id == BI_STR_ID_REPLACE { return rx_from_string(mut vm, SYM_REPLACE, "replace", this_val, args) }
+    if native_id == BI_STR_ID_REPLACE_ALL { return rx_from_string(mut vm, SYM_REPLACE, "replaceAll", this_val, args) }
+    if native_id == BI_STR_ID_MATCH { return rx_from_string(mut vm, SYM_MATCH, "match", this_val, args) }
+    if native_id == BI_STR_ID_MATCH_ALL { return rx_from_string(mut vm, SYM_MATCH_ALL, "matchAll", this_val, args) }
+    if native_id == BI_STR_ID_SEARCH { return rx_from_string(mut vm, SYM_SEARCH, "search", this_val, args) }
     if native_id == BI_STR_ID_ITERATOR { return bi_str_m_iterator(mut vm, this_val, args) }
     if native_id == BI_JSON_ID_PARSE { return bi_json_m_parse(mut vm, args) }
     if native_id == BI_JSON_ID_STRINGIFY { return bi_json_m_stringify(mut vm, args) }

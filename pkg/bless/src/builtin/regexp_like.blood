@@ -1,0 +1,375 @@
+/// `RegExp.prototype[Symbol.match]` and its sisters as the specification has them: they ask for `exec`, `flags` and
+/// `lastIndex`, which a class that extends `RegExp` may have made its own. A plain regular expression goes to the faster
+/// functions of `string.blood`; `rx_is_plain` tells them apart.
+namespace ps
+
+/// Whether nobody could tell if `exec` and `flags` are asked for. `sym` is the function that is about to run.
+priv fn rx_is_plain(mut vm: Vm, s: Slot, sym: u32) -> bool {
+    if !bi_re_is_obj(vm, s) { return false }
+    let at = val_as_id(s).to_u64()
+    let proto = vm.protos.regexp_proto
+    if vm.heap.objs[at].proto != proto.to_i32() || vm.heap.objs[at].props.len() != 1 { return false }
+    let last = vm.heap.objs[at].props[0]
+    if !val_is_num(last.val) || (last.flags & PROP_WRIT) == 0u8 { return false }
+    if (vm.heap.regexps[bi_re_payload(vm, val_as_id(s))].flags & BI_RE_FLAG_Y) != 0u8 { return false }
+    rx_is_own(vm, proto, ATOM_EXEC, false, BI_RE_PROTO_EXEC) && rx_is_own(vm, proto, sym, true, BI_RE_SYMBOL)
+}
+
+/// Whether the property is still the function that the engine put there, which is mostly where it was put.
+priv fn rx_is_own(vm: Vm, id: u32, key: u32, is_sym: bool, native_id: u32) -> bool {
+    let at = if is_sym { 2 + rx_place(key) } else { 1u64 }
+    let oid = id.to_u64()
+    let is_there = at < vm.heap.objs[oid].props.len() && vm.heap.objs[oid].props[at].key == key && vm.heap.objs[oid].props[at].is_sym == is_sym
+    let found = if is_there { vm.heap.objs[oid].props[at] } else { obj_get_own(vm.heap, id, key, is_sym) ?? return false }
+    (found.flags & PROP_ACCESSOR) == 0u8 && rx_is_native(vm, found.val, native_id)
+}
+
+priv fn rx_is_native(vm: Vm, f: Slot, native_id: u32) -> bool {
+    val_is_obj(f) && ops_obj_kind(vm, val_as_id(f)) == KIND_NATIVE && vm.heap.natives[vm.heap.objs[val_as_id(f).to_u64()].payload.to_u64()].native_id == native_id
+}
+
+/// `constructor`, `exec`, then these.
+priv fn rx_place(sym: u32) -> u64 { if sym == SYM_MATCH { 0 } else if sym == SYM_REPLACE { 1 } else if sym == SYM_SEARCH { 2 } else if sym == SYM_SPLIT { 3 } else { 4 } }
+
+/// The five functions, by their symbol.
+priv fn rx_dispatch(mut vm: Vm, sym: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(this_val) {
+        vm_throw_type(mut vm, "RegExp.prototype.@@${rx_sym_name(sym)} called on incompatible receiver ${ops_describe(vm, this_val)}")
+        return SLOT_UNDEF
+    }
+    let mark = vm_held(vm)
+    vm_hold(mut vm, this_val)
+    for arg in args { vm_hold(mut vm, arg) }
+    let made = rx_run(mut vm, sym, this_val, args)
+    vm_release(mut vm, mark)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    made ?? SLOT_UNDEF
+}
+
+/// `split`, `replace`, `replaceAll`, `match`, `matchAll` and `search` of a string: what is given may know better how to
+/// do it, and is asked before anything is made a text.
+priv fn rx_from_string(mut vm: Vm, sym: u32, name: str, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mark = vm_held(vm)
+    vm_hold(mut vm, this_val)
+    for arg in args { vm_hold(mut vm, arg) }
+    let made = rx_run_string(mut vm, sym, name, this_val, bi_arr_arg(args, 0u64), bi_arr_arg(args, 1u64))
+    vm_release(mut vm, mark)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    made ?? SLOT_UNDEF
+}
+
+priv fn rx_run_string(mut vm: Vm, sym: u32, name: str, this_val: Slot, given: Slot, second: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let is_all = name == "replaceAll" || name == "matchAll"
+    let is_plain = rx_is_plain(mut vm, given, sym)
+    if val_is_obj(given) && !val_is_nullish(this_val) && (!is_plain || is_all) {
+        if is_all && rx_is_like(mut vm, given)? {
+            let flags = ops_get_prop(mut vm, given, ATOM_FLAGS, false)?
+            if val_is_nullish(flags) || !str_get_utf8(vm.strs, ops_to_string(mut vm, flags)?).contains("g") {
+                vm_throw_type(mut vm, "String.${name} requires a regular expression with the global (g) flag.")
+                return .None
+            }
+        }
+        if !is_plain || sym == SYM_MATCH_ALL {
+            let own = bi_str_sym_method(mut vm, given, sym, "Symbol.${rx_sym_name(sym)}")?
+            if !val_is_undef(own) { return vm_call(mut vm, own, given, if sym == SYM_REPLACE || sym == SYM_SPLIT { [this_val, second] } else { [this_val] }) }
+        }
+    }
+    let text = val_str(bi_str_this_id(mut vm, this_val, name)?)
+    vm_hold(mut vm, text)
+    if sym == SYM_REPLACE || sym == SYM_SPLIT {
+        // One that is no longer asked is a text like any other.
+        let first = if bi_re_is_obj(vm, given) && !is_plain { val_str(ops_to_string(mut vm, given)?) } else { given }
+        vm_hold(mut vm, first)
+        return .Some(if sym == SYM_SPLIT { bi_str_m_split(mut vm, text, [first, second]) } else { bi_str_m_replace(mut vm, text, [first, second], is_all) })
+    }
+    let rx = given
+    if !is_plain {
+        let pattern = if val_is_undef(given) { ATOM_EMPTY } else { ops_to_string(mut vm, given)? }
+        rx = bi_re_new(mut vm, pattern, if is_all { BI_RE_FLAG_G } else { 0u8 })?
+        vm_hold(mut vm, rx)
+    }
+    if is_all || !rx_is_plain(mut vm, rx, sym) { return vm_call(mut vm, ops_get_prop(mut vm, rx, sym, true)?, rx, [text]) }
+    .Some(if sym == SYM_MATCH { bi_str_m_match(mut vm, text, [rx]) } else { bi_str_m_search(mut vm, text, [rx]) })
+}
+
+priv fn rx_sym_name(sym: u32) -> str {
+    if sym == SYM_MATCH { "match" } else if sym == SYM_MATCH_ALL { "matchAll" } else if sym == SYM_REPLACE { "replace" } else if sym == SYM_SEARCH { "search" } else { "split" }
+}
+
+priv fn rx_run(mut vm: Vm, sym: u32, rx: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let text = ops_to_string(mut vm, bi_arr_arg(args, 0u64))?
+    vm_hold(mut vm, val_str(text))
+    let second = bi_arr_arg(args, 1u64)
+    if sym == SYM_MATCH_ALL { return rx_match_all(mut vm, rx, text) }
+    if rx_is_plain(mut vm, rx, sym) {
+        if sym == SYM_MATCH { return .Some(bi_str_m_match(mut vm, val_str(text), [rx])) }
+        if sym == SYM_REPLACE { return .Some(bi_str_m_replace(mut vm, val_str(text), [rx, second], false)) }
+        if sym == SYM_SEARCH { return .Some(bi_str_m_search(mut vm, val_str(text), [rx])) }
+        return .Some(bi_str_m_split(mut vm, val_str(text), [rx, second]))
+    }
+    if sym == SYM_MATCH { return rx_match(mut vm, rx, text) }
+    if sym == SYM_REPLACE { return rx_replace(mut vm, rx, text, second) }
+    if sym == SYM_SEARCH { return rx_search(mut vm, rx, text) }
+    rx_split(mut vm, rx, text, second)
+}
+
+// ---------------------------------------------------------------------------
+// The operations of the specification
+// ---------------------------------------------------------------------------
+
+/// What `exec` of `rx` says, which is an object or null.
+priv fn rx_exec(mut vm: Vm, rx: Slot, text: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let exec = ops_get_prop(mut vm, rx, ATOM_EXEC, false)?
+    if ops_is_callable(vm, exec) && !(bi_re_is_obj(vm, rx) && rx_is_native(vm, exec, BI_RE_PROTO_EXEC)) {
+        let found = vm_call(mut vm, exec, rx, [val_str(text)])?
+        if val_is_obj(found) || val_is_null(found) { return .Some(found) }
+        vm_throw_type(mut vm, "${ops_describe(vm, found)} is not an object or null")
+        return .None
+    }
+    let found = bi_re_proto_exec(mut vm, rx, [val_str(text)], false)
+    if vm.has_exception || vm.has_fatal { .None } else { .Some(found) }
+}
+
+priv fn rx_flags(mut vm: Vm, rx: Slot) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let id = ops_to_string(mut vm, ops_get_prop(mut vm, rx, ATOM_FLAGS, false)?)?
+    .Some(str_get_utf8(vm.strs, id))
+}
+
+priv fn rx_last(mut vm: Vm, rx: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    .Some(val_to_length(ops_to_number(mut vm, ops_get_prop(mut vm, rx, ATOM_LAST_INDEX, false)?)?))
+}
+
+priv fn rx_set_last(mut vm: Vm, rx: Slot, value: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ops_set_prop(mut vm, rx, ATOM_LAST_INDEX, false, value) { .Some(true) } else { .None }
+}
+
+/// Where the next character begins, which may be two units further on.
+priv fn rx_next(vm: Vm, text: u32, at: u64, is_unicode: bool) -> u64 {
+    if !is_unicode || at + 1 >= str_len_utf16(vm.strs, text) { return at + 1 }
+    let high = str_unit(vm.strs, text, at)
+    let low = str_unit(vm.strs, text, at + 1)
+    if high >= 0xd800u16 && high < 0xdc00u16 && low >= 0xdc00u16 && low < 0xe000u16 { at + 2 } else { at + 1 }
+}
+
+/// What `found` has at `index`, as text.
+priv fn rx_text(mut vm: Vm, found: Slot, index: u64) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } { ops_to_string(mut vm, like_get(mut vm, found, index)?) }
+
+/// Behind an empty match the next one begins a character later, or it would be found for ever.
+priv fn rx_step(mut vm: Vm, rx: Slot, text: u32, is_unicode: bool) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let at = rx_last(mut vm, rx)?
+    rx_set_last(mut vm, rx, like_key(rx_next(vm, text, at, is_unicode)))
+}
+
+priv fn rx_is_unicode(flags: str) -> bool { flags.contains("u") || flags.contains("v") }
+
+/// A new one of the same class, for `split` and `matchAll`.
+priv fn rx_another(mut vm: Vm, rx: Slot, flags: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let own = obj_get_own(vm.heap, vm.protos.regexp_proto, ATOM_CONSTRUCTOR, false)
+    let ctor = ops_get_prop(mut vm, rx, ATOM_CONSTRUCTOR, false)?
+    if val_is_undef(ctor) { if own is .Some(p) { ctor = p.val } } else {
+        if !val_is_obj(ctor) { vm_throw_type(mut vm, "The .constructor property is not an object"); return .None }
+        let species = ops_get_prop(mut vm, ctor, SYM_SPECIES, true)?
+        if !val_is_nullish(species) { ctor = species } else if own is .Some(p) { ctor = p.val }
+    }
+    if !ops_is_constructor(vm, ctor) { vm_throw_type(mut vm, "object.constructor[Symbol.species] is not a constructor"); return .None }
+    let made = vm_construct(mut vm, ctor, [rx, val_str(str_intern(mut vm.strs, flags))])?
+    vm_hold(mut vm, made)
+    .Some(made)
+}
+
+// ---------------------------------------------------------------------------
+// The functions
+// ---------------------------------------------------------------------------
+
+/// All that `exec` finds, one after the other, until `each` has enough.
+priv fn rx_all(mut vm: Vm, rx: Slot, text: u32, is_unicode: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let made = val_obj(bi_arr_new(mut vm))
+    vm_hold(mut vm, made)
+    let count = 0u64
+    loop {
+        if !vm_check_limits(mut vm, 1u64) { return .None }
+        let found = rx_exec(mut vm, rx, text)?
+        if val_is_null(found) { return .Some(made) }
+        if !bi_arr_put(mut vm, made, count, found) { return .None }
+        count += 1
+        let matched = rx_text(mut vm, found, 0)?
+        if matched == ATOM_EMPTY || str_len_utf16(vm.strs, matched) == 0 { let _ = rx_step(mut vm, rx, text, is_unicode)? }
+    }
+}
+
+priv fn rx_match(mut vm: Vm, rx: Slot, text: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let flags = rx_flags(mut vm, rx)?
+    if !flags.contains("g") { return rx_exec(mut vm, rx, text) }
+    let _ = rx_set_last(mut vm, rx, SLOT_ZERO)?
+    let made = val_obj(bi_arr_new(mut vm))
+    vm_hold(mut vm, made)
+    let count = 0u64
+    loop {
+        if !vm_check_limits(mut vm, 1u64) { return .None }
+        let mark = vm_held(vm)
+        let found = rx_exec(mut vm, rx, text)?
+        if val_is_null(found) { return .Some(if count == 0 { SLOT_NULL } else { made }) }
+        vm_hold(mut vm, found)
+        let matched = rx_text(mut vm, found, 0)?
+        if !bi_arr_put(mut vm, made, count, val_str(matched)) { return .None }
+        count += 1
+        if str_len_utf16(vm.strs, matched) == 0 { let _ = rx_step(mut vm, rx, text, rx_is_unicode(flags))? }
+        vm_release(mut vm, mark)
+    }
+}
+
+/// They are found when it is called, not when each is asked for.
+priv fn rx_match_all(mut vm: Vm, rx: Slot, text: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let flags = rx_flags(mut vm, rx)?
+    let other = rx_another(mut vm, rx, flags)?
+    let at = rx_last(mut vm, rx)?
+    let _ = rx_set_last(mut vm, other, like_key(at))?
+    let made = SLOT_UNDEF
+    if flags.contains("g") { made = rx_all(mut vm, other, text, rx_is_unicode(flags))? } else {
+        let found = rx_exec(mut vm, other, text)?
+        vm_hold(mut vm, found)
+        made = val_obj(bi_arr_new(mut vm))
+        if !val_is_null(found) { if !bi_arr_put(mut vm, made, 0, found) { return .None } }
+    }
+    .Some(val_obj(heap_alloc_iter(mut vm.heap, vm.protos.regexp_iter_proto.to_i32(), ITER_ARRAY, made)))
+}
+
+priv fn rx_search(mut vm: Vm, rx: Slot, text: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let before = ops_get_prop(mut vm, rx, ATOM_LAST_INDEX, false)?
+    vm_hold(mut vm, before)
+    if !bi_core_same_value(vm, before, SLOT_ZERO) { let _ = rx_set_last(mut vm, rx, SLOT_ZERO)? }
+    let found = rx_exec(mut vm, rx, text)?
+    vm_hold(mut vm, found)
+    let after = ops_get_prop(mut vm, rx, ATOM_LAST_INDEX, false)?
+    if !bi_core_same_value(vm, after, before) { let _ = rx_set_last(mut vm, rx, before)? }
+    if val_is_null(found) { .Some(val_int(-1i32)) } else { ops_get_prop(mut vm, found, ATOM_INDEX, false) }
+}
+
+priv fn rx_replace(mut vm: Vm, rx: Slot, text: u32, with: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let is_function = ops_is_callable(vm, with)
+    let template = if is_function { ATOM_EMPTY } else { ops_to_string(mut vm, with)? }
+    vm_hold(mut vm, val_str(template))
+    let flags = rx_flags(mut vm, rx)?
+    let results = SLOT_UNDEF
+    if flags.contains("g") {
+        let _ = rx_set_last(mut vm, rx, SLOT_ZERO)?
+        results = rx_all(mut vm, rx, text, rx_is_unicode(flags))?
+    } else {
+        let found = rx_exec(mut vm, rx, text)?
+        if val_is_null(found) { return .Some(val_str(text)) }
+        results = val_obj(bi_arr_new(mut vm))
+        vm_hold(mut vm, results)
+        if !bi_arr_put(mut vm, results, 0, found) { return .None }
+    }
+    let size = str_len_utf16(vm.strs, text)
+    let out: Vec<u16> = []
+    let done = 0u64
+    for i in 0..vm.heap.arrays[bi_arr_payload(vm, results)].len() {
+        if !vm_check_limits(mut vm, 1u64) { return .None }
+        let mark = vm_held(vm)
+        let found = vm.heap.arrays[bi_arr_payload(vm, results)][i]
+        let count = like_length(mut vm, found)?
+        let matched = rx_text(mut vm, found, 0)?
+        vm_hold(mut vm, val_str(matched))
+        let place = like_integer(mut vm, ops_get_prop(mut vm, found, ATOM_INDEX, false)?)?
+        let at = if place <= 0.0 { 0 } else if place >= size.to_f64() { size } else { place.to_u64() }
+        let groups: Vec<Slot> = []
+        for n in 1..count {
+            let group = like_get(mut vm, found, n)?
+            if !val_is_undef(group) { group = val_str(ops_to_string(mut vm, group)?) }
+            vm_hold(mut vm, group)
+            groups.push(group)
+        }
+        let named = ops_get_prop(mut vm, found, ATOM_GROUPS, false)?
+        let made: Vec<u16> = []
+        if is_function {
+            let given: Vec<Slot> = [val_str(matched)]
+            for group in groups { given.push(group) }
+            given.push(like_key(at))
+            given.push(val_str(text))
+            if !val_is_undef(named) { given.push(named) }
+            let answer = ops_to_string(mut vm, vm_call(mut vm, with, SLOT_UNDEF, given)?)?
+            bi_str_units_append(vm.strs, answer, mut made)
+        } else {
+            if !val_is_undef(named) { named = val_obj(ops_to_object(mut vm, named)?) }
+            vm_hold(mut vm, named)
+            let _ = bi_str_expand_pattern(mut vm, mut made, template, matched, text, at, groups, named)?
+        }
+        if at >= done {
+            bi_str_units_append_range(vm.strs, text, done, at, mut out)
+            for unit in made { out.push(unit) }
+            done = at + str_len_utf16(vm.strs, matched)
+        }
+        if !bi_str_charge(mut vm, made.len() * 2) { return .None }
+        vm_release(mut vm, mark)
+    }
+    if done < size { bi_str_units_append_range(vm.strs, text, done, size, mut out) }
+    .Some(val_str(bi_str_from_units(mut vm, out)))
+}
+
+priv fn rx_split(mut vm: Vm, rx: Slot, text: u32, limit: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let flags = rx_flags(mut vm, rx)?
+    let splitter = rx_another(mut vm, rx, if flags.contains("y") { flags } else { "${flags}y" })?
+    let made = val_obj(bi_arr_new(mut vm))
+    vm_hold(mut vm, made)
+    let most = 4_294_967_295u64
+    if !val_is_undef(limit) { most = val_to_uint32(ops_to_number(mut vm, limit)?).to_u64() }
+    if most == 0 { return .Some(made) }
+    let size = str_len_utf16(vm.strs, text)
+    if size == 0 {
+        if val_is_null(rx_exec(mut vm, splitter, text)?) { let _ = like_create(mut vm, made, 0, val_str(text))? }
+        return .Some(made)
+    }
+    let count = 0u64
+    let from = 0u64
+    let at = 0u64
+    while at < size {
+        if !vm_check_limits(mut vm, 1u64) { return .None }
+        let mark = vm_held(vm)
+        let _ = rx_set_last(mut vm, splitter, like_key(at))?
+        let found = rx_exec(mut vm, splitter, text)?
+        let end = if val_is_null(found) { from } else { std.num.min(rx_last(mut vm, splitter)?, size) }
+        if end == from { at = rx_next(vm, text, at, rx_is_unicode(flags)); continue }
+        vm_hold(mut vm, found)
+        let _ = like_create(mut vm, made, count, val_str(vm_str_slice_checked(mut vm, text, from, at)?))?
+        count += 1
+        if count == most { return .Some(made) }
+        from = end
+        let groups = like_length(mut vm, found)?
+        for n in 1..groups {
+            let _ = like_create(mut vm, made, count, like_get(mut vm, found, n)?)?
+            count += 1
+            if count == most { return .Some(made) }
+        }
+        at = from
+        vm_release(mut vm, mark)
+    }
+    let _ = like_create(mut vm, made, count, val_str(vm_str_slice_checked(mut vm, text, from, size)?))?
+    .Some(made)
+}
+
+/// Whether the prototype still has the engine's getter for each of the eight flags.
+priv fn rx_flags_are_own(vm: Vm) -> bool {
+    let count = 0u64
+    for p in vm.heap.objs[vm.protos.regexp_proto.to_u64()].props {
+        if (p.flags & PROP_ACCESSOR) != 0u8 && rx_is_native(vm, vm.heap.accessors[p.val.raw].get, BI_RE_FLAG_GET) { count += 1 }
+    }
+    count == 8
+}
+
+/// The `flags` of any object, from the properties for each.
+priv fn rx_flags_of(mut vm: Vm, rx: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if bi_re_is_base(vm, rx) && rx_flags_are_own(vm) { return .Some(bi_web_str_slot(mut vm, bi_re_flags_text(vm.heap.regexps[bi_re_payload(vm, val_as_id(rx))].flags))) }
+    let text = ""
+    for (name, flag) in [("hasIndices", "d"), ("global", "g"), ("ignoreCase", "i"), ("multiline", "m"), ("dotAll", "s"), ("unicode", "u"), ("unicodeSets", "v"), ("sticky", "y")] {
+        if ops_truthy(vm, ops_get_prop(mut vm, rx, str_intern(mut vm.strs, name), false)?) { text = "${text}${flag}" }
+    }
+    .Some(val_str(str_intern(mut vm.strs, text)))
+}
+
+/// Whether it is to be taken for a regular expression: `Symbol.match` can say so.
+priv fn rx_is_like(mut vm: Vm, s: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(s) { return .Some(false) }
+    let said = ops_get_prop(mut vm, s, SYM_MATCH, true)?
+    .Some(if val_is_undef(said) { bi_re_is_obj(vm, s) } else { ops_truthy(vm, said) })
+}
