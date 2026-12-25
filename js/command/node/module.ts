@@ -25,7 +25,7 @@ export const findPackageJSON = (specifier: string | URL, base?: string | URL): s
   for (let dir = from; dir !== "/"; ) {
     dir = dir.slice(0, Math.max(dir.lastIndexOf("/"), 1));
     const file = `${dir === "/" ? "" : dir}/package.json`;
-    if (Array.isArray(__bless_file(null, "stat", file, true))) return file;
+    if (Array.isArray(__bless_file(null, "status", file, true))) return file;
   }
   return undefined;
 };

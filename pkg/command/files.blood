@@ -1,4 +1,4 @@
-/// The disk, for `node:fs` (js/command/fs.ts): one operation for each call, all of them at once and in order.
+/// The disk, for `node:fs` (pkg/bless/src/lib/fs.blood): one operation for each call, all of them at once and in order.
 namespace command
 
 /// What went wrong, by the name that Node gives it.
@@ -44,24 +44,62 @@ priv fn number_name(code: i32) -> str {
     "EIO"
 }
 
-priv fn stat_json(s: std.sys.Stat) -> str {
-    let kind = match s.kind { .File => "file", .Dir => "dir", .Symlink => "link", .Other => "other" }
-    // As text, for no number of JavaScript holds nanoseconds since 1970.
-    "[\"${kind}\",${s.len},\"${s.modified.ns}\",\"${s.changed.ns}\",${s.inode},${s.mode},${s.dev},${s.nlink}]"
+/// Relative to the working directory, which no path here is.
+priv const AT_FDCWD: i32 = -100
+priv const AT_SYMLINK_NOFOLLOW: i32 = 256
+priv const AT_EMPTY_PATH: i32 = 4096
+/// All that `statx` has for everybody, with the time of birth.
+priv const STATX_ALL: u32 = 4095
+priv const O_CLOEXEC: i32 = 524288
+
+priv fn number_at(bytes: [u8], at: u64, width: u64) -> u64 {
+    let value = 0u64
+    for i in 0..width { value = value | bytes[at + i].to_u64() << (i * 8) }
+    value
 }
 
-priv fn when(ms: Option<f64>) -> std.sys.FileTime {
-    match ms { .Some(at) => .At { value: std.time.Timestamp { ns: (at * 1000000.0).to_i64() } }, .None => .Now }
+/// The number of a device, as the C library puts it together.
+priv fn device_at(bytes: [u8], at: u64) -> u64 {
+    let (major, minor) = (number_at(bytes, at, 4), number_at(bytes, at + 4, 4))
+    (major & 4294963200) << 32 | (major & 4095) << 8 | (minor & 4294967040) << 12 | minor & 255
 }
 
-priv fn how_to_open(flags: str) -> Option<std.sys.OpenHow> {
-    for (name, how) in [
-        ("r", std.sys.OpenHow.Read), ("r+", std.sys.OpenHow.ReadWrite), ("w", std.sys.OpenHow.Truncate), ("w+", std.sys.OpenHow.ReadWriteCreateTrunc),
-        ("a", std.sys.OpenHow.Append), ("wx", std.sys.OpenHow.CreateNew), ("wx+", std.sys.OpenHow.ReadWriteCreateNew),
-    ] {
-        if name == flags { return .Some(how) }
+priv fn listed(items: [str]) -> str {
+    let out = ""
+    for item in items { if out != "" { out.push(",") }; out.push(item) }
+    out
+}
+
+/// What is known of a file: mode, size, the times of access, change, status and birth in nanoseconds, inode, device, links, user, group,
+/// device that it is, size of a block and blocks. The times are text: no number of JavaScript holds nanoseconds since 1970.
+priv fn status_json(b: [u8]) -> str {
+    let times: Vec<str> = []
+    for at in [64u64, 112, 96, 80] { times.push("\"${number_at(b, at, 8).to_i64() * 1000000000 + number_at(b, at + 8, 4).to_i64()}\"") }
+    "[${number_at(b, 28, 2)},${number_at(b, 40, 8)},${listed(times)},${number_at(b, 32, 8)},${device_at(b, 136)},${number_at(b, 16, 4)},${number_at(b, 20, 4)},${number_at(b, 24, 4)},${device_at(b, 128)},${number_at(b, 4, 4)},${number_at(b, 48, 8)}]"
+}
+
+priv fn status_of(fd: i32, path: str, flags: i32) -> Vec<u8> needs { System } fails { std.os.Errno, std.Malformed } {
+    let bytes = Vec.filled<u8>(256, 0)
+    provide { std.mem.Arena } { let _ = System.status(fd, std.ffi.CStr.from_str(path)?, flags, STATX_ALL, mut bytes)? }
+    bytes
+}
+
+/// What an entry of a directory is, by the numbers that `fs.constants` has as `UV_DIRENT_*`.
+priv fn entry_kind(kind: std.sys.FileKind, path: str) -> i32 needs { System } {
+    match kind {
+        .File => 1, .Dir => 2, .Symlink => 3
+        .Other => match (number_at(status_of(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW) ?? return 0, 28, 2) & 61440).to_i32() { 4096 => 4, 49152 => 5, 8192 => 6, 24576 => 7, _ => 0 }
     }
-    .None
+}
+
+/// The user or the group that a file is given to. -1 leaves the one it has.
+priv fn owner_at(args: [std.json.Value], at: u64) -> u32 { let given = if at < args.len() { args[at].as_f64() ?? -1.0 } else { -1.0 }; if given < 0.0 { std.u32.MAX } else { given.to_u32() } }
+
+/// A time in milliseconds as seconds and nanoseconds.
+priv fn time_at(args: [std.json.Value], at: u64) -> (i64, i64) {
+    let ms = if at < args.len() { args[at].as_f64() ?? 0.0 } else { 0.0 }
+    let seconds = (ms / 1000.0).floor()
+    (seconds.to_i64(), ((ms - seconds * 1000.0) * 1000.0 + 0.5).floor().to_i64() * 1000)
 }
 
 priv fn os(path: str) -> std.path.OsPath { std.path.OsPath.from_str(path) }
@@ -73,14 +111,26 @@ pub fn Files.run(mut f: Files, op: str, args: [std.json.Value], lent: [u8]) -> R
     let path = arg_text(args, 0) ?? ""
     try {
         if op == "read" { return .Raw { bytes: std.sys.Fs.read(path)? } }
-        if op == "stat" { return .Json { text: stat_json(if args[1].as_bool() ?? true { std.sys.Fs.stat_follow_os(os(path))? } else { std.sys.Fs.stat(path)? }) } }
+        if op == "status" { return .Json { text: status_json(status_of(AT_FDCWD, path, if args[1].as_bool() ?? true { 0 } else { AT_SYMLINK_NOFOLLOW })?) } }
         if op == "list" {
             let out = "["
             for entry in std.sys.Fs.list(path)? {
-                let kind = match entry.kind { .File => "file", .Dir => "dir", .Symlink => "link", .Other => "other" }
-                out = "${out}${if out.len() > 1 { "," } else { "" }}[${std.json.encode<str>(entry.name)},\"${kind}\"]"
+                out = "${out}${if out.len() > 1 { "," } else { "" }}[${std.json.encode<str>(entry.name)},${entry_kind(entry.kind, "${path}/${entry.name}")}]"
             }
             return .Json { text: "${out}]" }
+        }
+        if op == "access" { provide { std.mem.Arena } { let _ = System.access(std.ffi.CStr.from_str(path)?, (arg_number(args, 1) ?? 0).to_i32())? }; return done() }
+        if op == "owner" {
+            let (user, group) = (owner_at(args, 1), owner_at(args, 2))
+            provide { std.mem.Arena } { let _ = if args[3].as_bool() ?? true { System.owner(std.ffi.CStr.from_str(path)?, user, group)? } else { System.owner_of_link(std.ffi.CStr.from_str(path)?, user, group)? } }
+            return done()
+        }
+        if op == "fileSystem" {
+            let bytes = Vec.filled<u8>(256, 0)
+            provide { std.mem.Arena } { let _ = System.file_system(std.ffi.CStr.from_str(path)?, mut bytes)? }
+            let fields: Vec<str> = []
+            for at in [0u64, 8, 72, 16, 24, 32, 40, 48] { fields.push("${number_at(bytes, at, 8)}") }
+            return .Json { text: "[${listed(fields)}]" }
         }
         if op == "mkdir" { std.sys.Fs.create_dir_mode(path, (arg_number(args, 1) ?? 511).to_u32())?; return done() }
         if op == "remove" { std.sys.Fs.remove(path)?; return done() }
@@ -94,17 +144,22 @@ pub fn Files.run(mut f: Files, op: str, args: [std.json.Value], lent: [u8]) -> R
         }
         if op == "symlink" { std.sys.Fs.symlink(path, arg_text(args, 1) ?? "")?; return done() }
         if op == "link" { std.sys.Fs.link_os(os(path), os(arg_text(args, 1) ?? ""))?; return done() }
-        if op == "times" { std.sys.Fs.set_times(path, when(args[1].as_f64()), when(args[2].as_f64()))?; return done() }
+        if op == "times" {
+            let ((accessed, accessed_ns), (changed, changed_ns)) = (time_at(args, 1), time_at(args, 2))
+            provide { std.mem.Arena } { let _ = System.times(AT_FDCWD, std.ffi.CStr.from_str(path)?, Times { accessed, accessed_ns, changed, changed_ns }, if args[3].as_bool() ?? true { 0 } else { AT_SYMLINK_NOFOLLOW })? }
+            return done()
+        }
         if op == "mode" {
             provide { std.mem.Arena } { let _ = System.chmod(std.ffi.CStr.from_str(path)?, (arg_number(args, 1) ?? 0).to_u32())? }
             return done()
         }
         if op == "open" {
-            let .Some(how) = how_to_open(arg_text(args, 1) ?? "r") else { fail Refused { code: "EINVAL" } }
-            let file = std.sys.Fs.open_mode_os(os(path), how, (arg_number(args, 2) ?? 438).to_u32())?
-            let number = file.borrow().raw_fd()
-            f.open.push_linear(move file)
-            return .Json { text: "${number}" }
+            let flags = if args.len() > 1 { (args[1].as_f64() ?? 0.0).to_i32() } else { 0 }
+            provide { std.mem.Arena } {
+                let number = System.open(std.ffi.CStr.from_str(path)?, flags | O_CLOEXEC, (arg_number(args, 2) ?? 438).to_u32())?
+                f.open.push_linear(std.os.from_raw(number))
+                return .Json { text: "${number}" }
+            }
         }
         f.on_open(op, args, lent)?
     } catch {
@@ -123,7 +178,7 @@ priv fn Files.find(mut f: Files, number: u64) -> u64 needs { System } fails { st
 }
 
 /// The operations on a descriptor.
-priv fn Files.on_open(mut f: Files, op: str, args: [std.json.Value], lent: [u8]) -> Reply needs { System, std.sys.Fs, std.sys.Stdio } fails { Refused, std.os.Errno, std.sys.IoError } {
+priv fn Files.on_open(mut f: Files, op: str, args: [std.json.Value], lent: [u8]) -> Reply needs { System, std.sys.Fs, std.sys.Stdio } fails { Refused, std.os.Errno, std.Malformed, std.sys.IoError } {
     let fd = arg_number(args, 0) ?? std.u64.MAX
     let into = std.bytes.Bytes.new()
     if fd < FIRST_FILE {
@@ -148,14 +203,19 @@ priv fn Files.on_open(mut f: Files, op: str, args: [std.json.Value], lent: [u8])
         match position { .Some(from) => { let _ = std.sys.Fs.write_at(f.open[at], from, lent)? }, .None => std.sys.Fs.write_all(f.open[at], lent)? }
         return done()
     }
-    if op == "statFile" { return .Json { text: stat_json(std.sys.Fs.stat_fd(f.open[at])?) } }
+    if op == "statusFile" { return .Json { text: status_json(status_of(fd.to_i32(), "", AT_EMPTY_PATH)?) } }
     if op == "truncateFile" { std.sys.Fs.truncate(f.open[at], arg_number(args, 1) ?? 0)?; return done() }
     if op == "syncFile" { std.sys.Fs.sync(f.open[at], .Stable)?; return done() }
     if op == "modeFile" {
         let _ = System.fchmod(f.open[at].borrow().raw_fd(), (arg_number(args, 1) ?? 0).to_u32())?
         return done()
     }
-    if op == "timesFile" { std.sys.Fs.set_times_fd(f.open[at], when(args[1].as_f64()), when(args[2].as_f64()))?; return done() }
+    if op == "ownerFile" { let _ = System.owner_of_file(fd.to_i32(), owner_at(args, 1), owner_at(args, 2))?; return done() }
+    if op == "timesFile" {
+        let ((accessed, accessed_ns), (changed, changed_ns)) = (time_at(args, 1), time_at(args, 2))
+        let _ = System.times_of_file(fd.to_i32(), 0, Times { accessed, accessed_ns, changed, changed_ns }, 0)?
+        return done()
+    }
     if op == "isTerminal" { return .Json { text: "false" } }
     fail Refused { code: "EINVAL" }
 }

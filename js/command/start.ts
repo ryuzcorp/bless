@@ -213,7 +213,7 @@ const _execPath = ({ argv0, execPath, env }: Started): string => {
   const dir = (env.PATH ?? "").split(":").find((dir) => dir.startsWith("/") && _isFile(`${dir}/node`));
   return dir === undefined ? execPath : `${dir}/node`;
 };
-const _isFile = (path: string): boolean => Array.isArray(__bless_file(null, "stat", path, true));
+const _isFile = (path: string): boolean => Array.isArray(__bless_file(null, "status", path, true));
 
 const _prepare = ({ env, execPath, argv0, arch, pid }: Started): void => {
   _process = _builtinExports("process") as CommandProcess;

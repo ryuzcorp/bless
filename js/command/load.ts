@@ -373,7 +373,7 @@ _Module._nodeModulePaths = (from) => {
 
 // Tools that change how modules are found look at these.
 _Module._initPaths = () => {};
-_Module._stat = (path: string): number => { const found = __bless_file(null, "stat", path, true); return !Array.isArray(found) ? -2 : found[0] === "dir" ? 1 : 0; };
+_Module._stat = (path: string): number => { const found = __bless_file(null, "status", path, true); return !Array.isArray(found) ? -2 : (found[0] & 0o170000) === 0o040000 ? 1 : 0; };
 _Module._resolveLookupPaths = (request: string, parent?: CommonModule | null): string[] | null =>
   _builtinOf(request) !== null ? null : /^\.\.?(?:\/|$)/.test(request) ? [parent?.filename ? _dirname(parent.filename) : "."] : [...parent?.paths ?? []];
 _Module._findPath = (request: string, paths?: string[] | null): string | false => {
