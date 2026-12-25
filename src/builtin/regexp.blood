@@ -963,6 +963,19 @@ priv fn bi_re_cache_has(vm: Vm, pattern: str, flags: u8) -> bool {
     false
 }
 
+/// Where the matcher of a pattern is in the cache. Matching with it there saves moving it out and back in.
+priv fn bi_re_cached_at(vm: Vm, pattern_id: u32, flags: u8) -> Option<u64> {
+    if !str_entry_ok(vm.strs, pattern_id) { return .None }
+    let pattern: [u8] = str_utf8_view(vm.strs, pattern_id)
+    let key_flags: u8 = flags & BI_RE_COMPILE_FLAGS
+    let i: u64 = vm.re_cache.len()
+    while i > 0u64 {
+        i -= 1u64
+        if vm.re_cache[i].mode == BI_RE_MODE_CAP && vm.re_cache[i].flags == key_flags && std.bytes.of_str(vm.re_cache[i].pattern) == pattern { return .Some(i) }
+    }
+    .None
+}
+
 // Removes and returns the matching cached matcher (scanning from MRU tail), writing its estimated
 // retained bytes into out_est.
 priv fn bi_re_take_cached(mut vm: Vm, pattern: str, flags: u8, mode: u8, mut out_est: u64) -> Option<regex.PcreMatcher> {
@@ -1367,6 +1380,15 @@ priv fn bi_re_test_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -
     let pat_id: u32 = vm.heap.regexps[pidx].pattern
     let flags: u8 = vm.heap.regexps[pidx].flags
     if start_u16 > str_len_utf16(vm.strs, hay_id) { return .None }
+    let capped: bool = vm.limits.has_timeout_ms
+    let pos: StrPos = bi_re_known_pos(vm.strs, hay_id)
+    if str_entry_ok(vm.strs, hay_id) && bi_re_cached_at(vm, pat_id, flags) is .Some(at) {
+        let is_ascii: bool = str_entry_ascii(vm.strs, hay_id)
+        if !is_ascii { str_flatten_wide(mut vm.strs, hay_id) }
+        let found: Option<u64> = bi_re_test_bytes(vm.re_cache[at].matcher, flags, str_utf8_view(vm.strs, hay_id), mut pos, is_ascii, start_u16, capped)?
+        vm.strs.re_pos = pos
+        return found
+    }
     let source: str = str_get_utf8(vm.strs, pat_id)
     let mode: u8 = BI_RE_MODE_CAP
     let est: u64 = std.u64.MAX
@@ -1374,8 +1396,6 @@ priv fn bi_re_test_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -
         .Some(v) => v,
         .None => return .None,
     }
-    let capped: bool = vm.limits.has_timeout_ms
-    let pos: StrPos = bi_re_known_pos(vm.strs, hay_id)
     let res: Option<u64> = if !str_entry_ok(vm.strs, hay_id) {
         let empty: [u8; 0] = []
         bi_re_test_bytes(m, flags, empty, mut pos, true, start_u16, capped)?
@@ -1398,27 +1418,28 @@ priv fn bi_re_match_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) 
     let flags: u8 = vm.heap.regexps[pidx].flags
     let total: u64 = str_len_utf16(vm.strs, hay_id)
     if start_u16 > total { return .None }
-    let source: str = str_get_utf8(vm.strs, pat_id)
-    let mode: u8 = BI_RE_MODE_CAP
-    let est: u64 = std.u64.MAX
-    let m: regex.PcreMatcher = match bi_re_acquire_src(mut vm, source, flags, true, mut mode, mut est) {
-        .Some(v) => v,
-        .None => return .None,
-    }
     let want_indices: bool = (flags & BI_RE_FLAG_D) != 0u8
     let capped: bool = vm.limits.has_timeout_ms
     let pos: StrPos = bi_re_known_pos(vm.strs, hay_id)
-    let raw_hit_opt: Option<BiReRawHit> = if !str_entry_ok(vm.strs, hay_id) {
-        let empty: [u8; 0] = []
-        bi_re_run_bytes(m, flags, empty, mut pos, true, start_u16, want_indices, capped)?
+    let has_text: bool = str_entry_ok(vm.strs, hay_id)
+    let is_ascii: bool = !has_text || str_entry_ascii(vm.strs, hay_id)
+    if !is_ascii { str_flatten_wide(mut vm.strs, hay_id) }
+    let raw_hit_opt: Option<BiReRawHit> = if has_text && bi_re_cached_at(vm, pat_id, flags) is .Some(at) {
+        bi_re_run_bytes(vm.re_cache[at].matcher, flags, str_utf8_view(vm.strs, hay_id), mut pos, is_ascii, start_u16, want_indices, capped)?
     } else {
-        let is_ascii: bool = str_entry_ascii(vm.strs, hay_id)
-        if !is_ascii { str_flatten_wide(mut vm.strs, hay_id) }
-        let hay_d: [u8] = str_utf8_view(vm.strs, hay_id)
-        bi_re_run_bytes(m, flags, hay_d, mut pos, is_ascii, start_u16, want_indices, capped)?
+        let source: str = str_get_utf8(vm.strs, pat_id)
+        let mode: u8 = BI_RE_MODE_CAP
+        let est: u64 = std.u64.MAX
+        let m: regex.PcreMatcher = match bi_re_acquire_src(mut vm, source, flags, true, mut mode, mut est) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let empty: [u8; 0] = []
+        let hit: Option<BiReRawHit> = bi_re_run_bytes(m, flags, if has_text { str_utf8_view(vm.strs, hay_id) } else { empty[0..0] }, mut pos, is_ascii, start_u16, want_indices, capped)?
+        bi_re_put_cached(mut vm, source, flags, mode, est, move m)
+        hit
     }
     vm.strs.re_pos = pos
-    bi_re_put_cached(mut vm, source, flags, mode, est, move m)
     let hit: BiReRawHit = match raw_hit_opt {
         .Some(v) => v,
         .None => return .None,

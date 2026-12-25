@@ -242,6 +242,8 @@ priv struct Vm {
     /// The same for the collector and the heap limit. Native code that walks an iterable checks the
     /// limits on every element, which must not put these off.
     last_heap_steps: u64
+    /// Instructions until the loop measures the heap, see `vm_plan_heap_check`.
+    heap_check_in: u64
     /// How many collections there were, and how many the batch now running has seen. One in a loop inside this one
     /// spared what this one holds.
     collections: u64
@@ -387,6 +389,9 @@ priv const VM_MAX_NATIVE_DEPTH: u32 = 120u32
 
 /// Instructions between limit and collector checks.
 priv const FUEL_CHECK_INTERVAL: u64 = 4096u64
+priv const STEP_BYTES: u64 = 64u64
+priv const HEAP_CHECK_LEAST: u64 = 65536u64
+priv const HEAP_CHECK_MOST: u64 = 1048576u64
 
 priv const NOT_REFUSED: u64 = std.u64.MAX
 
@@ -570,6 +575,7 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         steps: 0u64
         last_limit_steps: 0u64
         last_heap_steps: 0u64
+        heap_check_in: HEAP_CHECK_LEAST
         collections: 0u64
         collections_seen: 0u64
         refused_at: NOT_REFUSED
@@ -4223,27 +4229,44 @@ priv fn vm_gc_if_needed(mut vm: Vm) {
     if !gc_meter_needs_collection(vm.meter, vm_live_objs(vm) + vm_live_strs(vm)) {
         return
     }
+    vm.gc.counts_bytes = vm.limits.has_max_heap_bytes
     vm_collect(mut vm)
+    vm.gc.counts_bytes = false
     // A pending promise the collector just freed would otherwise leave the incremental counter
     // high forever; the walk here is already linear, so recalibrating costs nothing extra.
     let recount: u64 = prom_pending_recount(vm)
     vm.pending_promises = recount
-    // Without a `maxHeapBytes` budget nothing reads what the heap measures to: the second root
-    // walk, the byte measure and the comparison exist only to decide that one fatal diagnostic, so
-    // the collection is recorded with no measured size and the walk the collector just did is the
-    // last one. With a budget the full measurement stays exactly as it was.
+    // Without a `maxHeapBytes` budget nothing reads what the heap measures to.
     if !vm.limits.has_max_heap_bytes {
         let _: bool = gc_meter_record(mut vm.meter, 0u64, vm.heap.objs.len(), str_total_len(vm.strs))
         return
     }
-    let again: Vec<Slot> = vm_collect_roots(vm)
     let queued: u64 = vm_job_queue_bytes(vm)
     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
-    let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, vm_collect_cell_roots(vm), again, vm.log_bytes + queued + lbytes)
+    let measured: u64 = gc_add_saturating(vm.gc.bytes, vm.log_bytes + queued + lbytes)
     let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), str_total_len(vm.strs))
+    vm_plan_heap_check(mut vm)
     if over {
         vm_set_heap_fatal(mut vm)
     }
+}
+
+/// When the loop measures the heap again without being asked: arrays and objects also grow without a word to the
+/// meter, but no instruction adds more than `STEP_BYTES`, and until the room that is left could be used up there is
+/// nothing to find. Walking the heap at a fixed pace made a program slower the more it held.
+priv fn vm_plan_heap_check(mut vm: Vm) {
+    let limit: u64 = vm.limits.max_heap_bytes
+    let room: u64 = if vm.meter.measured < limit { limit - vm.meter.measured } else { 0u64 }
+    vm.heap_check_in = std.num.max(HEAP_CHECK_LEAST, std.num.min(room / STEP_BYTES, HEAP_CHECK_MOST))
+}
+
+/// Measures the heap if `steps` more instructions were as many as `vm_plan_heap_check` allows.
+priv fn vm_heap_check_after(mut vm: Vm, steps: u64) -> bool {
+    if vm.heap_check_in > steps {
+        vm.heap_check_in -= steps
+        return true
+    }
+    vm_check_heap_limit(mut vm)
 }
 
 /// Collects and measures if a whole interval of steps has gone by without. For the ends of loops
@@ -4310,6 +4333,7 @@ priv fn vm_check_heap_limit(mut vm: Vm) -> bool {
     let roots: Vec<Slot> = vm_collect_roots(vm)
     let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, vm_collect_cell_roots(vm), roots, log_bytes)
     let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), str_total_len(vm.strs))
+    vm_plan_heap_check(mut vm)
     if over || measured > vm.limits.max_heap_bytes {
         vm_set_heap_fatal(mut vm)
         return false
@@ -5270,7 +5294,6 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
     let frame_dirty: bool = true
     let fuel_batch: u32 = vm_fuel_batch(vm)
     let fuel: u32 = fuel_batch
-    let heap_round: u64 = vm.steps >> 16u64
     let seen_before: u64 = vm.collections_seen
     vm.collections_seen = vm.collections
     // The three Float32 views the last element accesses touched, and the generator the last
@@ -5366,13 +5389,9 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 fuel = fuel_batch
                 break
             }
-            let round: u64 = vm.steps >> 16u64
-            if round != heap_round {
-                heap_round = round
-                if !vm_check_heap_limit(mut vm) {
-                    fuel = fuel_batch
-                    break
-                }
+            if !vm_heap_check_after(mut vm, fuel_batch.to_u64()) {
+                fuel = fuel_batch
+                break
             }
             fuel_batch = vm_fuel_batch(vm)
             fuel = fuel_batch
@@ -8558,6 +8577,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
             }
             // ---------------------------------------------------------------- everything else
             _ => {
+                if vm_quick(mut vm, ins, fi, base, mut pc) { continue }
                 // One call keeps this loop's frame and registers its own. Settling the batch first
                 // means a helper that runs program code (or a host call that reads the step
                 // counter) sees the exact number of instructions executed so far.
@@ -8608,11 +8628,10 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
         // A new session call or a restored snapshot reset the counter: the watermark resets with it.
         vm.last_limit_steps = vm.steps
     }
-    if vm.steps - vm.last_limit_steps >= FUEL_CHECK_INTERVAL {
+    let since: u64 = vm.steps - vm.last_limit_steps
+    if since >= FUEL_CHECK_INTERVAL {
         let _: bool = vm_check_limits(mut vm, 0u64)
-        if !vm.has_fatal && (vm.steps >> 16u64) != heap_round {
-            let _: bool = vm_check_heap_limit(mut vm)
-        }
+        if !vm.has_fatal { let _: bool = vm_heap_check_after(mut vm, since) }
     }
     if !vm.has_fatal { vm_heap_catch_up(mut vm) }
 }
