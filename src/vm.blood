@@ -207,6 +207,12 @@ priv struct Vm {
     templates_cache: Vec<Slot>
     jobs: Vec<Job>
     jobs_head: u64
+    /// The async context queued work runs with: `AsyncLocalStorage.run()` installs a value here and
+    /// every job saves and restores it, so two interleaved requests never see each other's store.
+    /// `SLOT_UNDEF` is the empty context.
+    async_ctx: Slot
+    /// The contexts that the jobs under way put back when they end, innermost last.
+    outer_ctxs: Vec<Slot>
     coroutines: Vec<Coroutine>
     logs: Vec<str>
     log_bytes: u64
@@ -454,6 +460,7 @@ priv fn vm_job_blank() -> Job {
         child_promise: -1i32
         aux_id: 0u32
         aux_idx: 0u32
+        ctx: SLOT_UNDEF
     }
     Job {
         kind: JOB_REACTION
@@ -516,6 +523,8 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         templates_cache: []
         jobs: []
         jobs_head: 0u64
+        async_ctx: SLOT_UNDEF
+        outer_ctxs: []
         coroutines: []
         logs: []
         log_bytes: 0u64
@@ -859,6 +868,8 @@ priv fn vm_load_program(mut vm: Vm, move prog: ProgramData) {
     vm.free_cells.clear()
     vm.jobs.clear()
     vm.jobs_head = 0u64
+    vm.async_ctx = SLOT_UNDEF
+    vm.outer_ctxs.clear()
     vm.coroutines.clear()
     vm.templates_cache.clear()
     let n: u64 = vm.program.templates.len()
@@ -3807,6 +3818,7 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         if vm.jobs[i].reaction.child_promise >= 0i32 {
             roots.push(val_obj(vm.jobs[i].reaction.child_promise.to_u32()))
         }
+        roots.push(vm.jobs[i].reaction.ctx)
         roots.push(val_obj(vm.jobs[i].promise_id))
         roots.push(vm.jobs[i].value)
         roots.push(vm.jobs[i].thenable)
@@ -3835,12 +3847,17 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         }
         i += 1u64
     }
+    // The async context the current job runs with, and the one a suspended VM hibernates with: a
+    // store only the context names stays reachable through it.
+    roots.push(vm.async_ctx)
+    for saved in vm.outer_ctxs { roots.push(saved) }
     // The microtask currently executing: its handlers, its derived promise, the settled value it
     // carries and, for a JOB_THENABLE job, the thenable and its then. A collector running inside a
     // reaction callback must never free any of them.
     if vm.has_running_job {
         roots.push(vm.running_job.reaction.on_fulfill)
         roots.push(vm.running_job.reaction.on_reject)
+        roots.push(vm.running_job.reaction.ctx)
         if vm.running_job.reaction.child_promise >= 0i32 {
             roots.push(val_obj(vm.running_job.reaction.child_promise.to_u32()))
         }
@@ -4526,6 +4543,7 @@ priv fn vm_suspend_await(mut vm: Vm, awaited: Slot) needs { ps.Host, ps.Secrets,
             child_promise: -1i32,
             aux_id: gen_id,
             aux_idx: 0u32,
+            ctx: vm.async_ctx,
         })
         return
     }
@@ -7446,6 +7464,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                 child_promise: -1i32
                                 aux_id: ci
                                 aux_idx: 0u32
+                                ctx: vm.async_ctx
                             }
                             is_reject: false
                             value: awaited

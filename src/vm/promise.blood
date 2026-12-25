@@ -30,6 +30,8 @@ priv const PROM_NATIVE_ANY: u32 = 15u32
 priv const PROM_NATIVE_WITH_RESOLVERS: u32 = 16u32
 priv const PROM_NATIVE_TRY: u32 = 17u32
 priv const PROM_NATIVE_RESOLVER: u32 = 30u32
+priv const PROM_NATIVE_ACTX_GET: u32 = 40u32
+priv const PROM_NATIVE_ACTX_SWAP: u32 = 41u32
 
 /// The marker prepended to a reject call by its bound function. TAG_TOKEN values cannot be built by
 /// program code, so no fulfilled value can be mistaken for it.
@@ -81,6 +83,39 @@ priv fn prom_setup(mut vm: Vm) {
     bi_core_def_species(mut vm, ctor)
 
     vm_define_global(mut vm, "Promise", val_obj(ctor))
+    prom_setup_actx(mut vm)
+}
+
+/// Installs the two async-context natives: reading and swapping `vm.async_ctx`. The runtime's
+/// `AsyncLocalStorage` closes over them and nothing else names them (see `js/context.ts`), so a
+/// program reaches the context only through those classes.
+priv fn prom_setup_actx(mut vm: Vm) {
+    let function_proto: i32 = vm.protos.function_proto.to_i32()
+    let get_name: u32 = str_intern(mut vm.strs, "__ps_async_ctx_get")
+    let get_id: u32 = heap_alloc_native(mut vm.heap, function_proto, PROM_NATIVE_ACTX_GET, get_name, 0u8, false, false, 0u32)
+    vm_native_props(mut vm, get_id, get_name, 0u8)
+    vm_define_global(mut vm, "__ps_async_ctx_get", val_obj(get_id))
+    let swap_name: u32 = str_intern(mut vm.strs, "__ps_async_ctx_swap")
+    let swap_id: u32 = heap_alloc_native(mut vm.heap, function_proto, PROM_NATIVE_ACTX_SWAP, swap_name, 1u8, false, false, 0u32)
+    vm_native_props(mut vm, swap_id, swap_name, 1u8)
+    vm_define_global(mut vm, "__ps_async_ctx_swap", val_obj(swap_id))
+}
+
+/// Reads the current async context: the value the innermost `AsyncLocalStorage.run()` installed, or
+/// undefined when none did. The context is an opaque value the runtime builds; programs never see it
+/// except through `AsyncLocalStorage` and `AsyncResource`.
+priv fn prom_actx_get(vm: Vm) -> Slot {
+    vm.async_ctx
+}
+
+/// Swaps the current async context for `args[0]` (or the empty context), answering the previous
+/// one. `run()`, timers and event entry use it to install a captured context and put back the old
+/// one in a `finally`, so whatever ran before keeps seeing its own.
+priv fn prom_actx_swap(mut vm: Vm, args: Vec<Slot>) -> Slot {
+    let next: Slot = if args.len() > 0u64 { args[0u64] } else { SLOT_UNDEF }
+    let prev: Slot = vm.async_ctx
+    vm.async_ctx = next
+    prev
 }
 
 // -- dispatch -----------------------------------------------------------------------------
@@ -101,6 +136,8 @@ priv fn prom_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, arg
     if native_id == PROM_NATIVE_WITH_RESOLVERS { return prom_with_resolvers(mut vm, this_val) }
     if native_id == PROM_NATIVE_TRY { return prom_static_try(mut vm, this_val, args) }
     if native_id == PROM_NATIVE_RESOLVER { return prom_resolver_call(mut vm, data, this_val, args) }
+    if native_id == PROM_NATIVE_ACTX_GET { return prom_actx_get(vm) }
+    if native_id == PROM_NATIVE_ACTX_SWAP { return prom_actx_swap(mut vm, args) }
     SLOT_UNDEF
 }
 
@@ -222,6 +259,7 @@ priv fn prom_finally_call(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
         child_promise: child.to_i32(),
         aux_id: 0u32,
         aux_idx: 0u32,
+        ctx: vm.async_ctx,
     })
     val_obj(child)
 }
@@ -465,6 +503,7 @@ priv fn prom_collect_elements(mut vm: Vm, kind: u8, aux: u32, iterable: Slot, ou
                             child_promise: -1i32,
                             aux_id: aux,
                             aux_idx: index,
+                            ctx: vm.async_ctx,
                         })
                         index += 1u32
                     }
@@ -577,6 +616,7 @@ priv fn prom_collect_dense(mut vm: Vm, kind: u8, aux: u32, id: u32, out: u32) ->
             child_promise: -1i32,
             aux_id: aux,
             aux_idx: index,
+            ctx: vm.async_ctx,
         }
         if prom_pending_unobserved(vm, payload) {
             vm.heap.promises[payload].handled = true
@@ -897,6 +937,7 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
                 child_promise: pid.to_i32(),
                 aux_id: lset,
                 aux_idx: 0u32,
+                ctx: vm.async_ctx,
             })
             return
         }
@@ -923,7 +964,7 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
                 if vm.has_fatal { return }
                 let q: u32 = prom_new(mut vm)
                 if q == PROM_BAD { return }
-                let job: Job = prom_thenable_job(q, val, plain_then)
+                let job: Job = prom_thenable_job(q, val, plain_then, vm.async_ctx)
                 prom_enqueue_job(mut vm, move job)
                 prom_attach_reaction(mut vm, q, Reaction {
                     kind: REACT_RELABEL,
@@ -932,6 +973,7 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
                     child_promise: pid.to_i32(),
                     aux_id: lset,
                     aux_idx: 0u32,
+                    ctx: vm.async_ctx,
                 })
                 return
             }
@@ -962,6 +1004,7 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
             child_promise: pid.to_i32(),
             aux_id: 0u32,
             aux_idx: 0u32,
+            ctx: vm.async_ctx,
         })
         return
     }
@@ -974,7 +1017,7 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
             return
         }
         if ops_is_callable(vm, then_fn) {
-            prom_enqueue_job(mut vm, prom_thenable_job(pid, val, then_fn))
+            prom_enqueue_job(mut vm, prom_thenable_job(pid, val, then_fn, vm.async_ctx))
             return
         }
     }
@@ -1098,13 +1141,17 @@ priv fn prom_then_attach(mut vm: Vm, pid: u32, on_f: Slot, on_r: Slot, child: u3
         child_promise: child.to_i32(),
         aux_id: 0u32,
         aux_idx: 0u32,
+        ctx: vm.async_ctx,
     })
     child
 }
 
 /// Attaches a reaction to pid: stored while pending, or queued as a job once settled. Attaching
-/// marks the promise handled, so an observed rejection is never reported as unhandled.
+/// marks the promise handled, so an observed rejection is never reported as unhandled. The reaction
+/// runs with the context of whoever attached it, so the current one is saved here: whatever queues
+/// the work later (settlement, the queue, a combinator) never needs to know it.
 priv fn prom_attach_reaction(mut vm: Vm, pid: u32, move reaction: Reaction) {
+    reaction.ctx = vm.async_ctx
     let payload: u64 = prom_payload(vm, pid)
     if payload >= vm.heap.promises.len() { return }
     vm.heap.promises[payload].handled = true
@@ -1147,6 +1194,25 @@ priv fn prom_pending_unobserved(vm: Vm, p: u64) -> bool {
     vm.heap.promises[p].reactions.len() == 0u64
 }
 
+/// Saves the current async context and installs `ctx` when it differs. A queued job runs with the
+/// context whoever queued it saved, and whatever the job leaves behind never leaks into the next
+/// one: when the context is empty on both sides this is two comparisons and no write.
+priv fn prom_enter_ctx(mut vm: Vm, ctx: Slot) -> Slot {
+    let saved: Slot = vm.async_ctx
+    // A drain inside running code has a context to put back, and only this keeps it alive.
+    if saved.raw != SLOT_UNDEF.raw { vm.outer_ctxs.push(saved) }
+    if ctx.raw != saved.raw { vm.async_ctx = ctx }
+    saved
+}
+
+/// Puts back what `prom_enter_ctx` saved, when the job changed it: a synchronous `run()` stays
+/// visible to the work the job queues, but never to whatever runs next. Runs after every job, so a
+/// throw, a timeout or a stop cannot skip it.
+priv fn prom_leave_ctx(mut vm: Vm, saved: Slot) {
+    if vm.async_ctx.raw != saved.raw { vm.async_ctx = saved }
+    if saved.raw != SLOT_UNDEF.raw { vm.outer_ctxs.truncate(vm.outer_ctxs.len() - 1) }
+}
+
 /// Appends a job to the microtask queue, charging its fixed size to the heap meter so a queue that
 /// never drains is visible to `max_heap_bytes` (see `vm_job_queue_bytes`).
 ///
@@ -1167,12 +1233,13 @@ priv fn prom_reaction_blank() -> Reaction {
         child_promise: -1i32,
         aux_id: 0u32,
         aux_idx: 0u32,
+        ctx: SLOT_UNDEF,
     }
 }
 
 /// A JOB_REACTION job for a reaction, carrying the settled completion of pid.
 ///
-/// Inlined so the 88-byte job is built where it is pushed instead of being returned by value and
+/// Inlined so the 96-byte job is built where it is pushed instead of being returned by value and
 /// then handed on to `prom_enqueue_job`.
 @inline
 priv fn prom_reaction_job(pid: u32, move reaction: Reaction, is_reject: bool, value: Slot) -> Job {
@@ -1187,11 +1254,14 @@ priv fn prom_reaction_job(pid: u32, move reaction: Reaction, is_reject: bool, va
     }
 }
 
-/// A JOB_THENABLE job: call then_fn with thenable as the receiver.
-priv fn prom_thenable_job(pid: u32, thenable: Slot, then_fn: Slot) -> Job {
+/// A JOB_THENABLE job: call then_fn with thenable as the receiver. `ctx` is the attaching context,
+/// saved the same way `prom_attach_reaction` saves it: adopting a thenable calls program code.
+priv fn prom_thenable_job(pid: u32, thenable: Slot, then_fn: Slot, ctx: Slot) -> Job {
+    let blank: Reaction = prom_reaction_blank()
+    blank.ctx = ctx
     Job {
         kind: JOB_THENABLE,
-        reaction: prom_reaction_blank(),
+        reaction: blank,
         is_reject: false,
         value: SLOT_UNDEF,
         promise_id: pid,
@@ -1231,7 +1301,7 @@ priv fn prom_read_then(mut vm: Vm, val: Slot) -> Slot needs { ps.Host, ps.Secret
 priv fn prom_enqueue_await(mut vm: Vm, awaited: Slot, coro_id: u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(awaited) {
         // The job is written straight into the queue (and paid for where it is written) instead of
-        // being built in a local and handed to prom_enqueue_job, which is one 88-byte job passed by
+        // being built in a local and handed to prom_enqueue_job, which is one 96-byte job passed by
         // value and pushed per await: the shape `await null` gives a fan-out thousands of times.
         vm.jobs.push(Job {
             kind: JOB_REACTION,
@@ -1242,6 +1312,7 @@ priv fn prom_enqueue_await(mut vm: Vm, awaited: Slot, coro_id: u32) needs { ps.H
                 child_promise: -1i32,
                 aux_id: coro_id,
                 aux_idx: 0u32,
+                ctx: vm.async_ctx,
             },
             is_reject: false,
             value: awaited,
@@ -1268,6 +1339,7 @@ priv fn prom_enqueue_await(mut vm: Vm, awaited: Slot, coro_id: u32) needs { ps.H
         child_promise: -1i32,
         aux_id: coro_id,
         aux_idx: 0u32,
+        ctx: vm.async_ctx,
     })
 }
 
@@ -1294,7 +1366,7 @@ priv fn prom_drain_jobs(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Co
         }
         budget = if budget == 63u64 { 0u64 } else { budget + 1u64 }
         // The job is read out of the queue into registers here and is never read back through
-        // `vm.running_job` again: publishing the 88-byte job as a single store and then loading a
+        // `vm.running_job` again: publishing the 96-byte job as a single store and then loading a
         // field out of it stalls on store-to-load forwarding, which cost a third of a Promise.all
         // fan-out's whole time. The head still advances *before* the job runs, so a suspend in the
         // middle of one never replays it after a resume.
@@ -1303,6 +1375,7 @@ priv fn prom_drain_jobs(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Co
         let rkind: u8 = vm.jobs[head].reaction.kind
         let is_reject: bool = vm.jobs[head].is_reject
         let value: Slot = vm.jobs[head].value
+        let job_ctx: Slot = vm.jobs[head].reaction.ctx
         if jkind == JOB_REACTION && rkind == REACT_COMB_ALL && !is_reject {
             // One element of a still-open `Promise.all`: record the value and count the element
             // down, then go straight to the next job. Nothing here settles, allocates or can run a
@@ -1327,7 +1400,9 @@ priv fn prom_drain_jobs(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Co
             prom_drop_head(mut vm)
             vm.running_job.value = value
             vm.has_running_job = true
+            let saved_ctx: Slot = prom_enter_ctx(mut vm, job_ctx)
             prom_run_await(mut vm, aux, is_reject, value)
+            prom_leave_ctx(mut vm, saved_ctx)
             vm.has_running_job = false
             continue
         }
@@ -1348,7 +1423,9 @@ priv fn prom_drain_jobs(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Co
             vm.running_job.then_fn = then_fn
             vm.running_job.promise_id = promise_id
             vm.has_running_job = true
+            let saved_ctx: Slot = prom_enter_ctx(mut vm, job_ctx)
             prom_run_thenable(mut vm, promise_id, thenable, then_fn)
+            prom_leave_ctx(mut vm, saved_ctx)
             vm.has_running_job = false
             continue
         }
@@ -1366,7 +1443,9 @@ priv fn prom_drain_jobs(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Co
         vm.running_job.value = value
         vm.running_job.promise_id = promise_id
         vm.has_running_job = true
+        let saved_ctx: Slot = prom_enter_ctx(mut vm, job_ctx)
         prom_run_reaction(mut vm, rkind, on_f, on_r, child, aux_id, aux_idx, is_reject, value)
+        prom_leave_ctx(mut vm, saved_ctx)
         vm.has_running_job = false
     }
     prom_compact_jobs(mut vm)
@@ -1534,6 +1613,7 @@ priv fn prom_run_finally(mut vm: Vm, child: i32, on_f: Slot, on_r: Slot, phase: 
         child_promise: cleaned.to_i32(),
         aux_id: 0u32,
         aux_idx: 0u32,
+        ctx: vm.async_ctx,
     })
     prom_attach_reaction(mut vm, cleaned, Reaction {
         kind: REACT_FINALLY,
@@ -1542,6 +1622,7 @@ priv fn prom_run_finally(mut vm: Vm, child: i32, on_f: Slot, on_r: Slot, phase: 
         child_promise: child,
         aux_id: PROM_FINALLY_DONE,
         aux_idx: 0u32,
+        ctx: vm.async_ctx,
     })
 }
 

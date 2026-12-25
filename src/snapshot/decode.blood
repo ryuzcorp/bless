@@ -468,6 +468,7 @@ priv fn snap_r_reaction(mut r: SnapReader) -> Reaction {
     let child: i32 = -1i32
     let aux_id: u32 = 0u32
     let aux_idx: u32 = 0u32
+    let ctx: Slot = SLOT_UNDEF
     if !snap_r_arr_open(mut r) {
         return Reaction {
             kind: kind
@@ -476,6 +477,7 @@ priv fn snap_r_reaction(mut r: SnapReader) -> Reaction {
             child_promise: child
             aux_id: aux_id
             aux_idx: aux_idx
+            ctx: ctx
         }
     }
     kind = snap_r_uint(mut r).to_u8()
@@ -489,14 +491,20 @@ priv fn snap_r_reaction(mut r: SnapReader) -> Reaction {
     aux_id = snap_r_uint(mut r).to_u32()
     snap_r_comma(mut r)
     aux_idx = snap_r_uint(mut r).to_u32()
-    if !snap_r_close_arr(mut r) {
-        return Reaction {
-            kind: kind
-            on_fulfill: on_f
-            on_reject: on_r
-            child_promise: child
-            aux_id: aux_id
-            aux_idx: aux_idx
+    // The async context the reaction runs with, present only in payloads written with it: an older
+    // payload closes the array here and keeps the empty context.
+    if snap_r_arr_more(mut r) {
+        ctx = snap_r_slot(mut r)
+        if !snap_r_close_arr(mut r) {
+            return Reaction {
+                kind: kind
+                on_fulfill: on_f
+                on_reject: on_r
+                child_promise: child
+                aux_id: aux_id
+                aux_idx: aux_idx
+                ctx: ctx
+            }
         }
     }
     Reaction {
@@ -506,6 +514,7 @@ priv fn snap_r_reaction(mut r: SnapReader) -> Reaction {
         child_promise: child
         aux_id: aux_id
         aux_idx: aux_idx
+        ctx: ctx
     }
 }
 
@@ -804,6 +813,11 @@ priv fn snap_restore_state(mut vm: Vm, payload: str, move program: Option<Progra
     if snap_r_key_opt(mut r, "labels") {
         has_labels_sec = true
         lbl_err = snap_r_labels(mut r, mut vm)
+    }
+    // Optional so a payload written before the async context existed still restores: a VM that
+    // hibernated with a pending reaction keeps the reaction's own context either way.
+    if snap_r_key_opt(mut r, "async_ctx") {
+        vm.async_ctx = snap_r_slot(mut r)
     }
     if lbl_err is .Some(lmsg) {
         return .Some(lmsg)
@@ -3095,6 +3109,9 @@ priv fn snap_reaction_ok(vm: Vm, rx: Reaction) -> bool {
     if !snap_slot_ok(vm, rx.on_fulfill) || !snap_slot_ok(vm, rx.on_reject) {
         return false
     }
+    if !snap_slot_ok(vm, rx.ctx) {
+        return false
+    }
     if rx.child_promise >= 0i32 && !snap_obj_is_kind(vm, rx.child_promise.to_u32(), KIND_PROMISE) {
         return false
     }
@@ -3224,6 +3241,9 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
         return .Some(snap_bad_slot())
     }
     if !snap_slots_ok(vm, vm.globals.values()) {
+        return .Some(snap_bad_slot())
+    }
+    if !snap_slot_ok(vm, vm.async_ctx) {
         return .Some(snap_bad_slot())
     }
     if !snap_slot_ok(vm, vm.session_exports) {
