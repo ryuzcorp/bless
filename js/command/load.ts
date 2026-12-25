@@ -73,8 +73,6 @@ const _sourceExpression = (stack: string): string | undefined => {
 
 /// The modules that are made here.
 const _made: Record<string, () => Record<string, unknown>> = {
-  "async_hooks": () => _ASYNC_HOOKS_MODULE as unknown as Record<string, unknown>,
-  "internal/timers": () => ({ setTimeout, setInterval, clearTimeout, setRef: (id: number, on: boolean) => { __bless_system("ref", id, on); } }),
   "internal/command": () => ({ loader: { clock: performance, Module: _Module, exportsOf: _builtinExports, names: _builtinNames, formatOf: _formatOfCode, registerHooks: _registerHooks, syncBuiltins: _syncBuiltins, clearUncaught: (handler: ((e: unknown) => void) | null) => { _capture = handler; }, events: _events, cwd: () => _cwd, encode: _encode, decode: _decode, ports: _ports } }),
   "internal/host": () => ({
     sourceExpression: _sourceExpression,

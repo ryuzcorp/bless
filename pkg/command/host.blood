@@ -23,7 +23,12 @@ priv const CB_BYTES: i64 = -103
 
 /// What an interrupted program would have run at its time.
 @derive(Copy)
-priv struct Timer { id: u64, at_ns: u64 }
+priv struct Timer {
+    id: u64
+    at_ns: u64
+    /// Whether the program goes on for as long as this waits.
+    is_awaited: bool
+}
 
 /// When an immediate is due: in order they are before all others.
 priv const IMMEDIATE: u64 = 0
@@ -31,8 +36,6 @@ priv const IMMEDIATE: u64 = 0
 pub linear struct Host {
     /// By the time, and by the order of asking where that is the same.
     timers: Vec<Timer>
-    /// Those that the program does not wait for.
-    unawaited: Vec<u64>
     /// While immediates have their turn: the last one of it.
     turn: Option<u64>
     /// An answer until the VM fetches it.
@@ -50,7 +53,7 @@ pub linear struct Host {
 /// `is_node`: whether it stands in for Node, and so has its rules for what is CommonJS.
 pub fn Host.new(is_node: bool) -> Host {
     Host {
-        timers: [], unawaited: [], turn: .None, reply: [], files: Files.new(), processes: Processes.new(), network: Network.new(), packages: Packages.new(is_node), tsconfigs: Tsconfigs.new(), codecs: compress.Table.new(1), digests: crypto.Md5Table.new(),
+        timers: [], turn: .None, reply: [], files: Files.new(), processes: Processes.new(), network: Network.new(), packages: Packages.new(is_node), tsconfigs: Tsconfigs.new(), codecs: compress.Table.new(1), digests: crypto.Md5Table.new(),
         languages: intl.Tables.new(),
     }
 }
@@ -76,7 +79,7 @@ pub fn Host.next_event(mut h: Host) -> Option<Event> needs { World } {
             return .Some(h.take_timer(0))
         }
         let waits = h.processes.is_awaited()
-        for timer in h.timers { if !h.unawaited.contains(timer.id) { waits = true } }
+        for timer in h.timers { if waits { break }; if timer.is_awaited { waits = true } }
         if !waits { return .None }
         if later is .Some(at) && at <= std.sys.Clock.now() { return .Some(h.take_timer(immediates)) }
         if h.processes.next(if immediates > 0 { .Some(0) } else { later }) is .Some(event) { return .Some(event) }
@@ -92,21 +95,19 @@ priv fn Host.take_timer(mut h: Host, at: u64) -> Event {
 }
 
 priv fn Host.set_timer(mut h: Host, id: u64, delay_ms: Option<u64>) needs { std.sys.Clock } {
-    let kept: Vec<Timer> = []
-    for timer in h.timers { if timer.id != id { kept.push(timer) } }
-    h.timers = kept
-    let .Some(delay) = delay_ms else { h.await_timer(id, true); return }
+    for i in 0..h.timers.len() { if h.timers[i].id == id { let _ = try h.timers.remove(i); break } }
+    let .Some(delay) = delay_ms else { return }
     let at_ns = if delay == 0 { IMMEDIATE } else { std.sys.Clock.now() + delay * 1000000 }
-    let place = h.timers.len()
-    while place > 0 && h.timers[place - 1].at_ns > at_ns { place -= 1 }
-    h.timers.insert(place, Timer { id, at_ns }) ?? ()
+    let (place, end) = (0u64, h.timers.len())
+    while place < end {
+        let middle = (place + end) / 2
+        if h.timers[middle].at_ns > at_ns { end = middle } else { place = middle + 1 }
+    }
+    h.timers.insert(place, Timer { id, at_ns, is_awaited: true }) ?? ()
 }
 
 priv fn Host.await_timer(mut h: Host, id: u64, on: bool) {
-    let kept: Vec<u64> = []
-    for other in h.unawaited { if other != id { kept.push(other) } }
-    if !on { kept.push(id) }
-    h.unawaited = kept
+    for i in 0..h.timers.len() { if h.timers[i].id == id { h.timers[i].is_awaited = on; return } }
 }
 
 priv fn arg_text(args: [std.json.Value], i: u64) -> Option<str> { if i < args.len() { args[i].as_str() } else { .None } }
@@ -222,7 +223,7 @@ priv layer Outside(state: std.sync.Shared<std.sync.Mutex<Host>>): ps.OsAbi needs
     ..
 }
 
-priv fn new_runtime() -> ps.Runtime needs { std.sys.Clock } {
+priv fn new_runtime() -> ps.Runtime needs { std.sys.Clock, System } {
     let rt = ps.rt_new()
     let limits = ps.diag_limits_default()
     limits.has_timeout_ms = false
@@ -230,6 +231,7 @@ priv fn new_runtime() -> ps.Runtime needs { std.sys.Clock } {
     limits.has_max_output_bytes = false
     limits.max_source_bytes = 268_435_456
     limits.max_array_length = 4_294_967_295
+    limits.max_native_depth = native_depth()
     assert ps.rt_set_limits(mut rt, limits) is .None
     ps.rt_allow_units(mut rt)
     for (name, arity, id) in [

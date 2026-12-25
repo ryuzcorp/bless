@@ -1,0 +1,240 @@
+/// `node:async_hooks`. The VM keeps the current context as one value, saves it with whatever it queues, and restores it around the run: so what
+/// is set here follows the program across awaits, timers and streams. A context is a list `[storage, store, ...]`, and a new one is made for each store.
+namespace ps
+
+priv const STORAGE_DEFAULT: u64 = 0
+priv const STORAGE_NAME: u64 = 1
+
+priv const RESOURCE_CONTEXT: u64 = 0
+priv const RESOURCE_ID: u64 = 1
+priv const RESOURCE_TRIGGER: u64 = 2
+
+priv const SCOPE_STORAGE: u64 = 0
+priv const SCOPE_BEFORE: u64 = 1
+priv const SCOPE_IS_OVER: u64 = 2
+
+priv const ASYNC_NEW_STORAGE: i64 = 0
+priv const ASYNC_NAME: i64 = 1
+priv const ASYNC_GET: i64 = 2
+priv const ASYNC_ENTER: i64 = 3
+priv const ASYNC_DISABLE: i64 = 4
+priv const ASYNC_RUN: i64 = 5
+priv const ASYNC_EXIT: i64 = 6
+priv const ASYNC_WITH_SCOPE: i64 = 7
+priv const ASYNC_DISPOSE: i64 = 8
+priv const ASYNC_SNAPSHOT: i64 = 9
+priv const ASYNC_RUN_SNAPSHOT: i64 = 10
+priv const ASYNC_NEW_RESOURCE: i64 = 11
+priv const ASYNC_RUN_IN: i64 = 12
+priv const ASYNC_DESTROY: i64 = 13
+priv const ASYNC_ID: i64 = 14
+priv const ASYNC_BIND: i64 = 15
+priv const ASYNC_BIND_STATIC: i64 = 16
+priv const ASYNC_BOUND: i64 = 17
+priv const ASYNC_CREATE_HOOK: i64 = 18
+priv const ASYNC_SAME: i64 = 19
+priv const ASYNC_NOW: i64 = 20
+
+priv fn async_data(op: i64, detail: i64) -> i64 { lib_data(LIB_ASYNC_HOOKS, op, detail) }
+
+priv fn lib_async_hooks_open(mut vm: Vm) -> Slot {
+    let out = js_object(mut vm)
+    let (storage, of_storage) = js_class(mut vm, "AsyncLocalStorage", CLASS_ASYNC_STORAGE, async_data(ASYNC_NEW_STORAGE, 0), 0u8, SLOT_UNDEF)
+    js_accessor(mut vm, of_storage, "name", async_data(ASYNC_NAME, 0), 0, false)
+    for (name, op, length) in [("disable", ASYNC_DISABLE, 0u8), ("enterWith", ASYNC_ENTER, 1u8), ("run", ASYNC_RUN, 2u8), ("exit", ASYNC_EXIT, 1u8), ("getStore", ASYNC_GET, 0u8), ("withScope", ASYNC_WITH_SCOPE, 1u8)] {
+        js_method(mut vm, of_storage, name, async_data(op, 0), length, false)
+    }
+    js_method(mut vm, val_as_id(storage), "bind", async_data(ASYNC_BIND_STATIC, 1), 1u8, false)
+    js_method(mut vm, val_as_id(storage), "snapshot", async_data(ASYNC_SNAPSHOT, 0), 0u8, false)
+    let (resource, of_resource) = js_class(mut vm, "AsyncResource", CLASS_ASYNC_RESOURCE, async_data(ASYNC_NEW_RESOURCE, 0), 1u8, SLOT_UNDEF)
+    for (name, op, detail, length) in [("runInAsyncScope", ASYNC_RUN_IN, 0i64, 2u8), ("emitDestroy", ASYNC_DESTROY, 0i64, 0u8), ("asyncId", ASYNC_ID, 1i64, 0u8), ("triggerAsyncId", ASYNC_ID, 2i64, 0u8), ("bind", ASYNC_BIND, 0i64, 2u8)] {
+        js_method(mut vm, of_resource, name, async_data(op, detail), length, false)
+    }
+    js_method(mut vm, val_as_id(resource), "bind", async_data(ASYNC_BIND_STATIC, 0), 3u8, false)
+    let (_, of_scope) = js_class(mut vm, "RunScope", CLASS_ASYNC_SCOPE, async_data(ASYNC_SAME, 1), 0u8, SLOT_UNDEF)
+    js_method(mut vm, of_scope, "dispose", async_data(ASYNC_DISPOSE, 0), 0u8, false)
+    let dispose = bi_core_new_native(mut vm, "[Symbol.dispose]", BI_LIB, async_data(ASYNC_DISPOSE, 0), 0u8, false)
+    obj_define_prop(mut vm.heap, of_scope, SYM_DISPOSE, true, dispose, PROP_HIDDEN)
+    for proto in [of_storage, of_resource, of_scope] { let _ = obj_delete_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true) }
+    let hook = js_object(mut vm)
+    for name in ["enable", "disable"] { js_method(mut vm, hook, name, async_data(ASYNC_SAME, 0), 0u8, false) }
+    js_keep(mut vm, "async hook", val_obj(hook))
+    let nowhere = js_object(mut vm)
+    js_keep(mut vm, "async nowhere", val_obj(nowhere))
+    lib_put(mut vm, out, "AsyncLocalStorage", storage)
+    lib_put_function(mut vm, out, "createHook", async_data(ASYNC_CREATE_HOOK, 0), 1u8)
+    for (name, what) in [("executionAsyncId", 0i64), ("triggerAsyncId", 1), ("executionAsyncResource", 2)] { lib_put_function(mut vm, out, name, async_data(ASYNC_NOW, what), 0u8) }
+    let providers = bi_core_new_object(mut vm, -1)
+    js_constant(mut vm, providers, "NONE", val_int(0))
+    js_constant(mut vm, providers, "PROMISE", val_int(27))
+    lib_put(mut vm, out, "asyncWrapProviders", val_obj(providers))
+    lib_put(mut vm, out, "AsyncResource", resource)
+    val_obj(out)
+}
+
+priv fn lib_async_hooks(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    if op == ASYNC_NEW_STORAGE { return storage_new(mut vm, first, is_new) }
+    if op == ASYNC_NEW_RESOURCE { return resource_new(mut vm, args, is_new) }
+    if op == ASYNC_BIND_STATIC { return resource_bind_static(mut vm, args, detail == 1) }
+    if op == ASYNC_BOUND { return resource_bound(mut vm, this_val, args) }
+    if op == ASYNC_SNAPSHOT { return js_closure(mut vm, "", async_data(ASYNC_RUN_SNAPSHOT, 0), [js_array(mut vm, [vm.async_ctx])], 1u8) }
+    if op == ASYNC_RUN_SNAPSHOT { return context_run(mut vm, array_item(vm, first, 0), bi_core_arg(args, 1), SLOT_UNDEF, after(args, 2)) }
+    if op == ASYNC_CREATE_HOOK { return hook_new(mut vm, first) }
+    if op == ASYNC_SAME { if detail == 1 { vm_throw_type(mut vm, "Illegal constructor"); return SLOT_UNDEF }; return this_val }
+    if op == ASYNC_NOW {
+        let kept = js_kept(mut vm, "async resource")
+        if detail == 2 { return if val_is_undef(kept) { js_kept(mut vm, "async nowhere") } else { kept } }
+        let Some(at) = js_record(vm, kept, CLASS_ASYNC_RESOURCE) else { return val_int(if detail == 0 { 1 } else { 0 }) }
+        return js_field(vm, at, if detail == 0 { RESOURCE_ID } else { RESOURCE_TRIGGER })
+    }
+    if op == ASYNC_DISPOSE { return scope_dispose(mut vm, js_this(mut vm, this_val, CLASS_ASYNC_SCOPE) ?? return SLOT_UNDEF) }
+    if op == ASYNC_RUN_IN || op == ASYNC_DESTROY || op == ASYNC_ID || op == ASYNC_BIND {
+        let at = js_this(mut vm, this_val, CLASS_ASYNC_RESOURCE) ?? return SLOT_UNDEF
+        if op == ASYNC_RUN_IN { return resource_run(mut vm, this_val, first, bi_core_arg(args, 1), after(args, 2)) }
+        if op == ASYNC_BIND { return resource_bind(mut vm, this_val, first, bi_core_arg(args, 1)) }
+        return if op == ASYNC_DESTROY { this_val } else { js_field(vm, at, detail.to_u64()) }
+    }
+    let at = js_this(mut vm, this_val, CLASS_ASYNC_STORAGE) ?? return SLOT_UNDEF
+    if op == ASYNC_NAME { return js_field(vm, at, STORAGE_NAME) }
+    if op == ASYNC_GET { return storage_get(vm, this_val, at) }
+    let callback = bi_core_arg(args, if op == ASYNC_RUN { 1 } else { 0 })
+    if (op == ASYNC_RUN || op == ASYNC_EXIT) && !js_is_function(vm, callback) { return lib_wrong_type(mut vm, "callback", "of type function", callback) }
+    if op == ASYNC_RUN { return context_run(mut vm, context_with(mut vm, this_val, first), callback, SLOT_NULL, after(args, 2)) }
+    if op == ASYNC_EXIT { return context_run(mut vm, context_with(mut vm, this_val, SLOT_UNDEF), callback, SLOT_NULL, after(args, 1)) }
+    if op == ASYNC_DISABLE { context_forget(mut vm, this_val); return SLOT_UNDEF }
+    let before = storage_get(vm, this_val, at)
+    vm.async_ctx = context_with(mut vm, this_val, first)
+    if op == ASYNC_WITH_SCOPE { return js_new(mut vm, CLASS_ASYNC_SCOPE, false, [this_val, before, SLOT_FALSE]) ?? SLOT_UNDEF }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// Contexts
+// ---------------------------------------------------------------------------
+
+/// The current context with another store for this storage.
+priv fn context_with(mut vm: Vm, storage: Slot, store: Slot) -> Slot {
+    let pairs: Vec<Slot> = []
+    let i = 0u64
+    while !val_is_undef(array_item(vm, vm.async_ctx, i)) {
+        let other = array_item(vm, vm.async_ctx, i)
+        if other != storage && !val_is_null(other) { pairs.push(other); pairs.push(array_item(vm, vm.async_ctx, i + 1)) }
+        i += 2
+    }
+    pairs.push(storage)
+    pairs.push(store)
+    js_array(mut vm, pairs)
+}
+
+/// Takes the storage out of the current context, also for what was queued in it: the one time that a context changes.
+priv fn context_forget(mut vm: Vm, storage: Slot) {
+    let i = 0u64
+    while !val_is_undef(array_item(vm, vm.async_ctx, i)) {
+        if array_item(vm, vm.async_ctx, i) == storage { array_put(mut vm, vm.async_ctx, i, SLOT_NULL); array_put(mut vm, vm.async_ctx, i + 1, SLOT_UNDEF) }
+        i += 2
+    }
+}
+
+priv fn storage_get(vm: Vm, storage: Slot, at: u64) -> Slot {
+    let i = 0u64
+    while !val_is_undef(array_item(vm, vm.async_ctx, i)) {
+        if array_item(vm, vm.async_ctx, i) == storage { return array_item(vm, vm.async_ctx, i + 1) }
+        i += 2
+    }
+    js_field(vm, at, STORAGE_DEFAULT)
+}
+
+priv fn after(args: Vec<Slot>, from: u64) -> Vec<Slot> { if args.len() > from { args.slice(from, args.len()) } else { [] } }
+
+/// Runs `callback` in a context, and goes back to the one before.
+priv fn context_run(mut vm: Vm, context: Slot, callback: Slot, receiver: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let before = vm.async_ctx
+    vm_hold(mut vm, before)
+    vm.async_ctx = context
+    let answer = js_call(mut vm, callback, receiver, args)
+    vm.async_ctx = before
+    answer ?? SLOT_UNDEF
+}
+
+priv fn scope_dispose(mut vm: Vm, at: u64) -> Slot {
+    if js_field(vm, at, SCOPE_IS_OVER) == SLOT_TRUE { return SLOT_UNDEF }
+    js_set_field(mut vm, at, SCOPE_IS_OVER, SLOT_TRUE)
+    vm.async_ctx = context_with(mut vm, js_field(vm, at, SCOPE_STORAGE), js_field(vm, at, SCOPE_BEFORE))
+    SLOT_UNDEF
+}
+
+priv fn storage_new(mut vm: Vm, options: Slot, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "AsyncLocalStorage") { return SLOT_UNDEF }
+    if !val_is_undef(options) && !val_is_obj(options) { return lib_wrong_type(mut vm, "options", "of type object", options) }
+    let store = js_option(mut vm, options, "defaultValue") ?? return SLOT_UNDEF
+    let name = js_option(mut vm, options, "name") ?? return SLOT_UNDEF
+    if !val_is_undef(name) && !val_is_str(name) { return lib_wrong_type(mut vm, "options.name", "of type string", name) }
+    js_new(mut vm, CLASS_ASYNC_STORAGE, true, [store, if val_is_undef(name) { val_str(ATOM_EMPTY) } else { name }]) ?? SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// Resources
+// ---------------------------------------------------------------------------
+
+priv fn resource_new(mut vm: Vm, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "AsyncResource") { return SLOT_UNDEF }
+    let kind = bi_core_arg(args, 0)
+    if !val_is_str(kind) { return lib_wrong_type(mut vm, "type", "of type string", kind) }
+    let options = bi_core_arg(args, 1)
+    let trigger = if val_is_num(options) { options } else { js_option(mut vm, options, "triggerAsyncId") ?? return SLOT_UNDEF }
+    if val_is_undef(trigger) { trigger = lib_async_hooks(mut vm, ASYNC_NOW, 0, SLOT_UNDEF, [], false) }
+    let is_whole = val_is_num(trigger) && val_as_num(trigger).floor() == val_as_num(trigger) && val_as_num(trigger) >= -1.0
+    if !is_whole { return lib_fail(mut vm, "ERR_INVALID_ASYNC_ID", [js_text(mut vm, "triggerAsyncId"), trigger]) }
+    resource_made(mut vm, trigger, true)
+}
+
+priv fn resource_made(mut vm: Vm, trigger: Slot, is_new: bool) -> Slot needs { Js } {
+    let last = js_kept(mut vm, "async id")
+    let id = val_num((if val_is_num(last) { val_as_num(last) } else { 1.0 }) + 1.0)
+    js_keep(mut vm, "async id", id)
+    js_new(mut vm, CLASS_ASYNC_RESOURCE, is_new, [vm.async_ctx, id, trigger]) ?? SLOT_UNDEF
+}
+
+/// Runs `callback` where the resource was made.
+priv fn resource_run(mut vm: Vm, resource: Slot, callback: Slot, receiver: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let at = js_record(vm, resource, CLASS_ASYNC_RESOURCE) ?? return SLOT_UNDEF
+    let before = js_kept(mut vm, "async resource")
+    vm_hold(mut vm, before)
+    js_keep(mut vm, "async resource", resource)
+    let answer = context_run(mut vm, js_field(vm, at, RESOURCE_CONTEXT), callback, receiver, args)
+    js_keep(mut vm, "async resource", before)
+    answer
+}
+
+/// `bind(callback, receiver)`: without a receiver it is that of each call.
+priv fn resource_bind(mut vm: Vm, resource: Slot, callback: Slot, receiver: Slot) -> Slot needs { Js } {
+    if !js_is_function(vm, callback) { return lib_wrong_type(mut vm, "fn", "of type function", callback) }
+    let length = js_get(mut vm, callback, "length") ?? return SLOT_UNDEF
+    let bound = js_fn(mut vm, "bound", async_data(ASYNC_BOUND, 0), js_array(mut vm, [resource, callback, receiver]), 0u8)
+    vm_hold(mut vm, bound)
+    obj_define_prop(mut vm.heap, val_as_id(bound), ATOM_LENGTH, false, length, 0u8)
+    lib_put(mut vm, val_as_id(bound), "asyncResource", resource)
+    bound
+}
+
+priv fn resource_bound(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let state = js_fn_state(mut vm)
+    let receiver = array_item(vm, state, 2)
+    resource_run(mut vm, array_item(vm, state, 0), array_item(vm, state, 1), if val_is_undef(receiver) { this_val } else { receiver }, args)
+}
+
+/// Of `AsyncResource`: `bind(callback, type, receiver)`. That of `AsyncLocalStorage` takes only the callback.
+priv fn resource_bind_static(mut vm: Vm, args: Vec<Slot>, is_storage: bool) -> Slot needs { Js } {
+    let resource = resource_made(mut vm, lib_async_hooks(mut vm, ASYNC_NOW, 0, SLOT_UNDEF, [], false), false)
+    resource_bind(mut vm, resource, bi_core_arg(args, 0), if is_storage { SLOT_UNDEF } else { bi_core_arg(args, 2) })
+}
+
+/// A hook hears of nothing: promises and timers do not tell here who made them.
+priv fn hook_new(mut vm: Vm, options: Slot) -> Slot needs { Js } {
+    for name in ["init", "before", "after", "destroy", "promiseResolve"] {
+        let told = js_option(mut vm, options, name) ?? return SLOT_UNDEF
+        if !val_is_undef(told) && !js_is_function(vm, told) { return lib_fail(mut vm, "ERR_ASYNC_CALLBACK", [js_text(mut vm, "hook.${name}")]) }
+    }
+    val_obj(bi_core_new_object(mut vm, val_as_id(js_kept(mut vm, "async hook")).to_i32()))
+}

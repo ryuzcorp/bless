@@ -97,43 +97,8 @@ const crypto: {
   },
 };
 
-interface TimerEntry {
-  run: TimerFn;
-  args: unknown[];
-  every: number | null;
-}
-const _timers = new Map<number, TimerEntry>();
-let _lastTimer = 0;
-const _startTimer = (run: unknown, delay: number, every: boolean, args: unknown[]): number => {
-  if (typeof run !== "function") throw new TypeError("A timer needs a function");
-  // The context of the call: the timer fires in a later event, whose own context is empty.
-  const ctx = __ps_async_ctx_get();
-  const atCall = run as TimerFn;
-  run = (...atFire: unknown[]): unknown => {
-    const prev = __ps_async_ctx_swap(ctx);
-    try {
-      return atCall(...atFire);
-    } finally {
-      __ps_async_ctx_swap(prev);
-    }
-  };
-  const id = ++_lastTimer;
-  // The range of setTimeout everywhere else; a longer delay fires at once there too.
-  const ms = delay >= 0 && delay < 2 ** 31 ? Math.floor(delay) : 0;
-  _timers.set(id, { run, args, every: every ? ms : null } as TimerEntry);
-  __bless_timer(id, ms);
-  return id;
-};
-const setTimeout = (run: TimerFn, delay?: number, ...args: unknown[]): number => _startTimer(run, delay ?? 0, false, args);
-const setInterval = (run: TimerFn, delay?: number, ...args: unknown[]): number => _startTimer(run, delay ?? 0, true, args);
-const clearTimeout = (id: number): void => { if (_timers.delete(id)) __bless_timer(id, null); };
-const clearInterval = clearTimeout;
+type StartTimer = (run: TimerFn, delay?: number, ...args: unknown[]) => number;
+/// `ref` says whether a timer keeps the program running, where one ends when it has nothing left to do.
+const _timerHost: { timer: typeof __bless_timer; ref?: (id: number, isAwaited: boolean) => void } = { timer: __bless_timer };
+const { setTimeout, setInterval, clearTimeout, clearInterval, fire: _fireTimer } = __ps_lib("timers", undefined, _timerHost) as { setTimeout: StartTimer; setInterval: StartTimer; clearTimeout(id: number): void; clearInterval(id: number): void; fire(timer: Record<string, unknown>): void };
 const scheduler = { wait: (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve as TimerFn, ms); }) };
-
-const _fireTimer = ({ id }: Record<string, unknown>): void => {
-  const timer = _timers.get(id as number);
-  if (!timer) return;
-  if (timer.every === null) _timers.delete(id as number);
-  else __bless_timer(id as number, timer.every);
-  timer.run(...timer.args);
-};

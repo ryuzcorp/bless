@@ -104,6 +104,8 @@ const _runTicks = (): boolean => {
   return isAny;
 };
 
+_eventsHost.abortWords = "This operation was aborted";
+_timerHost.ref = (id, isAwaited) => { __bless_system("ref", id, isAwaited); };
 const _timer = (id: number): void => { _wasIdle = false; _guarded(() => { _fireTimer({ id }); }); _runTicks(); };
 /// After the promises. Whether they, or what this does about them, may have left something to do at once.
 const _settle = (): boolean => {

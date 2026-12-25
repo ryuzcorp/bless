@@ -1,0 +1,442 @@
+/// The timers of the web, which are numbers, and those of Node, which are objects. The host waits: it is told a number and how long, and says
+/// when that is over.
+namespace ps
+
+priv const TIMER_ID: u64 = 0
+priv const TIMER_RUN: u64 = 1
+priv const TIMER_ARGS: u64 = 2
+priv const TIMER_MS: u64 = 3
+priv const TIMER_REPEATS: u64 = 4
+priv const TIMER_CONTEXT: u64 = 5
+priv const TIMER_IS_AWAITED: u64 = 6
+priv const TIMER_IS_OVER: u64 = 7
+priv const TIMER_STARTED: u64 = 8
+
+// An interval as an iterator.
+priv const TICKS_OPTIONS: u64 = 0
+priv const TICKS_TIMER: u64 = 1
+/// How many are over that nobody has asked for.
+priv const TICKS_AHEAD: u64 = 2
+priv const TICKS_ASKED: u64 = 3
+priv const TICKS_VALUE: u64 = 4
+priv const TICKS_IS_OVER: u64 = 5
+priv const TICKS_ERROR: u64 = 6
+
+priv const TIMERS_WEB: i64 = 0
+priv const TIMERS_FIRE: i64 = 1
+priv const TIMERS_CLEAR: i64 = 2
+priv const TIMERS_NODE: i64 = 3
+priv const TIMERS_METHOD: i64 = 4
+priv const TIMERS_GET: i64 = 5
+priv const TIMERS_NEW: i64 = 6
+priv const TIMERS_PROMISE: i64 = 7
+priv const TIMERS_CUSTOM: i64 = 8
+priv const TIMERS_DONE: i64 = 9
+priv const TIMERS_ABORTED: i64 = 10
+priv const TIMERS_TICKS: i64 = 11
+priv const TIMERS_TICKS_DO: i64 = 12
+priv const TIMERS_TICKED: i64 = 13
+priv const TIMERS_TICKS_ABORTED: i64 = 14
+priv const TIMERS_SCHEDULER: i64 = 15
+priv const TIMERS_PROMISES: i64 = 16
+priv const TIMERS_SET: i64 = 17
+
+priv const ONCE: i64 = 0
+priv const EVERY: i64 = 1
+priv const IMMEDIATE: i64 = 2
+
+priv const LONGEST_MS: f64 = 2147483647.0
+
+priv fn timers_data(op: i64, detail: i64) -> i64 { lib_data(LIB_TIMERS, op, detail) }
+
+/// `host` has `timer(id, ms)`, where null instead of the time forgets it, and maybe `ref(id, isAwaited)`.
+priv fn lib_timers_open(mut vm: Vm, host: Slot) -> Slot {
+    js_keep(mut vm, "timers host", host)
+    let table = heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32())
+    js_keep(mut vm, "timers", val_obj(table))
+    js_keep(mut vm, "timers last", val_int(0))
+    let out = js_object(mut vm)
+    for (name, op, detail, length) in [("setTimeout", TIMERS_WEB, ONCE, 1u8), ("setInterval", TIMERS_WEB, EVERY, 1u8), ("clearTimeout", TIMERS_CLEAR, 0i64, 1u8), ("clearInterval", TIMERS_CLEAR, 0i64, 1u8), ("fire", TIMERS_FIRE, 0i64, 1u8)] {
+        lib_put_function(mut vm, out, name, timers_data(op, detail), length)
+    }
+    val_obj(out)
+}
+
+/// `node:timers`. `host.warn(text, name)` is told of times that make no sense.
+priv fn lib_timers_open_node(mut vm: Vm, host: Slot) -> Slot needs { Js } {
+    js_keep(mut vm, "timers warn", js_own(mut vm, host, "warn") ?? SLOT_UNDEF)
+    let (_, timeout) = js_class(mut vm, "Timeout", CLASS_TIMEOUT, timers_data(TIMERS_NEW, 0), 0u8, SLOT_UNDEF)
+    let (_, immediate) = js_class(mut vm, "Immediate", CLASS_IMMEDIATE, timers_data(TIMERS_NEW, 0), 0u8, SLOT_UNDEF)
+    for (name, detail) in [("refresh", 0i64), ("unref", 1), ("ref", 2), ("hasRef", 3), ("close", 4)] { js_method(mut vm, timeout, name, timers_data(TIMERS_METHOD, detail), 0u8, false) }
+    for (name, detail) in [("ref", 2i64), ("unref", 1), ("hasRef", 3)] { js_method(mut vm, immediate, name, timers_data(TIMERS_METHOD, detail), 0u8, false) }
+    for (name, field) in [("_idleTimeout", TIMER_MS), ("_onTimeout", TIMER_RUN), ("_repeat", TIMER_REPEATS), ("_destroyed", TIMER_IS_OVER), ("_timerArgs", TIMER_ARGS)] { js_accessor(mut vm, timeout, name, timers_data(TIMERS_GET, field.to_i64()), timers_data(TIMERS_SET, field.to_i64()), false) }
+    js_accessor(mut vm, immediate, "_destroyed", timers_data(TIMERS_GET, TIMER_IS_OVER.to_i64()), 0, false)
+    for proto in [timeout, immediate] {
+        let dispose = bi_core_new_native(mut vm, "[Symbol.dispose]", BI_LIB, timers_data(TIMERS_METHOD, 4), 0u8, false)
+        obj_define_prop(mut vm.heap, proto, SYM_DISPOSE, true, dispose, PROP_HIDDEN)
+        let _ = obj_delete_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true)
+    }
+    let number = bi_core_new_native(mut vm, "[Symbol.toPrimitive]", BI_LIB, timers_data(TIMERS_GET, TIMER_ID.to_i64()), 0u8, false)
+    obj_define_prop(mut vm.heap, timeout, SYM_TO_PRIMITIVE, true, number, PROP_HIDDEN)
+    let out = js_object(mut vm)
+    for (name, op, detail, length) in [
+        ("setTimeout", TIMERS_NODE, ONCE, 2u8), ("clearTimeout", TIMERS_CLEAR, 0i64, 1u8), ("setImmediate", TIMERS_NODE, IMMEDIATE, 1u8), ("clearImmediate", TIMERS_CLEAR, 1i64, 1u8), ("setInterval", TIMERS_NODE, EVERY, 2u8), ("clearInterval", TIMERS_CLEAR, 0i64, 1u8),
+    ] { lib_put_function(mut vm, out, name, timers_data(op, detail), length) }
+    let promises = timers_promises(mut vm)
+    js_keep(mut vm, "timers promises", promises)
+    js_accessor(mut vm, out, "promises", timers_data(TIMERS_PROMISES, 0), 0, true)
+    let custom = val_as_id(util_promisify_sym(mut vm))
+    for (name, detail) in [("setTimeout", ONCE), ("setImmediate", IMMEDIATE)] {
+        let getter = bi_core_new_native(mut vm, "get", BI_LIB, timers_data(TIMERS_CUSTOM, detail), 0u8, false)
+        let pair = heap_alloc_accessor(mut vm.heap, getter, SLOT_UNDEF)
+        obj_define_prop(mut vm.heap, val_as_id(own(mut vm, val_obj(out), name)), custom, true, Slot { raw: pair.to_u64() }, PROP_ACCESSOR | PROP_ENUM)
+    }
+    val_obj(out)
+}
+
+priv fn timers_promises(mut vm: Vm) -> Slot {
+    let out = js_object(mut vm)
+    for (name, detail, length) in [("setTimeout", ONCE, 2u8), ("setImmediate", IMMEDIATE, 1u8)] { lib_put_function(mut vm, out, name, timers_data(TIMERS_PROMISE, detail), length) }
+    lib_put_function(mut vm, out, "setInterval", timers_data(TIMERS_TICKS, 0), 2u8)
+    let (_, scheduler) = js_class(mut vm, "Scheduler", CLASS_SCHEDULER, timers_data(TIMERS_NEW, 0), 0u8, SLOT_UNDEF)
+    for (name, detail, length) in [("yield", 0i64, 0u8), ("wait", 1, 2u8)] { js_method(mut vm, scheduler, name, timers_data(TIMERS_SCHEDULER, detail), length, false) }
+    let _ = obj_delete_prop(mut vm.heap, scheduler, SYM_TO_STRING_TAG, true)
+    lib_put(mut vm, out, "scheduler", val_obj(heap_alloc_record(mut vm.heap, scheduler.to_i32(), CLASS_SCHEDULER, [])))
+    let ticks = bi_core_new_object(mut vm, vm.protos.async_gen_proto.to_i32())
+    for (name, detail, length) in [("next", 0i64, 0u8), ("return", 1, 1u8), ("throw", 2, 1u8)] { js_method(mut vm, ticks, name, timers_data(TIMERS_TICKS_DO, detail), length, false) }
+    js_keep(mut vm, "class ${CLASS_TICKS}", val_obj(ticks))
+    val_obj(out)
+}
+
+priv fn lib_timers(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    match op {
+        TIMERS_WEB => web_timer(mut vm, args, detail == EVERY)
+        TIMERS_FIRE => timer_fire(mut vm, if val_is_obj(first) { js_get(mut vm, first, "id") ?? return SLOT_UNDEF } else { first })
+        TIMERS_CLEAR => timer_clear(mut vm, first, detail == 1)
+        TIMERS_NODE => node_timer(mut vm, args, detail)
+        TIMERS_METHOD => timer_method(mut vm, this_val, detail)
+        TIMERS_GET => js_field(vm, js_this(mut vm, this_val, CLASS_TIMER) ?? return SLOT_UNDEF, detail.to_u64())
+        TIMERS_SET => { js_set_field(mut vm, js_this(mut vm, this_val, CLASS_TIMER) ?? return SLOT_UNDEF, detail.to_u64(), first); SLOT_UNDEF }
+        TIMERS_NEW => lib_fail(mut vm, "ERR_ILLEGAL_CONSTRUCTOR", [])
+        TIMERS_PROMISE => promise_timer(mut vm, args, detail)
+        TIMERS_CUSTOM => own(mut vm, js_kept(mut vm, "timers promises"), if detail == ONCE { "setTimeout" } else { "setImmediate" })
+        TIMERS_PROMISES => js_kept(mut vm, "timers promises")
+        TIMERS_DONE => promise_timer_done(mut vm, args)
+        TIMERS_ABORTED => promise_timer_aborted(mut vm, args)
+        TIMERS_TICKS => js_new(mut vm, CLASS_TICKS, false, [js_array(mut vm, [first, bi_core_arg(args, 2)]), SLOT_UNDEF, val_int(0), js_array(mut vm, []), bi_core_arg(args, 1), SLOT_FALSE, SLOT_UNDEF]) ?? SLOT_UNDEF
+        TIMERS_TICKS_DO => ticks_do(mut vm, this_val, detail, first)
+        TIMERS_TICKED => ticks_ticked(mut vm, first)
+        TIMERS_TICKS_ABORTED => ticks_aborted(mut vm, first)
+        _ => {
+            if js_record(vm, this_val, CLASS_SCHEDULER) is .None { return lib_fail(mut vm, "ERR_INVALID_THIS", [js_text(mut vm, "Scheduler")]) }
+            if detail == 0 { promise_timer(mut vm, [], IMMEDIATE) } else { promise_timer(mut vm, [first, SLOT_UNDEF, bi_core_arg(args, 1)], ONCE) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What both kinds are
+// ---------------------------------------------------------------------------
+
+priv fn timer_table(mut vm: Vm) -> u32 { vm.heap.objs[val_as_id(js_kept(mut vm, "timers"))].payload }
+
+/// Tells the host, after it was started or has to wait again. False if that threw.
+priv fn timer_wait(mut vm: Vm, timer: Slot) -> bool needs { Js } {
+    let at = timer_at(vm, timer)
+    let id = js_field(vm, at, TIMER_ID)
+    js_set_field(mut vm, at, TIMER_STARTED, val_num(vm_now_ms().to_f64()))
+    omap_heap_set(mut vm.heap, timer_table(mut vm), vm.strs, id, timer)
+    let host = js_kept(mut vm, "timers host")
+    let _ = js_call(mut vm, js_own(mut vm, host, "timer") ?? SLOT_UNDEF, SLOT_UNDEF, [id, js_field(vm, at, TIMER_MS)]) ?? return false
+    js_field(vm, at, TIMER_IS_AWAITED) == SLOT_TRUE || timer_await(mut vm, timer, false)
+}
+
+priv fn timer_at(vm: Vm, timer: Slot) -> u64 { vm.heap.objs[val_as_id(timer)].payload.to_u64() }
+
+/// Whether the program goes on for as long as this waits.
+priv fn timer_await(mut vm: Vm, timer: Slot, is_awaited: bool) -> bool needs { Js } {
+    let at = timer_at(vm, timer)
+    js_set_field(mut vm, at, TIMER_IS_AWAITED, val_bool(is_awaited))
+    let host = js_kept(mut vm, "timers host")
+    let tell = js_own(mut vm, host, "ref") ?? return true
+    if !js_is_function(vm, tell) || js_field(vm, at, TIMER_IS_OVER) == SLOT_TRUE { return true }
+    js_call(mut vm, tell, SLOT_UNDEF, [js_field(vm, at, TIMER_ID), val_bool(is_awaited)]) is .Some(_)
+}
+
+/// A timer that has begun, or none if that threw.
+priv fn timer_new(mut vm: Vm, class: u32, callback: Slot, args: Slot, ms: f64, repeats: bool, is_awaited: bool) -> Option<Slot> needs { Js } {
+    let id = val_num(val_as_num(js_kept(mut vm, "timers last")) + 1.0)
+    js_keep(mut vm, "timers last", id)
+    let made = js_new(mut vm, class, false, [id, callback, args, val_num(ms), if repeats { val_num(ms) } else { SLOT_NULL }, vm.async_ctx, val_bool(is_awaited), SLOT_FALSE, SLOT_UNDEF])?
+    if timer_wait(mut vm, made) { .Some(made) } else { .None }
+}
+
+priv fn timer_stop(mut vm: Vm, timer: Slot) -> bool needs { Js } {
+    let at = timer_at(vm, timer)
+    let id = js_field(vm, at, TIMER_ID)
+    js_set_field(mut vm, at, TIMER_IS_OVER, SLOT_TRUE)
+    if !omap_heap_delete(mut vm.heap, timer_table(mut vm), vm.strs, id) { return true }
+    let host = js_kept(mut vm, "timers host")
+    js_call(mut vm, js_own(mut vm, host, "timer") ?? SLOT_UNDEF, SLOT_UNDEF, [id, SLOT_NULL]) is .Some(_)
+}
+
+/// The host says that the time is over.
+priv fn timer_fire(mut vm: Vm, id: Slot) -> Slot needs { Js } {
+    let timer = omap_heap_get(vm.heap, timer_table(mut vm), vm.strs, id) ?? return SLOT_UNDEF
+    vm_hold(mut vm, timer)
+    let at = timer_at(vm, timer)
+    let repeats = !val_is_null(js_field(vm, at, TIMER_REPEATS))
+    if repeats { if !timer_wait(mut vm, timer) { return SLOT_UNDEF } } else {
+        let _ = omap_heap_delete(mut vm.heap, timer_table(mut vm), vm.strs, id)
+        js_set_field(mut vm, at, TIMER_IS_OVER, SLOT_TRUE)
+    }
+    let given: Vec<Slot> = []
+    let list = js_field(vm, at, TIMER_ARGS)
+    if val_is_obj(list) { given = vm.heap.arrays[vm.heap.objs[val_as_id(list)].payload].clone() }
+    let is_node = js_record(vm, timer, CLASS_WEB_TIMER) is .None
+    // Not over yet if it asked for more time meanwhile, see `refresh`.
+    context_run(mut vm, js_field(vm, at, TIMER_CONTEXT), js_field(vm, at, TIMER_RUN), if is_node { timer } else { SLOT_UNDEF }, given)
+}
+
+/// Takes a timer or its number. `is_immediate` for `clearImmediate`, which stops only those.
+priv fn timer_clear(mut vm: Vm, given: Slot, is_immediate: bool) -> Slot needs { Js } {
+    let timer = given
+    if val_is_num(given) || val_is_str(given) && !is_immediate {
+        let id = val_num(ops_to_number(mut vm, given) ?? return SLOT_UNDEF)
+        timer = omap_heap_get(vm.heap, timer_table(mut vm), vm.strs, id) ?? return SLOT_UNDEF
+    }
+    let class = if js_record(vm, timer, CLASS_IMMEDIATE) is .Some(_) { CLASS_IMMEDIATE } else { CLASS_TIMEOUT }
+    if js_record(vm, timer, CLASS_WEB_TIMER) is .None && (js_record(vm, timer, class) is .None || (class == CLASS_IMMEDIATE) != is_immediate) { return SLOT_UNDEF }
+    let _ = timer_stop(mut vm, timer)
+    SLOT_UNDEF
+}
+
+priv fn web_timer(mut vm: Vm, args: Vec<Slot>, repeats: bool) -> Slot needs { Js } {
+    let callback = bi_core_arg(args, 0)
+    if !js_is_function(vm, callback) { vm_throw_type(mut vm, "A timer needs a function"); return SLOT_UNDEF }
+    let given = bi_core_arg(args, 1)
+    let ms = if val_is_undef(given) { 0.0 } else { (ops_to_number(mut vm, given) ?? return SLOT_UNDEF).floor() }
+    // Longer ones are at once everywhere.
+    if !(ms >= 0.0 && ms <= LONGEST_MS) { ms = 0.0 }
+    let timer = timer_new(mut vm, CLASS_WEB_TIMER, callback, rest_of(mut vm, args, 2), ms, repeats, true) ?? return SLOT_UNDEF
+    js_field(vm, timer_at(vm, timer), TIMER_ID)
+}
+
+priv fn rest_of(mut vm: Vm, args: Vec<Slot>, from: u64) -> Slot { if args.len() > from { js_array(mut vm, args.slice(from, args.len())) } else { SLOT_UNDEF } }
+
+// ---------------------------------------------------------------------------
+// Those of Node
+// ---------------------------------------------------------------------------
+
+priv fn node_timer(mut vm: Vm, args: Vec<Slot>, kind: i64) -> Slot needs { Js } {
+    let callback = bi_core_arg(args, 0)
+    if !js_is_function(vm, callback) { return lib_wrong_type(mut vm, "callback", "of type function", callback) }
+    if kind == IMMEDIATE { return timer_new(mut vm, CLASS_IMMEDIATE, callback, rest_of(mut vm, args, 1), 0.0, false, true) ?? SLOT_UNDEF }
+    let ms = node_delay(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF
+    timer_new(mut vm, CLASS_TIMEOUT, callback, rest_of(mut vm, args, 2), ms, kind == EVERY, true) ?? SLOT_UNDEF
+}
+
+/// The time in whole milliseconds, at least 1, and a warning about one that makes no sense.
+priv fn node_delay(mut vm: Vm, given: Slot) -> Option<f64> needs { Js } {
+    if val_is_undef(given) { return .Some(1.0) }
+    let ms = ops_to_number(mut vm, given)?
+    if ms >= 1.0 && ms <= LONGEST_MS { return .Some(ms.floor()) }
+    let (name, words) = if ms > LONGEST_MS { ("TimeoutOverflowWarning", "does not fit into a 32-bit signed integer") } else if ms < 0.0 { ("TimeoutNegativeWarning", "is a negative number") } else { ("TimeoutNaNWarning", "is not a number") }
+    if ms >= 0.0 && ms < 1.0 || js_kept(mut vm, name) == SLOT_TRUE { return .Some(1.0) }
+    // Once is enough, but for the first kind.
+    if ms <= LONGEST_MS || ms.is_nan() { js_keep(mut vm, name, SLOT_TRUE) }
+    let warn = js_kept(mut vm, "timers warn")
+    if js_is_function(vm, warn) { let _ = js_call(mut vm, warn, SLOT_UNDEF, [js_text(mut vm, "${val_f64_to_str(ms)} ${words}.\nTimeout duration was set to 1."), js_text(mut vm, name)])? }
+    .Some(1.0)
+}
+
+priv fn timer_method(mut vm: Vm, timer: Slot, which: i64) -> Slot needs { Js } {
+    // On something else these do nothing, and do not say so.
+    let at = js_record(vm, timer, CLASS_TIMER) ?? return timer
+    if which == 3 { return js_field(vm, at, TIMER_IS_AWAITED) }
+    if which == 4 { let _ = timer_stop(mut vm, timer); return timer }
+    if which == 0 {
+        js_set_field(mut vm, at, TIMER_IS_OVER, SLOT_FALSE)
+        let _ = timer_wait(mut vm, timer)
+        return timer
+    }
+    let _ = timer_await(mut vm, timer, which == 2)
+    timer
+}
+
+// ---------------------------------------------------------------------------
+// As promises
+// ---------------------------------------------------------------------------
+
+/// Checks the options, and answers with the signal and whether the program waits. None if they are wrong, and that has thrown.
+priv fn timer_options(mut vm: Vm, options: Slot) -> Option<(Slot, bool)> needs { Js } {
+    if val_is_undef(options) { return .Some((SLOT_UNDEF, true)) }
+    if !val_is_obj(options) { let _ = lib_wrong_type(mut vm, "options", "of type object", options); return .None }
+    let signal = js_get(mut vm, options, "signal")?
+    if !val_is_undef(signal) { let _ = error_check(mut vm, "validateAbortSignal", [signal, js_text(mut vm, "options.signal")]) }
+    if vm.has_exception { return .None }
+    let awaited = js_get(mut vm, options, "ref")?
+    if !val_is_undef(awaited) && !val_is_bool(awaited) { let _ = lib_wrong_type(mut vm, "options.ref", "of type boolean", awaited); return .None }
+    .Some((signal, awaited != SLOT_FALSE))
+}
+
+priv fn delay_check(mut vm: Vm, delay: Slot) -> bool needs { Js } {
+    if val_is_undef(delay) || val_is_num(delay) { return true }
+    let _ = lib_wrong_type(mut vm, "delay", "of type number", delay)
+    false
+}
+
+/// `setTimeout(ms, value, options)` and `setImmediate(value, options)` of `node:timers/promises`.
+priv fn promise_timer(mut vm: Vm, args: Vec<Slot>, kind: i64) -> Slot needs { Js } {
+    let skipped = if kind == IMMEDIATE { 0u64 } else { 1 }
+    if kind == ONCE && !delay_check(mut vm, bi_core_arg(args, 0)) { return js_rejected(mut vm) }
+    let (signal, is_awaited) = timer_options(mut vm, bi_core_arg(args, skipped + 1)) ?? return js_rejected(mut vm)
+    if val_is_obj(signal) && ops_truthy(vm, js_get(mut vm, signal, "aborted") ?? return js_rejected(mut vm)) {
+        let error = timer_abort_error(mut vm, signal) ?? return js_rejected(mut vm)
+        vm_throw(mut vm, error)
+        return js_rejected(mut vm)
+    }
+    let promise = val_obj(js_promise(mut vm))
+    vm_hold(mut vm, promise)
+    let state = js_array(mut vm, [promise, bi_core_arg(args, skipped), signal])
+    let done = js_closure(mut vm, "", timers_data(TIMERS_DONE, 0), [state], 0u8)
+    let ms = if kind == IMMEDIATE { 0.0 } else { node_delay(mut vm, bi_core_arg(args, 0)) ?? return js_rejected(mut vm) }
+    let timer = timer_new(mut vm, if kind == IMMEDIATE { CLASS_IMMEDIATE } else { CLASS_TIMEOUT }, done, SLOT_UNDEF, ms, false, is_awaited) ?? return js_rejected(mut vm)
+    if val_is_obj(signal) {
+        let aborted = js_closure(mut vm, "", timers_data(TIMERS_ABORTED, 0), [state, timer], 0u8)
+        array_push(mut vm, state, aborted)
+        if !signal_listen(mut vm, signal, aborted) { return js_rejected(mut vm) }
+    }
+    promise
+}
+
+priv fn signal_listen(mut vm: Vm, signal: Slot, listener: Slot) -> bool needs { Js } {
+    let options = js_object(mut vm)
+    lib_put(mut vm, options, "once", SLOT_TRUE)
+    js_call_method(mut vm, signal, "addEventListener", [js_name(mut vm, "abort"), listener, val_obj(options)]) is .Some(_)
+}
+
+priv fn promise_timer_done(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let state = args[0]
+    let signal = array_item(vm, state, 2)
+    if val_is_obj(signal) { let _ = js_call_method(mut vm, signal, "removeEventListener", [js_name(mut vm, "abort"), array_item(vm, state, 3)]) ?? return SLOT_UNDEF }
+    prom_resolve(mut vm, val_as_id(array_item(vm, state, 0)), array_item(vm, state, 1))
+    SLOT_UNDEF
+}
+
+priv fn promise_timer_aborted(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let _ = timer_stop(mut vm, args[1])
+    let error = timer_abort_error(mut vm, array_item(vm, args[0], 2)) ?? return SLOT_UNDEF
+    prom_reject(mut vm, val_as_id(array_item(vm, args[0], 0)), error)
+    SLOT_UNDEF
+}
+
+priv fn timer_abort_error(mut vm: Vm, signal: Slot) -> Option<Slot> needs { Js } { .Some(abort_error_made(mut vm, "The operation was aborted", js_get(mut vm, signal, "reason")?)) }
+
+// ---------------------------------------------------------------------------
+// `setInterval` of `node:timers/promises`: an iterator
+// ---------------------------------------------------------------------------
+
+priv fn iterator_result(mut vm: Vm, value: Slot, is_done: bool) -> Slot {
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    lib_put(mut vm, out, "value", value)
+    lib_put(mut vm, out, "done", val_bool(is_done))
+    val_obj(out)
+}
+
+/// `next`, `return` and `throw`.
+priv fn ticks_do(mut vm: Vm, ticks: Slot, which: i64, given: Slot) -> Slot needs { Js } {
+    let .Some(at) = js_this(mut vm, ticks, CLASS_TICKS) else { return js_rejected(mut vm) }
+    if which > 0 {
+        ticks_end(mut vm, ticks)
+        if which == 2 { vm_throw(mut vm, given); return js_rejected(mut vm) }
+        return js_resolved(mut vm, iterator_result(mut vm, given, true))
+    }
+    // It begins with the first question.
+    let options = js_field(vm, at, TICKS_OPTIONS)
+    if !val_is_undef(options) && js_field(vm, at, TICKS_IS_OVER) != SLOT_TRUE {
+        js_set_field(mut vm, at, TICKS_OPTIONS, SLOT_UNDEF)
+        if !ticks_begin(mut vm, ticks, array_item(vm, options, 0), array_item(vm, options, 1)) {
+            js_set_field(mut vm, at, TICKS_IS_OVER, SLOT_TRUE)
+            return js_rejected(mut vm)
+        }
+    }
+    let error = js_field(vm, at, TICKS_ERROR)
+    if !val_is_undef(error) {
+        js_set_field(mut vm, at, TICKS_ERROR, SLOT_UNDEF)
+        vm_throw(mut vm, error)
+        return js_rejected(mut vm)
+    }
+    let ahead = val_as_num(js_field(vm, at, TICKS_AHEAD))
+    if ahead > 0.0 {
+        js_set_field(mut vm, at, TICKS_AHEAD, val_num(ahead - 1.0))
+        return js_resolved(mut vm, iterator_result(mut vm, js_field(vm, at, TICKS_VALUE), false))
+    }
+    if js_field(vm, at, TICKS_IS_OVER) == SLOT_TRUE { return js_resolved(mut vm, iterator_result(mut vm, SLOT_UNDEF, true)) }
+    let promise = val_obj(js_promise(mut vm))
+    array_push(mut vm, js_field(vm, at, TICKS_ASKED), promise)
+    promise
+}
+
+priv fn ticks_begin(mut vm: Vm, ticks: Slot, delay: Slot, options: Slot) -> bool needs { Js } {
+    if !delay_check(mut vm, delay) { return false }
+    let (signal, is_awaited) = timer_options(mut vm, options) ?? return false
+    if val_is_obj(signal) {
+        if ops_truthy(vm, js_get(mut vm, signal, "aborted") ?? return false) {
+            let error = timer_abort_error(mut vm, signal) ?? return false
+            vm_throw(mut vm, error)
+            return false
+        }
+        let aborted = js_closure(mut vm, "", timers_data(TIMERS_TICKS_ABORTED, 0), [js_array(mut vm, [ticks, signal])], 0u8)
+        if !signal_listen(mut vm, signal, aborted) { return false }
+    }
+    let ms = node_delay(mut vm, delay) ?? return false
+    let timer = timer_new(mut vm, CLASS_TIMEOUT, js_closure(mut vm, "", timers_data(TIMERS_TICKED, 0), [ticks], 0u8), SLOT_UNDEF, ms, true, is_awaited) ?? return false
+    js_set_field(mut vm, timer_at(vm, ticks), TICKS_TIMER, timer)
+    true
+}
+
+priv fn ticks_ticked(mut vm: Vm, ticks: Slot) -> Slot needs { Js } {
+    let at = timer_at(vm, ticks)
+    let asked = js_field(vm, at, TICKS_ASKED)
+    let next = array_item(vm, asked, 0)
+    if val_is_undef(next) {
+        js_set_field(mut vm, at, TICKS_AHEAD, val_num(val_as_num(js_field(vm, at, TICKS_AHEAD)) + 1.0))
+        return SLOT_UNDEF
+    }
+    vm_hold(mut vm, next)
+    array_remove(mut vm, asked, 0)
+    prom_resolve(mut vm, val_as_id(next), iterator_result(mut vm, js_field(vm, at, TICKS_VALUE), false))
+    SLOT_UNDEF
+}
+
+/// The first who waits hears of the error, or else who asks next.
+priv fn ticks_aborted(mut vm: Vm, state: Slot) -> Slot needs { Js } {
+    let ticks = array_item(vm, state, 0)
+    let at = timer_at(vm, ticks)
+    if js_field(vm, at, TICKS_IS_OVER) == SLOT_TRUE { return SLOT_UNDEF }
+    let error = timer_abort_error(mut vm, array_item(vm, state, 1)) ?? return SLOT_UNDEF
+    let asked = js_field(vm, at, TICKS_ASKED)
+    let next = array_item(vm, asked, 0)
+    if val_is_undef(next) { js_set_field(mut vm, at, TICKS_ERROR, error) } else {
+        array_remove(mut vm, asked, 0)
+        prom_reject(mut vm, val_as_id(next), error)
+    }
+    ticks_end(mut vm, ticks)
+    SLOT_UNDEF
+}
+
+priv fn ticks_end(mut vm: Vm, ticks: Slot) needs { Js } {
+    let at = timer_at(vm, ticks)
+    js_set_field(mut vm, at, TICKS_IS_OVER, SLOT_TRUE)
+    let timer = js_field(vm, at, TICKS_TIMER)
+    if val_is_obj(timer) { let _ = timer_stop(mut vm, timer) }
+    let asked = js_field(vm, at, TICKS_ASKED)
+    while !val_is_undef(array_item(vm, asked, 0)) {
+        let next = array_item(vm, asked, 0)
+        array_remove(mut vm, asked, 0)
+        prom_resolve(mut vm, val_as_id(next), iterator_result(mut vm, SLOT_UNDEF, true))
+    }
+}

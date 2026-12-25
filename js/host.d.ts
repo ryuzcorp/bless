@@ -117,12 +117,3 @@ declare function __bless_compress(
 /// A line of the tables of `Intl`, js/intl/data.txt; whether there is such a table if `key` is empty.
 /// With the table `=sort` the sort key of `text` for a collator, and with `=cut` where its characters, words or sentences end.
 declare function __bless_intl(table: string, key: string, text?: string): unknown;
-
-/// The timers of the runtime itself, for `node:timers`, which takes their place among the globals.
-declare module "node:internal/timers" {
-  export function setTimeout(run: (...args: unknown[]) => unknown, delay: number, ...args: unknown[]): number;
-  export function setInterval(run: (...args: unknown[]) => unknown, delay: number, ...args: unknown[]): number;
-  export function clearTimeout(id: number): void;
-  /// Whether the timer keeps the program running, where one ends when it has nothing left to do.
-  export const setRef: ((id: number, on: boolean) => void) | undefined;
-}

@@ -9,10 +9,11 @@ const queueMicrotask = (fn: TimerFn): void => {
 
 /// What becomes of an error in a listener. Whoever dispatched the event does not hear of it.
 let _listenerFailed = (error: unknown): void => { console.error("Uncaught in an event listener", error); };
-const { getHandler: _getHandler, setHandler: _setHandler, newMessage: _newMessage } = __ps_lib("events", undefined, {
-  failed: (error: unknown) => _listenerFailed(error),
-  setTimeout: (run: () => void, ms: number) => setTimeout(run, ms),
-}) as {
+const _eventsHost: { failed(error: unknown): void; setTimeout(run: () => void, ms: number): number; abortWords?: string } = {
+  failed: (error) => _listenerFailed(error),
+  setTimeout: (run, ms) => setTimeout(run, ms),
+};
+const { getHandler: _getHandler, setHandler: _setHandler, newMessage: _newMessage } = __ps_lib("events", undefined, _eventsHost) as {
   getHandler: (target: EventTarget, type: string) => unknown;
   setHandler: (target: EventTarget, type: string, value: unknown) => void;
   newMessage: (data: unknown, ports: unknown) => MessageEvent;
