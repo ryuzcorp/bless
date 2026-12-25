@@ -41,6 +41,11 @@ priv const KIND_HOST_ITEMS: u8 = 27u8
 priv const KIND_PROXY: u8 = 28u8
 priv const KIND_WEAKREF: u8 = 29u8
 priv const KIND_FINREG: u8 = 30u8
+priv const KIND_WASM_MODULE: u8 = 31u8
+priv const KIND_WASM_INSTANCE: u8 = 32u8
+priv const KIND_WASM_MEMORY: u8 = 33u8
+priv const KIND_WASM_TABLE: u8 = 34u8
+priv const KIND_WASM_GLOBAL: u8 = 35u8
 
 // -- TypedArray / Buffer / DataView element kinds -----------------------------------------
 
@@ -148,6 +153,66 @@ priv struct PropKey {
 /// Sentinel `Obj.prop_idx` value meaning the object has no out-of-line property hash index
 /// (every object with `<= OBJ_PROP_LINEAR_MAX` properties uses linear scan and pays zero Map overhead).
 priv const OBJ_NO_PROP_IDX: u32 = 0xffff_ffffu32
+
+/// One `WebAssembly.Module` object: holds only its index into the lent `vm.wasm_modules`.
+@derive(Copy)
+priv struct WasmModuleObj {
+    mod_idx: u32,
+}
+
+/// One `WebAssembly.Memory` object. Its bytes live in `buffer_obj`'s `BytesStorage`.
+@derive(Copy)
+priv struct WasmMemoryObj {
+    buffer_obj: u32,
+    has_max: bool,
+    max_pages: u32,
+}
+
+/// One `WebAssembly.Table` object. `elem`: 0 = funcref, 1 = externref.
+priv struct WasmTableObj {
+    elem: u8,
+    has_max: bool,
+    max_elems: u32,
+    entries: Vec<u64>,
+}
+
+/// One `WebAssembly.Global` object. `val_type`: 0=i32, 1=i64, 2=f32, 3=f64, 4=funcref, 5=externref, 6=v128.
+@derive(Copy)
+priv struct WasmGlobalObj {
+    val_type: u8,
+    mutable: bool,
+    val: u64,
+    val_hi: u64,
+}
+
+/// One `(global_idx, global_obj_id)` pair for mutable imported/exported globals synced around calls.
+@derive(Copy)
+priv struct WasmGlobalSync {
+    idx: u32,
+    obj_id: u32,
+}
+
+/// One cached exported function object on an instance, keyed by function index.
+@derive(Copy)
+priv struct WasmFuncCache {
+    func_idx: u32,
+    slot: Slot,
+}
+
+/// One `WebAssembly.Instance` object.
+priv struct WasmInstanceObj {
+    mod_idx: u32,
+    state: wasm.State,
+    mem_obj: i32,
+    table_objs: Vec<u32>,
+    global_objs: Vec<WasmGlobalSync>,
+    sync_globals: Vec<WasmGlobalSync>,
+    ref_global_idxs: Vec<u32>,
+    ref_global_is_extern: Vec<bool>,
+    import_funcs: Vec<Slot>,
+    exported_funcs: Vec<WasmFuncCache>,
+    has_sync_globals: bool,
+}
 
 /// A heap object: what every value of `TAG_OBJ` shares. `proto` is `-1` for a null prototype.
 priv struct Obj {
@@ -470,6 +535,11 @@ priv struct Heap {
     /// raw object id, never traced, so a registry never keeps its targets alive; the held value
     /// and the unregister token are ordinary slots the collector does trace.
     finregs: Vec<Vec<FinRegRec>>,
+    wasm_modules: Vec<WasmModuleObj>,
+    wasm_instances: Vec<WasmInstanceObj>,
+    wasm_memories: Vec<WasmMemoryObj>,
+    wasm_tables: Vec<WasmTableObj>,
+    wasm_globals: Vec<WasmGlobalObj>,
     /// The ids of every live `KIND_WEAKREF` object, so the sweeper can clear the ones whose
     /// target died without scanning the whole arena. Rebuilt after every collection and every
     /// snapshot restore, and appended to by the allocator in between.
@@ -545,6 +615,11 @@ priv fn heap_new() -> Heap {
         host_items: [],
         proxies: [],
         finregs: [],
+        wasm_modules: [],
+        wasm_instances: [],
+        wasm_memories: [],
+        wasm_tables: [],
+        wasm_globals: [],
         weak_ids: [],
         builtin_watermark: 0u32,
         builtin_prints: [],
@@ -612,7 +687,7 @@ priv fn heap_saved_frame_blank() -> SavedFrame {
 // -- side arenas ---------------------------------------------------------------------------
 
 /// One past the largest object kind.
-priv const HEAP_KINDS: u64 = 31u64
+priv const HEAP_KINDS: u64 = 36u64
 
 /// The kind that stands for the side arena `kind` keeps its payload in, or `KIND_ORDINARY` for a
 /// kind whose arena is not recycled here: a promise's is, on its own list; the others are used by
@@ -623,6 +698,7 @@ priv fn heap_arena(kind: u8) -> u8 {
     if kind == KIND_ASYNC_GENERATOR { return KIND_GENERATOR }
     if kind == KIND_PROMISE || kind == KIND_COMBINATOR || kind == KIND_NAMESPACE || kind == KIND_LABELED || kind == KIND_HOST_ITEMS { return KIND_ORDINARY }
     if kind == KIND_FINREG { return KIND_FINREG }
+    if kind >= KIND_WASM_MODULE && kind <= KIND_WASM_GLOBAL { return kind }
     kind
 }
 
@@ -647,6 +723,11 @@ priv fn heap_arena_len(heap: Heap, arena: u8) -> u64 {
         KIND_PROXY => heap.proxies.len()
         KIND_BOXED_PRIM => heap.boxed_prims.len()
         KIND_FINREG => heap.finregs.len()
+        KIND_WASM_MODULE => heap.wasm_modules.len()
+        KIND_WASM_INSTANCE => heap.wasm_instances.len()
+        KIND_WASM_MEMORY => heap.wasm_memories.len()
+        KIND_WASM_TABLE => heap.wasm_tables.len()
+        KIND_WASM_GLOBAL => heap.wasm_globals.len()
         _ => 0u64
     }
 }

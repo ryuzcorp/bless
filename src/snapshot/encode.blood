@@ -66,6 +66,89 @@ priv fn snap_w_hex(mut b: std.bytes.Bytes, d: Vec<u8>) {
     b.push_byte(0x22u8)
 }
 
+/// Encodes `d` using zero-run compression when large (`"z"` followed by `Z<len>;` for runs of
+/// zeroes and `H<hexlen>;<hex>` for other bytes), so untouched wasm memory pages cost bytes, not MB.
+@overflow(wrap)
+priv fn snap_w_bytes_compact(mut b: std.bytes.Bytes, d: Vec<u8>) {
+    let n: u64 = d.len()
+    if n < 1024u64 {
+        snap_w_hex(mut b, d)
+        return
+    }
+    b.push_byte(0x22u8)
+    b.push_byte(0x7au8) // 'z'
+    let i: u64 = 0u64
+    while i < n {
+        // Count consecutive zeros starting at i.
+        let z: u64 = i
+        while z < n && d[z] == 0u8 {
+            z += 1u64
+        }
+        if z - i >= 16u64 {
+            b.push_byte(0x5au8) // 'Z'
+            b.push_u64(z - i)
+            b.push_byte(0x3bu8) // ';'
+            i = z
+            continue
+        }
+        // Scan non-zero run until we hit >= 16 consecutive zeros or end.
+        let j: u64 = i
+        while j < n {
+            if d[j] == 0u8 {
+                let z2: u64 = j
+                while z2 < n && d[z2] == 0u8 {
+                    z2 += 1u64
+                }
+                if z2 - j >= 16u64 {
+                    break
+                }
+                j = z2
+            } else {
+                j += 1u64
+            }
+        }
+        b.push_byte(0x48u8) // 'H'
+        b.push_u64(j - i)
+        b.push_byte(0x3bu8) // ';'
+        let k: u64 = i
+        while k < j {
+            b.push_byte(std.enc.hex_digit_lower((d[k] >> 4u8).to_u64()))
+            b.push_byte(std.enc.hex_digit_lower((d[k] & 0x0fu8).to_u64()))
+            k += 1u64
+        }
+        i = j
+    }
+    b.push_byte(0x22u8)
+}
+
+priv fn snap_w_u64s(mut b: std.bytes.Bytes, v: Vec<u64>) {
+    b.push_byte(0x5bu8)
+    let n: u64 = v.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        b.push_u64(v[i])
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_bools(mut b: std.bytes.Bytes, v: Vec<bool>) {
+    b.push_byte(0x5bu8)
+    let n: u64 = v.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        b.push_u64(if v[i] { 1u64 } else { 0u64 })
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
 priv fn snap_w_slots(mut b: std.bytes.Bytes, v: Vec<Slot>) {
     b.push_byte(0x5bu8)
     let n: u64 = v.len()
@@ -275,6 +358,8 @@ priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm) {
     snap_w_pending_calls(mut b, vm)
     b.push_str(",\"session_exports\":")
     b.push_u64(vm.session_exports.raw)
+    b.push_str(",\"wasm_err\":")
+    b.push_u64(vm.wasm_errors.raw)
     b.push_str(",\"program_done\":")
     snap_w_bool(mut b, vm.program_done)
     b.push_str(",\"program_rejected\":")
@@ -752,7 +837,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"sto\":")
         b.push_byte(0x7bu8)
         b.push_str("\"data\":")
-        snap_w_hex(mut b, vm.heap.storages[at].data)
+        snap_w_bytes_compact(mut b, vm.heap.storages[at].data)
         b.push_str(",\"detached\":")
         snap_w_bool(mut b, vm.heap.storages[at].detached)
         b.push_str(",\"buffer\":")
@@ -1020,6 +1105,113 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
     }
     // `KIND_WEAKREF` needs no extra key: the common header already carries the target id, and the
     // decoder validates it as an object id (or the cleared sentinel) in `snap_obj_payload_ok`.
+    if kind == KIND_WASM_MODULE {
+        if at >= vm.heap.wasm_modules.len() { return }
+        b.push_str(",\"wm\":")
+        b.push_u64(vm.heap.wasm_modules[at].mod_idx.to_u64())
+        return
+    }
+    if kind == KIND_WASM_MEMORY {
+        if at >= vm.heap.wasm_memories.len() { return }
+        let mem: WasmMemoryObj = vm.heap.wasm_memories[at]
+        b.push_str(",\"wmem\":[")
+        b.push_u64(mem.buffer_obj.to_u64())
+        b.push_byte(0x2cu8)
+        snap_w_bool(mut b, mem.has_max)
+        b.push_byte(0x2cu8)
+        b.push_u64(mem.max_pages.to_u64())
+        b.push_byte(0x5du8)
+        return
+    }
+    if kind == KIND_WASM_TABLE {
+        if at >= vm.heap.wasm_tables.len() { return }
+        b.push_str(",\"wtbl\":{\"elem\":")
+        b.push_u64(vm.heap.wasm_tables[at].elem.to_u64())
+        b.push_str(",\"hm\":")
+        snap_w_bool(mut b, vm.heap.wasm_tables[at].has_max)
+        b.push_str(",\"mx\":")
+        b.push_u64(vm.heap.wasm_tables[at].max_elems.to_u64())
+        b.push_str(",\"e\":")
+        snap_w_u64s(mut b, vm.heap.wasm_tables[at].entries)
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_WASM_GLOBAL {
+        if at >= vm.heap.wasm_globals.len() { return }
+        let g: WasmGlobalObj = vm.heap.wasm_globals[at]
+        b.push_str(",\"wglb\":[")
+        b.push_u64(g.val_type.to_u64())
+        b.push_byte(0x2cu8)
+        snap_w_bool(mut b, g.mutable)
+        b.push_byte(0x2cu8)
+        b.push_u64(g.val)
+        b.push_byte(0x2cu8)
+        b.push_u64(g.val_hi)
+        b.push_byte(0x5du8)
+        return
+    }
+    if kind == KIND_WASM_INSTANCE {
+        if at >= vm.heap.wasm_instances.len() { return }
+        b.push_str(",\"winst\":{\"mi\":")
+        b.push_u64(vm.heap.wasm_instances[at].mod_idx.to_u64())
+        b.push_str(",\"id\":")
+        b.push_u64(vm.heap.wasm_instances[at].state.instance.to_u64())
+        b.push_str(",\"hm\":")
+        snap_w_bool(mut b, vm.heap.wasm_instances[at].state.mem_max is .Some(_))
+        b.push_str(",\"mx\":")
+        b.push_u64(match vm.heap.wasm_instances[at].state.mem_max { .Some(m) => m.to_u64(), .None => 0u64 })
+        b.push_str(",\"ml\":")
+        b.push_u64(vm.heap.wasm_instances[at].state.mem_limit.to_u64())
+        b.push_str(",\"tl\":")
+        b.push_u64(vm.heap.wasm_instances[at].state.table_limit.to_u64())
+        b.push_str(",\"g\":")
+        snap_w_u64s(mut b, vm.heap.wasm_instances[at].state.globals)
+        b.push_str(",\"dd\":")
+        snap_w_bools(mut b, vm.heap.wasm_instances[at].state.dropped_datas)
+        b.push_str(",\"de\":")
+        snap_w_bools(mut b, vm.heap.wasm_instances[at].state.dropped_elems)
+        b.push_str(",\"mo\":")
+        b.push_i64(vm.heap.wasm_instances[at].mem_obj.to_i64())
+        b.push_str(",\"to\":")
+        snap_w_u32s(mut b, vm.heap.wasm_instances[at].table_objs)
+        b.push_str(",\"go\":[")
+        for j in 0..vm.heap.wasm_instances[at].global_objs.len() {
+            if j > 0u64 { b.push_byte(0x2cu8) }
+            b.push_byte(0x5bu8)
+            b.push_u64(vm.heap.wasm_instances[at].global_objs[j].idx.to_u64())
+            b.push_byte(0x2cu8)
+            b.push_u64(vm.heap.wasm_instances[at].global_objs[j].obj_id.to_u64())
+            b.push_byte(0x5du8)
+        }
+        b.push_str("],\"sg\":[")
+        for j in 0..vm.heap.wasm_instances[at].sync_globals.len() {
+            if j > 0u64 { b.push_byte(0x2cu8) }
+            b.push_byte(0x5bu8)
+            b.push_u64(vm.heap.wasm_instances[at].sync_globals[j].idx.to_u64())
+            b.push_byte(0x2cu8)
+            b.push_u64(vm.heap.wasm_instances[at].sync_globals[j].obj_id.to_u64())
+            b.push_byte(0x5du8)
+        }
+        b.push_str("],\"rg\":")
+        snap_w_u32s(mut b, vm.heap.wasm_instances[at].ref_global_idxs)
+        b.push_str(",\"re\":")
+        snap_w_bools(mut b, vm.heap.wasm_instances[at].ref_global_is_extern)
+        b.push_str(",\"if\":")
+        snap_w_slots(mut b, vm.heap.wasm_instances[at].import_funcs)
+        b.push_str(",\"ef\":[")
+        for j in 0..vm.heap.wasm_instances[at].exported_funcs.len() {
+            if j > 0u64 { b.push_byte(0x2cu8) }
+            b.push_byte(0x5bu8)
+            b.push_u64(vm.heap.wasm_instances[at].exported_funcs[j].func_idx.to_u64())
+            b.push_byte(0x2cu8)
+            b.push_u64(vm.heap.wasm_instances[at].exported_funcs[j].slot.raw)
+            b.push_byte(0x5du8)
+        }
+        b.push_str("],\"hs\":")
+        snap_w_bool(mut b, vm.heap.wasm_instances[at].has_sync_globals)
+        b.push_byte(0x7du8)
+        return
+    }
 }
 
 priv fn snap_w_omap(mut b: std.bytes.Bytes, vm: Vm, at: u64) {

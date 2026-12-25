@@ -38,6 +38,7 @@ pub struct Runtime {
     priv module_cb: u64
     priv module_user_data: u64
     priv typescript: bool
+    priv wasm_staged: Vec<wasm.Module>
 }
 
 /// A runtime with default budgets, no host registrations, no compiled programs and an idle VM.
@@ -66,7 +67,19 @@ pub fn rt_new() -> Runtime needs { std.sys.Clock } {
         module_cb: 0u64
         module_user_data: 0u64
         typescript: false
+        wasm_staged: []
     }
+}
+
+/// Decodes, validates, and stages a WebAssembly module for the next `rt_session_start`.
+/// Returns its module index, or an error message if the module is invalid.
+pub fn rt_add_wasm_bytes(mut rt: Runtime, bytes: [u8]) -> Result<u32, str> {
+    let parsed = try { wasm.parse(bytes)? } catch {
+        wasm.Invalid { why } => return .Err(why.clone()),
+    }
+    let idx: u32 = rt.wasm_staged.len().to_u32()
+    rt.wasm_staged.push(parsed)
+    .Ok(idx)
 }
 
 /// Enables or disables opt-in erasable TypeScript stripping for subsequent compilations.
@@ -196,6 +209,7 @@ pub fn rt_eval(mut rt: Runtime, source: str) -> OutcomeData needs { ps.Host, ps.
         return rt_finish_error(mut rt, comp.error)
     }
     vm_load_program(mut vm, move comp.program)
+    vm.wasm_modules = std.mem.replace(mut rt.wasm_staged, [])
     vm_run_program(mut vm)
     rt_finish_vm(mut rt, mut vm)
 }
@@ -222,6 +236,7 @@ pub fn rt_eval_compiled(mut rt: Runtime, prog_id: u32) -> OutcomeData needs { ps
         return rt_finish_error(mut rt, comp.error)
     }
     vm_load_program(mut vm, move comp.program)
+    vm.wasm_modules = std.mem.replace(mut rt.wasm_staged, [])
     vm_run_program(mut vm)
     rt_finish_vm(mut rt, mut vm)
 }
@@ -336,19 +351,43 @@ pub fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs
 /// Like `rt_snapshot_from_bytes` for a fork, with the bytes of another fork of the same runtime. The
 /// two share a program, which `rt` has now, so it is not compiled again.
 pub fn rt_snapshot_into_fork(mut rt: Runtime, bytes: [u8]) -> Option<str> needs { std.sys.Clock } {
+    if snap_check_header(bytes) is .Some(why) {
+        return .Some(why)
+    }
     let program: ProgramData = std.mem.replace(mut rt.active_vm.program, ProgramData {})
-    rt_restore(mut rt, bytes, .Some(program))
+    let wasms: Vec<wasm.Module> = std.mem.replace(mut rt.active_vm.wasm_modules, [])
+    let err = rt_restore_with_wasms(mut rt, bytes, .Some(program), move wasms)
+    err
 }
 
 priv fn rt_restore(mut rt: Runtime, bytes: [u8], move program: Option<ProgramData>) -> Option<str> needs { std.sys.Clock } {
+    rt_restore_with_wasms(mut rt, bytes, move program, [])
+}
+
+priv fn rt_restore_with_wasms(mut rt: Runtime, bytes: [u8], move program: Option<ProgramData>, move wasms: Vec<wasm.Module>) -> Option<str> needs { std.sys.Clock } {
     let lim: VmLimits = vm_limits_copy(rt.limits)
     let restored: Result<Vm, str> = snap_from_bytes(bytes, lim, rt.translate, move program)
     let vm: Vm = match restored {
         .Ok(v) => v,
-        .Err(e) => return .Some(e.clone()),
+        .Err(e) => {
+            rt.active_vm.wasm_modules = move wasms
+            return .Some(e.clone())
+        },
     }
     if vm.labels.live && !rt.label_cfg.enabled {
+        rt.active_vm.program = std.mem.replace(mut vm.program, ProgramData {})
+        rt.active_vm.code_flat = std.mem.replace(mut vm.code_flat, [])
+        rt.active_vm.proto_code_off = std.mem.replace(mut vm.proto_code_off, [])
+        rt.active_vm.wasm_modules = move wasms
         return .Some("This state was saved by a run with labels on; resume it with a runtime that has them.")
+    }
+    vm.wasm_modules = move wasms
+    if snap_validate_wasm(mut vm) is .Some(why) {
+        rt.active_vm.program = std.mem.replace(mut vm.program, ProgramData {})
+        rt.active_vm.code_flat = std.mem.replace(mut vm.code_flat, [])
+        rt.active_vm.proto_code_off = std.mem.replace(mut vm.proto_code_off, [])
+        rt.active_vm.wasm_modules = std.mem.replace(mut vm.wasm_modules, [])
+        return .Some(why)
     }
     vm.labels.cfg = lbl_config_clone(rt.label_cfg)
     lbl_table_recompute_picked(mut vm.labels.table, vm.labels.cfg)
@@ -382,6 +421,7 @@ pub fn rt_session_start(mut rt: Runtime, source: str) -> OutcomeData needs { ps.
         return rt_finish_error(mut rt, comp.error)
     }
     vm_load_program(mut vm, move comp.program)
+    vm.wasm_modules = std.mem.replace(mut rt.wasm_staged, [])
     vm_run_program(mut vm)
     if vm.has_fatal {
         rt_session_mark_failed(mut rt, vm.fatal.clone())
@@ -407,6 +447,7 @@ pub struct Program {
     priv data: ProgramData
     priv code: Vec<Inst>
     priv offsets: Vec<u64>
+    priv wasms: Vec<wasm.Module>
 }
 
 /// Takes the program out. Until it is back, `rt` may only be forked: even a collection needs the
@@ -416,15 +457,17 @@ pub fn rt_take_program(mut rt: Runtime) -> Program {
         data: std.mem.replace(mut rt.active_vm.program, ProgramData {})
         code: std.mem.replace(mut rt.active_vm.code_flat, [])
         offsets: std.mem.replace(mut rt.active_vm.proto_code_off, [])
+        wasms: std.mem.replace(mut rt.active_vm.wasm_modules, [])
     }
 }
 
 /// Puts the program into a runtime it was taken from, or into a fork of that.
 pub fn rt_give_program(mut rt: Runtime, move program: Program) {
-    let Program { data, code, offsets } = move program
+    let Program { data, code, offsets, wasms } = move program
     rt.active_vm.program = move data
     rt.active_vm.code_flat = move code
     rt.active_vm.proto_code_off = move offsets
+    rt.active_vm.wasm_modules = move wasms
 }
 
 /// A copy of a runtime and its session. From here on neither notices the other. `seed` is for its
@@ -432,6 +475,7 @@ pub fn rt_give_program(mut rt: Runtime, move program: Program) {
 pub fn rt_fork(rt: Runtime, seed: u64) -> Runtime {
     let copy: Runtime = rt.clone()
     copy.active_vm.rng_state = seed
+    copy.active_vm.wasm_modules = []
     copy
 }
 

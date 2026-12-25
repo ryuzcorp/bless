@@ -373,6 +373,9 @@ priv fn snap_r_strs(mut r: SnapReader) -> Vec<str> {
     out
 }
 
+/// Maximum bytes a zero-run compressed storage entry may expand to (64 MiB).
+priv const SNAP_MAX_STORAGE_BYTES: u64 = 67_108_864u64
+
 @overflow(wrap)
 priv fn snap_r_hex(mut r: SnapReader) -> Vec<u8> {
     let s: str = snap_r_str(mut r)
@@ -391,6 +394,134 @@ priv fn snap_r_hex(mut r: SnapReader) -> Vec<u8> {
         }
         out.push((hi << 4u8) | lo)
         i += 2u64
+    }
+    out
+}
+
+/// Decodes either plain lowercase hex or zero-run compressed bytes (`"z"` prefix) with a hard cap.
+@overflow(wrap)
+priv fn snap_r_storage_bytes(mut r: SnapReader, max_bytes: u64) -> Vec<u8> {
+    let s: str = snap_r_str(mut r)
+    let out: Vec<u8> = []
+    if s.is_empty() {
+        return out
+    }
+    if s.byte(0u64) != 0x7au8 {
+        let byte_len: u64 = s.len() / 2u64
+        if s.len() % 2u64 != 0u64 || byte_len > r.cap || byte_len > max_bytes {
+            r.ok = false
+            return out
+        }
+        out.reserve(byte_len)
+        let i: u64 = 0u64
+        while i + 1u64 < s.len() {
+            let hi: u8 = snap_hex_val(s.byte(i))
+            let lo: u8 = snap_hex_val(s.byte(i + 1u64))
+            if hi == 0xffu8 || lo == 0xffu8 {
+                r.ok = false
+                return []
+            }
+            out.push((hi << 4u8) | lo)
+            i += 2u64
+        }
+        return out
+    }
+    let i: u64 = 1u64
+    while i < s.len() {
+        let tag: u8 = s.byte(i)
+        i += 1u64
+        if tag != 0x5au8 && tag != 0x48u8 {
+            r.ok = false
+            return []
+        }
+        let count: u64 = 0u64
+        let digits: u64 = 0u64
+        while i < s.len() && s.byte(i) != 0x3bu8 {
+            let c: u8 = s.byte(i)
+            if c < 0x30u8 || c > 0x39u8 || digits >= 12u64 {
+                r.ok = false
+                return []
+            }
+            count = count * 10u64 + (c - 0x30u8).to_u64()
+            digits += 1u64
+            i += 1u64
+        }
+        if digits == 0u64 || i >= s.len() || s.byte(i) != 0x3bu8 {
+            r.ok = false
+            return []
+        }
+        i += 1u64
+        if count > max_bytes || out.len() > max_bytes - count {
+            r.ok = false
+            return []
+        }
+        if tag == 0x5au8 {
+            out.resize_u8(out.len() + count, 0u8)
+        } else {
+            let hex_len: u64 = count * 2u64
+            if i > s.len() || hex_len > s.len() - i {
+                r.ok = false
+                return []
+            }
+            out.reserve(count)
+            let k: u64 = 0u64
+            while k < count {
+                let hi: u8 = snap_hex_val(s.byte(i + k * 2u64))
+                let lo: u8 = snap_hex_val(s.byte(i + k * 2u64 + 1u64))
+                if hi == 0xffu8 || lo == 0xffu8 {
+                    r.ok = false
+                    return []
+                }
+                out.push((hi << 4u8) | lo)
+                k += 1u64
+            }
+            i += hex_len
+        }
+    }
+    out
+}
+
+priv fn snap_r_u64s(mut r: SnapReader, max_len: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !snap_r_arr_open(mut r) { return out }
+    while snap_r_arr_more(mut r) {
+        if out.len() >= max_len { r.ok = false; return out }
+        out.push(snap_r_uint(mut r))
+    }
+    out
+}
+
+priv fn snap_r_bools(mut r: SnapReader, max_len: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    if !snap_r_arr_open(mut r) { return out }
+    while snap_r_arr_more(mut r) {
+        if out.len() >= max_len { r.ok = false; return out }
+        out.push(snap_r_uint(mut r) != 0u64)
+    }
+    out
+}
+
+priv fn snap_r_u32s_lim(mut r: SnapReader, max_len: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !snap_r_arr_open(mut r) { return out }
+    while snap_r_arr_more(mut r) {
+        if out.len() >= max_len { r.ok = false; return out }
+        out.push(snap_r_uint(mut r).to_u32())
+    }
+    out
+}
+
+priv fn snap_r_global_syncs(mut r: SnapReader, max_len: u64) -> Vec<WasmGlobalSync> {
+    let out: Vec<WasmGlobalSync> = []
+    if !snap_r_arr_open(mut r) { return out }
+    while snap_r_arr_more(mut r) {
+        if out.len() >= max_len { r.ok = false; return out }
+        if !snap_r_arr_open(mut r) { return out }
+        let idx: u32 = snap_r_uint(mut r).to_u32()
+        snap_r_comma(mut r)
+        let obj_id: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_close_arr(mut r) { return out }
+        out.push(WasmGlobalSync { idx, obj_id })
     }
     out
 }
@@ -753,6 +884,10 @@ priv fn snap_restore_state(mut vm: Vm, payload: str, move program: Option<Progra
         return .Some(snap_bad_payload())
     }
     vm.session_exports = snap_r_slot(mut r)
+    if !snap_r_key(mut r, "wasm_err") {
+        return .Some(snap_bad_payload())
+    }
+    vm.wasm_errors = snap_r_slot(mut r)
     if !snap_r_key(mut r, "program_done") {
         return .Some(snap_bad_payload())
     }
@@ -1769,7 +1904,8 @@ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payloa
         if !snap_r_key(mut r, "data") {
             return
         }
-        let data: Vec<u8> = snap_r_hex(mut r)
+        let max_sto: u64 = if vm.limits.has_max_heap_bytes && vm.limits.max_heap_bytes < SNAP_MAX_STORAGE_BYTES { vm.limits.max_heap_bytes } else { SNAP_MAX_STORAGE_BYTES }
+        let data: Vec<u8> = snap_r_storage_bytes(mut r, max_sto)
         if !snap_r_key(mut r, "detached") {
             return
         }
@@ -2272,6 +2408,130 @@ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payloa
     }
     // `KIND_WEAKREF` carries no extra key: the header payload already names the target, and
     // `snap_obj_payload_ok` checks it.
+    if kind == KIND_WASM_MODULE {
+        if !snap_r_key(mut r, "wm") { return }
+        let mod_idx: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_place_wasm_module(mut vm.heap, at, cap, WasmModuleObj { mod_idx }) { r.ok = false }
+        return
+    }
+    if kind == KIND_WASM_MEMORY {
+        if !snap_r_key(mut r, "wmem") { return }
+        if !snap_r_arr_open(mut r) { return }
+        let buffer_obj: u32 = snap_r_uint(mut r).to_u32()
+        snap_r_comma(mut r)
+        let has_max: bool = snap_r_bool(mut r)
+        snap_r_comma(mut r)
+        let max_pages: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_close_arr(mut r) { return }
+        if !snap_place_wasm_memory(mut vm.heap, at, cap, WasmMemoryObj { buffer_obj, has_max, max_pages }) { r.ok = false }
+        return
+    }
+    if kind == KIND_WASM_TABLE {
+        if !snap_r_key(mut r, "wtbl") || !snap_r_obj_open(mut r) { return }
+        if !snap_r_key(mut r, "elem") { return }
+        let elem: u8 = snap_r_uint(mut r).to_u8()
+        if !snap_r_key(mut r, "hm") { return }
+        let has_max: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "mx") { return }
+        let max_elems: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "e") { return }
+        let entries: Vec<u64> = snap_r_u64s(mut r, wasm.DEFAULT_MAX_TABLE_ELEMS.to_u64())
+        if !snap_r_obj_close(mut r) { return }
+        if !snap_place_wasm_table(mut vm.heap, at, cap, WasmTableObj { elem, has_max, max_elems, entries }) { r.ok = false }
+        return
+    }
+    if kind == KIND_WASM_GLOBAL {
+        if !snap_r_key(mut r, "wglb") { return }
+        if !snap_r_arr_open(mut r) { return }
+        let val_type: u8 = snap_r_uint(mut r).to_u8()
+        snap_r_comma(mut r)
+        let mutable: bool = snap_r_bool(mut r)
+        snap_r_comma(mut r)
+        let val: u64 = snap_r_uint(mut r)
+        snap_r_comma(mut r)
+        let val_hi: u64 = snap_r_uint(mut r)
+        if !snap_r_close_arr(mut r) { return }
+        if !snap_place_wasm_global(mut vm.heap, at, cap, WasmGlobalObj { val_type, mutable, val, val_hi }) { r.ok = false }
+        return
+    }
+    if kind == KIND_WASM_INSTANCE {
+        if !snap_r_key(mut r, "winst") || !snap_r_obj_open(mut r) { return }
+        if !snap_r_key(mut r, "mi") { return }
+        let mod_idx: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "id") { return }
+        let instance: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "hm") { return }
+        let has_max: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "mx") { return }
+        let max_p: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "ml") { return }
+        let mem_limit: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "tl") { return }
+        let table_limit: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "g") { return }
+        let globals: Vec<u64> = snap_r_u64s(mut r, wasm.MAX_GLOBALS * 2u64)
+        if !snap_r_key(mut r, "dd") { return }
+        let dropped_datas: Vec<bool> = snap_r_bools(mut r, wasm.MAX_DATAS)
+        if !snap_r_key(mut r, "de") { return }
+        let dropped_elems: Vec<bool> = snap_r_bools(mut r, wasm.MAX_ELEMS)
+        if !snap_r_key(mut r, "mo") { return }
+        let mem_obj: i32 = snap_r_int(mut r).to_i32()
+        if !snap_r_key(mut r, "to") { return }
+        let table_objs: Vec<u32> = snap_r_u32s_lim(mut r, wasm.MAX_TABLES)
+        if !snap_r_key(mut r, "go") { return }
+        let global_objs: Vec<WasmGlobalSync> = snap_r_global_syncs(mut r, wasm.MAX_GLOBALS)
+        if !snap_r_key(mut r, "sg") { return }
+        let sync_globals: Vec<WasmGlobalSync> = snap_r_global_syncs(mut r, wasm.MAX_GLOBALS)
+        if !snap_r_key(mut r, "rg") { return }
+        let ref_global_idxs: Vec<u32> = snap_r_u32s_lim(mut r, wasm.MAX_GLOBALS)
+        if !snap_r_key(mut r, "re") { return }
+        let ref_global_is_extern: Vec<bool> = snap_r_bools(mut r, wasm.MAX_GLOBALS)
+        if !snap_r_key(mut r, "if") { return }
+        let import_funcs: Vec<Slot> = snap_r_slots(mut r)
+        if !snap_r_key(mut r, "ef") { return }
+        let exported_funcs: Vec<WasmFuncCache> = []
+        if snap_r_arr_open(mut r) {
+            while snap_r_arr_more(mut r) {
+                if exported_funcs.len() >= wasm.MAX_FUNCS { r.ok = false; return }
+                if !snap_r_arr_open(mut r) { return }
+                let func_idx: u32 = snap_r_uint(mut r).to_u32()
+                snap_r_comma(mut r)
+                let slot: Slot = snap_r_slot(mut r)
+                if !snap_r_close_arr(mut r) { return }
+                exported_funcs.push(WasmFuncCache { func_idx, slot })
+            }
+        }
+        if !snap_r_key(mut r, "hs") { return }
+        let has_sync_globals: bool = snap_r_bool(mut r)
+        if !snap_r_obj_close(mut r) { return }
+        let mem_max: Option<u32> = if has_max { .Some(max_p) } else { .None }
+        let st = wasm.State {
+            instance,
+            memory: [],
+            mem_max,
+            mem_limit,
+            globals,
+            tables: [],
+            table_limit,
+            dropped_datas,
+            dropped_elems,
+        }
+        let inst = WasmInstanceObj {
+            mod_idx,
+            state: st,
+            mem_obj,
+            table_objs,
+            global_objs,
+            sync_globals,
+            ref_global_idxs,
+            ref_global_is_extern,
+            import_funcs,
+            exported_funcs,
+            has_sync_globals,
+        }
+        if !snap_place_wasm_instance(mut vm.heap, at, cap, move inst) { r.ok = false }
+        return
+    }
 }
 
 /// Restores one `FinalizationRegistry` entry list at arena index `idx`. Every target must name an
@@ -3084,7 +3344,235 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
         }
         return true
     }
+    if kind == KIND_WASM_MODULE { return p < vm.heap.wasm_modules.len() }
+    if kind == KIND_WASM_MEMORY { return p < vm.heap.wasm_memories.len() && vm.heap.wasm_memories[p].buffer_obj.to_u64() < vm.heap.objs.len() }
+    if kind == KIND_WASM_TABLE { return p < vm.heap.wasm_tables.len() && vm.heap.wasm_tables[p].elem <= 1u8 }
+    if kind == KIND_WASM_GLOBAL { return p < vm.heap.wasm_globals.len() && vm.heap.wasm_globals[p].val_type <= 6u8 }
+    if kind == KIND_WASM_INSTANCE { return p < vm.heap.wasm_instances.len() }
     true
+}
+
+priv fn snap_place_wasm_module(mut heap: Heap, idx: u64, cap: u64, val: WasmModuleObj) -> bool {
+    if idx > cap { return false }
+    while heap.wasm_modules.len() <= idx { heap.wasm_modules.push(WasmModuleObj { mod_idx: 0u32 }) }
+    heap.wasm_modules[idx] = val
+    true
+}
+
+priv fn snap_place_wasm_memory(mut heap: Heap, idx: u64, cap: u64, val: WasmMemoryObj) -> bool {
+    if idx > cap { return false }
+    while heap.wasm_memories.len() <= idx { heap.wasm_memories.push(WasmMemoryObj { buffer_obj: 0u32, has_max: false, max_pages: 0u32 }) }
+    heap.wasm_memories[idx] = val
+    true
+}
+
+priv fn snap_place_wasm_table(mut heap: Heap, idx: u64, cap: u64, move val: WasmTableObj) -> bool {
+    if idx > cap { return false }
+    while heap.wasm_tables.len() <= idx { heap.wasm_tables.push(WasmTableObj { elem: 0u8, has_max: false, max_elems: 0u32, entries: [] }) }
+    heap.wasm_tables[idx] = move val
+    true
+}
+
+priv fn snap_place_wasm_global(mut heap: Heap, idx: u64, cap: u64, val: WasmGlobalObj) -> bool {
+    if idx > cap { return false }
+    while heap.wasm_globals.len() <= idx { heap.wasm_globals.push(WasmGlobalObj { val_type: 0u8, mutable: false, val: 0u64, val_hi: 0u64 }) }
+    heap.wasm_globals[idx] = val
+    true
+}
+
+priv fn snap_place_wasm_instance(mut heap: Heap, idx: u64, cap: u64, move val: WasmInstanceObj) -> bool {
+    if idx > cap { return false }
+    while heap.wasm_instances.len() <= idx {
+        heap.wasm_instances.push(WasmInstanceObj {
+            mod_idx: 0u32,
+            state: wasm.State {
+                instance: 0u32,
+                memory: [],
+                mem_max: .None,
+                mem_limit: 0u32,
+                globals: [],
+                tables: [],
+                table_limit: 0u32,
+                dropped_datas: [],
+                dropped_elems: [],
+            },
+            mem_obj: -1i32,
+            table_objs: [],
+            global_objs: [],
+            sync_globals: [],
+            ref_global_idxs: [],
+            ref_global_is_extern: [],
+            import_funcs: [],
+            exported_funcs: [],
+            has_sync_globals: false,
+        })
+    }
+    heap.wasm_instances[idx] = move val
+    true
+}
+
+priv fn snap_wasm_valtype_code(vt: wasm.ValType) -> u8 {
+    match vt {
+        .I32 => 0u8,
+        .I64 => 1u8,
+        .F32 => 2u8,
+        .F64 => 3u8,
+        .FuncRef => 4u8,
+        .ExternRef => 5u8,
+        .V128 => 6u8,
+    }
+}
+
+priv fn snap_wasm_funcref_ok(vm: Vm, v: u64) -> bool {
+    if v == wasm.REF_NULL { return true }
+    if !wasm.ref_is_func(v) { return false }
+    let inst_oid: u64 = wasm.ref_instance(v).to_u64()
+    if inst_oid >= vm.heap.objs.len() { return false }
+    if !vm.heap.objs[inst_oid].alive || vm.heap.objs[inst_oid].kind != KIND_WASM_INSTANCE { return false }
+    let ip: u64 = vm.heap.objs[inst_oid].payload.to_u64()
+    if ip >= vm.heap.wasm_instances.len() { return false }
+    let mi: u64 = vm.heap.wasm_instances[ip].mod_idx.to_u64()
+    if mi >= vm.wasm_modules.len() { return false }
+    wasm.ref_func_idx(v).to_u64() < vm.wasm_modules[mi].func_types.len()
+}
+
+/// Validates every live WebAssembly object against the lent compiled modules so a corrupted
+/// snapshot can never cause the interpreter to index out of bounds.
+priv fn snap_validate_wasm(mut vm: Vm) -> Option<str> {
+    let n: u64 = vm.heap.objs.len()
+    for oid in 0..n {
+        if !vm.heap.objs[oid].alive { continue }
+        let kind: u8 = vm.heap.objs[oid].kind
+        if kind < KIND_WASM_MODULE || kind > KIND_WASM_GLOBAL { continue }
+        let p: u64 = vm.heap.objs[oid].payload.to_u64()
+        if kind == KIND_WASM_MODULE {
+            if p >= vm.heap.wasm_modules.len() { return .Some("invalid wasm module payload") }
+            if vm.heap.wasm_modules[p].mod_idx.to_u64() >= vm.wasm_modules.len() { return .Some("invalid wasm module index") }
+        } else if kind == KIND_WASM_MEMORY {
+            if p >= vm.heap.wasm_memories.len() { return .Some("invalid wasm memory payload") }
+            let mem: WasmMemoryObj = vm.heap.wasm_memories[p]
+            let bo: u64 = mem.buffer_obj.to_u64()
+            if bo >= n || !vm.heap.objs[bo].alive || vm.heap.objs[bo].kind != KIND_STORAGE { return .Some("invalid wasm memory buffer") }
+            let sp: u64 = vm.heap.objs[bo].payload.to_u64()
+            if sp >= vm.heap.storages.len() { return .Some("invalid wasm memory storage") }
+            let blen: u64 = vm.heap.storages[sp].data.len()
+            if blen % wasm.PAGE_SIZE != 0u64 { return .Some("unaligned wasm memory length") }
+            let pages: u64 = blen / wasm.PAGE_SIZE
+            if pages > wasm.MAX_MEM_PAGES_LIMIT.to_u64() { return .Some("wasm memory too large") }
+            if mem.has_max && pages > mem.max_pages.to_u64() { return .Some("wasm memory exceeds max") }
+        } else if kind == KIND_WASM_TABLE {
+            if p >= vm.heap.wasm_tables.len() { return .Some("invalid wasm table payload") }
+            let elem: u8 = vm.heap.wasm_tables[p].elem
+            if elem > 1u8 { return .Some("invalid wasm table elem type") }
+            if vm.heap.wasm_tables[p].has_max && vm.heap.wasm_tables[p].entries.len() > vm.heap.wasm_tables[p].max_elems.to_u64() {
+                return .Some("wasm table exceeds max")
+            }
+            for j in 0..vm.heap.wasm_tables[p].entries.len() {
+                let v: u64 = vm.heap.wasm_tables[p].entries[j]
+                if v == 0u64 { continue }
+                if elem == 0u8 {
+                    if !snap_wasm_funcref_ok(vm, v) { return .Some("invalid wasm table funcref") }
+                } else {
+                    if !snap_slot_ok(vm, Slot { raw: v ^ SLOT_NULL.raw }) { return .Some("invalid wasm table externref") }
+                }
+            }
+        } else if kind == KIND_WASM_GLOBAL {
+            if p >= vm.heap.wasm_globals.len() { return .Some("invalid wasm global payload") }
+            let g: WasmGlobalObj = vm.heap.wasm_globals[p]
+            if g.val_type > 6u8 { return .Some("invalid wasm global type") }
+            if g.val_type == 4u8 && !snap_wasm_funcref_ok(vm, g.val) { return .Some("invalid wasm global funcref") }
+            if g.val_type == 5u8 && g.val != 0u64 && !snap_slot_ok(vm, Slot { raw: g.val ^ SLOT_NULL.raw }) { return .Some("invalid wasm global externref") }
+        } else if kind == KIND_WASM_INSTANCE {
+            if p >= vm.heap.wasm_instances.len() { return .Some("invalid wasm instance payload") }
+            let mi: u64 = vm.heap.wasm_instances[p].mod_idx.to_u64()
+            if mi >= vm.wasm_modules.len() { return .Some("invalid wasm instance module") }
+            let m = vm.wasm_modules[mi]
+            if vm.heap.wasm_instances[p].state.instance.to_u64() != oid { return .Some("wasm instance id mismatch") }
+            if vm.heap.wasm_instances[p].state.globals.len() != m.global_slots[m.globals.len()].to_u64() { return .Some("wasm instance global count mismatch") }
+            if vm.heap.wasm_instances[p].state.dropped_datas.len() != m.datas.len() { return .Some("wasm instance data flags mismatch") }
+            if vm.heap.wasm_instances[p].state.dropped_elems.len() != m.elems.len() { return .Some("wasm instance elem flags mismatch") }
+            if !vm.heap.wasm_instances[p].state.memory.is_empty() || !vm.heap.wasm_instances[p].state.tables.is_empty() {
+                return .Some("wasm instance has active state in snapshot")
+            }
+            if vm.heap.wasm_instances[p].import_funcs.len() != m.func_imports.to_u64() { return .Some("wasm instance imports mismatch") }
+            for j in 0..vm.heap.wasm_instances[p].import_funcs.len() {
+                if !snap_slot_ok(vm, vm.heap.wasm_instances[p].import_funcs[j]) { return .Some("invalid wasm import slot") }
+            }
+            for j in 0..vm.heap.wasm_instances[p].exported_funcs.len() {
+                let ef: WasmFuncCache = vm.heap.wasm_instances[p].exported_funcs[j]
+                if ef.func_idx.to_u64() >= m.func_types.len() || !snap_slot_ok(vm, ef.slot) {
+                    return .Some("invalid wasm exported func cache")
+                }
+            }
+            if m.memories.is_empty() {
+                if vm.heap.wasm_instances[p].mem_obj != -1i32 { return .Some("unexpected wasm memory on instance") }
+            } else {
+                let mo: i32 = vm.heap.wasm_instances[p].mem_obj
+                if mo < 0i32 || mo.to_u64() >= n || !vm.heap.objs[mo.to_u64()].alive || vm.heap.objs[mo.to_u64()].kind != KIND_WASM_MEMORY {
+                    return .Some("missing wasm memory on instance")
+                }
+            }
+            if vm.heap.wasm_instances[p].table_objs.len() != m.tables.len() { return .Some("wasm instance table count mismatch") }
+            for j in 0..m.tables.len() {
+                let to: u64 = vm.heap.wasm_instances[p].table_objs[j].to_u64()
+                if to >= n || !vm.heap.objs[to].alive || vm.heap.objs[to].kind != KIND_WASM_TABLE {
+                    return .Some("invalid wasm table ref on instance")
+                }
+                let tp: u64 = vm.heap.objs[to].payload.to_u64()
+                let expect_elem: u8 = if m.tables[j].elem is .ExternRef { 1u8 } else { 0u8 }
+                if tp >= vm.heap.wasm_tables.len() || vm.heap.wasm_tables[tp].elem != expect_elem {
+                    return .Some("wasm table type mismatch on instance")
+                }
+            }
+            for j in 0..vm.heap.wasm_instances[p].global_objs.len() {
+                let gs: WasmGlobalSync = vm.heap.wasm_instances[p].global_objs[j]
+                if gs.idx.to_u64() >= m.globals.len() { return .Some("invalid wasm global_obj index") }
+                let go: u64 = gs.obj_id.to_u64()
+                if go >= n || !vm.heap.objs[go].alive || vm.heap.objs[go].kind != KIND_WASM_GLOBAL {
+                    return .Some("invalid wasm global_obj ref")
+                }
+                let gp: u64 = vm.heap.objs[go].payload.to_u64()
+                if gp >= vm.heap.wasm_globals.len() || vm.heap.wasm_globals[gp].val_type != snap_wasm_valtype_code(m.globals[gs.idx.to_u64()].val) {
+                    return .Some("wasm global_obj type mismatch")
+                }
+            }
+            for j in 0..vm.heap.wasm_instances[p].sync_globals.len() {
+                let gs: WasmGlobalSync = vm.heap.wasm_instances[p].sync_globals[j]
+                if gs.idx.to_u64() >= m.globals.len() || !m.globals[gs.idx.to_u64()].mutable { return .Some("invalid wasm sync_global index") }
+                let go: u64 = gs.obj_id.to_u64()
+                if go >= n || !vm.heap.objs[go].alive || vm.heap.objs[go].kind != KIND_WASM_GLOBAL {
+                    return .Some("invalid wasm sync_global ref")
+                }
+                let gp: u64 = vm.heap.objs[go].payload.to_u64()
+                if gp >= vm.heap.wasm_globals.len() || !vm.heap.wasm_globals[gp].mutable || vm.heap.wasm_globals[gp].val_type != snap_wasm_valtype_code(m.globals[gs.idx.to_u64()].val) {
+                    return .Some("wasm sync_global type mismatch")
+                }
+            }
+            if vm.heap.wasm_instances[p].ref_global_idxs.len() != vm.heap.wasm_instances[p].ref_global_is_extern.len() {
+                return .Some("wasm ref global metadata mismatch")
+            }
+            // Rebuild `ref_global_idxs` from `m.globals` so a tampered snapshot cannot omit a ref global from GC tracing.
+            let rebuilt_rg: Vec<u32> = []
+            let rebuilt_re: Vec<bool> = []
+            for j in 0..m.globals.len() {
+                let vt: wasm.ValType = m.globals[j].val
+                let slot: u32 = m.global_slots[j]
+                let gv: u64 = vm.heap.wasm_instances[p].state.globals[slot.to_u64()]
+                if vt is .FuncRef {
+                    if !snap_wasm_funcref_ok(vm, gv) { return .Some("invalid wasm state funcref") }
+                    rebuilt_rg.push(slot)
+                    rebuilt_re.push(false)
+                } else if vt is .ExternRef {
+                    if gv != 0u64 && !snap_slot_ok(vm, Slot { raw: gv ^ SLOT_NULL.raw }) { return .Some("invalid wasm state externref") }
+                    rebuilt_rg.push(slot)
+                    rebuilt_re.push(true)
+                }
+            }
+            vm.heap.wasm_instances[p].ref_global_idxs = rebuilt_rg
+            vm.heap.wasm_instances[p].ref_global_is_extern = rebuilt_re
+        }
+    }
+    .None
 }
 
 /// Whether every live object's prototype chain ends at `-1` instead of looping.
@@ -3278,6 +3766,9 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
         return .Some(snap_bad_slot())
     }
     if !snap_slot_ok(vm, vm.session_exports) {
+        return .Some(snap_bad_slot())
+    }
+    if !val_is_undef(vm.wasm_errors) && (!snap_slot_ok(vm, vm.wasm_errors) || !val_is_obj(vm.wasm_errors) || vm.heap.objs[val_as_id(vm.wasm_errors).to_u64()].kind != KIND_ARRAY) {
         return .Some(snap_bad_slot())
     }
     if !snap_slot_ok(vm, vm.program_result) {

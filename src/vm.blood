@@ -251,6 +251,13 @@ priv struct Vm {
     /// chain recurses here, so this caps it with a RangeError instead of a stack overflow.
     proxy_depth: u32
     pending_new_target: Slot
+    /// `[RuntimeError, LinkError]`.
+    wasm_errors: Slot
+    /// What `wasm` may still run before the limits are looked at.
+    wasm_fuel: u64
+    wasm_modules: Vec<wasm.Module>
+    wasm_active_runs: Vec<wasm.Run>
+    wasm_run_pool: Vec<wasm.Run>
     session_exports: Slot
     has_running_job: bool
     running_job: Job
@@ -561,6 +568,11 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         native_depth: 0u32
         proxy_depth: 0u32
         pending_new_target: SLOT_UNDEF
+        wasm_errors: SLOT_UNDEF
+        wasm_fuel: 0u64
+        wasm_modules: []
+        wasm_active_runs: []
+        wasm_run_pool: []
         session_exports: SLOT_UNDEF
         has_running_job: false
         running_job: vm_job_blank()
@@ -782,6 +794,7 @@ priv fn vm_init_builtins(mut vm: Vm) {
     bi_col_setup(mut vm)
     bi_typed_setup(mut vm)
     bi_re_web_setup(mut vm)
+    bi_wasm_setup(mut vm)
     iter_setup(mut vm)
     // Cache `Generator.prototype.next`'s own-property index and value now that the prototype is
     // fully built: a `for..of` step then proves the built-in method is still in place with one
@@ -3898,6 +3911,22 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
     // The `new.target` a `super()` call staged for the native constructor it is about to run:
     // a getter on its `prototype` can run program code, which can collect.
     roots.push(vm.pending_new_target)
+    roots.push(vm.wasm_errors)
+    // Conservatively trace active wasm run value stacks (for externref/funcref live only there).
+    for ri in 0..vm.wasm_active_runs.len() {
+        let st = vm.wasm_active_runs[ri].active_stack()
+        for si in 0..st.len() {
+            let v: u64 = st[si]
+            if v == 0u64 { continue }
+            roots.push(Slot { raw: v ^ SLOT_NULL.raw })
+            if wasm.ref_is_func(v) {
+                let iid: u64 = wasm.ref_instance(v).to_u64()
+                if iid < vm.heap.objs.len() {
+                    roots.push(val_obj(iid.to_u32()))
+                }
+            }
+        }
+    }
     i = 0u64
     n = vm.module_roots.len()
     while i < n {
@@ -4325,6 +4354,9 @@ priv fn vm_fuel_settle(mut vm: Vm, fuel_batch: u32, fuel: u32) -> (u32, u32) {
 
 /// Routes a built-in call to the module that owns its native-id range.
 priv fn vm_dispatch_native(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if native_id >= 900u32 {
+        return bi_wasm_dispatch(mut vm, native_id, data, this_val, args, is_ctor)
+    }
     if native_id >= 800u32 {
         return std_host_dispatch(mut vm, native_id, data, this_val, args, is_ctor)
     }

@@ -766,6 +766,10 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
             if heap.natives[p].native_id == PROM_NATIVE_RESOLVER {
                 gc_mark_obj(mut gc, mut grey, ((heap.natives[p].data >> 1i64) & 0xffff_ffffi64).to_u32())
             }
+            // A function that an instance exports is often all that a program keeps of it.
+            if heap.natives[p].native_id == BI_WASM_CALL_EXPORT {
+                gc_mark_obj(mut gc, mut grey, ((heap.natives[p].data >> 32i64) & 0x3fff_ffffi64).to_u32())
+            }
         }
         return
     }
@@ -823,6 +827,93 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
     }
     // `KIND_WEAKREF` has no branch: its target must not be marked, or the reference would keep
     // it, and everything else about it (prototype, properties) is traced by `gc_trace_obj`.
+    if kind == KIND_WASM_MEMORY {
+        if p < heap.wasm_memories.len() {
+            gc_mark_obj(mut gc, mut grey, heap.wasm_memories[p].buffer_obj)
+        }
+        return
+    }
+    if kind == KIND_WASM_TABLE {
+        if p < heap.wasm_tables.len() {
+            let elem: u8 = heap.wasm_tables[p].elem
+            for i in 0..heap.wasm_tables[p].entries.len() {
+                let v: u64 = heap.wasm_tables[p].entries[i]
+                if v == 0u64 { continue }
+                if elem == 0u8 {
+                    if wasm.ref_is_func(v) {
+                        gc_mark_obj(mut gc, mut grey, wasm.ref_instance(v))
+                    }
+                } else {
+                    gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, Slot { raw: v ^ SLOT_NULL.raw })
+                }
+            }
+        }
+        return
+    }
+    if kind == KIND_WASM_GLOBAL {
+        if p < heap.wasm_globals.len() {
+            let vt: u8 = heap.wasm_globals[p].val_type
+            let v: u64 = heap.wasm_globals[p].val
+            if v != 0u64 {
+                if vt == 4u8 {
+                    if wasm.ref_is_func(v) {
+                        gc_mark_obj(mut gc, mut grey, wasm.ref_instance(v))
+                    }
+                } else if vt == 5u8 {
+                    gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, Slot { raw: v ^ SLOT_NULL.raw })
+                }
+            }
+        }
+        return
+    }
+    if kind == KIND_WASM_INSTANCE {
+        if p < heap.wasm_instances.len() {
+            if heap.wasm_instances[p].mem_obj >= 0i32 {
+                gc_mark_obj(mut gc, mut grey, heap.wasm_instances[p].mem_obj.to_u32())
+            }
+            for i in 0..heap.wasm_instances[p].table_objs.len() {
+                gc_mark_obj(mut gc, mut grey, heap.wasm_instances[p].table_objs[i])
+            }
+            for i in 0..heap.wasm_instances[p].global_objs.len() {
+                gc_mark_obj(mut gc, mut grey, heap.wasm_instances[p].global_objs[i].obj_id)
+            }
+            for i in 0..heap.wasm_instances[p].sync_globals.len() {
+                gc_mark_obj(mut gc, mut grey, heap.wasm_instances[p].sync_globals[i].obj_id)
+            }
+            for i in 0..heap.wasm_instances[p].import_funcs.len() {
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, heap.wasm_instances[p].import_funcs[i])
+            }
+            for i in 0..heap.wasm_instances[p].exported_funcs.len() {
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, heap.wasm_instances[p].exported_funcs[i].slot)
+            }
+            for i in 0..heap.wasm_instances[p].ref_global_idxs.len() {
+                let gi: u64 = heap.wasm_instances[p].ref_global_idxs[i].to_u64()
+                if gi < heap.wasm_instances[p].state.globals.len() {
+                    let v: u64 = heap.wasm_instances[p].state.globals[gi]
+                    if v == 0u64 { continue }
+                    if heap.wasm_instances[p].ref_global_is_extern[i] {
+                        gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, Slot { raw: v ^ SLOT_NULL.raw })
+                    } else if wasm.ref_is_func(v) {
+                        gc_mark_obj(mut gc, mut grey, wasm.ref_instance(v))
+                    }
+                }
+            }
+            // If a table is temporarily moved into state.tables during an active call, trace it too.
+            for ti in 0..heap.wasm_instances[p].state.tables.len() {
+                let is_ext: bool = heap.wasm_instances[p].state.tables[ti].elem is .ExternRef
+                for j in 0..heap.wasm_instances[p].state.tables[ti].entries.len() {
+                    let v: u64 = heap.wasm_instances[p].state.tables[ti].entries[j]
+                    if v == 0u64 { continue }
+                    if is_ext {
+                        gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, Slot { raw: v ^ SLOT_NULL.raw })
+                    } else if wasm.ref_is_func(v) {
+                        gc_mark_obj(mut gc, mut grey, wasm.ref_instance(v))
+                    }
+                }
+            }
+        }
+        return
+    }
 }
 
 /// Keeps the async generator a reaction resumes alive: nothing else may refer to it while it waits.
@@ -1139,6 +1230,27 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
     }
     // `KIND_WEAKREF` has no branch: its payload is a raw object id, not a side-arena index, so
     // there is nothing to hand back.
+    if kind == KIND_WASM_TABLE {
+        if p < heap.wasm_tables.len() { heap.wasm_tables[p].entries = [] }
+        return
+    }
+    if kind == KIND_WASM_INSTANCE {
+        if p < heap.wasm_instances.len() {
+            heap.wasm_instances[p].state.memory = []
+            heap.wasm_instances[p].state.globals = []
+            heap.wasm_instances[p].state.tables = []
+            heap.wasm_instances[p].state.dropped_datas = []
+            heap.wasm_instances[p].state.dropped_elems = []
+            heap.wasm_instances[p].table_objs = []
+            heap.wasm_instances[p].global_objs = []
+            heap.wasm_instances[p].sync_globals = []
+            heap.wasm_instances[p].ref_global_idxs = []
+            heap.wasm_instances[p].ref_global_is_extern = []
+            heap.wasm_instances[p].import_funcs = []
+            heap.wasm_instances[p].exported_funcs = []
+        }
+        return
+    }
 }
 
 /// Recycle unmarked strings. Base atoms and interned atoms stay alive forever: `str_intern` can hand
@@ -1251,6 +1363,25 @@ priv fn gc_kind_bytes(heap: Heap, kind: u8, p: u64, mut counted: Vec<u32>) -> u6
         return 0u64
     }
     if kind == KIND_HOST_ITEMS { return HEAP_ELEMENT_BYTES }
+    if kind == KIND_WASM_MODULE { return HEAP_ELEMENT_BYTES }
+    if kind == KIND_WASM_MEMORY { return HEAP_ELEMENT_BYTES }
+    if kind == KIND_WASM_GLOBAL { return HEAP_ELEMENT_BYTES }
+    if kind == KIND_WASM_TABLE {
+        if p < heap.wasm_tables.len() { return heap.wasm_tables[p].entries.len() * 8u64 }
+        return 0u64
+    }
+    if kind == KIND_WASM_INSTANCE {
+        if p < heap.wasm_instances.len() {
+            return heap.wasm_instances[p].state.memory.len()
+                + heap.wasm_instances[p].state.globals.len() * 8u64
+                + heap.wasm_instances[p].table_objs.len() * 4u64
+                + heap.wasm_instances[p].global_objs.len() * 8u64
+                + heap.wasm_instances[p].sync_globals.len() * 8u64
+                + heap.wasm_instances[p].import_funcs.len() * 8u64
+                + heap.wasm_instances[p].exported_funcs.len() * 16u64
+        }
+        return 0u64
+    }
     0u64
 }
 
