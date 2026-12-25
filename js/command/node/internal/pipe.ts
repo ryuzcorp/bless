@@ -118,9 +118,10 @@ export class PipeStream extends Duplex {
   unref(): this { this._handle?.unref(); return this; }
   setTimeout(): this { return this; }
 }
+declare const process: { geteuid: () => number; getegid: () => number };
 declare const Buffer: { from: (buffer: ArrayBuffer, at?: number, length?: number) => Uint8Array };
 
-export interface SpawnOptions { file: string; args: string[]; envPairs?: string[]; cwd?: string; detached?: boolean; uid?: number; gid?: number; stdio: Stdio[] }
+export interface SpawnOptions { file: string; args: string[]; envPairs?: string[]; cwd?: string; detached?: boolean; uid?: number | null; gid?: number | null; stdio: Stdio[] }
 export interface Stdio { type: string; fd?: number; handle?: Pipe | { fd: number }; ipc?: boolean }
 
 const _toSpawn = (options: SpawnOptions): object => ({
@@ -128,7 +129,9 @@ const _toSpawn = (options: SpawnOptions): object => ({
   stdio: options.stdio.map(({ type, fd, handle, ipc }) => type === "ignore" ? type : type === "fd" || type === "inherit" ? fd : type === "wrap" ? handle!.fd : ipc ? "duplex" : "pipe"),
 });
 const _start = (options: SpawnOptions): [pid: number, ours: number[]] | string => {
-  if (options.uid !== undefined || options.gid !== undefined) return "ENOTSUP";
+  // A child has the user and the group of its parent, which only root could change.
+  const { uid, gid } = options, own = process.geteuid();
+  if ((uid ?? own) !== own || (gid ?? process.getegid()) !== process.getegid()) return own === 0 ? "ENOTSUP" : "EPERM";
   const answer = _ask(null, "spawn", _toSpawn(options));
   return _codeOf(answer) ?? answer as [number, number[]];
 };

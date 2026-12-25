@@ -26,3 +26,8 @@ queueMicrotask(()=>console.log('micro'))
 const p=s.disposeAsync();console.log(s.disposed);try{await p}catch(e){console.log(log,e.name,e.error,e.suppressed)}
 await s.disposeAsync(); console.log(await AsyncDisposableStack.prototype.disposeAsync.call({}).catch(e=>e.name));}
 { using x={[Symbol.dispose](){console.log('disposed')}}; await using y={async [Symbol.asyncDispose](){console.log('async disposed')}}; }
+
+// A function is an object like any other when it becomes a string.
+const own = () => 1, primitive = Object.assign(() => 2, { [Symbol.toPrimitive]: (hint) => hint });
+console.log(`${own}`, [`${Object.assign(own, { toString: () => "own" })}`, own + "", String(own)], [`${primitive}`, +primitive, primitive + "", String(primitive)]);
+try { console.log(`${Object.setPrototypeOf(() => 3, null)}`); } catch (e) { console.log(e.name); }

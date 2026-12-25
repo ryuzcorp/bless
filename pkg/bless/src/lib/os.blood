@@ -1,0 +1,301 @@
+/// `node:os`, and what `process` tells of itself. The facts come from the host (pkg/command/machine.blood); where there is none, as in a
+/// program that must not know about the machine, everything is empty.
+namespace ps
+
+priv const OS_PLAIN: i64 = 0
+priv const OS_PRIORITY: i64 = 1
+priv const OS_PROCESS: i64 = 2
+
+/// The functions without arguments, by number.
+priv const OS_NAMES: [str; 21] = [
+    "availableParallelism", "arch", "cpus", "endianness", "freemem", "homedir", "hostname", "loadavg", "machine", "networkInterfaces", "platform", "release", "tmpdir", "totalmem", "type", "uptime", "version", "userInfo", "getPriority", "setPriority", "",
+]
+priv const OS_PROCESS_NAMES: [str; 9] = ["getuid", "geteuid", "getgid", "getegid", "getgroups", "memoryUsage", "cpuUsage", "resourceUsage", "umask"]
+
+/// The fields of `struct rusage` after its two times, as `process.resourceUsage` names them.
+priv const OS_USAGE: [str; 14] = [
+    "maxRSS", "sharedMemorySize", "unsharedDataSize", "unsharedStackSize", "minorPageFault", "majorPageFault", "swappedOut", "fsRead", "fsWrite", "ipcSent", "ipcReceived", "signalsCount", "voluntaryContextSwitches", "involuntaryContextSwitches",
+]
+
+priv fn os_data(op: i64, detail: i64) -> i64 { lib_data(LIB_OS, op, detail) }
+
+/// `process` is the one of the program, whose environment decides.
+priv fn lib_os_open(mut vm: Vm, process: Slot) -> Slot needs { Js } {
+    js_keep(mut vm, "os process", process)
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    lib_put(mut vm, out, "EOL", js_text(mut vm, "\n"))
+    lib_put(mut vm, out, "devNull", js_text(mut vm, "/dev/null"))
+    for i in 0..OS_NAMES.len() {
+        let name = OS_NAMES[i]
+        if name == "" { continue }
+        let run = bi_core_new_native(mut vm, name, BI_LIB, os_data(OS_PLAIN, i.to_i64()), if name == "setPriority" { 2u8 } else if name == "getPriority" || name == "userInfo" { 1u8 } else { 0u8 }, false)
+        // `+os.freemem` and `${os.tmpdir}` are the answers themselves.
+        if i < 17 && name != "cpus" && name != "loadavg" && name != "networkInterfaces" { obj_define_prop(mut vm.heap, val_as_id(run), SYM_TO_PRIMITIVE, true, bi_core_new_native(mut vm, "", BI_LIB, os_data(OS_PLAIN, i.to_i64()), 0u8, false), PROP_DEFAULT) }
+        lib_put(mut vm, out, name, run)
+    }
+    val_obj(out)
+}
+
+/// `host(operation, ...args)` answers the questions. Gives the functions of `process` that need it.
+priv fn lib_os_host(mut vm: Vm, host: Slot) -> Slot needs { Js } {
+    js_keep(mut vm, "os host", host)
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    for i in 0..OS_PROCESS_NAMES.len() { lib_put_function(mut vm, out, OS_PROCESS_NAMES[i], os_data(OS_PROCESS, i.to_i64()), if i > 5 { 1u8 } else { 0u8 }) }
+    let rss = bi_core_new_native(mut vm, "rss", BI_LIB, os_data(OS_PROCESS, 9), 0u8, false)
+    lib_put(mut vm, val_as_id(own(mut vm, val_obj(out), "memoryUsage")), "rss", rss)
+    val_obj(out)
+}
+
+priv fn os_ask(mut vm: Vm, operation: str, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let host = js_kept(mut vm, "os host")
+    if val_is_undef(host) { return .Some(SLOT_UNDEF) }
+    let all: Vec<Slot> = [val_str(js_key(mut vm, operation))]
+    for arg in args { all.push(arg) }
+    let answer = js_call(mut vm, host, SLOT_UNDEF, all)?
+    vm_hold(mut vm, answer)
+    .Some(answer)
+}
+
+/// One number or text out of an answer that is a list, or `otherwise`.
+priv fn os_item(mut vm: Vm, operation: str, at: u64, otherwise: Slot) -> Slot needs { Js } {
+    let nothing: Vec<Slot> = []
+    let answer = os_ask(mut vm, operation, nothing) ?? return SLOT_UNDEF
+    if !val_is_obj(answer) { return otherwise }
+    let item = array_item(vm, answer, at)
+    if val_is_undef(item) { otherwise } else { item }
+}
+
+/// A variable of the environment, if it is there and not empty.
+priv fn os_variable(mut vm: Vm, name: str) -> Option<Slot> needs { Js } {
+    let env = js_get(mut vm, js_kept(mut vm, "os process"), "env")?
+    if !val_is_obj(env) { return .Some(SLOT_UNDEF) }
+    let value = js_get(mut vm, env, name)?
+    .Some(if ops_truthy(vm, value) { value } else { SLOT_UNDEF })
+}
+
+priv fn lib_os(mut vm: Vm, op: i64, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    if op == OS_PROCESS { return os_process(mut vm, detail, args) ?? SLOT_UNDEF }
+    os_plain(mut vm, OS_NAMES[detail.to_u64()], args) ?? SLOT_UNDEF
+}
+
+priv fn os_plain(mut vm: Vm, name: str, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let nothing: Vec<Slot> = []
+    let is_known = !val_is_undef(js_kept(mut vm, "os host"))
+    let text: str = match name {
+        "platform" => "linux"
+        "type" => "Linux"
+        "endianness" => "LE"
+        "arch" | "machine" => {
+            let arch = js_get(mut vm, js_kept(mut vm, "os process"), "arch")?
+            if name == "arch" { return .Some(arch) }
+            if lib_text(vm, arch) == "arm64" { "aarch64" } else { "x86_64" }
+        }
+        "hostname" => { let found = os_ask(mut vm, "hostname", nothing)?; return .Some(if val_is_str(found) { found } else { js_text(mut vm, "localhost") }) }
+        "release" | "version" => return .Some(os_item(mut vm, "kernel", if name == "release" { 0 } else { 1 }, js_text(mut vm, "")))
+        "homedir" => {
+            if !is_known { "/tmp/" } else {
+                let home = os_variable(mut vm, "HOME")?
+                return .Some(if val_is_undef(home) { os_item(mut vm, "user", 1, js_text(mut vm, "/")) } else { home })
+            }
+        }
+        "tmpdir" => {
+            if !is_known { "/tmp/" } else {
+                let found = ""
+                for variable in ["TMPDIR", "TMP", "TEMP"] { if found == "" { found = lib_text(vm, os_variable(mut vm, variable)?) } }
+                if found == "" { "/tmp" } else if found.len() > 1 && found.ends_with("/") { found[0..found.len() - 1].clone() } else { found }
+            }
+        }
+        _ => return os_number(mut vm, name, args)
+    }
+    .Some(js_text(mut vm, text))
+}
+
+priv fn os_number(mut vm: Vm, name: str, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let nothing: Vec<Slot> = []
+    match name {
+        "totalmem" => .Some(os_item(mut vm, "memory", 0, val_int(0)))
+        "freemem" => .Some(os_item(mut vm, "memory", 1, val_int(0)))
+        "uptime" => { let found = os_ask(mut vm, "uptime", nothing)?; .Some(if val_is_num(found) { found } else { val_int(0) }) }
+        "availableParallelism" => { let found = os_ask(mut vm, "parallel", nothing)?; .Some(if val_is_num(found) && val_as_num(found) >= 1.0 { found } else { val_int(1) }) }
+        "loadavg" => { let found = os_ask(mut vm, "load", nothing)?; .Some(if val_is_obj(found) { found } else { js_array(mut vm, [val_int(0), val_int(0), val_int(0)]) }) }
+        "cpus" => os_cpus(mut vm)
+        "networkInterfaces" => os_interfaces(mut vm)
+        "userInfo" => os_user(mut vm, bi_core_arg(args, 0))
+        "getPriority" => {
+            let pid = if val_is_undef(bi_core_arg(args, 0)) { val_int(0) } else { args[0] }
+            fs_check(mut vm, "validateInt32", pid, "pid", .None, .None)?
+            let answer = os_ask(mut vm, "priority", [pid])?
+            if fs_refused(mut vm, answer) is .Some(code) { return os_failed(mut vm, "uv_os_getpriority", code) }
+            .Some(if val_is_num(answer) { answer } else { val_int(0) })
+        }
+        _ => {
+            let (pid, priority) = if args.len() < 2 { (val_int(0), bi_core_arg(args, 0)) } else { (args[0], args[1]) }
+            fs_check(mut vm, "validateInt32", pid, "pid", .None, .None)?
+            fs_check(mut vm, "validateInt32", priority, "priority", .Some(-20.0), .Some(19.0))?
+            let answer = os_ask(mut vm, "setPriority", [pid, priority])?
+            if fs_refused(mut vm, answer) is .Some(code) { return os_failed(mut vm, "uv_os_setpriority", code) }
+            .Some(SLOT_UNDEF)
+        }
+    }
+}
+
+priv fn os_failed(mut vm: Vm, syscall: str, code: str) -> Option<Slot> needs { Js } {
+    let (number, words) = system_words(code)
+    let info = js_object(mut vm)
+    vm_hold(mut vm, val_obj(info))
+    lib_put(mut vm, info, "errno", val_int(number))
+    for (name, text) in [("code", code.clone()), ("message", words), ("syscall", syscall.clone())] { lib_put(mut vm, info, name, js_text(mut vm, text)) }
+    let error = system_error(mut vm, "ERR_SYSTEM_ERROR", "A system error occurred", val_obj(info))?
+    vm_throw(mut vm, error)
+    .None
+}
+
+priv fn os_cpus(mut vm: Vm) -> Option<Slot> needs { Js } {
+    let nothing: Vec<Slot> = []
+    let found = os_ask(mut vm, "cpus", nothing)?
+    let out = js_array(mut vm, [])
+    vm_hold(mut vm, out)
+    if !val_is_obj(found) { return .Some(out) }
+    for one in js_list(mut vm, found)? {
+        let (made, times) = (js_object(mut vm), js_object(mut vm))
+        for (i, name) in [(2u64, "user"), (3, "nice"), (4, "sys"), (5, "idle"), (6, "irq")] { lib_put(mut vm, times, name, array_item(vm, one, i)) }
+        lib_put(mut vm, made, "model", array_item(vm, one, 0))
+        lib_put(mut vm, made, "speed", array_item(vm, one, 1))
+        lib_put(mut vm, made, "times", val_obj(times))
+        array_push(mut vm, out, val_obj(made))
+    }
+    .Some(out)
+}
+
+/// An address out of its hexadecimal digits.
+priv fn os_address(digits: str) -> str {
+    let out = ""
+    if digits.len() == 8 {
+        for i in 0u64..4 { out = "${out}${if i > 0 { "." } else { "" }}${bi_web_hex_val(digits.byte(i * 2)) * 16 + bi_web_hex_val(digits.byte(i * 2 + 1))}" }
+        return out
+    }
+    for i in 0u64..8 { out = "${out}${if i > 0 { ":" } else { "" }}${digits[i * 4..i * 4 + 4]}" }
+    let short = url_ipv6(out) ?? return out
+    short[1..short.len() - 1].clone()
+}
+
+/// So many ones, as hexadecimal digits of an address of version 6.
+priv fn os_mask(bits: u64) -> str {
+    let out = ""
+    for i in 0u64..32 {
+        let left = std.num.min(bits.saturating_sub(i * 4), 4)
+        out.push(["0", "8", "c", "e", "f"][left])
+    }
+    out
+}
+
+priv fn os_interfaces(mut vm: Vm) -> Option<Slot> needs { Js } {
+    let nothing: Vec<Slot> = []
+    let found = os_ask(mut vm, "interfaces", nothing)?
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    if !val_is_obj(found) { return .Some(val_obj(out)) }
+    for one in js_list(mut vm, found)? {
+        let (name, digits, mask) = (lib_text(vm, array_item(vm, one, 0)), lib_text(vm, array_item(vm, one, 1)), lib_text(vm, array_item(vm, one, 2)))
+        let is_old = digits.len() == 8
+        let bits = 0u64
+        if is_old { for i in 0..mask.len() { bits += [0u64, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 3, 4][bi_web_hex_val(mask.byte(i)).to_u64()] } } else { for i in 0..mask.len() { bits = bits * 16 + bi_web_hex_val(mask.byte(i)).to_u64() } }
+        let address = os_address(digits)
+        let made = js_object(mut vm)
+        vm_hold(mut vm, val_obj(made))
+        for (field, text) in [("address", address.clone()), ("netmask", os_address(if is_old { mask } else { os_mask(bits) })), ("family", if is_old { "IPv4" } else { "IPv6" }), ("mac", lib_text(vm, array_item(vm, one, 3)))] { lib_put(mut vm, made, field, js_text(mut vm, text)) }
+        lib_put(mut vm, made, "internal", array_item(vm, one, 4))
+        lib_put(mut vm, made, "cidr", js_text(mut vm, "${address}/${bits}"))
+        // Only an address that is valid on its link alone belongs to one interface.
+        if !is_old {
+            let index = 0i32
+            for byte in std.bytes.of_str(lib_text(vm, array_item(vm, one, 5))) { index = index * 16 + bi_web_hex_val(byte) }
+            lib_put(mut vm, made, "scopeid", val_int(if lib_text(vm, array_item(vm, one, 6)) == "20" { index } else { 0 }))
+        }
+        let list = own(mut vm, val_obj(out), name)
+        if val_is_undef(list) { lib_put(mut vm, out, name, js_array(mut vm, [val_obj(made)])) } else { array_push(mut vm, list, val_obj(made)) }
+    }
+    .Some(val_obj(out))
+}
+
+priv fn os_user(mut vm: Vm, options: Slot) -> Option<Slot> needs { Js } {
+    if !val_is_undef(options) && !val_is_obj(options) { let _ = lib_wrong_type(mut vm, "options", "object", options); return .None }
+    let encoding = js_option(mut vm, options, "encoding")?
+    if val_is_undef(js_kept(mut vm, "os host")) {
+        if ops_truthy(vm, encoding) && lib_text(vm, encoding) != "buffer" && val_is_undef(encoding_name(mut vm, encoding)) { return fs_wrong_value(mut vm, "options.encoding", encoding, "must be a valid encoding") }
+        return .Some(val_obj(js_object(mut vm)))
+    }
+    let made = bi_core_new_object(mut vm, -1)
+    vm_hold(mut vm, val_obj(made))
+    let nothing: Vec<Slot> = []
+    let (ids, user) = (os_ask(mut vm, "ids", nothing)?, os_ask(mut vm, "user", nothing)?)
+    lib_put(mut vm, made, "uid", array_item(vm, ids, 1))
+    lib_put(mut vm, made, "gid", array_item(vm, ids, 3))
+    if val_is_undef(array_item(vm, user, 0)) { return os_failed(mut vm, "uv_os_get_passwd", "ENOENT") }
+    for (i, name) in [(0u64, "username"), (1, "homedir"), (2, "shell")] {
+        let text = array_item(vm, user, i)
+        lib_put(mut vm, made, name, if lib_text(vm, encoding) == "buffer" { os_buffer(mut vm, lib_text(vm, text))? } else { text })
+    }
+    .Some(val_obj(made))
+}
+
+priv fn os_buffer(mut vm: Vm, text: str) -> Option<Slot> needs { Js } {
+    let class = vm_global_prop(mut vm, js_key(mut vm, "Buffer"))?
+    js_call_method(mut vm, class, "from", [js_text(mut vm, text)])
+}
+
+// ---------------------------------------------------------------------------
+// The process
+// ---------------------------------------------------------------------------
+
+priv fn os_process(mut vm: Vm, which: i64, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let nothing: Vec<Slot> = []
+    if which < 5 { return .Some(os_item(mut vm, "ids", which.to_u64(), val_int(0))) }
+    let first = bi_core_arg(args, 0)
+    if which == 9 { return os_ask(mut vm, "rss", nothing) }
+    if which == 5 {
+        let made = js_object(mut vm)
+        vm_hold(mut vm, val_obj(made))
+        lib_put(mut vm, made, "rss", os_ask(mut vm, "rss", nothing)?)
+        let used = val_num((vm.meter.measured + vm.meter.spent).to_f64())
+        for name in ["heapTotal", "heapUsed"] { lib_put(mut vm, made, name, used) }
+        for name in ["external", "arrayBuffers"] { lib_put(mut vm, made, name, val_int(0)) }
+        return .Some(val_obj(made))
+    }
+    if which == 8 {
+        if val_is_undef(first) { return os_ask(mut vm, "umask", nothing) }
+        return os_ask(mut vm, "umask", [fs_mode(mut vm, first, "mask", .None)?])
+    }
+    let usage = os_ask(mut vm, "usage", nothing)?
+    let time = [os_micros(vm, usage, 0), os_micros(vm, usage, 2)]
+    let made = js_object(mut vm)
+    vm_hold(mut vm, val_obj(made))
+    if which == 6 {
+        if !val_is_undef(first) && !val_is_obj(first) { let _ = lib_wrong_type(mut vm, "prevValue", "object", first); return .None }
+        for (i, name) in [(0u64, "user"), (1, "system")] {
+            let before = js_option(mut vm, first, name)?
+            if !val_is_undef(first) {
+                if !val_is_num(before) { let _ = lib_wrong_type(mut vm, "prevValue.${name}", "number", before); return .None }
+                if !(val_as_num(before) >= 0.0 && val_as_num(before) <= SAFE_INTEGER) { return os_not_before(mut vm, name, before) }
+            }
+            lib_put(mut vm, made, name, val_num(time[i] - if val_is_num(before) { val_as_num(before) } else { 0.0 }))
+        }
+        return .Some(val_obj(made))
+    }
+    lib_put(mut vm, made, "userCPUTime", val_num(time[0]))
+    lib_put(mut vm, made, "systemCPUTime", val_num(time[1]))
+    for i in 0..OS_USAGE.len() { lib_put(mut vm, made, OS_USAGE[i], array_item(vm, usage, i + 4)) }
+    .Some(val_obj(made))
+}
+
+priv fn os_not_before(mut vm: Vm, name: str, given: Slot) -> Option<Slot> needs { Js } {
+    let _ = lib_throw_coded(mut vm, "RangeError", "ERR_INVALID_ARG_VALUE", "The property 'prevValue.${name}' is invalid. Received ${val_f64_to_str(val_as_num(given))}")
+    .None
+}
+
+priv fn os_micros(vm: Vm, usage: Slot, at: u64) -> f64 {
+    let (seconds, micros) = (array_item(vm, usage, at), array_item(vm, usage, at + 1))
+    if val_is_num(seconds) && val_is_num(micros) { val_as_num(seconds) * 1000000.0 + val_as_num(micros) } else { 0.0 }
+}

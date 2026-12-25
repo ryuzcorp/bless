@@ -20,7 +20,7 @@ declare function __bless_module(operation: "resolve" | "format" | "strip" | "tra
 declare function __bless_process(bytes: Uint8Array | null, operation: string, ...args: unknown[]): unknown;
 /// Sockets and TLS, see pkg/command/network.blood.
 declare function __bless_net(bytes: Uint8Array | null, operation: string, ...args: unknown[]): unknown;
-declare function __bless_system(operation: "exit" | "hostname" | "clock" | "kill" | "sleep" | "ref", ...args: unknown[]): unknown;
+declare function __bless_system(operation: string, ...args: unknown[]): unknown;
 
 /// What the command knows of itself, for the modules of Node that are its own.
 declare module "node:internal/command" {

@@ -1,0 +1,172 @@
+/// What `node:os` and `process` tell of the machine and of this process, most of it from /proc.
+namespace command
+
+priv fn file_text(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? Vec.new<u8>()) }
+
+/// The words of a line, however many blanks are between them.
+priv fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in line.replace("\t", " ").split(" ") { if part != "" { out.push(part.clone()) } }
+    out
+}
+
+/// What follows `name:` in a text of such lines.
+priv fn entry_of(text: str, name: str) -> str {
+    for line in text.split("\n") {
+        if !line.starts_with(name) { continue }
+        let at = line.find(":") ?? continue
+        if line[0..at].trim() == name { return line[at + 1..line.len()].trim().clone() }
+    }
+    ""
+}
+
+priv fn number_of(text: str) -> f64 { std.num.parse_f64(text) ?? 0.0 }
+
+/// The first number of such a line. Sizes are in KiB there.
+priv fn size_of(text: str, name: str) -> f64 {
+    let found = words(entry_of(text, name))
+    if found.is_empty() { 0.0 } else { number_of(found[0]) * 1024.0 }
+}
+
+priv fn quoted(items: [str]) -> str {
+    let out: Vec<str> = []
+    for item in items { out.push(std.json.encode<str>(item)) }
+    listed(out)
+}
+
+/// Answers `op`, or nothing if it is not one of these.
+priv fn about_machine(op: str, args: [std.json.Value]) -> Option<str> needs { System, std.sys.Fs } fails { Refused } {
+    if op == "kernel" { return .Some("[${quoted([file_text("/proc/sys/kernel/osrelease").trim().clone(), file_text("/proc/sys/kernel/version").trim().clone()])}]") }
+    if op == "memory" { let all = file_text("/proc/meminfo"); return .Some("[${size_of(all, "MemTotal")},${size_of(all, "MemAvailable")}]") }
+    if op == "load" { let found = words(file_text("/proc/loadavg")); return .Some(if found.len() < 3 { "[0,0,0]" } else { "[${found[0]},${found[1]},${found[2]}]" }) }
+    if op == "uptime" { let found = words(file_text("/proc/uptime")); return .Some(if found.is_empty() { "0" } else { found[0].clone() }) }
+    if op == "cpus" { return .Some(processors()) }
+    if op == "parallel" { return .Some("${allowed_processors(entry_of(file_text("/proc/self/status"), "Cpus_allowed_list"))}") }
+    if op == "ids" {
+        let all = file_text("/proc/self/status")
+        let (users, groups) = (words(entry_of(all, "Uid")), words(entry_of(all, "Gid")))
+        if users.len() < 2 || groups.len() < 2 { return .Some("[0,0,0,0,[]]") }
+        return .Some("[${users[0]},${users[1]},${groups[0]},${groups[1]},[${listed(words(entry_of(all, "Groups")))}]]")
+    }
+    if op == "user" { return .Some("[${quoted(user_named(words(entry_of(file_text("/proc/self/status"), "Uid"))))}]") }
+    if op == "interfaces" { return .Some("[${interfaces_of()}]") }
+    if op == "priority" {
+        let pid = if args.is_empty() { 0.0 } else { args[0].as_f64() ?? 0.0 }
+        let line = file_text(if pid == 0.0 { "/proc/self/stat" } else { "/proc/${pid.to_i64()}/stat" })
+        // The name of the program is in brackets and may have blanks.
+        let end = line.rfind(")") ?? fail Refused { code: "ESRCH" }
+        let after = words(line[end..line.len()].clone())
+        return .Some(if after.len() > 17 { after[17].clone() } else { "0" })
+    }
+    if op == "setPriority" {
+        let _ = System.set_priority(0, (arg_number(args, 0) ?? 0).to_u32(), (args[1].as_f64() ?? 0.0).to_i32()) catch { std.os.Errno { code } => fail Refused { code: number_name(code) } }
+        return .Some("null")
+    }
+    if op == "umask" {
+        let given = arg_number(args, 0)
+        let before = System.umask((given ?? 0).to_u32()) ?? 0
+        if given is .None { let _ = System.umask(before.to_u32()) ?? 0 }
+        return .Some("${before}")
+    }
+    if op == "rss" { return .Some("${size_of(file_text("/proc/self/status"), "VmRSS")}") }
+    if op == "usage" {
+        let bytes = Vec.filled<u8>(144, 0)
+        let _ = System.usage(0, mut bytes) ?? 0
+        let fields: Vec<str> = []
+        for i in 0u64..18 { fields.push("${number_at(bytes, i * 8, 8)}") }
+        return .Some("[${listed(fields)}]")
+    }
+    .None
+}
+
+/// Model, speed and the times of each processor. Linux counts in hundredths of a second.
+priv fn processors() -> str needs { std.sys.Fs } {
+    let (models, speeds): (Vec<str>, Vec<f64>) = ([], [])
+    for block in file_text("/proc/cpuinfo").split("\n\n") {
+        if entry_of(block, "processor") == "" { continue }
+        models.push(entry_of(block, "model name"))
+        speeds.push(number_of(entry_of(block, "cpu MHz")))
+    }
+    let out: Vec<str> = []
+    for line in file_text("/proc/stat").split("\n") {
+        let found = words(line)
+        if found.len() < 7 || found[0] == "cpu" || !found[0].starts_with("cpu") { continue }
+        let i = out.len()
+        let (model, speed) = if i < models.len() { (models[i].clone(), speeds[i]) } else { ("", 0.0f64) }
+        out.push("[${std.json.encode<str>(if model == "" { "unknown" } else { model })},${speed.floor()},${number_of(found[1]) * 10.0},${number_of(found[2]) * 10.0},${number_of(found[3]) * 10.0},${number_of(found[4]) * 10.0},${number_of(found[6]) * 10.0}]")
+    }
+    "[${listed(out)}]"
+}
+
+/// How many are in a list like `0-3,8`.
+priv fn allowed_processors(list: str) -> u64 {
+    let count = 0u64
+    for part in list.split(",") {
+        let ends = part.split("-")
+        let first = number_of(ends[0]).to_u64()
+        count += number_of(ends[ends.len() - 1]).to_u64() - first + 1
+    }
+    count
+}
+
+/// Name, home and shell of a user.
+priv fn user_named(ids: [str]) -> Vec<str> needs { std.sys.Fs } {
+    if ids.len() > 1 {
+        for line in file_text("/etc/passwd").split("\n") {
+            let fields = line.split(":")
+            if fields.len() > 6 && fields[2] == ids[1] { return [fields[0].clone(), fields[5].clone(), fields[6].clone()] }
+        }
+    }
+    []
+}
+
+priv const SIOCGIFFLAGS: u64 = 35091
+priv const SIOCGIFADDR: u64 = 35093
+priv const SIOCGIFNETMASK: u64 = 35099
+
+/// The interfaces that run: name, address and mask in hexadecimal digits, the address of the hardware, whether it is the loop, and the scope.
+priv fn interfaces_of() -> str needs { System, std.sys.Fs } {
+    let out: Vec<str> = []
+    let fd = System.socket(2, 2, 0) ?? return ""
+    // In the order of their numbers, and those of version 6 behind the others, as the C library lists them.
+    let names: Vec<(f64, str)> = []
+    for entry in std.sys.Fs.list("/sys/class/net") ?? [] {
+        let index = number_of(file_text("/sys/class/net/${entry.name}/ifindex").trim())
+        let at = 0u64
+        while at < names.len() && names[at].0 < index { at += 1 }
+        names.insert(at, (index, entry.name.clone())) ?? ()
+    }
+    let newer: Vec<str> = []
+    for (_, name) in names {
+        let flags = about_interface(fd, name, SIOCGIFFLAGS) ?? continue
+        if number_at(flags, 16, 2) & 65 != 65 { continue }
+        let is_loop = number_at(flags, 16, 2) & 8 != 0
+        let address = file_text("/sys/class/net/${name}/address").trim().clone()
+        let hardware = std.json.encode<str>(if address == "" { "00:00:00:00:00:00" } else { address })
+        if about_interface(fd, name, SIOCGIFADDR) is .Some(address) && about_interface(fd, name, SIOCGIFNETMASK) is .Some(mask) {
+            out.push("[${std.json.encode<str>(name)},\"${hex_of(address[20..24])}\",\"${hex_of(mask[20..24])}\",${hardware},${is_loop},0]")
+        }
+        // The address that only the link knows is the last.
+        for is_link in [false, true] { for line in file_text("/proc/net/if_inet6").split("\n") {
+            let fields = words(line)
+            if fields.len() > 5 && fields[5] == name && (fields[3] == "20") == is_link { newer.push("[${std.json.encode<str>(name)},\"${fields[0]}\",\"${fields[2]}\",${hardware},${is_loop},\"${fields[1]}\",\"${fields[3]}\"]") }
+        } }
+    }
+    for one in newer { out.push(one.clone()) }
+    let _ = System.close(fd) ?? 0
+    listed(out)
+}
+
+priv fn hex_of(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for byte in bytes { for at in [(byte >> 4).to_u64(), (byte & 15).to_u64()] { out.push(digits[at..at + 1]) } }
+    out
+}
+
+priv fn about_interface(fd: i32, name: str, what: u64) -> Option<Vec<u8>> needs { System } {
+    let bytes = Vec.filled<u8>(40, 0)
+    for i in 0..std.num.min(name.len(), 15) { bytes[i] = name.byte(i) }
+    let _ = System.about_device(fd, what, mut bytes) ?? return .None
+    .Some(bytes)
+}

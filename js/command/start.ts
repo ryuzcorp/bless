@@ -219,7 +219,7 @@ const _prepare = ({ env, execPath, argv0, arch, pid }: Started): void => {
   _process = _builtinExports("process") as CommandProcess;
   const stream = _builtinExports("internal/stdio") as { stdin: unknown; stdout: unknown; stderr: unknown };
   Object.assign(_process, {
-    ..._wanted, env: _environment(env), execPath, argv0, arch, pid, title: "bless",
+    ..._wanted, ...__ps_lib("node/os/host", undefined, __bless_system) as object, env: _environment(env), execPath, argv0, arch, pid, title: "bless",
     openStdin: () => (_process.stdin as { resume: () => unknown }).resume(),
     cwd: () => _cwd,
     chdir: (to: string) => {

@@ -1,108 +1,12 @@
-// Copyright (c) 2017-2022 Cloudflare, Inc.
-// Licensed under the Apache 2.0 license found in the LICENSE file or at:
-//     https://opensource.org/licenses/Apache-2.0
-//
-// From workerd's `src/node/os.ts` (commit 16784a293862ee3eae7f57b0969fe83c1835c735),
-// with its `node-internal:` natives replaced by the checks beside them. Like workerd's, an
-// exceedingly minimal implementation: every value a worker may see, nothing of the machine.
-
+// What `node:os` answers is written in Blood; the facts come from the host, if it has any to give.
 import { signals } from "node:internal/system";
-import { Buffer as _Buffer } from "node:buffer";
 import process from "node:process";
-import { invalidArgType, invalidArgValue } from "node:internal/errors";
 
-// We always assume POSIX in the workers environment
-export const EOL = "\n";
-export const devNull = "/dev/null";
-
-export function availableParallelism(): number {
-  return 1;
-}
-
-export function arch(): string {
-  return process.arch;
-}
-
-export function cpus(): unknown[] {
-  return [];
-}
-
-export function endianness(): "LE" | "BE" {
-  return "LE";
-}
-
-export function freemem(): number {
-  return 0;
-}
-
-export function getPriority(pid?: number): number {
-  if (pid !== undefined && (typeof pid !== "number" || !Number.isInteger(pid))) {
-    throw invalidArgType("pid", "an integer", pid);
-  }
-  return 0;
-}
-
-export function homedir(): string {
-  return "/tmp/";
-}
-
-export function hostname(): string {
-  return "localhost";
-}
-
-export function loadavg(): number[] {
-  return [0, 0, 0];
-}
-
-export function machine(): string {
-  return process.arch === "arm64" ? "aarch64" : "x86_64";
-}
-
-export function networkInterfaces(): Record<string, unknown> {
-  return {};
-}
-
-export function platform(): string {
-  return "linux";
-}
-
-export function release(): string {
-  return "";
-}
-
-export function setPriority(pid: number, priority: number): void {
-  if (typeof pid !== "number") throw invalidArgType("pid", "of type number", pid);
-  if (typeof priority !== "number") throw invalidArgType("priority", "of type number", priority);
-}
-
-export function tmpdir(): string {
-  return "/tmp/";
-}
-
-export function totalmem(): number {
-  return 0;
-}
-
-export function type(): string {
-  return "Linux";
-}
-
-export function uptime(): number {
-  return 0;
-}
-
-export function userInfo(options: { encoding?: string } = {}): Record<string, unknown> {
-  if (options === null || typeof options !== "object") throw invalidArgType("options", "of type object", options);
-  const encoding = options.encoding ?? null;
-  if (encoding !== null && encoding !== "buffer" && !_Buffer.isEncoding(encoding)) {
-    throw invalidArgValue("options.encoding", encoding, "must be a valid encoding");
-  }
-  return {};
-}
-
-export function version(): string {
-  return "";
-}
+type Ask = (...args: unknown[]) => unknown;
+const _os = __ps_lib("node/os", undefined, process) as unknown as Record<string, Ask> & { EOL: string; devNull: string };
+export const {
+  EOL, devNull, availableParallelism, arch, cpus, endianness, freemem, getPriority, homedir, hostname, loadavg, machine, networkInterfaces, platform, release, setPriority, tmpdir, totalmem, type, uptime, userInfo, version,
+} = _os;
 
 export const constants = {
   UV_UDP_REUSEADDR: 4,
@@ -128,7 +32,7 @@ export const constants = {
     ERANGE: 34, EROFS: 30, ESPIPE: 29, ESRCH: 3, ESTALE: 116, ETIME: 62, ETIMEDOUT: 110,
     ETXTBSY: 26, EWOULDBLOCK: 11, EXDEV: 18,
   },
-  signals,
+  signals: Object.freeze({ ...signals }),
   priority: {
     PRIORITY_LOW: 19,
     PRIORITY_BELOW_NORMAL: 10,
@@ -139,10 +43,4 @@ export const constants = {
   },
 };
 
-const _namespace = {
-  EOL, devNull, constants, availableParallelism, arch, cpus, endianness, freemem, getPriority,
-  homedir, hostname, loadavg, machine, networkInterfaces, platform, release, setPriority, tmpdir,
-  totalmem, type, uptime, userInfo, version,
-};
-
-export default _namespace;
+export default Object.defineProperties(Object.assign(_os, { constants }), { EOL: { writable: false }, devNull: { writable: false }, constants: { writable: false } });
