@@ -1,0 +1,346 @@
+/// The WHATWG `URLPattern` class, installed among the globals.
+/// Uses the engine's RegExp in unicode sets (`v`) mode and its URL parser (`KIND_URL`).
+namespace ps
+
+// Record fields: 8 pattern strings, 8 RegExp objects, 8 group-name arrays, and hasRegExpGroups.
+priv const UP_F_PAT: u64 = 0
+priv const UP_F_RE: u64 = 8
+priv const UP_F_NAMES: u64 = 16
+priv const UP_F_HAS_REGEXP: u64 = 24
+priv const UP_F_COUNT: u64 = 25
+
+priv const UP_OP_NEW: i64 = 0
+priv const UP_OP_FIELD: i64 = 1
+priv const UP_OP_HAS_REGEXP: i64 = 2
+priv const UP_OP_TEST: i64 = 3
+priv const UP_OP_EXEC: i64 = 4
+
+priv fn up_data(op: i64, detail: i64) -> i64 { lib_data(LIB_URL_PATTERN, op, detail) }
+
+priv fn lib_url_pattern_install(mut vm: Vm) {
+    let (ctor, proto) = js_class(mut vm, "URLPattern", CLASS_URL_PATTERN, up_data(UP_OP_NEW, 0), 0u8, SLOT_UNDEF)
+    for i in 0..UP_COUNT {
+        js_accessor(mut vm, proto, UP_NAMES[i], up_data(UP_OP_FIELD, i.to_i64()), 0, true)
+    }
+    js_accessor(mut vm, proto, "hasRegExpGroups", up_data(UP_OP_HAS_REGEXP, 0), 0, true)
+    js_method(mut vm, proto, "test", up_data(UP_OP_TEST, 0), 0u8, true)
+    js_method(mut vm, proto, "exec", up_data(UP_OP_EXEC, 0), 0u8, true)
+    vm_define_global(mut vm, "URLPattern", ctor)
+}
+
+priv fn lib_url_pattern(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if op == UP_OP_NEW { return up_new(mut vm, args, is_new) }
+    let at = js_this(mut vm, this_val, CLASS_URL_PATTERN) ?? return SLOT_UNDEF
+    if op == UP_OP_FIELD { return js_field(vm, at, UP_F_PAT + detail.to_u64()) }
+    if op == UP_OP_HAS_REGEXP { return js_field(vm, at, UP_F_HAS_REGEXP) }
+    if op == UP_OP_TEST { return val_bool(up_match(mut vm, at, args, false) is .Some(_)) }
+    if op == UP_OP_EXEC {
+        if val_is_undef(bi_core_arg(args, 0)) { return SLOT_NULL }
+        return up_match(mut vm, at, args, true) ?? SLOT_NULL
+    }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// Init & baseURL processing
+// ---------------------------------------------------------------------------
+
+priv fn up_read_init_obj(mut vm: Vm, obj: Slot) -> Option<UpInit> needs { Js } {
+    let init = up_init_empty()
+    for i in 0..UP_COUNT {
+        let val = js_get(mut vm, obj, UP_NAMES[i]) ?? return .None
+        if !val_is_undef(val) {
+            let text = js_to_text(mut vm, val) ?? return .None
+            up_init_set(mut init, i, text)
+        }
+    }
+    let base = js_get(mut vm, obj, "baseURL") ?? return .None
+    if !val_is_undef(base) {
+        let text = js_to_text(mut vm, base) ?? return .None
+        init.base_url = .Some(text)
+    }
+    .Some(init)
+}
+
+priv fn up_escape_if(s: str, escape: bool) -> str {
+    if escape { up_escape_pattern(s) } else { s }
+}
+
+priv fn up_dirname(path: str) -> str {
+    let slash = bi_web_find_last(path, 47u8)
+    if slash < 0i64 { return "/" }
+    path[0..(slash.to_u64() + 1)].clone()
+}
+
+priv fn up_strip_prefix(s: str, mark: u8) -> str {
+    if s.len() > 0 && s.byte(0) == mark { s[1..s.len()].clone() } else { s }
+}
+
+priv fn up_apply_base(mut result: UpInit, init: UpInit, base: Url, is_pattern: bool) {
+    let has_proto = init.present[UP_PROTOCOL]
+    let has_user = init.present[UP_USERNAME]
+    let has_pass = init.present[UP_PASSWORD]
+    let has_host = init.present[UP_HOSTNAME]
+    let has_port = init.present[UP_PORT]
+    let has_path = init.present[UP_PATHNAME]
+    let has_search = init.present[UP_SEARCH]
+    let has_hash = init.present[UP_HASH]
+
+    if !has_proto { up_init_set(mut result, UP_PROTOCOL, up_escape_if(base.scheme, is_pattern)) }
+    if !is_pattern && !has_proto && !has_host && !has_port && !has_user {
+        up_init_set(mut result, UP_USERNAME, base.username.clone())
+    }
+    if !is_pattern && !has_proto && !has_host && !has_port && !has_user && !has_pass {
+        up_init_set(mut result, UP_PASSWORD, base.password.clone())
+    }
+    if !has_proto && !has_host {
+        up_init_set(mut result, UP_HOSTNAME, up_escape_if(base.host ?? "", is_pattern))
+    }
+    if !has_proto && !has_host && !has_port {
+        up_init_set(mut result, UP_PORT, up_escape_if(base.port, is_pattern))
+    }
+    if !has_proto && !has_host && !has_port && !has_path {
+        up_init_set(mut result, UP_PATHNAME, up_escape_if(base.path, is_pattern))
+    }
+    if !has_proto && !has_host && !has_port && !has_path && !has_search {
+        up_init_set(mut result, UP_SEARCH, up_escape_if(up_strip_prefix(base.query, 63u8), is_pattern))
+    }
+    if !has_proto && !has_host && !has_port && !has_path && !has_search && !has_hash {
+        up_init_set(mut result, UP_HASH, up_escape_if(up_strip_prefix(base.fragment, 35u8), is_pattern))
+    }
+}
+
+priv fn up_process_init(mut vm: Vm, init: UpInit, default_val: str, is_pattern: bool, mut err: str) -> Option<UpInit> needs { Js } {
+    let result = up_init_empty()
+    for i in 0..UP_COUNT { result.values[i] = default_val.clone() }
+    let base_opt: Option<Url> = .None
+    if init.base_url is .Some(base_str) {
+        let parsed = url_parse(mut vm, base_str, .None)
+        if parsed is .None {
+            err = "Invalid baseURL '${base_str}'."
+            return .None
+        }
+        if parsed is .Some(base) {
+            up_apply_base(mut result, init, base, is_pattern)
+            base_opt = .Some(base.clone())
+        }
+    }
+    for i in 0..UP_COUNT {
+        if init.present[i] {
+            let val = init.values[i].clone()
+            if i == UP_PATHNAME && base_opt is .Some(base) {
+                let starts_slash = val.len() > 0 && (val.byte(0) == 47u8 || (val.len() >= 2 && val.byte(0) == 92u8 && val.byte(1) == 47u8))
+                if !starts_slash && !base.opaque && !init.present[UP_PROTOCOL] && !init.present[UP_HOSTNAME] && !init.present[UP_PORT] {
+                    val = "${up_escape_if(up_dirname(base.path), is_pattern)}${val}"
+                }
+            }
+            if is_pattern {
+                if i == UP_PROTOCOL && val.len() > 0 && val.byte(val.len() - 1) == 58u8 {
+                    val = val[0..(val.len() - 1)].clone()
+                } else if i == UP_SEARCH { val = up_strip_prefix(val, 63u8) }
+                else if i == UP_HASH { val = up_strip_prefix(val, 35u8) }
+                up_init_set(mut result, i, val)
+            } else {
+                let proto = result.values[UP_PROTOCOL]
+                let special = proto.len() == 0 || up_is_special_scheme(proto)
+                let enc_proto = if i == UP_PATHNAME && special { "special" } else { proto }
+                let is_ipv6 = i == UP_HOSTNAME && up_is_ipv6_hostname(val)
+                let canon = up_encode_part(mut vm, i, val, enc_proto, is_ipv6, mut err) ?? return .None
+                up_init_set(mut result, i, canon)
+            }
+        }
+    }
+    if result.values[UP_PROTOCOL] == "http" && result.values[UP_PORT] == "80" { result.values[UP_PORT] = "" }
+    else if result.values[UP_PROTOCOL] == "https" && result.values[UP_PORT] == "443" { result.values[UP_PORT] = "" }
+    else if result.values[UP_PROTOCOL] == "ws" && result.values[UP_PORT] == "80" { result.values[UP_PORT] = "" }
+    else if result.values[UP_PROTOCOL] == "wss" && result.values[UP_PORT] == "443" { result.values[UP_PORT] = "" }
+    else if result.values[UP_PROTOCOL] == "ftp" && result.values[UP_PORT] == "21" { result.values[UP_PORT] = "" }
+    .Some(result)
+}
+
+// ---------------------------------------------------------------------------
+// Constructor
+// ---------------------------------------------------------------------------
+
+priv fn up_fail_ctor(mut vm: Vm, msg: str) -> Slot {
+    vm_throw_type(mut vm, "Failed to construct 'URLPattern': ${msg}")
+    SLOT_UNDEF
+}
+
+priv fn up_new(mut vm: Vm, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "URLPattern") { return SLOT_UNDEF }
+    let nt = ops_take_new_target(mut vm)
+    let first = bi_core_arg(args, 0)
+    let second = bi_core_arg(args, 1)
+    let third = bi_core_arg(args, 2)
+
+    let base_arg: Option<str> = .None
+    let opts_slot = SLOT_UNDEF
+    if val_is_str(second) {
+        base_arg = .Some(str_get_utf8(vm.strs, val_as_id(second)))
+        opts_slot = third
+    } else if !val_is_undef(second) {
+        opts_slot = second
+    }
+
+    let ignore_case = false
+    if !val_is_nullish(opts_slot) {
+        if !val_is_obj(opts_slot) { return up_fail_ctor(mut vm, "options must be an object.") }
+        let ic = js_get(mut vm, opts_slot, "ignoreCase") ?? return SLOT_UNDEF
+        ignore_case = ops_truthy(vm, ic)
+    }
+
+    let err = ""
+    let init = up_init_empty()
+    if val_is_undef(first) {
+        if base_arg is .Some(_) { return up_fail_ctor(mut vm, "parameter 1 is not of type 'string'.") }
+    } else if val_is_str(first) {
+        let input_str = str_get_utf8(vm.strs, val_as_id(first))
+        let .Some(parsed) = up_parse_ctor_string(mut vm, input_str, mut err) else {
+            return up_fail_ctor(mut vm, err)
+        }
+        init = parsed
+        if base_arg is .None && !init.present[UP_PROTOCOL] {
+            return up_fail_ctor(mut vm, "A base URL must be provided for a relative constructor string.")
+        }
+        init.base_url = base_arg
+    } else if val_is_obj(first) {
+        if base_arg is .Some(_) { return up_fail_ctor(mut vm, "parameter 1 is not of type 'string'.") }
+        init = up_read_init_obj(mut vm, first) ?? return SLOT_UNDEF
+    } else {
+        return up_fail_ctor(mut vm, "parameter 1 is not of type 'string' and cannot convert to dictionary.")
+    }
+
+    let .Some(processed) = up_process_init(mut vm, init, "*", true, mut err) else {
+        return up_fail_ctor(mut vm, err)
+    }
+
+    let fields: Vec<Slot> = []
+    for _ in 0..UP_F_COUNT { fields.push(SLOT_UNDEF) }
+
+    let has_regexp = false
+    let proto_re_slot = SLOT_UNDEF
+    let proto_is_special = false
+    for i in 0..UP_COUNT {
+        let input_val = processed.values[i]
+        let .Some(compiled) = up_compile_component_with_proto(mut vm, i, input_val, processed.values[UP_PROTOCOL], proto_is_special, ignore_case, mut err) else {
+            return up_fail_ctor(mut vm, "invalid ${UP_NAMES[i]} pattern '${input_val}'. ${err}")
+        }
+        let flags: u8 = if ignore_case && (i == UP_PATHNAME || i == UP_SEARCH || i == UP_HASH) { BI_RE_FLAG_V | BI_RE_FLAG_I } else { BI_RE_FLAG_V }
+        let pat_id = str_alloc(mut vm.strs, compiled.regexp)
+        let .Some(re_slot) = bi_re_new(mut vm, pat_id, flags) else {
+            let _ = js_catch(mut vm)
+            return up_fail_ctor(mut vm, "invalid ${UP_NAMES[i]} pattern '${input_val}'.")
+        }
+        vm_hold(mut vm, re_slot)
+        if i == UP_PROTOCOL {
+            proto_re_slot = re_slot
+            let re_id = val_as_id(re_slot)
+            for scheme in UP_SPECIAL_SCHEMES {
+                let hay_id = str_alloc(mut vm.strs, scheme)
+                let hit = try { bi_re_test_at(mut vm, re_id, hay_id, 0)? } catch { regex.MatchLimitExceeded { .. } => .None }
+                if hit is .Some(_) { proto_is_special = true; break }
+            }
+        }
+        let name_slots: Vec<Slot> = []
+        for name in compiled.names { name_slots.push(js_text(mut vm, name)) }
+        let names_arr = js_array(mut vm, name_slots)
+        vm_hold(mut vm, names_arr)
+        let pat_slot = js_text(mut vm, compiled.pattern)
+        vm_hold(mut vm, pat_slot)
+        fields[UP_F_PAT + i] = pat_slot
+        fields[UP_F_RE + i] = re_slot
+        fields[UP_F_NAMES + i] = names_arr
+        if compiled.has_regexp { has_regexp = true }
+    }
+    fields[UP_F_HAS_REGEXP] = val_bool(has_regexp)
+    let made = js_new(mut vm, CLASS_URL_PATTERN, false, fields) ?? return SLOT_UNDEF
+    ops_over_target(mut vm, nt, made)
+}
+
+// ---------------------------------------------------------------------------
+// Matching (`test` and `exec`)
+// ---------------------------------------------------------------------------
+
+priv fn up_resolve_match_input(mut vm: Vm, first: Slot, second: Slot) -> Option<(Vec<str>, Vec<Slot>)> needs { Js } {
+    if val_is_undef(first) { return .None }
+    let has_base = !val_is_undef(second)
+    let base_slot = SLOT_UNDEF
+    let base_str: Option<str> = .None
+    if has_base {
+        let b = js_to_text(mut vm, second) ?? return .None
+        base_slot = js_text(mut vm, b)
+        base_str = .Some(b)
+    }
+    let inputs: Vec<Slot> = if has_base { [first, base_slot] } else { [first] }
+    let values: Vec<str> = []
+    if val_is_obj(first) {
+        if has_base {
+            vm_throw_type(mut vm, "parameter 1 is not of type 'string'.")
+            return .None
+        }
+        let init = up_read_init_obj(mut vm, first) ?? return .None
+        let err = ""
+        let .Some(processed) = up_process_init(mut vm, init, "", false, mut err) else { return .None }
+        return .Some((processed.values, inputs))
+    }
+    let input_str = js_to_text(mut vm, first) ?? return .None
+    let base_url: Option<Url> = .None
+    if base_str is .Some(b) {
+        base_url = url_parse(mut vm, b, .None)
+        if base_url is .None { return .None }
+    }
+    let .Some(u) = url_parse(mut vm, input_str, base_url) else { return .None }
+    values.push(u.scheme)
+    values.push(u.username)
+    values.push(u.password)
+    values.push(u.host ?? "")
+    values.push(u.port)
+    values.push(u.path)
+    values.push(up_strip_prefix(u.query, 63u8))
+    values.push(up_strip_prefix(u.fragment, 35u8))
+    .Some((values, inputs))
+}
+
+priv fn up_match(mut vm: Vm, at: u64, args: Vec<Slot>, want_result: bool) -> Option<Slot> needs { Js } {
+    let first = bi_core_arg(args, 0)
+    let second = bi_core_arg(args, 1)
+    let (values, inputs) = up_resolve_match_input(mut vm, first, second) ?? return .None
+    let result_id: u32 = if want_result { js_object(mut vm) } else { 0u32 }
+    if want_result {
+        vm_hold(mut vm, val_obj(result_id))
+        let arr = js_array(mut vm, inputs)
+        let _ = js_set(mut vm, val_obj(result_id), "inputs", arr)
+    }
+    for i in 0..UP_COUNT {
+        let re_slot = js_field(vm, at, UP_F_RE + i)
+        let re_id = val_as_id(re_slot)
+        let val_id = str_alloc(mut vm.strs, values[i])
+        if !want_result {
+            let hit = try { bi_re_test_at(mut vm, re_id, val_id, 0)? } catch { regex.MatchLimitExceeded { .. } => .None }
+            if hit is .None { return .None }
+            continue
+        }
+        let .Some(matched) = (try { bi_re_match_at(mut vm, re_id, val_id, 0)? } catch { regex.MatchLimitExceeded { .. } => .None }) else {
+            return .None
+        }
+        vm_hold(mut vm, matched.value)
+        let comp = js_object(mut vm)
+        vm_hold(mut vm, val_obj(comp))
+        let _ = js_set(mut vm, val_obj(comp), "input", val_str(val_id))
+        let groups = js_object(mut vm)
+        vm_hold(mut vm, val_obj(groups))
+        let names_slot = js_field(vm, at, UP_F_NAMES + i)
+        let names_arr = vm.heap.objs[val_as_id(names_slot)].payload.to_u64()
+        let match_arr = vm.heap.objs[val_as_id(matched.value)].payload.to_u64()
+        for g in 0..vm.heap.arrays[names_arr].len() {
+            let name_slot = vm.heap.arrays[names_arr][g]
+            let key = str_intern(mut vm.strs, str_get_utf8(vm.strs, val_as_id(name_slot)))
+            let cap = if g + 1 < vm.heap.arrays[match_arr].len() { vm.heap.arrays[match_arr][g + 1] } else { SLOT_UNDEF }
+            obj_define_prop(mut vm.heap, groups, key, false, cap, PROP_DEFAULT)
+        }
+        let _ = js_set(mut vm, val_obj(comp), "groups", val_obj(groups))
+        let _ = js_set(mut vm, val_obj(result_id), UP_NAMES[i], val_obj(comp))
+    }
+    .Some(if want_result { val_obj(result_id) } else { SLOT_TRUE })
+}

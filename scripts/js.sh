@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 # In dependency order: a class must come after the one it extends.
 shared=(wasm web clone base encoding lib/web-streams-polyfill/library streams form keys subtle context language
-    lib/urlpattern-polyfill/library global messages names)
+    global messages names)
 command=(intl command/graph command/answers command/hooks command/shared command/stack command/load command/events command/start command/close)
 guest=(command/graph guest/start)
 

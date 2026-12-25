@@ -1,6 +1,5 @@
 // The classes of js/lib, as the rest of js/ sees them: names of the runtime that they are joined into.
 import type * as Web from "./lib/web-streams-polyfill/ponyfill.d.mts";
-import type * as Pattern from "./lib/urlpattern-polyfill/types.d.ts";
 
 declare global {
   type QueuingStrategy = Web.QueuingStrategy<unknown>;
@@ -17,5 +16,4 @@ declare global {
   const WritableStreamDefaultWriter: typeof Web.WritableStreamDefaultWriter;
   const CountQueuingStrategy: typeof Web.CountQueuingStrategy;
   const ByteLengthQueuingStrategy: typeof Web.ByteLengthQueuingStrategy;
-  const URLPattern: typeof Pattern.URLPattern;
 }

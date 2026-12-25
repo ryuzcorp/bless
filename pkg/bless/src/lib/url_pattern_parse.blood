@@ -1,0 +1,1080 @@
+/// Tokenizer, pattern parser, constructor string parser, pattern/regexp generators,
+/// and per-component canonicalizers for the WHATWG URLPattern standard.
+namespace ps
+
+// Component indices in spec order.
+priv const UP_PROTOCOL: u64 = 0
+priv const UP_USERNAME: u64 = 1
+priv const UP_PASSWORD: u64 = 2
+priv const UP_HOSTNAME: u64 = 3
+priv const UP_PORT: u64 = 4
+priv const UP_PATHNAME: u64 = 5
+priv const UP_SEARCH: u64 = 6
+priv const UP_HASH: u64 = 7
+priv const UP_COUNT: u64 = 8
+
+priv const UP_NAMES: [str; 8] = ["protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"]
+priv const UP_SPECIAL_SCHEMES: [str; 6] = ["ftp", "file", "http", "https", "ws", "wss"]
+
+// Part types.
+priv const UP_PART_FULL_WILDCARD: u8 = 0u8
+priv const UP_PART_SEGMENT_WILDCARD: u8 = 1u8
+priv const UP_PART_REGEXP: u8 = 2u8
+priv const UP_PART_FIXED: u8 = 3u8
+
+// Modifiers.
+priv const UP_MOD_ZERO_OR_MORE: u8 = 0u8
+priv const UP_MOD_OPTIONAL: u8 = 1u8
+priv const UP_MOD_ONE_OR_MORE: u8 = 2u8
+priv const UP_MOD_NONE: u8 = 3u8
+
+// Token types.
+priv const UP_TOK_OPEN: u8 = 0u8
+priv const UP_TOK_CLOSE: u8 = 1u8
+priv const UP_TOK_REGEXP: u8 = 2u8
+priv const UP_TOK_NAME: u8 = 3u8
+priv const UP_TOK_CHAR: u8 = 4u8
+priv const UP_TOK_ESCAPED: u8 = 5u8
+priv const UP_TOK_MODIFIER: u8 = 6u8
+priv const UP_TOK_ASTERISK: u8 = 7u8
+priv const UP_TOK_END: u8 = 8u8
+priv const UP_TOK_INVALID: u8 = 9u8
+
+// Constructor string parser states.
+priv const UP_ST_INIT: u8 = 0u8
+priv const UP_ST_PROTOCOL: u8 = 1u8
+priv const UP_ST_AUTHORITY: u8 = 2u8
+priv const UP_ST_USERNAME: u8 = 3u8
+priv const UP_ST_PASSWORD: u8 = 4u8
+priv const UP_ST_HOSTNAME: u8 = 5u8
+priv const UP_ST_PORT: u8 = 6u8
+priv const UP_ST_PATHNAME: u8 = 7u8
+priv const UP_ST_SEARCH: u8 = 8u8
+priv const UP_ST_HASH: u8 = 9u8
+priv const UP_ST_DONE: u8 = 10u8
+
+priv struct UpToken {
+    kind: u8,
+    start: u64,
+    end: u64,
+    value: str,
+}
+
+priv struct UpPart {
+    kind: u8,
+    name: str,
+    prefix: str,
+    value: str,
+    suffix: str,
+    modifier: u8,
+    has_custom_name: bool,
+}
+
+priv struct UpOptions {
+    delimiter: str,
+    prefix: str,
+    ignore_case: bool,
+}
+
+priv struct UpInit {
+    values: Vec<str>,
+    present: Vec<bool>,
+    base_url: Option<str>,
+}
+
+priv struct UpCompiled {
+    pattern: str,
+    regexp: str,
+    names: Vec<str>,
+    has_regexp: bool,
+}
+
+priv fn up_init_empty() -> UpInit {
+    let values: Vec<str> = []
+    let present: Vec<bool> = []
+    for _ in 0..UP_COUNT {
+        values.push("")
+        present.push(false)
+    }
+    UpInit { values, present, base_url: .None }
+}
+
+priv fn up_init_set(mut init: UpInit, idx: u64, value: str) {
+    init.values[idx] = value.clone()
+    init.present[idx] = true
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 code points & identifier checks
+// ---------------------------------------------------------------------------
+
+/// Decodes one UTF-8 scalar at `at` and returns `(code_point, next_byte)`.
+priv fn up_decode_cp(s: str, at: u64) -> (u32, u64) {
+    let b = s.byte(at).to_u32()
+    if b < 0x80u32 { return (b, at + 1) }
+    let width = bi_web_utf8_width(b.to_u8())
+    if at + width > s.len() { return (0xFFFDu32, at + 1) }
+    let cp = if width == 2 { b & 0x1Fu32 } else if width == 3 { b & 0x0Fu32 } else { b & 0x07u32 }
+    let k: u64 = 1
+    while k < width {
+        cp = (cp << 6u32) | (s.byte(at + k).to_u32() & 0x3Fu32)
+        k += 1
+    }
+    (cp, at + width)
+}
+
+priv fn up_is_name_cp(cp: u32, first: bool) -> bool {
+    if cp == 0x24u32 || cp == 0x5Fu32 { return true }
+    if first { return regex.ucd.is_id_start(cp) }
+    if cp == 0x200Cu32 || cp == 0x200Du32 { return true }
+    regex.ucd.is_id_continue(cp)
+}
+
+priv fn up_is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) > 127u8 { return false }
+    }
+    true
+}
+
+priv fn up_is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+// ---------------------------------------------------------------------------
+// Escaping
+// ---------------------------------------------------------------------------
+
+/// Escapes URLPattern syntax characters: `+ * ? : { } ( ) \`.
+priv fn up_escape_pattern(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 43u8 || b == 42u8 || b == 63u8 || b == 58u8 || b == 123u8 || b == 125u8 || b == 40u8 || b == 41u8 || b == 92u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out
+}
+
+/// Escapes ECMAScript regexp syntax characters: `. + * ? ^ $ { } ( ) [ ] | / \`.
+priv fn up_escape_regexp(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 46u8 || b == 43u8 || b == 42u8 || b == 63u8 || b == 94u8 || b == 36u8
+            || b == 123u8 || b == 125u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8
+            || b == 124u8 || b == 47u8 || b == 92u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out
+}
+
+priv fn up_is_special_char(tok: UpToken, ch: u8) -> bool {
+    if tok.value.len() != 1 || tok.value.byte(0) != ch { return false }
+    tok.kind == UP_TOK_CHAR || tok.kind == UP_TOK_ESCAPED || tok.kind == UP_TOK_INVALID
+}
+
+priv fn up_is_group_open(tok: UpToken) -> bool { tok.kind == UP_TOK_OPEN }
+priv fn up_is_group_close(tok: UpToken) -> bool { tok.kind == UP_TOK_CLOSE }
+
+priv fn up_modifier_str(modifier: u8) -> str {
+    if modifier == UP_MOD_ZERO_OR_MORE { return "*" }
+    if modifier == UP_MOD_OPTIONAL { return "?" }
+    if modifier == UP_MOD_ONE_OR_MORE { return "+" }
+    ""
+}
+
+priv fn up_modifier_from(s: str) -> u8 {
+    if s == "?" { return UP_MOD_OPTIONAL }
+    if s == "*" { return UP_MOD_ZERO_OR_MORE }
+    if s == "+" { return UP_MOD_ONE_OR_MORE }
+    UP_MOD_NONE
+}
+
+// ---------------------------------------------------------------------------
+// Tokenizer
+// ---------------------------------------------------------------------------
+
+priv fn up_tok_invalid(mut tokens: Vec<UpToken>, input: str, start: u64, next: u64, strict: bool, mut err: str, msg: str) -> bool {
+    if strict {
+        err = msg.clone()
+        return false
+    }
+    tokens.push(UpToken { kind: UP_TOK_INVALID, start, end: next, value: input[start..next].clone() })
+    true
+}
+
+priv fn up_tok_name(mut tokens: Vec<UpToken>, input: str, start: u64, strict: bool, mut err: str) -> Option<u64> {
+    let pos = start + 1
+    let first = true
+    while pos < input.len() {
+        let (cp, next) = up_decode_cp(input, pos)
+        if !up_is_name_cp(cp, first) { break }
+        first = false
+        pos = next
+    }
+    if pos == start + 1 {
+        let after = if start + 1 <= input.len() { start + 1 } else { input.len() }
+        if !up_tok_invalid(mut tokens, input, start, after, strict, mut err, "Missing parameter name at ${start}.") { return .None }
+        return .Some(after)
+    }
+    tokens.push(UpToken { kind: UP_TOK_NAME, start, end: pos, value: input[(start + 1)..pos].clone() })
+    .Some(pos)
+}
+
+priv fn up_tok_regexp(mut tokens: Vec<UpToken>, input: str, start: u64, strict: bool, mut err: str) -> Option<u64> {
+    let paren_depth: u64 = 1
+    let pos = start + 1
+    let fail_after = start + 1
+    if pos >= input.len() {
+        if !up_tok_invalid(mut tokens, input, start, fail_after, strict, mut err, "Unbalanced regexp group at ${start}.") { return .None }
+        return .Some(fail_after)
+    }
+    if input.byte(pos) == 63u8 {
+        if !up_tok_invalid(mut tokens, input, start, fail_after, strict, mut err, "Pattern cannot start with '?' at ${pos}.") { return .None }
+        return .Some(fail_after)
+    }
+    let body_start = pos
+    let body_end = pos
+    while pos < input.len() {
+        let (cp, next) = up_decode_cp(input, pos)
+        if cp > 127u32 {
+            if !up_tok_invalid(mut tokens, input, start, fail_after, strict, mut err, "Invalid character in regexp group at ${pos}.") { return .None }
+            return .Some(fail_after)
+        }
+        if cp == 92u32 {
+            if next >= input.len() {
+                if !up_tok_invalid(mut tokens, input, start, fail_after, strict, mut err, "Unexpected end of regexp escape at ${pos}.") { return .None }
+                return .Some(fail_after)
+            }
+            let (cp2, next2) = up_decode_cp(input, next)
+            if cp2 > 127u32 {
+                if !up_tok_invalid(mut tokens, input, start, fail_after, strict, mut err, "Invalid escaped character in regexp group at ${next}.") { return .None }
+                return .Some(fail_after)
+            }
+            pos = next2
+            continue
+        }
+        if cp == 41u32 {
+            paren_depth -= 1
+            if paren_depth == 0 {
+                body_end = pos
+                pos = next
+                break
+            }
+        } else if cp == 40u32 {
+            paren_depth += 1
+            if next >= input.len() || input.byte(next) != 63u8 {
+                if !up_tok_invalid(mut tokens, input, start, fail_after, strict, mut err, "Capturing groups are not allowed at ${pos}.") { return .None }
+                return .Some(fail_after)
+            }
+        }
+        pos = next
+    }
+    if paren_depth != 0 {
+        if !up_tok_invalid(mut tokens, input, start, fail_after, strict, mut err, "Unbalanced regexp group at ${start}.") { return .None }
+        return .Some(fail_after)
+    }
+    if body_end == body_start {
+        if !up_tok_invalid(mut tokens, input, start, fail_after, strict, mut err, "Missing regexp pattern at ${start}.") { return .None }
+        return .Some(fail_after)
+    }
+    tokens.push(UpToken { kind: UP_TOK_REGEXP, start, end: pos, value: input[body_start..body_end].clone() })
+    .Some(pos)
+}
+
+priv fn up_tokenize(input: str, strict: bool, mut err: str) -> Option<Vec<UpToken>> {
+    let tokens: Vec<UpToken> = []
+    let i: u64 = 0
+    while i < input.len() {
+        let (cp, next) = up_decode_cp(input, i)
+        if cp == 42u32 {
+            tokens.push(UpToken { kind: UP_TOK_ASTERISK, start: i, end: next, value: "*" })
+            i = next
+        } else if cp == 43u32 || cp == 63u32 {
+            tokens.push(UpToken { kind: UP_TOK_MODIFIER, start: i, end: next, value: input[i..next].clone() })
+            i = next
+        } else if cp == 92u32 {
+            if next >= input.len() {
+                if !up_tok_invalid(mut tokens, input, i, next, strict, mut err, "Unexpected end of input at ${i}.") { return .None }
+                i = next
+            } else {
+                let (_, end) = up_decode_cp(input, next)
+                tokens.push(UpToken { kind: UP_TOK_ESCAPED, start: i, end, value: input[next..end].clone() })
+                i = end
+            }
+        } else if cp == 123u32 {
+            tokens.push(UpToken { kind: UP_TOK_OPEN, start: i, end: next, value: "{" })
+            i = next
+        } else if cp == 125u32 {
+            tokens.push(UpToken { kind: UP_TOK_CLOSE, start: i, end: next, value: "}" })
+            i = next
+        } else if cp == 58u32 {
+            i = up_tok_name(mut tokens, input, i, strict, mut err) ?? return .None
+        } else if cp == 40u32 {
+            i = up_tok_regexp(mut tokens, input, i, strict, mut err) ?? return .None
+        } else {
+            tokens.push(UpToken { kind: UP_TOK_CHAR, start: i, end: next, value: input[i..next].clone() })
+            i = next
+        }
+    }
+    tokens.push(UpToken { kind: UP_TOK_END, start: i, end: i, value: "" })
+    .Some(tokens)
+}
+
+// ---------------------------------------------------------------------------
+// Component canonicalizers (using engine's URL helpers)
+// ---------------------------------------------------------------------------
+
+priv fn up_is_special_scheme(scheme: str) -> bool {
+    for s in UP_SPECIAL_SCHEMES {
+        if s == scheme { return true }
+    }
+    false
+}
+
+priv fn up_canon_protocol(value: str, mut err: str) -> Option<str> {
+    if value.len() == 0 { return .Some("") }
+    let s = bi_web_drop_breaks(value)
+    s.push(":")
+    let colon = bi_web_scheme_colon(s)
+    if colon < 0i64 {
+        err = "Invalid protocol '${value}'."
+        return .None
+    }
+    .Some(bi_web_lower_ascii(s[0..colon.to_u64()]))
+}
+
+priv fn up_canon_username(value: str) -> str {
+    if value.len() == 0 { return "" }
+    url_encoded(value, URL_KEEP_USERINFO)
+}
+
+priv fn up_canon_password(value: str) -> str {
+    if value.len() == 0 { return "" }
+    url_encoded(value, URL_KEEP_USERINFO)
+}
+
+priv fn up_is_ipv6_hostname(input: str) -> bool {
+    if input.len() < 2 { return false }
+    let b0 = input.byte(0)
+    if b0 == 91u8 { return true }
+    if (b0 == 92u8 || b0 == 123u8) && input.byte(1) == 91u8 { return true }
+    false
+}
+
+priv fn up_canon_ipv6(value: str, mut err: str) -> Option<str> {
+    let out = std.text.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !up_is_hex_digit(b) && b != 91u8 && b != 93u8 && b != 58u8 {
+            err = "Invalid IPv6 hostname '${value}'."
+            return .None
+        }
+        out.push_byte(if b >= 65u8 && b <= 70u8 { b + 32u8 } else { b })
+    }
+    .Some(out)
+}
+
+priv fn up_canon_hostname(mut vm: Vm, value: str, mut err: str) -> Option<str> needs { std.sys.Clock } {
+    if value.len() == 0 { return .Some("") }
+    let dummy = url_new("http")
+    dummy.host = .Some("dummy.invalid")
+    if !url_assign(mut vm, mut dummy, BI_WEB_U_HOSTNAME, value) {
+        err = "Invalid hostname '${value}'."
+        return .None
+    }
+    .Some(dummy.host ?? "")
+}
+
+priv fn up_canon_port(value: str, protocol: str, mut err: str) -> Option<str> {
+    if value.len() == 0 { return .Some("") }
+    let s = bi_web_drop_breaks(value)
+    if s.len() == 0 { return .Some("") }
+    let p = url_port(protocol, s)
+    if p is .None {
+        err = "Invalid port '${value}'."
+        return .None
+    }
+    p
+}
+
+priv fn up_canon_pathname(mut vm: Vm, value: str) -> str needs { std.sys.Clock } {
+    if value.len() == 0 { return "" }
+    let leading = value.byte(0) == 47u8
+    let modified = if leading { value.clone() } else { "/-${value}" }
+    let dummy = url_new("http")
+    dummy.host = .Some("dummy.invalid")
+    let _ = url_assign(mut vm, mut dummy, BI_WEB_U_PATHNAME, modified)
+    if leading { return dummy.path }
+    if dummy.path.len() >= 2 { return dummy.path[2..dummy.path.len()].clone() }
+    dummy.path
+}
+
+priv fn up_canon_opaque_pathname(value: str) -> str {
+    if value.len() == 0 { return "" }
+    url_encoded(value, URL_KEEP_C0)
+}
+
+priv fn up_canon_search(value: str) -> str {
+    if value.len() == 0 { return "" }
+    let s = bi_web_drop_breaks(value)
+    let from: u64 = if s.len() > 0 && s.byte(0) == 63u8 { 1 } else { 0 }
+    url_encoded(s[from..s.len()], URL_KEEP_QUERY)
+}
+
+priv fn up_canon_hash(value: str) -> str {
+    if value.len() == 0 { return "" }
+    let s = bi_web_drop_breaks(value)
+    let from: u64 = if s.len() > 0 && s.byte(0) == 35u8 { 1 } else { 0 }
+    url_encoded(s[from..s.len()], URL_KEEP_FRAGMENT)
+}
+
+priv fn up_encode_part(mut vm: Vm, idx: u64, value: str, protocol: str, is_ipv6: bool, mut err: str) -> Option<str> needs { std.sys.Clock } {
+    if idx == UP_PROTOCOL { return up_canon_protocol(value, mut err) }
+    if idx == UP_USERNAME { return .Some(up_canon_username(value)) }
+    if idx == UP_PASSWORD { return .Some(up_canon_password(value)) }
+    if idx == UP_HOSTNAME {
+        return if is_ipv6 { up_canon_ipv6(value, mut err) } else { up_canon_hostname(mut vm, value, mut err) }
+    }
+    if idx == UP_PORT { return up_canon_port(value, protocol, mut err) }
+    if idx == UP_PATHNAME {
+        return .Some(if value.len() > 0 && protocol == "special" { up_canon_pathname(mut vm, value) } else { up_canon_opaque_pathname(value) })
+    }
+    if idx == UP_SEARCH { return .Some(up_canon_search(value)) }
+    .Some(up_canon_hash(value))
+}
+
+priv fn up_component_options(idx: u64, special_proto: bool, ignore_case: bool) -> UpOptions {
+    if idx == UP_HOSTNAME { return UpOptions { delimiter: ".", prefix: "", ignore_case: false } }
+    if idx == UP_PATHNAME && special_proto { return UpOptions { delimiter: "/", prefix: "/", ignore_case } }
+    if idx == UP_PATHNAME || idx == UP_SEARCH || idx == UP_HASH { return UpOptions { delimiter: "", prefix: "", ignore_case } }
+    UpOptions { delimiter: "", prefix: "", ignore_case: false }
+}
+
+// ---------------------------------------------------------------------------
+// Pattern parser
+// ---------------------------------------------------------------------------
+
+priv struct UpParser {
+    tokens: Vec<UpToken>,
+    pos: u64,
+    parts: Vec<UpPart>,
+    pending: str,
+    names: Vec<str>,
+    anon_idx: u64,
+    opts: UpOptions,
+    encode_idx: u64,
+    encode_proto: str,
+    encode_ipv6: bool,
+}
+
+priv fn up_try_consume(mut p: UpParser, kind: u8) -> Option<str> {
+    if p.pos < p.tokens.len() && p.tokens[p.pos].kind == kind {
+        let val = p.tokens[p.pos].value.clone()
+        p.pos += 1
+        return .Some(val)
+    }
+    .None
+}
+
+priv fn up_try_modifier(mut p: UpParser) -> str {
+    up_try_consume(mut p, UP_TOK_MODIFIER) ?? (up_try_consume(mut p, UP_TOK_ASTERISK) ?? "")
+}
+
+priv fn up_must_consume(mut p: UpParser, kind: u8, mut err: str) -> Option<str> {
+    let got = up_try_consume(mut p, kind)
+    if got is .Some(_) { return got }
+    let at = if p.pos < p.tokens.len() { p.tokens[p.pos].start } else { 0 }
+    err = "Unexpected token at ${at}."
+    .None
+}
+
+priv fn up_consume_text(mut p: UpParser) -> str {
+    let out = ""
+    while true {
+        let tok = up_try_consume(mut p, UP_TOK_CHAR) ?? (up_try_consume(mut p, UP_TOK_ESCAPED) ?? break)
+        out.push(tok)
+    }
+    out
+}
+
+priv fn up_has_name(names: Vec<str>, name: str) -> bool {
+    for existing in names {
+        if existing == name { return true }
+    }
+    false
+}
+
+priv fn up_flush_pending(mut vm: Vm, mut p: UpParser, mut err: str) -> bool needs { std.sys.Clock } {
+    if p.pending.len() == 0 { return true }
+    let encoded = up_encode_part(mut vm, p.encode_idx, p.pending, p.encode_proto, p.encode_ipv6, mut err) ?? return false
+    p.pending = ""
+    p.parts.push(UpPart {
+        kind: UP_PART_FIXED,
+        name: "",
+        prefix: "",
+        value: encoded,
+        suffix: "",
+        modifier: UP_MOD_NONE,
+        has_custom_name: false,
+    })
+    true
+}
+
+priv fn up_add_part(mut vm: Vm, mut p: UpParser, prefix: str, name: str, value: str, suffix: str, mod_str: str, mut err: str) -> bool needs { std.sys.Clock } {
+    let modifier = up_modifier_from(mod_str)
+    if name.len() == 0 && value.len() == 0 && modifier == UP_MOD_NONE {
+        p.pending.push(prefix)
+        return true
+    }
+    if !up_flush_pending(mut vm, mut p, mut err) { return false }
+    if name.len() == 0 && value.len() == 0 {
+        if prefix.len() == 0 { return true }
+        let enc_val = up_encode_part(mut vm, p.encode_idx, prefix, p.encode_proto, p.encode_ipv6, mut err) ?? return false
+        p.parts.push(UpPart {
+            kind: UP_PART_FIXED,
+            name: "",
+            prefix: "",
+            value: enc_val,
+            suffix: "",
+            modifier,
+            has_custom_name: false,
+        })
+        return true
+    }
+    let kind = UP_PART_REGEXP
+    let part_val = value.clone()
+    let seg_wild = up_segment_wildcard(p.opts.delimiter)
+    if value.len() == 0 || value == seg_wild {
+        kind = UP_PART_SEGMENT_WILDCARD
+        part_val = ""
+    } else if value == "*" || value == ".*" {
+        kind = UP_PART_FULL_WILDCARD
+        part_val = ""
+    }
+    let has_custom = name.len() > 0
+    let final_name = if has_custom { name.clone() } else {
+        let idx_str = "${p.anon_idx}"
+        p.anon_idx += 1
+        idx_str
+    }
+    if up_has_name(p.names, final_name) {
+        err = "Duplicate name '${final_name}'."
+        return false
+    }
+    p.names.push(final_name.clone())
+    let enc_prefix = up_encode_part(mut vm, p.encode_idx, prefix, p.encode_proto, p.encode_ipv6, mut err) ?? return false
+    let enc_suffix = up_encode_part(mut vm, p.encode_idx, suffix, p.encode_proto, p.encode_ipv6, mut err) ?? return false
+    p.parts.push(UpPart {
+        kind,
+        name: final_name,
+        prefix: enc_prefix,
+        value: part_val,
+        suffix: enc_suffix,
+        modifier,
+        has_custom_name: has_custom,
+    })
+    true
+}
+
+priv fn up_parse_parts(mut vm: Vm, input: str, idx: u64, encode_proto: str, encode_ipv6: bool, opts: UpOptions, mut err: str) -> Option<Vec<UpPart>> needs { std.sys.Clock } {
+    let tokens = up_tokenize(input, true, mut err) ?? return .None
+    let p = UpParser {
+        tokens,
+        pos: 0,
+        parts: [],
+        pending: "",
+        names: [],
+        anon_idx: 0,
+        opts: opts.clone(),
+        encode_idx: idx,
+        encode_proto: encode_proto.clone(),
+        encode_ipv6,
+    }
+    while p.pos < p.tokens.len() {
+        let char_tok = up_try_consume(mut p, UP_TOK_CHAR)
+        let name_tok = up_try_consume(mut p, UP_TOK_NAME)
+        let regex_tok = up_try_consume(mut p, UP_TOK_REGEXP)
+        if name_tok is .None && regex_tok is .None {
+            regex_tok = up_try_consume(mut p, UP_TOK_ASTERISK)
+        }
+        if name_tok is .Some(_) || regex_tok is .Some(_) {
+            let prefix = char_tok ?? ""
+            if prefix.len() > 0 && !p.opts.prefix.contains(prefix) {
+                p.pending.push(prefix)
+                prefix = ""
+            }
+            if !up_flush_pending(mut vm, mut p, mut err) { return .None }
+            let mod_str = up_try_modifier(mut p)
+            if !up_add_part(mut vm, mut p, prefix, name_tok ?? "", regex_tok ?? "", "", mod_str, mut err) { return .None }
+            continue
+        }
+        let lit = if char_tok is .Some(_) { char_tok } else { up_try_consume(mut p, UP_TOK_ESCAPED) }
+        if lit is .Some(text) {
+            p.pending.push(text)
+            continue
+        }
+        if up_try_consume(mut p, UP_TOK_OPEN) is .Some(_) {
+            let prefix = up_consume_text(mut p)
+            let gname = up_try_consume(mut p, UP_TOK_NAME) ?? ""
+            let greg = up_try_consume(mut p, UP_TOK_REGEXP) ?? (up_try_consume(mut p, UP_TOK_ASTERISK) ?? "")
+            let suffix = up_consume_text(mut p)
+            let _ = up_must_consume(mut p, UP_TOK_CLOSE, mut err) ?? return .None
+            let mod_str = up_try_modifier(mut p)
+            if !up_add_part(mut vm, mut p, prefix, gname, greg, suffix, mod_str, mut err) { return .None }
+            continue
+        }
+        let _ = up_must_consume(mut p, UP_TOK_END, mut err) ?? return .None
+    }
+    if !up_flush_pending(mut vm, mut p, mut err) { return .None }
+    .Some(p.parts)
+}
+
+// ---------------------------------------------------------------------------
+// RegExp and pattern string generators
+// ---------------------------------------------------------------------------
+
+priv fn up_segment_wildcard(delimiter: str) -> str {
+    if delimiter.len() == 0 { return "[^]+?" }
+    "[^${up_escape_regexp(delimiter)}]+?"
+}
+
+priv fn up_generate_regexp(parts: Vec<UpPart>, opts: UpOptions) -> (str, Vec<str>, bool) {
+    let out = std.text.with_capacity(64)
+    let names: Vec<str> = []
+    let has_regexp = false
+    out.push("^")
+    let seg_wild = up_segment_wildcard(opts.delimiter)
+    for part in parts {
+        if part.kind == UP_PART_FIXED {
+            if part.modifier == UP_MOD_NONE {
+                out.push(up_escape_regexp(part.value))
+            } else {
+                out.push("(?:${up_escape_regexp(part.value)})${up_modifier_str(part.modifier)}")
+            }
+            continue
+        }
+        if part.kind == UP_PART_REGEXP { has_regexp = true }
+        names.push(part.name.clone())
+        let body = if part.kind == UP_PART_FULL_WILDCARD { ".*" } else if part.kind == UP_PART_SEGMENT_WILDCARD { seg_wild } else { part.value }
+        let prefix = up_escape_regexp(part.prefix)
+        let suffix = up_escape_regexp(part.suffix)
+        if part.modifier == UP_MOD_NONE {
+            if prefix.len() > 0 || suffix.len() > 0 {
+                out.push("(?:${prefix}(${body})${suffix})")
+            } else {
+                out.push("(${body})")
+            }
+        } else if part.modifier == UP_MOD_OPTIONAL {
+            out.push("(?:${prefix}(${body})${suffix})?")
+        } else {
+            let plus = if part.modifier == UP_MOD_ZERO_OR_MORE { "?" } else { "" }
+            out.push("(?:${prefix}((?:${body})(?:${suffix}${prefix}(?:${body}))*)${suffix})${plus}")
+        }
+    }
+    out.push("$")
+    (out, names, has_regexp)
+}
+
+priv fn up_starts_with_name_cont(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let (cp, _) = up_decode_cp(s, 0)
+    up_is_name_cp(cp, false)
+}
+
+priv fn up_part_needs_grouping(parts: Vec<UpPart>, i: u64, opts: UpOptions) -> bool {
+    let part = parts[i]
+    if part.suffix.len() > 0 { return true }
+    if part.prefix.len() > 0 && (part.prefix.len() != 1 || !opts.prefix.contains(part.prefix)) { return true }
+    if part.has_custom_name && part.kind == UP_PART_SEGMENT_WILDCARD && part.modifier == UP_MOD_NONE && i + 1 < parts.len() {
+        let next = parts[i + 1]
+        if next.prefix.len() == 0 && next.suffix.len() == 0 {
+            if next.kind == UP_PART_FIXED {
+                if up_starts_with_name_cont(next.value) { return true }
+            } else if !next.has_custom_name {
+                return true
+            }
+        }
+    }
+    if part.prefix.len() == 0 && i > 0 {
+        let prev = parts[i - 1]
+        if prev.kind == UP_PART_FIXED && prev.value.len() > 0 {
+            let last = prev.value[(prev.value.len() - 1)..prev.value.len()]
+            if opts.prefix.contains(last) { return true }
+        }
+    }
+    false
+}
+
+priv fn up_generate_pattern(parts: Vec<UpPart>, opts: UpOptions) -> str {
+    let out = std.text.with_capacity(64)
+    let seg_wild = up_segment_wildcard(opts.delimiter)
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.kind == UP_PART_FIXED {
+            if part.modifier == UP_MOD_NONE {
+                out.push(up_escape_pattern(part.value))
+            } else {
+                out.push("{${up_escape_pattern(part.value)}}${up_modifier_str(part.modifier)}")
+            }
+            continue
+        }
+        let needs_group = up_part_needs_grouping(parts, i, opts)
+        if needs_group { out.push("{") }
+        out.push(up_escape_pattern(part.prefix))
+        if part.has_custom_name { out.push(":${part.name}") }
+        if part.kind == UP_PART_REGEXP {
+            out.push("(${part.value})")
+        } else if part.kind == UP_PART_SEGMENT_WILDCARD {
+            if !part.has_custom_name { out.push("(${seg_wild})") }
+        } else {
+            let prev_ok = i == 0 || parts[i - 1].kind == UP_PART_FIXED || parts[i - 1].modifier != UP_MOD_NONE || needs_group || part.prefix.len() > 0
+            if !part.has_custom_name && prev_ok { out.push("*") } else { out.push("(.*)") }
+        }
+        if part.kind == UP_PART_SEGMENT_WILDCARD && part.has_custom_name && up_starts_with_name_cont(part.suffix) {
+            out.push("\\")
+        }
+        out.push(up_escape_pattern(part.suffix))
+        if needs_group { out.push("}") }
+        if part.modifier != UP_MOD_NONE { out.push(up_modifier_str(part.modifier)) }
+    }
+    out
+}
+
+priv fn up_compile_component(mut vm: Vm, idx: u64, pattern_input: str, special_proto: bool, ignore_case: bool, mut err: str) -> Option<UpCompiled> needs { std.sys.Clock } {
+    let opts = up_component_options(idx, special_proto, ignore_case)
+    let is_ipv6 = idx == UP_HOSTNAME && up_is_ipv6_hostname(pattern_input)
+    let encode_proto = if idx == UP_PATHNAME && special_proto { "special" } else { "" }
+    if idx == UP_PORT { encode_proto = "" }
+    let parts = up_parse_parts(mut vm, pattern_input, idx, encode_proto, is_ipv6, opts, mut err) ?? return .None
+    let (regexp, names, has_regexp) = up_generate_regexp(parts, opts)
+    let pattern = up_generate_pattern(parts, opts)
+    .Some(UpCompiled { pattern, regexp, names, has_regexp })
+}
+
+priv fn up_compile_component_with_proto(mut vm: Vm, idx: u64, pattern_input: str, proto_input: str, special_proto: bool, ignore_case: bool, mut err: str) -> Option<UpCompiled> needs { std.sys.Clock } {
+    let opts = up_component_options(idx, special_proto, ignore_case)
+    let is_ipv6 = idx == UP_HOSTNAME && up_is_ipv6_hostname(pattern_input)
+    let encode_proto = if idx == UP_PATHNAME && special_proto { "special" } else { proto_input }
+    let parts = up_parse_parts(mut vm, pattern_input, idx, encode_proto, is_ipv6, opts, mut err) ?? return .None
+    let (regexp, names, has_regexp) = up_generate_regexp(parts, opts)
+    let pattern = up_generate_pattern(parts, opts)
+    .Some(UpCompiled { pattern, regexp, names, has_regexp })
+}
+
+// ---------------------------------------------------------------------------
+// Constructor string parser
+// ---------------------------------------------------------------------------
+
+priv struct UpCtorParser {
+    input: str,
+    tokens: Vec<UpToken>,
+    result: UpInit,
+    state: u8,
+    index: u64,
+    buffer_start: u64,
+    group_depth: u64,
+    ipv6_depth: u64,
+    special_proto: bool,
+}
+
+priv fn up_ctor_slice(p: UpCtorParser, from_tok: u64, to_tok: u64) -> str {
+    let a = if from_tok < p.tokens.len() { p.tokens[from_tok].start } else { p.input.len() }
+    let b = if to_tok < p.tokens.len() { p.tokens[to_tok].start } else { p.input.len() }
+    if b <= a { return "" }
+    p.input[a..b].clone()
+}
+
+priv fn up_ctor_state_to_idx(state: u8) -> i64 {
+    if state == UP_ST_PROTOCOL { return UP_PROTOCOL.to_i64() }
+    if state == UP_ST_USERNAME { return UP_USERNAME.to_i64() }
+    if state == UP_ST_PASSWORD { return UP_PASSWORD.to_i64() }
+    if state == UP_ST_HOSTNAME { return UP_HOSTNAME.to_i64() }
+    if state == UP_ST_PORT { return UP_PORT.to_i64() }
+    if state == UP_ST_PATHNAME { return UP_PATHNAME.to_i64() }
+    if state == UP_ST_SEARCH { return UP_SEARCH.to_i64() }
+    if state == UP_ST_HASH { return UP_HASH.to_i64() }
+    -1i64
+}
+
+priv fn up_ctor_change_state(mut vm: Vm, mut p: UpCtorParser, new_state: u8, skip: u64) needs { Js } {
+    let old = p.state
+    let idx = up_ctor_state_to_idx(old)
+    if idx >= 0i64 {
+        let val = up_ctor_slice(p, p.buffer_start, p.index)
+        up_init_set(mut p.result, idx.to_u64(), val)
+        if old == UP_ST_PROTOCOL {
+            p.special_proto = up_check_special_protocol(mut vm, val)
+        }
+    }
+    if old != UP_ST_INIT && new_state != UP_ST_DONE {
+        if (old == UP_ST_PROTOCOL || old == UP_ST_AUTHORITY || old == UP_ST_USERNAME || old == UP_ST_PASSWORD)
+            && (new_state == UP_ST_PORT || new_state == UP_ST_PATHNAME || new_state == UP_ST_SEARCH || new_state == UP_ST_HASH)
+            && !p.result.present[UP_HOSTNAME] {
+            up_init_set(mut p.result, UP_HOSTNAME, "")
+        }
+        if (old == UP_ST_PROTOCOL || old == UP_ST_AUTHORITY || old == UP_ST_USERNAME || old == UP_ST_PASSWORD || old == UP_ST_HOSTNAME)
+            && (new_state == UP_ST_PATHNAME || new_state == UP_ST_SEARCH || new_state == UP_ST_HASH)
+            && !p.result.present[UP_PORT] {
+            up_init_set(mut p.result, UP_PORT, "")
+        }
+        if (old == UP_ST_PROTOCOL || old == UP_ST_AUTHORITY || old == UP_ST_USERNAME || old == UP_ST_PASSWORD || old == UP_ST_HOSTNAME || old == UP_ST_PORT)
+            && (new_state == UP_ST_SEARCH || new_state == UP_ST_HASH)
+            && !p.result.present[UP_PATHNAME] {
+            up_init_set(mut p.result, UP_PATHNAME, if p.special_proto { "/" } else { "" })
+        }
+        if (old == UP_ST_PROTOCOL || old == UP_ST_AUTHORITY || old == UP_ST_USERNAME || old == UP_ST_PASSWORD || old == UP_ST_HOSTNAME || old == UP_ST_PORT || old == UP_ST_PATHNAME)
+            && new_state == UP_ST_HASH
+            && !p.result.present[UP_SEARCH] {
+            up_init_set(mut p.result, UP_SEARCH, "")
+        }
+    }
+    p.state = new_state
+    p.index += skip
+    p.buffer_start = p.index
+}
+
+priv fn up_ctor_rewind(mut p: UpCtorParser, new_state: u8, to: u64) {
+    p.state = new_state
+    p.index = to
+    p.buffer_start = to
+}
+
+priv fn up_ctor_next_is_authority(p: UpCtorParser) -> bool {
+    if p.index + 2 >= p.tokens.len() { return false }
+    up_is_special_char(p.tokens[p.index + 1], 47u8) && up_is_special_char(p.tokens[p.index + 2], 47u8)
+}
+
+priv fn up_ctor_is_pathname_start(p: UpCtorParser, tok: UpToken) -> bool {
+    if up_is_special_char(tok, 47u8) { return true }
+    if p.special_proto && up_is_special_char(tok, 92u8) { return true }
+    false
+}
+
+priv fn up_ctor_is_search_start(p: UpCtorParser, tok: UpToken) -> bool {
+    if up_is_special_char(tok, 63u8) { return true }
+    if tok.kind != UP_TOK_MODIFIER || tok.value != "?" { return false }
+    if p.index == 0 { return false }
+    let prev = p.tokens[p.index - 1]
+    prev.kind != UP_TOK_NAME && prev.kind != UP_TOK_REGEXP && prev.kind != UP_TOK_CLOSE && prev.kind != UP_TOK_ASTERISK
+}
+
+priv fn up_ctor_is_hash_start(tok: UpToken) -> bool { up_is_special_char(tok, 35u8) }
+
+priv fn up_ctor_step_init(mut p: UpCtorParser, tok: UpToken) {
+    if up_is_special_char(tok, 58u8) {
+        p.state = UP_ST_PROTOCOL
+        p.index = 0
+        p.buffer_start = 0
+        return
+    }
+    p.index += 1
+}
+
+priv fn up_ctor_step_protocol(mut vm: Vm, mut p: UpCtorParser, tok: UpToken) needs { Js } {
+    if up_is_special_char(tok, 58u8) {
+        let proto = up_ctor_slice(p, p.buffer_start, p.index)
+        let special = up_check_special_protocol(mut vm, proto)
+        if special {
+            let next_auth = up_ctor_next_is_authority(p)
+            up_ctor_change_state(mut vm, mut p, if next_auth { UP_ST_AUTHORITY } else { UP_ST_PATHNAME }, if next_auth { 3 } else { 1 })
+        } else if up_ctor_next_is_authority(p) {
+            up_ctor_change_state(mut vm, mut p, UP_ST_AUTHORITY, 3)
+        } else {
+            up_ctor_change_state(mut vm, mut p, UP_ST_PATHNAME, 1)
+        }
+        return
+    }
+    p.index += 1
+}
+
+priv fn up_ctor_step_authority(mut vm: Vm, mut p: UpCtorParser, tok: UpToken) needs { Js } {
+    if up_is_special_char(tok, 64u8) {
+        up_ctor_rewind(mut p, UP_ST_USERNAME, p.buffer_start)
+        return
+    }
+    if up_ctor_is_pathname_start(p, tok) || up_ctor_is_search_start(p, tok) || up_ctor_is_hash_start(tok) {
+        up_ctor_rewind(mut p, UP_ST_HOSTNAME, p.buffer_start)
+        return
+    }
+    p.index += 1
+}
+
+priv fn up_ctor_step_userinfo(mut vm: Vm, mut p: UpCtorParser, tok: UpToken) needs { Js } {
+    if p.state == UP_ST_USERNAME && up_is_special_char(tok, 58u8) {
+        up_ctor_change_state(mut vm, mut p, UP_ST_PASSWORD, 1)
+        return
+    }
+    if up_is_special_char(tok, 64u8) {
+        up_ctor_change_state(mut vm, mut p, UP_ST_HOSTNAME, 1)
+        return
+    }
+    p.index += 1
+}
+
+priv fn up_ctor_step_hostname(mut vm: Vm, mut p: UpCtorParser, tok: UpToken) needs { Js } {
+    if up_is_special_char(tok, 91u8) {
+        p.ipv6_depth += 1
+    } else if up_is_special_char(tok, 93u8) && p.ipv6_depth > 0 {
+        p.ipv6_depth -= 1
+    }
+    if p.ipv6_depth == 0 && up_is_special_char(tok, 58u8) {
+        up_ctor_change_state(mut vm, mut p, UP_ST_PORT, 1)
+        return
+    }
+    if up_ctor_is_pathname_start(p, tok) {
+        up_ctor_change_state(mut vm, mut p, UP_ST_PATHNAME, 0)
+        return
+    }
+    if up_ctor_is_search_start(p, tok) {
+        up_ctor_change_state(mut vm, mut p, UP_ST_SEARCH, 1)
+        return
+    }
+    if up_ctor_is_hash_start(tok) {
+        up_ctor_change_state(mut vm, mut p, UP_ST_HASH, 1)
+        return
+    }
+    p.index += 1
+}
+
+priv fn up_ctor_step_port(mut vm: Vm, mut p: UpCtorParser, tok: UpToken) needs { Js } {
+    if up_ctor_is_pathname_start(p, tok) {
+        up_ctor_change_state(mut vm, mut p, UP_ST_PATHNAME, 0)
+        return
+    }
+    if up_ctor_is_search_start(p, tok) {
+        up_ctor_change_state(mut vm, mut p, UP_ST_SEARCH, 1)
+        return
+    }
+    if up_ctor_is_hash_start(tok) {
+        up_ctor_change_state(mut vm, mut p, UP_ST_HASH, 1)
+        return
+    }
+    p.index += 1
+}
+
+priv fn up_ctor_step_pathname(mut vm: Vm, mut p: UpCtorParser, tok: UpToken) needs { Js } {
+    if up_ctor_is_search_start(p, tok) {
+        up_ctor_change_state(mut vm, mut p, UP_ST_SEARCH, 1)
+        return
+    }
+    if up_ctor_is_hash_start(tok) {
+        up_ctor_change_state(mut vm, mut p, UP_ST_HASH, 1)
+        return
+    }
+    p.index += 1
+}
+
+priv fn up_ctor_step_search(mut vm: Vm, mut p: UpCtorParser, tok: UpToken) needs { Js } {
+    if up_ctor_is_hash_start(tok) {
+        up_ctor_change_state(mut vm, mut p, UP_ST_HASH, 1)
+        return
+    }
+    p.index += 1
+}
+
+priv fn up_parse_ctor_string(mut vm: Vm, input: str, mut err: str) -> Option<UpInit> needs { Js } {
+    let tokens = up_tokenize(input, false, mut err) ?? return .None
+    let p = UpCtorParser {
+        input: input.clone(),
+        tokens,
+        result: up_init_empty(),
+        state: UP_ST_INIT,
+        index: 0,
+        buffer_start: 0,
+        group_depth: 0,
+        ipv6_depth: 0,
+        special_proto: false,
+    }
+    while p.index < p.tokens.len() {
+        let tok = p.tokens[p.index]
+        if tok.kind == UP_TOK_END {
+            if p.state == UP_ST_INIT {
+                up_ctor_rewind(mut p, UP_ST_PATHNAME, 0)
+                if p.index < p.tokens.len() {
+                    let first = p.tokens[0]
+                    if up_ctor_is_hash_start(first) {
+                        up_ctor_rewind(mut p, UP_ST_HASH, 1)
+                    } else if up_is_special_char(first, 63u8) || (first.kind == UP_TOK_MODIFIER && first.value == "?") {
+                        up_ctor_rewind(mut p, UP_ST_SEARCH, 1)
+                    } else if p.tokens.len() >= 3 && up_is_special_char(first, 47u8) && up_is_special_char(p.tokens[1], 47u8) {
+                        up_ctor_rewind(mut p, UP_ST_AUTHORITY, 2)
+                    }
+                }
+                while p.index < p.tokens.len() && p.tokens[p.index].kind != UP_TOK_END {
+                    let t = p.tokens[p.index]
+                    if up_is_group_open(t) { p.group_depth += 1; p.index += 1; continue }
+                    if p.group_depth > 0 {
+                        if up_is_group_close(t) { p.group_depth -= 1 }
+                        p.index += 1
+                        continue
+                    }
+                    if p.state == UP_ST_AUTHORITY { up_ctor_step_authority(mut vm, mut p, t) }
+                    else if p.state == UP_ST_USERNAME || p.state == UP_ST_PASSWORD { up_ctor_step_userinfo(mut vm, mut p, t) }
+                    else if p.state == UP_ST_HOSTNAME { up_ctor_step_hostname(mut vm, mut p, t) }
+                    else if p.state == UP_ST_PORT { up_ctor_step_port(mut vm, mut p, t) }
+                    else if p.state == UP_ST_PATHNAME { up_ctor_step_pathname(mut vm, mut p, t) }
+                    else if p.state == UP_ST_SEARCH { up_ctor_step_search(mut vm, mut p, t) }
+                    else { p.index += 1 }
+                }
+            }
+            if p.state == UP_ST_AUTHORITY {
+                up_ctor_rewind(mut p, UP_ST_HOSTNAME, p.buffer_start)
+                continue
+            }
+            up_ctor_change_state(mut vm, mut p, UP_ST_DONE, 1)
+            break
+        }
+        if up_is_group_open(tok) { p.group_depth += 1; p.index += 1; continue }
+        if p.group_depth > 0 {
+            if up_is_group_close(tok) { p.group_depth -= 1 }
+            p.index += 1
+            continue
+        }
+        if p.state == UP_ST_INIT { up_ctor_step_init(mut p, tok) }
+        else if p.state == UP_ST_PROTOCOL { up_ctor_step_protocol(mut vm, mut p, tok) }
+        else if p.state == UP_ST_AUTHORITY { up_ctor_step_authority(mut vm, mut p, tok) }
+        else if p.state == UP_ST_USERNAME || p.state == UP_ST_PASSWORD { up_ctor_step_userinfo(mut vm, mut p, tok) }
+        else if p.state == UP_ST_HOSTNAME { up_ctor_step_hostname(mut vm, mut p, tok) }
+        else if p.state == UP_ST_PORT { up_ctor_step_port(mut vm, mut p, tok) }
+        else if p.state == UP_ST_PATHNAME { up_ctor_step_pathname(mut vm, mut p, tok) }
+        else if p.state == UP_ST_SEARCH { up_ctor_step_search(mut vm, mut p, tok) }
+        else { p.index += 1 }
+    }
+    if p.result.present[UP_PROTOCOL] && p.result.present[UP_HOSTNAME] && !p.result.present[UP_PORT] {
+        up_init_set(mut p.result, UP_PORT, "")
+    }
+    .Some(p.result)
+}
+
+/// Checks whether a protocol pattern matches any of the 6 special schemes.
+priv fn up_check_special_protocol(mut vm: Vm, proto_pattern: str) -> bool needs { Js } {
+    if proto_pattern == "*" { return true }
+    let err = ""
+    let .Some(compiled) = up_compile_component(mut vm, UP_PROTOCOL, proto_pattern, false, false, mut err) else { return false }
+    up_regexp_matches_special(mut vm, compiled.regexp)
+}
+
+priv fn up_regexp_matches_special(mut vm: Vm, regexp_src: str) -> bool {
+    let pat_id = str_alloc(mut vm.strs, regexp_src)
+    let .Some(re_slot) = bi_re_new(mut vm, pat_id, BI_RE_FLAG_V) else {
+        let _ = js_catch(mut vm)
+        return false
+    }
+    let re_id = val_as_id(re_slot)
+    for scheme in UP_SPECIAL_SCHEMES {
+        let hay_id = str_alloc(mut vm.strs, scheme)
+        let hit = try { bi_re_test_at(mut vm, re_id, hay_id, 0)? } catch { regex.MatchLimitExceeded { .. } => .None }
+        if hit is .Some(_) { return true }
+    }
+    false
+}
