@@ -141,6 +141,29 @@ test "vm: loose equality coerces while strict equality does not" {
     }
 }
 
+test "vm: a function converts through toString in operators" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+function named() { return 1; }
+let concat = named + "";
+let joined = [named].join(",");
+let eqSource = named == String(named);
+let plus = +named;
+[concat === String(named), joined === String(named), eqSource, Number.isNaN(plus)].join(",")
+""")
+        assert got == "true,true,true,true"
+    }
+}
+
+test "vm: a bare name reads a property of the global object" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+[toString === Object.prototype.toString, hasOwnProperty === Object.prototype.hasOwnProperty, valueOf === Object.prototype.valueOf, toString.call(1), typeof valueOf, typeof __missingY].join(",")
+""")
+        assert got == "true,true,true,[object Number],function,undefined"
+    }
+}
+
 test "vm: ternary and short-circuit operators return an operand, not a boolean" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let got: str = tvm_value("""
@@ -397,6 +420,43 @@ await null;
 log.join(",")
 """)
         assert got == "b,c,e,a,d"
+    }
+}
+
+test "vm: a promise is an object like any other" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+class Rich extends Promise {}
+let p = new Rich(function (resolve) { resolve(7) });
+p.tag = "seven";
+let { tag, missing } = p;
+let names = []; for (let k in p) names.push(k);
+let seen = await p.then(function (v) { return v + p.tag });
+[seen, tag, missing === undefined, Object.keys(p), JSON.stringify(p), JSON.stringify({ ...p }), names, p + "", p == "x"].join("|")
+""")
+        assert got == "7seven|seven|true|tag|{\"tag\":\"seven\"}|{\"tag\":\"seven\"}|tag|[object Promise]|false"
+    }
+}
+
+test "vm: await, resolve and the combinators ask a subclass for its own then" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value("""
+class Lazy extends Promise {
+  constructor(value) { super(function (resolve) { resolve("no") }); this.value = value }
+  then(done, failed) { return Promise.resolve(this.value).then(done, failed) }
+}
+let lazy = function (v) { return new Lazy(v) };
+let out = [await lazy(1), await (async function () { return lazy(2) })(), await Promise.resolve(3).then(function () { return lazy(3) })];
+out.push(await Promise.all([lazy(4), 5]), await Promise.race([lazy(6)]), await new Promise(function (r) { r(lazy(7)) }));
+async function* gen() { yield lazy(8) }
+for await (let v of gen()) out.push(v);
+for await (let v of [lazy(9)]) out.push(v);
+try { await lazy(Promise.reject("ten")) } catch (e) { out.push(e) }
+let own = Promise.resolve(0); own.then = function (done) { done(11) };
+out.push(await own);
+out.join()
+""")
+        assert got == "1,2,3,4,5,6,7,8,9,ten,0"
     }
 }
 

@@ -136,13 +136,9 @@ priv fn ops_is_callable_kind(kind: u8) -> bool {
     kind == KIND_CLOSURE || kind == KIND_NATIVE || kind == KIND_BOUND
 }
 
-/// Whether object kind `kind` is opaque: it is a runtime reference, not program data, so no
+/// Whether object kind `kind` is opaque: a reference of the runtime that a program never made, so no
 /// operator converts it and enumeration refuses it.
-priv fn ops_is_opaque_kind(kind: u8) -> bool {
-    kind == KIND_CLOSURE || kind == KIND_NATIVE || kind == KIND_BOUND || kind == KIND_PROMISE
-        || kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR || kind == KIND_ITER
-        || kind == KIND_NAMESPACE || kind == KIND_COMBINATOR
-}
+priv fn ops_is_opaque_kind(kind: u8) -> bool { kind == KIND_NAMESPACE || kind == KIND_COMBINATOR }
 
 /// Whether object `id` names a live object.
 @inline
@@ -679,13 +675,6 @@ priv fn ops_get_prop_recv(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, recv: S
         return ops_proxy_get(mut vm, obj, id, key, is_sym, recv)
     }
     let kind: u8 = vm.heap.objs[id.to_u64()].kind
-    if kind == KIND_PROMISE {
-        if !ops_has_key(vm, id, key, is_sym) {
-            vm_throw_invalid_data(mut vm, "This value is an un-awaited Promise; await it first - e.g. `const result = await load(...)`.")
-            return .None
-        }
-        return ops_get_from(mut vm, id.to_i32(), obj, key, is_sym)
-    }
     // A constructible function's `prototype` is made on first read, so `F.prototype`,
     // `F.prototype.g = ...` and `instanceof F` all see the same object `new` uses.
     if kind == KIND_CLOSURE && !is_sym && key == ATOM_PROTOTYPE {
@@ -1002,7 +991,7 @@ priv fn ops_call_conv(mut vm: Vm, recv: Slot, key: u32) -> Option<OpsCall> needs
 }
 
 /// ToPrimitive: a program's Symbol.toPrimitive first, then toString / valueOf in the order the
-/// hint names. An opaque value converts to itself; a data object that fails both methods is a
+/// hint names. An opaque value converts to itself; an object that fails both methods is a
 /// TypeError, as is a Symbol.toPrimitive that returns an object.
 priv fn ops_to_primitive(mut vm: Vm, s: Slot, hint: u8) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(s) { return .Some(s) }
@@ -1747,7 +1736,7 @@ priv fn ops_describe(vm: Vm, s: Slot) -> str {
         let kind: u8 = ops_obj_kind(vm, id)
         if kind == KIND_NAMESPACE { return "a namespace reference" }
         if kind == KIND_ARRAY { return "an array" }
-        if kind == KIND_PROMISE || kind == KIND_COMBINATOR { return "an un-awaited Promise" }
+        if kind == KIND_PROMISE || kind == KIND_COMBINATOR { return "a promise" }
         if kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR { return "a generator" }
         if kind == KIND_ITER { return "an iterator" }
         if ops_is_callable_kind(kind) { return "a function" }
@@ -2278,14 +2267,14 @@ priv fn ops_set_prop_recv(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Sl
         }
         return .Some(false)
     }
-    if kind == KIND_PROMISE {
-        if !ops_has_key(vm, id, key, is_sym) {
-            vm_throw_type(mut vm, "This value is an un-awaited Promise; await it first - e.g. `const result = await load(...)`.")
-            return .Some(false)
-        }
+    // The object a function makes for its `prototype` on first use is there for a write too: without it the write would
+    // meet what the function inherits, which no one may change.
+    if kind == KIND_CLOSURE && !is_sym && key == ATOM_PROTOTYPE && ops_closure_constructible(vm, id) {
+        let _ = ops_ensure_fn_prototype(mut vm, id);
+        if vm.has_exception || vm.has_fatal { return .None }
     }
     let ok: bool = ops_set_on(mut vm, id, kind, recv, key, is_sym, val)
-    if ok && id == vm.global_obj && !is_sym {
+    if ok && id == vm.global_obj && !is_sym && vm.globals.lookup(key) is .Some(_) {
         vm.globals.insert(key, val)
         vm.glob_cache_idx = 0xffff_ffffu32
     }
@@ -3409,6 +3398,8 @@ priv fn ops_native_extensible(nid: u32) -> bool {
     if nid == BI_WEAKMAP_CTOR { return true }
     if nid == BI_WEAKSET_CTOR { return true }
     if nid == PROM_NATIVE_CTOR { return true }
+    if nid == BI_STR_ID_CTOR || nid == BI_NUMBER_CTOR || nid == BI_BOOLEAN_CTOR { return true }
+    if nid == BI_DATE_CTOR || nid == BI_RE_CTOR { return true }
     if nid == BI_TYPED_TA_CTOR { return true }
     if nid == BI_TYPED_AB_CTOR { return true }
     if nid == BI_TYPED_DV_CTOR { return true }
@@ -3432,6 +3423,24 @@ priv fn ops_take_new_target_proto(mut vm: Vm, fallback: u32) -> Option<u32> need
         if val_is_obj(inner) { return .Some(val_as_id(inner)) }
     }
     .Some(fallback)
+}
+
+/// Takes the staged `new.target` for a constructor that runs code of the program before it makes its
+/// object: `ops_over_target` then puts the object over the target's prototype.
+priv fn ops_take_new_target(mut vm: Vm) -> Slot {
+    std.mem.replace(mut vm.pending_new_target, SLOT_UNDEF)
+}
+
+priv fn ops_over_target(mut vm: Vm, nt: Slot, made: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(nt) || !val_is_obj(made) { return made }
+    let oid: u32 = val_as_id(made)
+    let mark: (u64, u64) = vm_held(vm)
+    vm_hold(mut vm, made)
+    vm.pending_new_target = nt
+    let proto: Option<u32> = ops_take_new_target_proto(mut vm, vm.heap.objs[oid.to_u64()].proto.to_u32())
+    vm_release(mut vm, mark)
+    vm.heap.objs[oid.to_u64()].proto = (proto ?? return SLOT_UNDEF).to_i32()
+    made
 }
 
 /// The prototype `map`, `then` and friends build their result over: that of the constructor that
@@ -3621,10 +3630,6 @@ priv fn ops_enumerable_source(mut vm: Vm, label: str, v: Slot, allow_ns: bool) -
     if val_is_obj(v) {
         let id: u32 = val_as_id(v)
         let k: u8 = ops_obj_kind(vm, id)
-        if k == KIND_PROMISE {
-            vm_throw_invalid_data(mut vm, "${label} received an un-awaited Promise; await it before inspecting the result.")
-            return false
-        }
         if k == KIND_NAMESPACE && !allow_ns {
             let root: str = ops_ns_root(vm, id)
             vm_throw_invalid_data(mut vm, "${label} cannot read ${root}: it is a namespace of host functions, not plain data. Use Object.keys(${root}) for its names.")
@@ -3734,10 +3739,6 @@ priv fn ops_obj_rest(mut vm: Vm, src: Slot, excluded_arr: Slot) -> Option<Slot> 
     if val_is_obj(src) {
         let sid: u32 = val_as_id(src)
         let kind: u8 = ops_obj_kind(vm, sid)
-        if kind == KIND_PROMISE {
-            vm_throw_type(mut vm, "Object destructuring received an un-awaited Promise; await it before inspecting the result.")
-            return .None
-        }
         if kind == KIND_NAMESPACE {
             let root: str = ops_ns_root(vm, sid)
             vm_throw_invalid_data(mut vm, "Object destructuring cannot read ${root}: it is a namespace of host functions, not plain data. Use Object.keys(${root}) for its names.")
@@ -3797,10 +3798,6 @@ priv fn ops_object_spread(mut vm: Vm, target: Slot, src: Slot) -> bool needs { p
     if val_is_obj(src) {
         let sid: u32 = val_as_id(src)
         let kind: u8 = ops_obj_kind(vm, sid)
-        if kind == KIND_PROMISE {
-            vm_throw_type(mut vm, "Object spread received an un-awaited Promise; await it before inspecting the result.")
-            return false
-        }
         if kind == KIND_NAMESPACE {
             let root: str = ops_ns_root(vm, sid)
             vm_throw_invalid_data(mut vm, "Object spread cannot read ${root}: it is a namespace of host functions, not plain data. Use Object.keys(${root}) for its names.")
@@ -3935,11 +3932,6 @@ priv fn ops_json_walk(mut vm: Vm, s: Slot, key: u32, depth: u32, max_depth: u32,
         return .Err(diag_new(DIAG_EXECUTION_FAILURE, "Value exceeds the maximum depth of ${max_depth}."))
     }
     let mut_val: Slot = s
-    if val_is_obj(mut_val) {
-        if ops_obj_kind(vm, val_as_id(mut_val)) == KIND_PROMISE {
-            return .Err(ops_json_invalid("JSON.stringify received an un-awaited Promise; await it first - e.g. `const result = await load(...)`."))
-        }
-    }
     let is_ns: bool = val_is_obj(mut_val) && ops_obj_kind(vm, val_as_id(mut_val)) == KIND_NAMESPACE
     if !is_ns && (val_is_obj(mut_val) || val_is_big(mut_val)) {
         let to_json: Option<Slot> = ops_get_prop(mut vm, mut_val, ATOM_TO_JSON, false)
@@ -3955,9 +3947,6 @@ priv fn ops_json_walk(mut vm: Vm, s: Slot, key: u32, depth: u32, max_depth: u32,
     if val_is_undef(mut_val) { return .Ok(false) }
     if val_is_obj(mut_val) {
         let id: u32 = val_as_id(mut_val)
-        if ops_obj_kind(vm, id) == KIND_PROMISE {
-            return .Err(ops_json_invalid("JSON.stringify received an un-awaited Promise; await it first - e.g. `const result = await load(...)`."))
-        }
         if ops_is_callable(vm, mut_val) {
             return ops_json_function(mut vm, mut_val, depth, mut out)
         }

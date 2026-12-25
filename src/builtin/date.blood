@@ -596,22 +596,46 @@ priv fn bi_date_parse_iso(s: str) -> Option<f64> {
     return .Some(t)
 }
 
-/// RFC 2822: `[Mon, ]01 Jan 2024 00:00:00 GMT`.
-priv fn bi_date_parse_rfc(s: str) -> Option<f64> {
+/// The day at `at`, one or two digits, and the place after it.
+priv fn bi_date_day_at(s: str, at: u64) -> Option<(i64, u64)> {
+    let r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
+    if r.2 == 0u64 { return .None }
+    .Some((r.1, bi_date_skip_spaces(s, r.0)))
+}
+
+/// A calendar day read from a text, its month counted from 0, and the place after it.
+priv struct BiDateDay {
+    year: i64
+    month: i64
+    day: i64
+    at: u64
+}
+
+/// The year that `digits` digits mean: `24` is 2024 and `99` is 1999.
+priv fn bi_date_full_year(year: i64, digits: u64) -> i64 {
+    if digits == 2u64 { return if year < 50i64 { 2000i64 + year } else { 1900i64 + year } }
+    if digits == 3u64 { return 1900i64 + year }
+    year
+}
+
+/// RFC 2822, `[Mon, ]01 Jan 2024 00:00:00 GMT`, and what `Date.prototype.toString` writes, with the
+/// month first: `Mon Jan 01 2024 00:00:00 GMT+0000 (Coordinated Universal Time)`.
+priv fn bi_date_words(s: str) -> Option<BiDateDay> {
     let n: u64 = s.len()
     if n == 0u64 { return .None }
     let at: u64 = 0u64
-    if bi_date_is_alpha(s.byte(0u64)) {
+    if bi_date_is_alpha(s.byte(0u64)) && !(n >= 3u64 && bi_date_month_at(s, 0u64) is .Some(_)) {
         while at < n && bi_date_is_alpha(s.byte(at)) {
             at += 1u64
         }
         if at < n && s.byte(at) == ',' { at += 1u64 }
         at = bi_date_skip_spaces(s, at)
     }
-    let day_r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
-    if day_r.2 == 0u64 { return .None }
-    let day: i64 = day_r.1
-    at = bi_date_skip_spaces(s, day_r.0)
+    let day: i64 = -1i64
+    if bi_date_day_at(s, at) is .Some(found) {
+        day = found.0
+        at = found.1
+    }
     if at + 3u64 > n { return .None }
     let month_opt: Option<i64> = bi_date_month_at(s, at)
     if month_opt is .None { return .None }
@@ -621,16 +645,53 @@ priv fn bi_date_parse_rfc(s: str) -> Option<f64> {
         at += 1u64
     }
     at = bi_date_skip_spaces(s, at)
+    if day < 0i64 {
+        let found: (i64, u64) = match bi_date_day_at(s, at) { .Some(v) => v, .None => return .None }
+        day = found.0
+        at = found.1
+        if at < n && s.byte(at) == ',' { at = bi_date_skip_spaces(s, at + 1u64) }
+    }
     let year_r: (u64, i64, u64) = bi_date_scan_int(s, at, 4u64)
     if year_r.2 == 0u64 { return .None }
-    let year: i64 = if year_r.2 == 2u64 {
-        if year_r.1 < 50i64 { 2000i64 + year_r.1 } else { 1900i64 + year_r.1 }
-    } else if year_r.2 == 3u64 {
-        1900i64 + year_r.1
+    .Some(BiDateDay { year: bi_date_full_year(year_r.1, year_r.2), month, day, at: bi_date_skip_spaces(s, year_r.0) })
+}
+
+/// `2024/01/31`, `1/31/2024`, and `2024-01-31` in front of a time that ISO 8601 would not take.
+priv fn bi_date_digits(s: str) -> Option<BiDateDay> {
+    let a: (u64, i64, u64) = bi_date_scan_int(s, 0u64, 4u64)
+    if a.2 == 0u64 || a.0 >= s.len() { return .None }
+    let mark: u8 = s.byte(a.0)
+    if mark != '/' && mark != '-' { return .None }
+    let b: (u64, i64, u64) = bi_date_scan_int(s, a.0 + 1u64, 2u64)
+    if b.2 == 0u64 || b.0 >= s.len() || s.byte(b.0) != mark { return .None }
+    let c: (u64, i64, u64) = bi_date_scan_int(s, b.0 + 1u64, 4u64)
+    if c.2 == 0u64 { return .None }
+    let at: u64 = bi_date_skip_spaces(s, c.0)
+    let found: BiDateDay = if a.2 >= 3u64 {
+        BiDateDay { year: a.1, month: b.1 - 1i64, day: c.1, at }
     } else {
-        year_r.1
+        BiDateDay { year: bi_date_full_year(c.1, c.2), month: a.1 - 1i64, day: b.1, at }
     }
-    at = bi_date_skip_spaces(s, year_r.0)
+    if found.month < 0i64 || found.month > 11i64 { return .None }
+    .Some(found)
+}
+
+/// The hours that `AM` or `PM` at `at` adds, or -1.
+priv fn bi_date_half_at(s: str, at: u64) -> i64 {
+    if at + 2u64 > s.len() { return -1i64 }
+    if bi_date_eq_token(s, at, at + 2u64, "am") { return 0i64 }
+    if bi_date_eq_token(s, at, at + 2u64, "pm") { return 12i64 }
+    -1i64
+}
+
+/// The dates that every JavaScript engine reads although no standard says so.
+priv fn bi_date_parse_loose(s: str) -> Option<f64> {
+    let n: u64 = s.len()
+    let found: BiDateDay = match bi_date_digits(s) {
+        .Some(v) => v,
+        .None => match bi_date_words(s) { .Some(v) => v, .None => return .None },
+    }
+    let at: u64 = found.at
     let hours: i64 = 0i64
     let minutes: i64 = 0i64
     let seconds: i64 = 0i64
@@ -655,7 +716,20 @@ priv fn bi_date_parse_rfc(s: str) -> Option<f64> {
         }
         at = bi_date_skip_spaces(s, at)
         if at < n {
-            let zb: u8 = s.byte(at)
+            let half: i64 = bi_date_half_at(s, at)
+            if half >= 0i64 {
+                if hours < 1i64 || hours > 12i64 { return .None }
+                hours = hours % 12i64 + half
+                at = bi_date_skip_spaces(s, at + 2u64)
+            }
+            if at < n && bi_date_is_alpha(s.byte(at)) {
+                let zs: u64 = at
+                while at < n && bi_date_is_alpha(s.byte(at)) {
+                    at += 1u64
+                }
+                offset = match bi_date_zone_at(s, zs, at) { .Some(v) => v, .None => return .None }
+            }
+            let zb: u8 = if at < n { s.byte(at) } else { ' ' }
             if zb == '+' || zb == '-' {
                 let sgn: i64 = if zb == '-' { -1i64 } else { 1i64 }
                 at += 1u64
@@ -667,32 +741,26 @@ priv fn bi_date_parse_rfc(s: str) -> Option<f64> {
                 if zm_r.2 == 0u64 { return .None }
                 at = zm_r.0
                 offset = sgn * (zh_r.1 * 60i64 + zm_r.1)
-            } else if bi_date_is_alpha(zb) {
-                let zs: u64 = at
-                while at < n && bi_date_is_alpha(s.byte(at)) {
-                    at += 1u64
-                }
-                let zo: Option<i64> = bi_date_zone_at(s, zs, at)
-                if zo is .None { return .None }
-                offset = if zo is .Some(v) { v } else { 0i64 }
             }
         }
     }
     at = bi_date_skip_spaces(s, at)
+    // The name of the time zone, which says nothing that the offset did not.
+    if at < n && s.byte(at) == '(' && s.byte(n - 1u64) == ')' { at = n }
     if at != n { return .None }
-    if day < 1i64 || day > 31i64 || hours > 24i64 || minutes > 59i64 || seconds > 59i64 { return .None }
-    let dayn: f64 = bi_date_make_day(year.to_f64(), month.to_f64(), day.to_f64())
+    if found.day < 1i64 || found.day > 31i64 || hours > 24i64 || minutes > 59i64 || seconds > 59i64 { return .None }
+    let dayn: f64 = bi_date_make_day(found.year.to_f64(), found.month.to_f64(), found.day.to_f64())
     let t: f64 = bi_date_make_date(dayn, bi_date_make_time(hours.to_f64(), minutes.to_f64(), seconds.to_f64(), 0.0))
     return .Some(t - offset.to_f64() * 60000.0)
 }
 
-/// `Date.parse`: ISO 8601 or RFC 2822, `NaN` for anything else.
+/// `Date.parse`: ISO 8601, then the looser forms, `NaN` for anything else.
 priv fn bi_date_parse_text(s: str) -> f64 {
     let t: str = std.text.trim(s)
     let iso: Option<f64> = bi_date_parse_iso(t)
     if iso is .Some(v) { return bi_date_time_clip(v) }
-    let rfc: Option<f64> = bi_date_parse_rfc(t)
-    if rfc is .Some(v) { return bi_date_time_clip(v) }
+    let loose: Option<f64> = bi_date_parse_loose(t)
+    if loose is .Some(v) { return bi_date_time_clip(v) }
     std.f64.NAN
 }
 
@@ -778,13 +846,13 @@ priv fn bi_date_from_components(n: Vec<f64>) -> f64 {
     bi_date_make_date(dayn, bi_date_make_time(bi_date_val_at(n, 3u64, 0.0), bi_date_val_at(n, 4u64, 0.0), bi_date_val_at(n, 5u64, 0.0), bi_date_val_at(n, 6u64, 0.0)))
 }
 
-/// `Date(...)` (the current UTC ISO string) and `new Date(...)`.
+/// `Date(...)` (the current time as text) and `new Date(...)`.
 priv fn bi_date_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !is_ctor {
         if !vm_check_clock(mut vm) { return SLOT_UNDEF }
         let now: f64 = bi_date_time_clip(vm_now_ms().to_f64())
         if !std.f64.is_finite(now) { return val_str(str_intern(mut vm.strs, "Invalid Date")) }
-        return val_str(str_alloc(mut vm.strs, bi_date_iso_string(now)))
+        return val_str(str_alloc(mut vm.strs, "${bi_date_date_string(now)} ${bi_date_time_string(now)}"))
     }
     let t_opt: Option<f64> = bi_date_construct_time(mut vm, args)
     if t_opt is .None { return SLOT_UNDEF }
@@ -930,7 +998,7 @@ priv fn bi_date_text(mut vm: Vm, t: f64, kind: u8) -> Slot {
     if kind == 6u8 { return val_str(str_alloc(mut vm.strs, bi_date_locale_string(t))) }
     if kind == 7u8 { return val_str(str_alloc(mut vm.strs, bi_date_locale_date_str(t))) }
     if kind == 8u8 { return val_str(str_alloc(mut vm.strs, bi_date_locale_time_str(t))) }
-    val_str(str_alloc(mut vm.strs, bi_date_iso_string(t)))
+    val_str(str_alloc(mut vm.strs, "${bi_date_date_string(t)} ${bi_date_time_string(t)}"))
 }
 
 /// One of the sixteen `get*` methods (bits 0..2 pick the field, bit 3 the UTC spelling).

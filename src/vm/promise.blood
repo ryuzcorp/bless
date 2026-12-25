@@ -573,21 +573,13 @@ priv fn prom_collect_dense(mut vm: Vm, kind: u8, aux: u32, id: u32, out: u32) ->
         // then getter that grows or shrinks the array is seen exactly as a cursor would see it; the
         // slot therefore needs no second check.
         let item: Slot = vm.heap.arrays[store][i]
-        // One object-table read answers both questions the general path asked one after the other:
-        // "is this a promise" (prom_element's prom_is_promise) and "which heap.promises index" (the
-        // prom_payload call prom_element's caller made right after it). An element of Promise.all is a
-        // promise in exactly the shape this loop exists for, so the slot's id and its table entry are
-        // read once here; only an element that is not a live promise still goes through prom_element,
-        // which is where a thenable or a plain value becomes one (a getter may even throw there).
+        // Only an element that does not settle as itself goes through prom_element, which is where a
+        // thenable or a plain value becomes a promise (a getter may even throw there).
         let element: u32 = PROM_BAD
         let payload: u64 = vm.heap.promises.len()
-        if val_is_obj(item) {
-            let obj_id: u32 = val_as_id(item)
-            let obj_at: u64 = obj_id.to_u64()
-            if obj_at < vm.heap.objs.len() && vm.heap.objs[obj_at].alive && vm.heap.objs[obj_at].kind == KIND_PROMISE {
-                element = obj_id
-                payload = vm.heap.objs[obj_at].payload.to_u64()
-            }
+        if prom_is_direct(vm, item) {
+            element = val_as_id(item)
+            payload = vm.heap.objs[element.to_u64()].payload.to_u64()
         }
         if element == PROM_BAD {
             element = prom_element(mut vm, item)
@@ -641,7 +633,7 @@ priv fn prom_reject_not_iterable(mut vm: Vm, kind: u8, iterable: Slot, out: u32)
 /// Promise.resolve(item) as the combinators need it: the promise itself, or a fresh one adopting a
 /// thenable element.
 priv fn prom_element(mut vm: Vm, item: Slot) -> u32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if prom_is_promise(vm, item) { return val_as_id(item) }
+    if prom_is_direct(vm, item) { return val_as_id(item) }
     let pid: u32 = prom_new(mut vm)
     if pid == PROM_BAD { return PROM_BAD }
     prom_resolve(mut vm, pid, item)
@@ -913,6 +905,33 @@ priv fn prom_is_promise(vm: Vm, s: Slot) -> bool {
     vm.heap.objs[id.to_u64()].kind == KIND_PROMISE
 }
 
+/// Whether s is a promise that settles as itself. A subclass, or the promise alone, may have a `then`
+/// of its own, which decides instead.
+priv fn prom_is_direct(vm: Vm, s: Slot) -> bool {
+    if !prom_is_promise(vm, s) { return false }
+    let at: u32 = val_as_id(s)
+    while at != vm.protos.promise_proto {
+        if obj_get_own(vm.heap, at, ATOM_THEN, false) is .Some(_) { return false }
+        let up: i32 = vm.heap.objs[at.to_u64()].proto
+        if up < 0i32 { return true }
+        at = up.to_u32()
+    }
+    true
+}
+
+/// Whether `await` waits for `s` itself: ECMAScript asks a promise of a subclass for its `then`, and never a plain one.
+priv fn prom_awaits_itself(vm: Vm, s: Slot) -> bool {
+    if !prom_is_promise(vm, s) { return false }
+    let at: u32 = val_as_id(s)
+    while at != vm.protos.promise_proto {
+        if obj_get_own(vm.heap, at, ATOM_CONSTRUCTOR, false) is .Some(_) { return false }
+        let up: i32 = vm.heap.objs[at.to_u64()].proto
+        if up < 0i32 { return false }
+        at = up.to_u32()
+    }
+    true
+}
+
 /// Settles pid with val, adopting a promise, a thenable or a plain value as ECMAScript does.
 priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let payload: u64 = prom_payload(vm, pid)
@@ -926,7 +945,7 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
             prom_fulfill_payload(mut vm, pid, payload, val)
             return
         }
-        if prom_is_promise(vm, inner) {
+        if prom_is_direct(vm, inner) {
             let q: u32 = prom_new(mut vm)
             if q == PROM_BAD { return }
             prom_resolve(mut vm, q, inner)
@@ -996,7 +1015,7 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
         prom_reject(mut vm, pid, cycle)
         return
     }
-    if prom_is_promise(vm, val) {
+    if prom_is_direct(vm, val) {
         prom_attach_reaction(mut vm, val_as_id(val), Reaction {
             kind: REACT_RESOLVE,
             on_fulfill: SLOT_UNDEF,
@@ -1324,7 +1343,7 @@ priv fn prom_enqueue_await(mut vm: Vm, awaited: Slot, coro_id: u32) needs { ps.H
         return
     }
     let source: u32 = PROM_BAD
-    if prom_is_promise(vm, awaited) {
+    if prom_awaits_itself(vm, awaited) {
         source = val_as_id(awaited)
     } else {
         let made: u32 = prom_new(mut vm)
@@ -1596,7 +1615,7 @@ priv fn prom_run_finally(mut vm: Vm, child: i32, on_f: Slot, on_r: Slot, phase: 
         prom_forward(mut vm, child, true, err)
         return
     }
-    let q: u32 = if prom_is_promise(vm, returned) {
+    let q: u32 = if prom_awaits_itself(vm, returned) {
         val_as_id(returned)
     } else {
         let w: u32 = prom_new(mut vm)

@@ -34,6 +34,10 @@ namespace ps
 priv struct BuiltinProtos {
     object_proto: u32
     function_proto: u32
+    /// `AsyncFunction.prototype` and the others: what tells a program the kind of a function.
+    async_fn_proto: u32
+    gen_fn_proto: u32
+    async_gen_fn_proto: u32
     array_proto: u32
     string_proto: u32
     number_proto: u32
@@ -399,6 +403,9 @@ priv fn vm_builtin_protos_blank() -> BuiltinProtos {
     BuiltinProtos {
         object_proto: 0u32
         function_proto: 0u32
+        async_fn_proto: 0u32
+        gen_fn_proto: 0u32
+        async_gen_fn_proto: 0u32
         array_proto: 0u32
         string_proto: 0u32
         number_proto: 0u32
@@ -645,6 +652,9 @@ priv fn vm_seal_builtins(mut vm: Vm) {
         i += 1u64
     }
     vm.heap.builtin_watermark = n.to_u32()
+    let prints: Vec<u64> = Vec.with_capacity<u64>(n)
+    for at in 0u64..n { prints.push(heap_print(vm.heap, at)) }
+    vm.heap.builtin_prints = prints
 }
 
 /// Builds every base prototype, then lets the built-in modules attach methods and constructors:
@@ -656,6 +666,10 @@ priv fn vm_init_builtins(mut vm: Vm) {
     let object_proto: u32 = vm_new_proto(mut vm, null_proto)
     let obj_i: i32 = object_proto.to_i32()
     let function_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let fn_i: i32 = function_proto.to_i32()
+    let async_fn_proto: u32 = vm_new_proto(mut vm, fn_i)
+    let gen_fn_proto: u32 = vm_new_proto(mut vm, fn_i)
+    let async_gen_fn_proto: u32 = vm_new_proto(mut vm, fn_i)
     let array_proto: u32 = heap_alloc_array(mut vm.heap, obj_i)
     vm.heap.objs[array_proto.to_u64()].flags = vm.heap.objs[array_proto.to_u64()].flags | OBJ_BUILTIN
     let string_proto: u32 = vm_new_proto(mut vm, obj_i)
@@ -712,6 +726,7 @@ priv fn vm_init_builtins(mut vm: Vm) {
     vm.protos = BuiltinProtos {
         object_proto: object_proto
         function_proto: function_proto
+        async_fn_proto, gen_fn_proto, async_gen_fn_proto
         array_proto: array_proto
         string_proto: string_proto
         number_proto: number_proto
@@ -3642,6 +3657,15 @@ priv fn vm_define_native_getter(mut vm: Vm, obj_id: u32, name: str, get_native_i
     obj_define_prop(mut vm.heap, obj_id, name_id, false, Slot { raw: acc.to_u64() }, PROP_ACCESSOR | PROP_FIXED)
 }
 
+/// What a bare name that is no binding finds on the global object: what the program put there, or what every object
+/// inherits, as `toString`. `None` if there is none, or if the accessor threw.
+priv fn vm_global_prop(mut vm: Vm, name_id: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.global_obj == 0xffff_ffffu32 { return .None }
+    if obj_get_own(vm.heap, vm.global_obj, name_id, false) is .Some(own) && (own.flags & (PROP_ACCESSOR | PROP_PENDING_STACK)) == 0u8 { return .Some(own.val) }
+    if !ops_has_key(vm, vm.global_obj, name_id, false) { return .None }
+    ops_get_prop(mut vm, val_obj(vm.global_obj), name_id, false)
+}
+
 /// Defines the global binding `name` (an undeclared read of it then resolves; absence throws).
 priv fn vm_define_global(mut vm: Vm, name: str, val: Slot) {
     let id: u32 = str_intern(mut vm.strs, name)
@@ -4528,7 +4552,7 @@ priv fn vm_suspend_await(mut vm: Vm, awaited: Slot) needs { ps.Host, ps.Secrets,
         vm.heap.generators[gpay].saved = saved
         vm.heap.generators[gpay].state = GEN_SUSPENDED_AWAIT
         vm_pop_frame(mut vm)
-        let waited: u32 = if prom_is_promise(vm, awaited) {
+        let waited: u32 = if prom_awaits_itself(vm, awaited) {
             val_as_id(awaited)
         } else {
             let w: u32 = prom_new(mut vm)
@@ -4838,8 +4862,16 @@ priv fn vm_resume_loop(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Cod
 /// A closure object for prototype `proto_id`, resolving its capture list against frame `fi`.
 priv fn vm_make_closure(mut vm: Vm, proto_id: u32, fi: u64) -> Slot {
     if !vm_check_obj_limit(mut vm) { return SLOT_UNDEF }
-    let closure_proto: i32 = vm.protos.function_proto.to_i32()
-    let id: u32 = heap_alloc_closure(mut vm.heap, closure_proto, proto_id)
+    let closure_proto: u32 = vm.protos.function_proto
+    if proto_id.to_u64() < vm.program.protos.len() {
+        let is_async: bool = vm.program.protos[proto_id.to_u64()].is_async
+        if vm.program.protos[proto_id.to_u64()].is_generator {
+            closure_proto = if is_async { vm.protos.async_gen_fn_proto } else { vm.protos.gen_fn_proto }
+        } else if is_async {
+            closure_proto = vm.protos.async_fn_proto
+        }
+    }
+    let id: u32 = heap_alloc_closure(mut vm.heap, closure_proto.to_i32(), proto_id)
     if proto_id.to_u64() < vm.program.protos.len() {
         let plen: u32 = vm.program.protos[proto_id.to_u64()].length
         let pname: u32 = vm.program.protos[proto_id.to_u64()].name
@@ -5474,10 +5506,16 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                         continue
                     }
                 }
+                if vm_global_prop(mut vm, name_id) is .Some(v) {
+                    vm.stack.push(v)
+                    continue
+                }
                 // A binding that is missing or still uninitialised is the cold arm's exact
                 // `ReferenceError`, with the same name and the same text.
-                let nm: str = str_get_utf8(vm.strs, name_id)
-                vm_throw_ref(mut vm, "Unknown identifier '${nm}'.")
+                if !vm.has_exception && !vm.has_fatal {
+                    let nm: str = str_get_utf8(vm.strs, name_id)
+                    vm_throw_ref(mut vm, "Unknown identifier '${nm}'.")
+                }
             }
             29u8 => { // OP_THIS
                 let v: Slot = vm.frames[fi].this_val
@@ -9201,11 +9239,13 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
         let val_g: Slot = if found is .Some(v) {
             if !val_is_uninit(v) { v } else { SLOT_UNDEF }
         } else {
-            SLOT_UNDEF
+            vm_global_prop(mut vm, name_id) ?? SLOT_UNDEF
         }
         let t: u32 = ops_typeof(mut vm, val_g)
         let r: Slot = val_str(t)
-        if val_is_lbl(val_g) {
+        if vm.has_exception || vm.has_fatal {
+            // An accessor of the global object threw.
+        } else if val_is_lbl(val_g) {
             let d: Slot = lbl_derived(mut vm, "typeof", [val_g], r, lbl_set_of(vm, val_g))
             if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
         } else {
@@ -9320,9 +9360,7 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
         } else if val_is_obj(v) {
             let vid: u32 = val_as_id(v)
             let vk: u8 = ops_obj_kind(vm, vid)
-            if vk == KIND_PROMISE {
-                vm_throw_invalid_data(mut vm, "Object destructuring received an un-awaited Promise; await it before inspecting the result.")
-            } else if vk == KIND_NAMESPACE {
+            if vk == KIND_NAMESPACE {
                 let root: str = ops_ns_root(vm, vid)
                 vm_throw_invalid_data(mut vm, "Object destructuring cannot read ${root}: it is a namespace of host functions, not plain data. Use Object.keys(${root}) for its names.")
             }

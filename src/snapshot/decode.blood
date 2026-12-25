@@ -681,6 +681,13 @@ priv fn snap_restore_state(mut vm: Vm, payload: str, move program: Option<Progra
     if !r.ok {
         return .Some(snap_bad_payload())
     }
+    if !snap_r_key(mut r, "changed_builtins") {
+        return .Some(snap_bad_payload())
+    }
+    snap_restore_changed_builtins(mut vm, mut r)
+    if !r.ok {
+        return .Some(snap_bad_payload())
+    }
     // Optional so a payload written before `combinators` was serialized (or with none) restores.
     if snap_r_key_opt(mut r, "combinators") {
         snap_restore_combinators(mut vm, mut r, cap)
@@ -872,8 +879,8 @@ priv fn snap_restore_state(mut vm: Vm, payload: str, move program: Option<Progra
 priv fn snap_has_instance_custom(vm: Vm) -> bool {
     let n: u64 = vm.heap.objs.len()
     let wm: u64 = vm.heap.builtin_watermark.to_u64()
-    for oid in wm..n {
-        if !vm.heap.objs[oid].alive { continue }
+    for oid in 0u64..n {
+        if !vm.heap.objs[oid].alive || (oid < wm && !heap_builtin_changed(vm.heap, oid)) { continue }
         let pn: u64 = vm.heap.objs[oid].props.len()
         for pi in 0..pn {
             let p: Prop = vm.heap.objs[oid].props[pi]
@@ -1332,6 +1339,30 @@ priv fn snap_restore_objs(mut vm: Vm, mut r: SnapReader, cap: u64) {
     }
 }
 
+/// Changes the built-in objects that the program had changed. What they name is checked with every other object.
+priv fn snap_restore_changed_builtins(mut vm: Vm, mut r: SnapReader) {
+    if !snap_r_arr_open(mut r) { return }
+    while snap_r_arr_more(mut r) {
+        if !snap_r_arr_open(mut r) { return }
+        let id: u64 = snap_r_uint(mut r)
+        snap_r_comma(mut r)
+        let proto: i32 = snap_r_int(mut r).to_i32()
+        snap_r_comma(mut r)
+        let flags: u8 = snap_r_uint(mut r).to_u8() & (OBJ_NON_EXTENSIBLE | OBJ_FROZEN | OBJ_SEALED)
+        snap_r_comma(mut r)
+        let props: Vec<Prop> = snap_r_props(mut r)
+        if !snap_r_close_arr(mut r) || !r.ok { return }
+        if id >= vm.heap.builtin_watermark.to_u64() {
+            r.ok = false
+            return
+        }
+        vm.heap.objs[id].proto = proto
+        vm.heap.objs[id].flags = vm.heap.objs[id].flags | flags
+        vm.heap.objs[id].props = props
+        heap_rebuild_prop_idx(mut vm.heap, id.to_u32())
+    }
+}
+
 priv fn snap_restore_one_obj(mut vm: Vm, mut r: SnapReader, cap: u64, mut seen: Vec<bool>) {
     if !snap_r_obj_open(mut r) {
         return
@@ -1423,7 +1454,7 @@ priv fn snap_restore_one_obj(mut vm: Vm, mut r: SnapReader, cap: u64, mut seen: 
 priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payload: u32, cap: u64) {
     let at: u64 = payload.to_u64()
     if at > cap {
-        r.ok = false
+        r.ok = r.ok && kind == KIND_WEAKREF && payload == WEAKREF_DEAD
         return
     }
     if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
@@ -3064,7 +3095,7 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
 priv fn snap_proto_acyclic(vm: Vm) -> bool {
     let n: u64 = vm.heap.objs.len()
     let state: Vec<u8> = Vec.filled(n, 0u8)
-    let i: u64 = vm.heap.builtin_watermark.to_u64()
+    let i: u64 = 0u64
     while i < n {
         if !vm.heap.objs[i].alive || state[i] != 0u8 {
             i += 1u64
@@ -3300,6 +3331,11 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
     }
     let n: u64 = vm.heap.objs.len()
     let oid: u64 = vm.heap.builtin_watermark.to_u64()
+    for at in 0u64..oid {
+        if heap_builtin_changed(vm.heap, at) && (!snap_obj_ref_ok(vm, vm.heap.objs[at].proto) || !snap_props_ok(vm, vm.heap.objs[at].props)) {
+            return .Some(snap_bad_slot())
+        }
+    }
     let running_gens: u64 = 0u64
     while oid < n {
         if vm.heap.objs[oid].alive {

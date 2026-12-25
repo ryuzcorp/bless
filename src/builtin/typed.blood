@@ -92,6 +92,9 @@ priv fn bi_typed_data_op(data: i64) -> u32 {
     (data.to_u64().to_u32() >> 8u32) & 0x00ff_ffffu32
 }
 
+/// The kind of `%TypedArray%` itself, which no value has.
+priv const BI_TYPED_KIND_ANY: u8 = 255u8
+
 /// A pack of one operation and one element kind into a native's `data` word.
 @overflow(wrap)
 priv fn bi_typed_data_pack(op: u32, kind: u8) -> i64 {
@@ -1171,6 +1174,10 @@ priv fn bi_typed_throw_not_fn(mut vm: Vm, what: str) {
 /// `new TA(length | buffer, offset, length | typedArray | iterable)`.
 @overflow(wrap)
 priv fn bi_typed_ta_construct(mut vm: Vm, kind: u8, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if kind == BI_TYPED_KIND_ANY {
+        vm_throw_type(mut vm, "Abstract class TypedArray not directly constructable")
+        return SLOT_UNDEF
+    }
     let name: str = bi_typed_kind_name(kind)
     if !is_ctor {
         let bad: str = "Constructor $name requires 'new'."
@@ -1298,10 +1305,31 @@ priv fn bi_typed_ta_over_buffer(mut vm: Vm, kind: u8, proto: u32, bobj: u32, arg
     SLOT_UNDEF
 }
 
+/// What `C.from` and `C.of` make for the constructor `this_val`: the element kind of the class it is or extends, and
+/// the prototype of the result. Throws for any other value.
+priv fn bi_typed_ta_target(mut vm: Vm, this_val: Slot) -> Option<(u8, u32)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let at: i32 = if val_is_obj(this_val) { val_as_id(this_val).to_i32() } else { -1i32 }
+    while at >= 0i32 {
+        let id: u32 = at.to_u32()
+        if ops_obj_kind(vm, id) == KIND_NATIVE {
+            let native: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+            let kind: u8 = bi_typed_data_kind(vm.heap.natives[native].data)
+            if vm.heap.natives[native].native_id == BI_TYPED_TA_CTOR && kind != BI_TYPED_KIND_ANY {
+                let proto: u32 = ops_proto_of_ctor(mut vm, this_val, bi_typed_proto_of(vm, kind)) ?? return .None
+                return .Some((kind, proto))
+            }
+        }
+        at = vm.heap.objs[id.to_u64()].proto
+    }
+    let desc: str = ops_describe(vm, this_val)
+    vm_throw_type(mut vm, "${desc} is not a typed array constructor.")
+    .None
+}
+
 /// `TA.from(source, mapFn, thisArg)`.
-priv fn bi_typed_ta_from(mut vm: Vm, kind: u8, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_typed_ta_from(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let (kind, proto): (u8, u32) = bi_typed_ta_target(mut vm, this_val) ?? return SLOT_UNDEF
     let name: str = bi_typed_kind_name(kind)
-    let proto: u32 = bi_typed_proto_of(vm, kind)
     let src_from: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
     if val_is_nullish(src_from) {
         let d_from: str = ops_describe(vm, src_from)
@@ -1347,8 +1375,8 @@ priv fn bi_typed_ta_from(mut vm: Vm, kind: u8, args: Vec<Slot>) -> Slot needs { 
 }
 
 /// `TA.of(...items)`.
-priv fn bi_typed_ta_of_static(mut vm: Vm, kind: u8, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let proto: u32 = bi_typed_proto_of(vm, kind)
+priv fn bi_typed_ta_of_static(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let (kind, proto): (u8, u32) = bi_typed_ta_target(mut vm, this_val) ?? return SLOT_UNDEF
     let made: Option<u32> = bi_typed_new_ta(mut vm, kind, args.len(), proto)
     if made is .Some(dest) {
         let i: u64 = 0
@@ -1364,8 +1392,9 @@ priv fn bi_typed_ta_of_static(mut vm: Vm, kind: u8, args: Vec<Slot>) -> Slot nee
 
 // -- TypedArray prototype: getters -------------------------------------------
 
-/// A typed-array accessor: 0 `buffer`, 1 `byteLength`, 2 `byteOffset`, 3 `length`.
-priv fn bi_typed_ta_getter(mut vm: Vm, which: u32, kind: u8, this_val: Slot) -> Slot {
+/// A typed-array accessor: 0 `buffer`, 1 `byteLength`, 2 `byteOffset`, 3 `length`, and 4 `[Symbol.toStringTag]`,
+/// which any other value may ask for and gets `undefined`.
+priv fn bi_typed_ta_getter(mut vm: Vm, which: u32, this_val: Slot) -> Slot {
     let found: Option<u32> = bi_typed_ta_of(vm, this_val)
     if found is .Some(id) {
         let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
@@ -1376,28 +1405,19 @@ priv fn bi_typed_ta_getter(mut vm: Vm, which: u32, kind: u8, this_val: Slot) -> 
             }
             if which == 1u32 { return val_num(view.byte_len.to_f64()) }
             if which == 2u32 { return val_num(view.byte_offset.to_f64()) }
-            return val_num(view.elem_len.to_f64())
+            if which == 3u32 { return val_num(view.elem_len.to_f64()) }
+            return val_str(str_intern(mut vm.strs, bi_typed_kind_name(view.elem_kind)))
         }
     }
+    if which == 4u32 { return SLOT_UNDEF }
     let aname: str = if which == 0u32 { "buffer" } else if which == 1u32 { "byteLength" } else if which == 2u32 { "byteOffset" } else { "length" }
-    let desc: str = ops_describe(vm, this_val)
-    let kname: str = bi_typed_kind_name(kind)
-    vm_throw_type(mut vm, "${kname}.prototype.${aname} called on incompatible receiver ${desc}.")
-    SLOT_UNDEF
+    bi_typed_ta_bad_receiver(mut vm, aname, this_val)
 }
 
 /// The "not a typed array" TypeError of one prototype method.
 priv fn bi_typed_ta_bad_receiver(mut vm: Vm, what: str, this_val: Slot) -> Slot {
     let desc: str = ops_describe(vm, this_val)
     let msg: str = "%TypedArray%.prototype.${what} called on incompatible receiver ${desc}."
-    vm_throw_type(mut vm, msg)
-    SLOT_UNDEF
-}
-
-priv fn bi_typed_ta_bad_receiver_kind(mut vm: Vm, kind: u8, what: str, this_val: Slot) -> Slot {
-    let desc: str = ops_describe(vm, this_val)
-    let kname: str = bi_typed_kind_name(kind)
-    let msg: str = "${kname}.prototype.${what} called on incompatible receiver ${desc}."
     vm_throw_type(mut vm, msg)
     SLOT_UNDEF
 }
@@ -1730,16 +1750,13 @@ priv fn bi_typed_sort_view(mut vm: Vm, id: u32, view: TypedViewObj, cmp: Slot, h
 }
 
 /// One `%TypedArray%.prototype` value method.
-priv fn bi_typed_ta_method(mut vm: Vm, op: u32, kind: u8, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_typed_ta_method(mut vm: Vm, op: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let found: Option<u32> = bi_typed_ta_of(vm, this_val)
     if found is .Some(id) {
         let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
         if view_opt is .Some(view) {
             return bi_typed_ta_method_view(mut vm, op, this_val, id, view, args)
         }
-    }
-    if op == 0u32 {
-        return bi_typed_ta_bad_receiver_kind(mut vm, kind, bi_typed_method_name(op), this_val)
     }
     bi_typed_ta_bad_receiver(mut vm, bi_typed_method_name(op), this_val)
 }
@@ -4771,44 +4788,43 @@ priv fn bi_typed_dv_methods(mut vm: Vm, proto: u32) {
     bi_typed_method(mut vm, proto, "setBigUint64", BI_TYPED_DV_SET, 10i64, 2u8)
 }
 
-/// Install `%TypedArray%.prototype`, the twelve kind prototypes and the twelve constructors.
+/// Install `%TypedArray%` with what every kind inherits, then the twelve kinds.
 priv fn bi_typed_setup_typed_arrays(mut vm: Vm) {
-    let op: u32 = vm.protos.object_proto
+    let ta: u32 = bi_typed_builtin_obj(mut vm, vm.protos.object_proto)
     let fp: u32 = vm.protos.function_proto
-    let ta: u32 = bi_typed_builtin_obj(mut vm, op)
     vm.protos.typed_array_proto = ta
+    let base_name: u32 = bi_typed_name(mut vm, "TypedArray")
+    let base: u32 = bi_typed_new_native(mut vm, fp, BI_TYPED_TA_CTOR, base_name, 0u8, true, bi_typed_data_pack(0u32, BI_TYPED_KIND_ANY))
+    bi_typed_method(mut vm, base, "from", BI_TYPED_TA_FROM, 0i64, 1u8)
+    bi_typed_method(mut vm, base, "of", BI_TYPED_TA_OF, 0i64, 0u8)
+    bi_core_def_species(mut vm, base)
+    bi_typed_link_ctor(mut vm, base, ta)
     bi_typed_getter(mut vm, ta, "buffer", BI_TYPED_TA_GETTER, 0i64)
     bi_typed_getter(mut vm, ta, "byteLength", BI_TYPED_TA_GETTER, 1i64)
     bi_typed_getter(mut vm, ta, "byteOffset", BI_TYPED_TA_GETTER, 2i64)
     bi_typed_getter(mut vm, ta, "length", BI_TYPED_TA_GETTER, 3i64)
+    let tag_name: u32 = bi_typed_name(mut vm, "get [Symbol.toStringTag]")
+    let tag: u32 = bi_typed_new_native(mut vm, fp, BI_TYPED_TA_GETTER, tag_name, 0u8, false, 4i64)
+    let acc: u32 = heap_alloc_accessor(mut vm.heap, val_obj(tag), SLOT_UNDEF)
+    obj_define_prop(mut vm.heap, ta, SYM_TO_STRING_TAG, true, Slot { raw: acc.to_u64() }, PROP_HIDDEN | PROP_ACCESSOR)
     bi_typed_ta_methods(mut vm, ta)
     let vn: u32 = bi_typed_name(mut vm, "values")
-    let values: u32 = bi_typed_new_native(mut vm, fp, BI_TYPED_TA_ITER, vn, 0u8, false, 1i64)
-    obj_define_prop(mut vm.heap, ta, SYM_ITERATOR, true, val_obj(values), PROP_HIDDEN)
+    if obj_get_own(vm.heap, ta, vn, false) is .Some(values) {
+        obj_define_prop(mut vm.heap, ta, SYM_ITERATOR, true, values.val, PROP_HIDDEN)
+    }
     let k: u8 = 0u8
     while k < 14u8 {
         if k == ELEM_ARRAY_BUFFER || k == ELEM_DATA_VIEW {
             k = k + 1u8
             continue
         }
-        let p: u32 = bi_typed_builtin_obj(mut vm, op)
+        let p: u32 = bi_typed_builtin_obj(mut vm, ta)
         bi_typed_set_proto(mut vm, k, p)
-        bi_typed_getter(mut vm, p, "buffer", BI_TYPED_TA_GETTER, bi_typed_data_pack(0u32, k))
-        bi_typed_getter(mut vm, p, "byteLength", BI_TYPED_TA_GETTER, bi_typed_data_pack(1u32, k))
-        bi_typed_getter(mut vm, p, "byteOffset", BI_TYPED_TA_GETTER, bi_typed_data_pack(2u32, k))
-        bi_typed_getter(mut vm, p, "length", BI_TYPED_TA_GETTER, bi_typed_data_pack(3u32, k))
-        bi_typed_ta_methods_for(mut vm, p, k)
-        let vn_k: u32 = bi_typed_name(mut vm, "values")
-        let values_k: u32 = bi_typed_new_native(mut vm, fp, BI_TYPED_TA_ITER, vn_k, 0u8, false, 1i64)
-        obj_define_prop(mut vm.heap, p, SYM_ITERATOR, true, val_obj(values_k), PROP_HIDDEN)
         let bpe: Slot = val_num(obj_elem_size(k).to_f64())
         bi_typed_const_prop(mut vm, p, "BYTES_PER_ELEMENT", bpe)
-        bi_typed_tag(mut vm, p, bi_typed_kind_name(k))
         let cnm: u32 = bi_typed_name(mut vm, bi_typed_kind_name(k))
-        let ctor: u32 = bi_typed_new_native(mut vm, fp, BI_TYPED_TA_CTOR, cnm, 3u8, true, bi_typed_data_pack(0u32, k))
+        let ctor: u32 = bi_typed_new_native(mut vm, base, BI_TYPED_TA_CTOR, cnm, 3u8, true, bi_typed_data_pack(0u32, k))
         bi_typed_const_prop(mut vm, ctor, "BYTES_PER_ELEMENT", bpe)
-        bi_typed_method(mut vm, ctor, "from", BI_TYPED_TA_FROM, bi_typed_data_pack(0u32, k), 1u8)
-        bi_typed_method(mut vm, ctor, "of", BI_TYPED_TA_OF, bi_typed_data_pack(0u32, k), 0u8)
         if k == ELEM_U8 {
             bi_typed_method(mut vm, ctor, "fromBase64", BI_TYPED_TA_FROM_BASE64, bi_typed_data_pack(0u32, k), 1u8)
             bi_typed_method(mut vm, ctor, "fromHex", BI_TYPED_TA_FROM_HEX, bi_typed_data_pack(0u32, k), 1u8)
@@ -4825,40 +4841,36 @@ priv fn bi_typed_setup_typed_arrays(mut vm: Vm) {
 
 /// Install the 26 value methods and 11 callback methods of `%TypedArray%.prototype`.
 priv fn bi_typed_ta_methods(mut vm: Vm, ta: u32) {
-    bi_typed_ta_methods_for(mut vm, ta, 0u8)
-}
-
-priv fn bi_typed_ta_methods_for(mut vm: Vm, ta: u32, kind: u8) {
-    bi_typed_method(mut vm, ta, "at", BI_TYPED_TA_METHOD, bi_typed_data_pack(0u32, kind), 1u8)
-    bi_typed_method(mut vm, ta, "slice", BI_TYPED_TA_METHOD, bi_typed_data_pack(1u32, 0u8), 2u8)
-    bi_typed_method(mut vm, ta, "subarray", BI_TYPED_TA_METHOD, bi_typed_data_pack(2u32, 0u8), 2u8)
-    bi_typed_method(mut vm, ta, "set", BI_TYPED_TA_METHOD, bi_typed_data_pack(3u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "fill", BI_TYPED_TA_METHOD, bi_typed_data_pack(4u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "reverse", BI_TYPED_TA_METHOD, bi_typed_data_pack(5u32, 0u8), 0u8)
-    bi_typed_method(mut vm, ta, "sort", BI_TYPED_TA_METHOD, bi_typed_data_pack(6u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "toSorted", BI_TYPED_TA_METHOD, bi_typed_data_pack(7u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "toReversed", BI_TYPED_TA_METHOD, bi_typed_data_pack(8u32, 0u8), 0u8)
-    bi_typed_method(mut vm, ta, "with", BI_TYPED_TA_METHOD, bi_typed_data_pack(9u32, 0u8), 2u8)
-    bi_typed_method(mut vm, ta, "copyWithin", BI_TYPED_TA_METHOD, bi_typed_data_pack(10u32, 0u8), 2u8)
-    bi_typed_method(mut vm, ta, "indexOf", BI_TYPED_TA_METHOD, bi_typed_data_pack(11u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "lastIndexOf", BI_TYPED_TA_METHOD, bi_typed_data_pack(12u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "includes", BI_TYPED_TA_METHOD, bi_typed_data_pack(13u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "join", BI_TYPED_TA_METHOD, bi_typed_data_pack(14u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "toString", BI_TYPED_TA_METHOD, bi_typed_data_pack(15u32, 0u8), 0u8)
+    bi_typed_method(mut vm, ta, "at", BI_TYPED_TA_METHOD, 0i64, 1u8)
+    bi_typed_method(mut vm, ta, "slice", BI_TYPED_TA_METHOD, 1i64, 2u8)
+    bi_typed_method(mut vm, ta, "subarray", BI_TYPED_TA_METHOD, 2i64, 2u8)
+    bi_typed_method(mut vm, ta, "set", BI_TYPED_TA_METHOD, 3i64, 1u8)
+    bi_typed_method(mut vm, ta, "fill", BI_TYPED_TA_METHOD, 4i64, 1u8)
+    bi_typed_method(mut vm, ta, "reverse", BI_TYPED_TA_METHOD, 5i64, 0u8)
+    bi_typed_method(mut vm, ta, "sort", BI_TYPED_TA_METHOD, 6i64, 1u8)
+    bi_typed_method(mut vm, ta, "toSorted", BI_TYPED_TA_METHOD, 7i64, 1u8)
+    bi_typed_method(mut vm, ta, "toReversed", BI_TYPED_TA_METHOD, 8i64, 0u8)
+    bi_typed_method(mut vm, ta, "with", BI_TYPED_TA_METHOD, 9i64, 2u8)
+    bi_typed_method(mut vm, ta, "copyWithin", BI_TYPED_TA_METHOD, 10i64, 2u8)
+    bi_typed_method(mut vm, ta, "indexOf", BI_TYPED_TA_METHOD, 11i64, 1u8)
+    bi_typed_method(mut vm, ta, "lastIndexOf", BI_TYPED_TA_METHOD, 12i64, 1u8)
+    bi_typed_method(mut vm, ta, "includes", BI_TYPED_TA_METHOD, 13i64, 1u8)
+    bi_typed_method(mut vm, ta, "join", BI_TYPED_TA_METHOD, 14i64, 1u8)
+    bi_typed_method(mut vm, ta, "toString", BI_TYPED_TA_METHOD, 15i64, 0u8)
     bi_typed_method(mut vm, ta, "keys", BI_TYPED_TA_ITER, 0i64, 0u8)
     bi_typed_method(mut vm, ta, "values", BI_TYPED_TA_ITER, 1i64, 0u8)
     bi_typed_method(mut vm, ta, "entries", BI_TYPED_TA_ITER, 2i64, 0u8)
-    bi_typed_method(mut vm, ta, "map", BI_TYPED_TA_CALLBACK, bi_typed_data_pack(0u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "filter", BI_TYPED_TA_CALLBACK, bi_typed_data_pack(1u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "forEach", BI_TYPED_TA_CALLBACK, bi_typed_data_pack(2u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "some", BI_TYPED_TA_CALLBACK, bi_typed_data_pack(3u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "every", BI_TYPED_TA_CALLBACK, bi_typed_data_pack(4u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "find", BI_TYPED_TA_CALLBACK, bi_typed_data_pack(5u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "findIndex", BI_TYPED_TA_CALLBACK, bi_typed_data_pack(6u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "findLast", BI_TYPED_TA_CALLBACK, bi_typed_data_pack(7u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "findLastIndex", BI_TYPED_TA_CALLBACK, bi_typed_data_pack(8u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "reduce", BI_TYPED_TA_CALLBACK, bi_typed_data_pack(9u32, 0u8), 1u8)
-    bi_typed_method(mut vm, ta, "reduceRight", BI_TYPED_TA_CALLBACK, bi_typed_data_pack(10u32, 0u8), 1u8)
+    bi_typed_method(mut vm, ta, "map", BI_TYPED_TA_CALLBACK, 0i64, 1u8)
+    bi_typed_method(mut vm, ta, "filter", BI_TYPED_TA_CALLBACK, 1i64, 1u8)
+    bi_typed_method(mut vm, ta, "forEach", BI_TYPED_TA_CALLBACK, 2i64, 1u8)
+    bi_typed_method(mut vm, ta, "some", BI_TYPED_TA_CALLBACK, 3i64, 1u8)
+    bi_typed_method(mut vm, ta, "every", BI_TYPED_TA_CALLBACK, 4i64, 1u8)
+    bi_typed_method(mut vm, ta, "find", BI_TYPED_TA_CALLBACK, 5i64, 1u8)
+    bi_typed_method(mut vm, ta, "findIndex", BI_TYPED_TA_CALLBACK, 6i64, 1u8)
+    bi_typed_method(mut vm, ta, "findLast", BI_TYPED_TA_CALLBACK, 7i64, 1u8)
+    bi_typed_method(mut vm, ta, "findLastIndex", BI_TYPED_TA_CALLBACK, 8i64, 1u8)
+    bi_typed_method(mut vm, ta, "reduce", BI_TYPED_TA_CALLBACK, 9i64, 1u8)
+    bi_typed_method(mut vm, ta, "reduceRight", BI_TYPED_TA_CALLBACK, 10i64, 1u8)
 }
 
 /// Install the Buffer constructor, its statics and its 60-odd prototype methods.
@@ -5063,10 +5075,10 @@ priv fn bi_typed_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot,
             return bi_typed_ta_construct(mut vm, bi_typed_data_kind(data), args, is_ctor)
         }
         if native_id == BI_TYPED_TA_FROM {
-            return bi_typed_ta_from(mut vm, bi_typed_data_kind(data), args)
+            return bi_typed_ta_from(mut vm, this_val, args)
         }
         if native_id == BI_TYPED_TA_OF {
-            return bi_typed_ta_of_static(mut vm, bi_typed_data_kind(data), args)
+            return bi_typed_ta_of_static(mut vm, this_val, args)
         }
         if native_id == BI_TYPED_TA_FROM_BASE64 {
             return bi_typed_u8_from_base64(mut vm, this_val, args)
@@ -5075,13 +5087,13 @@ priv fn bi_typed_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot,
     }
     if native_id >= 630u32 && native_id <= 633u32 {
         if native_id == BI_TYPED_TA_GETTER {
-            return bi_typed_ta_getter(mut vm, bi_typed_data_op(data), bi_typed_data_kind(data), this_val)
+            return bi_typed_ta_getter(mut vm, data.to_u64().to_u32(), this_val)
         }
         if native_id == BI_TYPED_TA_METHOD {
-            return bi_typed_ta_method(mut vm, bi_typed_data_op(data), bi_typed_data_kind(data), this_val, args)
+            return bi_typed_ta_method(mut vm, data.to_u64().to_u32(), this_val, args)
         }
         if native_id == BI_TYPED_TA_CALLBACK {
-            return bi_typed_ta_callback(mut vm, bi_typed_data_op(data), this_val, args)
+            return bi_typed_ta_callback(mut vm, data.to_u64().to_u32(), this_val, args)
         }
         return bi_typed_ta_iter(mut vm, data.to_u64().to_u32(), this_val)
     }

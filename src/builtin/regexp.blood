@@ -274,6 +274,9 @@ priv fn bi_re_translate_escape(pat: str, at: u64, unicode: bool, in_class: bool,
             let cp: u32 = bi_re_hex_var(pat, at + 3u64, close.to_u64())
             if cp > 0x10ffffu32 {
                 out.push("\\x{110000}")
+            } else if cp >= 0xd800u32 && cp <= 0xdfffu32 {
+                // A half of a pair reaches the matcher as U+FFFD, here as below.
+                bi_re_emit_cp(mut out, 65533u32)
             } else {
                 bi_re_emit_cp(mut out, cp)
             }
@@ -362,7 +365,11 @@ priv fn bi_re_translate_escape(pat: str, at: u64, unicode: bool, in_class: bool,
         out.push_byte(c)
         return at + 2u64
     }
-    out.push_byte(92u8)
+    // Any other character stands for itself, also one that the matcher knows no escape of.
+    if c < 128u8 {
+        bi_re_emit_cp(mut out, c.to_u32())
+        return at + 2u64
+    }
     bi_re_copy_scalar(pat, at + 1u64, mut out)
 }
 
@@ -777,6 +784,13 @@ priv fn bi_re_compiled_bytes(source: str, translated: str, flags: u8, m: regex.P
     bi_re_sat_add(total, extra)
 }
 
+/// Whether `pat` has an escape at `at` that stands for many characters, as `\w`. Next to one, `-` makes no range.
+priv fn bi_re_is_set(pat: str, at: u64) -> bool {
+    if at + 1u64 >= pat.len() || pat.byte(at) != 92u8 { return false }
+    let c: u8 = pat.byte(at + 1u64)
+    c == 100u8 || c == 68u8 || c == 119u8 || c == 87u8 || c == 115u8 || c == 83u8
+}
+
 // Translate a JavaScript pattern into PCRE syntax for the vendored engine.
 priv fn bi_re_translate_pattern(pat: str, flags: u8, mut err: u8) -> str {
     if pat.len() == 0u64 { return "(?:)" }
@@ -796,7 +810,15 @@ priv fn bi_re_translate_pattern(pat: str, flags: u8, mut err: u8) -> str {
                     return ""
                 }
             }
+            let set: bool = in_class && !unicode && bi_re_is_set(pat, i)
             i = bi_re_translate_escape(pat, i, unicode, in_class, mut out)
+            if set && i + 1u64 < pat.len() && pat.byte(i) == 45u8 && pat.byte(i + 1u64) != 93u8 {
+                out.push("\\x{2d}")
+                i = i + 1u64
+            }
+        } else if in_class && b == 45u8 && !unicode && bi_re_is_set(pat, i + 1u64) {
+            out.push("\\x{2d}")
+            i = i + 1u64
         } else if !in_class && b == 91u8 && vmode {
             let st: VParse = VParse {
                 err: V_OK
@@ -1006,8 +1028,8 @@ priv fn bi_re_compile_inner(mut vm: Vm, source: str, flags: u8, need_captures: b
     let built_opt: Option<regex.PcreMatcher> = try {
         .Some(regex.compile_pcre_with(translated, opts)?)
     } catch {
-        regex.Refused { .. } => {
-            let msg: str = bi_re_invalid_message(source, "the pattern is not valid in the PCRE engine")
+        regex.Refused { why, .. } => {
+            let msg: str = bi_re_invalid_message(source, bi_re_literal_reason(why) ?? "not supported here: $why")
             vm_throw_syntax(mut vm, msg)
             .None
         }
@@ -1074,27 +1096,30 @@ priv fn bi_re_validate_literal(source: str, raw_flags: str) -> Option<str> {
         let _ = regex.compile_pcre_with(translated, opts)?
         .None
     } catch {
-        regex.Refused { why, .. } => .Some(bi_re_invalid_message(source, bi_re_literal_reason(why))),
+        // A pattern the engine only has no room for throws where it is evaluated, as its constructor does: a
+        // program that never gets there runs.
+        regex.Refused { why, .. } => if bi_re_literal_reason(why) is .Some(reason) { .Some(bi_re_invalid_message(source, reason)) } else { .None },
     }
 }
 
-priv fn bi_re_literal_reason(why: str) -> str {
-    if why == "a group needs `)`" { return "Unterminated group" }
-    if why == "an unmatched `)`" { return "Unmatched ')'" }
+/// What is wrong with a pattern that no engine takes, in V8's words, or `None` if this one refuses it for itself.
+priv fn bi_re_literal_reason(why: str) -> Option<str> {
+    if why == "a group needs `)`" { return .Some("Unterminated group") }
+    if why == "an unmatched `)`" { return .Some("Unmatched ')'") }
     if why == "a repetition has nothing before it to repeat"
         || why == "a repetition bound has nothing before it to repeat"
         || why == "quantifier does not follow a repeatable item" {
-        return "Nothing to repeat"
+        return .Some("Nothing to repeat")
     }
-    if why == "duplicate capture group name" { return "Duplicate capture group name" }
+    if why == "duplicate capture group name" { return .Some("Duplicate capture group name") }
     if why == "a capture group name needs `>`"
         || why == "a capture group name may not be empty"
         || why == "a capture group name must match [A-Za-z_][A-Za-z0-9_]*" {
-        return "Invalid capture group name"
+        return .Some("Invalid capture group name")
     }
-    if why == "an unknown group prefix is refused" { return "Invalid group" }
-    if why.contains("character class") && why.contains("]") { return "Unterminated character class" }
-    "the pattern is not valid in the PCRE engine"
+    if why == "an unknown group prefix is refused" { return .Some("Invalid group") }
+    if why.contains("character class") && why.contains("]") { return .Some("Unterminated character class") }
+    .None
 }
 
 // Allocate a RegExp after validating its pattern; None after a SyntaxError or limit violation.
@@ -2907,9 +2932,9 @@ priv fn bi_re_setup(mut vm: Vm) {
     let fp: i32 = vm.protos.function_proto.to_i32()
     let ctor_name: u32 = str_intern(mut vm.strs, "RegExp")
     let ctor: u32 = heap_alloc_native(mut vm.heap, fp, BI_RE_CTOR, ctor_name, 2u8, true, false, 0u32)
+    vm_native_props(mut vm, ctor, ctor_name, 2u8)
     obj_define_prop(mut vm.heap, ctor, ATOM_PROTOTYPE, false, val_obj(rp), 0u8)
     obj_define_prop(mut vm.heap, rp, ATOM_CONSTRUCTOR, false, val_obj(ctor), PROP_WRIT)
-    bi_web_def(mut vm, ctor, "length", val_int(2i32), PROP_FIXED)
     bi_core_def_species(mut vm, ctor)
     vm_define_native_method(mut vm, ctor, "escape", BI_RE_ESCAPE, 0i64, 1u8)
     vm_define_native_method(mut vm, rp, "exec", BI_RE_PROTO_EXEC, 0i64, 1u8)
