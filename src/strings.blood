@@ -125,6 +125,7 @@ priv struct StrEntry {
 priv struct StrBase {
     entries: Vec<StrEntry>,
     intern: Map<str, u32>,
+    lone_intern: Map<str, u32>,
     ascii_chars: Vec<u32>,
 }
 
@@ -133,6 +134,7 @@ priv fn str_base_empty() -> StrBase {
     StrBase {
         entries: Vec.new<StrEntry>(),
         intern: std.Map.new<str, u32>(),
+        lone_intern: std.Map.new<str, u32>(),
         ascii_chars: Vec.new<u32>(),
     }
 }
@@ -141,14 +143,15 @@ priv fn str_base_empty() -> StrBase {
 /// dense id space covering ids `base_len..`, a dedup map for well-formed text, and recycled ids.
 ///
 /// `intern` maps the exact UTF-8 of a well-formed string to its id, so equal `str` text
-/// shares one id. A string holding a lone surrogate is never a key (its `utf8` is lossy and
-/// would shadow the well-formed string with the same spelling); `str_eq` still compares it
-/// exactly, so only dedup, never equality, depends on interning.
+/// shares one id. A string holding a lone surrogate is never a key there (its `utf8` is lossy and
+/// would shadow the well-formed string with the same spelling): as a property name it is one in
+/// `lone_intern`, by `str_lone_spelling`.
 priv struct StrTable {
     base_len: u32,
     base: StrBase,
     entries: Vec<StrEntry>,
     intern: Map<str, u32>,
+    lone_intern: Map<str, u32>,
     free_ids: Vec<u32>,
     /// Strings that maybe only native code holds: see `vm_hold`.
     held: Vec<u32>,
@@ -197,6 +200,7 @@ priv fn str_table_new() -> StrTable {
         base: str_base_empty(),
         entries: Vec.new<StrEntry>(),
         intern: std.Map.new<str, u32>(),
+        lone_intern: std.Map.new<str, u32>(),
         free_ids: Vec.new<u32>(),
         held: Vec.new<u32>(),
         base_count: 0u32,
@@ -224,6 +228,7 @@ priv fn str_table_from_base(move base: StrBase, base_len: u32) -> StrTable {
         base: move base,
         entries: Vec.new<StrEntry>(),
         intern: std.Map.new<str, u32>(),
+        lone_intern: std.Map.new<str, u32>(),
         free_ids: Vec.new<u32>(),
         held: Vec.new<u32>(),
         base_count: ATOM_BASE_COUNT,
@@ -320,6 +325,9 @@ priv fn str_freeze_base(mut tbl: StrTable) {
         }
         j += 1u64
     }
+    // The compiler and the program have made a key of every such name they use.
+    let lone_intern: Map<str, u32> = tbl.lone_intern.clone()
+    for id in lone_intern.values() { entries[id.to_u64()].interned = true }
     let ascii_chars: Vec<u32> = Vec.filled<u32>(128u64, STR_NO_GROW)
     let b: u64 = 0u64
     while b < 128u64 {
@@ -342,9 +350,10 @@ priv fn str_freeze_base(mut tbl: StrTable) {
         m += 1u64
     }
     tbl.base_len = n.to_u32()
-    tbl.base = StrBase { entries: move entries, intern: move intern, ascii_chars: move ascii_chars }
+    tbl.base = StrBase { entries: move entries, intern: move intern, lone_intern: move lone_intern, ascii_chars: move ascii_chars }
     tbl.entries = Vec.new<StrEntry>()
     tbl.intern = std.Map.new<str, u32>()
+    tbl.lone_intern = std.Map.new<str, u32>()
     tbl.free_ids = Vec.new<u32>()
     tbl.held = Vec.new<u32>()
     tbl.grow_refs = Vec.new<StrGrowRef>()
@@ -432,20 +441,20 @@ priv fn str_seed_atoms(mut tbl: StrTable) {
 ///
 /// Property keys compare by text, so a key spelled at run time (`o[k]`, `o[3]`, `{[expr]: v}`)
 /// must reach the same id a literal key of the same text already holds; allocating a fresh id per
-/// key would create a property no lookup by that text ever finds. A string with a lone surrogate
-/// is never a key (its UTF-8 spelling is lossy), so it keeps its own id.
+/// key would create a property no lookup by that text ever finds.
 priv fn str_intern_id(mut tbl: StrTable, id: u32) -> u32 {
     if !str_entry_ok(tbl, id) { return ATOM_EMPTY }
     if str_len_utf16(tbl, id) == 0u64 { return ATOM_EMPTY }
     let base: u32 = tbl.base_len
     if id < base {
-        if tbl.base.entries[id].has_lone_surrogates || tbl.base.entries[id].interned { return id }
+        if tbl.base.entries[id].interned { return id }
+        if tbl.base.entries[id].has_lone_surrogates { return str_intern_lone(mut tbl, id) }
         if tbl.base.intern.lookup_str(tbl.base.entries[id].utf8) is .Some(hit) { return hit }
         return id
     }
     let at: u64 = (id - base).to_u64()
-    if !str_is_well_formed(tbl, id) { return id }
     if tbl.entries[at].interned { return id }
+    if !str_is_well_formed(tbl, id) { return str_intern_lone(mut tbl, id) }
     str_sync_meta(mut tbl)
     let text: str = str_get_utf8(tbl, id)
     if str_lookup_intern(tbl, text) is .Some(hit) { return hit }
@@ -458,6 +467,25 @@ priv fn str_intern_id(mut tbl: StrTable, id: u32) -> u32 {
     tbl.intern.insert(text, id)
     tbl.entries[at].interned = true
     id
+}
+
+/// Text for the exact code units of `id`: one character above U+FFFF for each.
+priv fn str_lone_spelling(tbl: StrTable, id: u32) -> str {
+    let n: u64 = str_len_utf16(tbl, id)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 4u64)
+    for i in 0..n { str_push_scalar_bytes(mut out, 0x10000u32 + str_unit(tbl, id, i).to_u32()) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `str_intern_id` for a string with a lone surrogate.
+priv fn str_intern_lone(mut tbl: StrTable, id: u32) -> u32 {
+    let key: str = str_lone_spelling(tbl, id)
+    if tbl.base.lone_intern.lookup_str(key) is .Some(hit) { return hit }
+    if tbl.lone_intern.lookup_str(key) is .Some(hit) { return hit }
+    let own: u32 = if str_is_grow(tbl, id) { str_alloc_utf16(mut tbl, str_to_utf16(tbl, id)) } else { id }
+    tbl.lone_intern.insert(key, own)
+    str_mark_interned_flag(mut tbl, own)
+    own
 }
 
 /// The id of `s`, sharing the id of equal text already in the table.
@@ -1350,12 +1378,13 @@ priv fn str_measured_grow_buf(tbl: StrTable, id: u32) -> u32 {
 }
 
 /// Reclaim one swept string slot during GC, clearing its flat buffers, grow reference and
-/// interned flag, and returning `true` if it was backed by a grow buffer.
+/// intern key, and returning `true` if it was backed by a grow buffer.
 priv fn str_gc_sweep_release(mut tbl: StrTable, id: u32) -> bool {
     if id < tbl.base_len { return false }
     let at: u64 = (id - tbl.base_len).to_u64()
     if at >= tbl.entries.len() { return false }
     if tbl.re_pos.id == id { tbl.re_pos = str_no_pos() }
+    str_unmap_id(mut tbl, id)
     let was_grow: bool = false
     if at < tbl.grow_refs.len() {
         if tbl.grow_refs[at].buf_id != STR_NO_GROW {
@@ -1367,13 +1396,20 @@ priv fn str_gc_sweep_release(mut tbl: StrTable, id: u32) -> bool {
     tbl.entries[at].alive = false
     tbl.entries[at].utf8 = ""
     tbl.entries[at].utf16 = Vec.new<u16>()
-    tbl.free_ids.push(id)
     was_grow
 }
 
-/// Reclaim any grow buffers left with zero live entries after a GC sweep.
-priv fn str_gc_after_sweep(mut tbl: StrTable) {
-    if tbl.grow_bufs.len() > 0u64 { str_grow_reclaim(mut tbl) }
+/// After a GC sweep, publish the free slots, and reclaim any grow buffers left with zero live entries if
+/// `freed_grow`. `at_rest` cuts the dead end of the table off, too: nothing may still name one of its ids.
+priv fn str_gc_after_sweep(mut tbl: StrTable, freed_grow: bool, at_rest: bool) {
+    if freed_grow && tbl.grow_bufs.len() > 0u64 { str_grow_reclaim(mut tbl) }
+    if at_rest {
+        let n: u64 = tbl.entries.len()
+        while n > 0u64 && !tbl.entries[n - 1u64].alive { n -= 1u64 }
+        tbl.entries.truncate(n)
+        tbl.grow_refs.truncate(n)
+    }
+    str_rebuild_free_ids(mut tbl)
 }
 
 /// Record that `id` owns a key in `intern` (used by snapshot restore after inserting into `intern`).
@@ -1382,6 +1418,9 @@ priv fn str_mark_interned_flag(mut tbl: StrTable, id: u32) {
     let at: u64 = (id - tbl.base_len).to_u64()
     if at < tbl.entries.len() { tbl.entries[at].interned = true }
 }
+
+/// Whether own slot `at` is the one that a property with its text is named by.
+priv fn str_own_is_key(tbl: StrTable, at: u64) -> bool { tbl.entries[at].interned }
 
 /// The grow ref of live ASCII grow-backed `id`, or `str_no_grow_ref()` if dead, base, flat,
 /// non-ASCII, or stale.
@@ -1494,6 +1533,12 @@ priv fn str_intern_values_view(tbl: StrTable) -> [u32] {
     tbl.intern.values_view()
 }
 
+/// `str_intern_values_view` of the names with a lone surrogate.
+priv fn str_lone_values_view(tbl: StrTable) -> [u32] { tbl.lone_intern.values_view() }
+
+/// The strings that `str_from_ascii_byte` remembers.
+priv fn str_ascii_chars_view(tbl: StrTable) -> [u32] { tbl.ascii_chars }
+
 /// Looks up `text` in the shared base intern map first, then the mutable intern map.
 @inline
 priv fn str_lookup_intern(tbl: StrTable, text: str) -> Option<u32> {
@@ -1550,7 +1595,7 @@ priv fn str_clear_sole(mut tbl: StrTable) {
 }
 
 /// Places a restored snapshot entry at logical `id`, refusing base, invalid, or out-of-range ids.
-priv fn str_snap_place(mut tbl: StrTable, id: u64, cap: u64, alive: bool, ascii: bool, move text: str, move units: Vec<u16>) -> bool {
+priv fn str_snap_place(mut tbl: StrTable, id: u64, cap: u64, alive: bool, key: bool, ascii: bool, move text: str, move units: Vec<u16>) -> bool {
     let base: u64 = tbl.base_len.to_u64()
     if id < base {
         return false
@@ -1581,12 +1626,12 @@ priv fn str_snap_place(mut tbl: StrTable, id: u64, cap: u64, alive: bool, ascii:
             alive: true
             interned: false
         })
-        str_snap_intern_add(mut tbl, key_copy, id.to_u32())
+        if key { str_snap_intern_add(mut tbl, key_copy, id.to_u32()) }
         return true
     }
     let lone: bool = str_units_have_lone_surrogate(units)
     let h: u64 = str_hash_units(units)
-    let key_copy: str = if !lone { text.clone() } else { "" }
+    let key_copy: str = if key && !lone { text.clone() } else { "" }
     tbl.entries.push(StrEntry {
         utf8: text
         utf16: units
@@ -1596,7 +1641,9 @@ priv fn str_snap_place(mut tbl: StrTable, id: u64, cap: u64, alive: bool, ascii:
         alive: true
         interned: false
     })
-    if !lone {
+    if key && lone {
+        let _ = str_intern_lone(mut tbl, id.to_u32())
+    } else if key {
         str_snap_intern_add(mut tbl, key_copy, id.to_u32())
     }
     true
@@ -1619,11 +1666,14 @@ priv fn str_snap_intern_add(mut tbl: StrTable, text: str, id: u32) {
     }
 }
 
-/// Rebuilds `free_ids` from dead own entries after snapshot restore.
+/// Rebuilds `free_ids` from dead own entries. The lowest id comes last, to be used first, so that the end of the table
+/// becomes free.
 priv fn str_rebuild_free_ids(mut tbl: StrTable) {
     let free: Vec<u32> = []
     let floor: u64 = str_own_floor(tbl)
-    for loc in floor..tbl.entries.len() {
+    let loc: u64 = tbl.entries.len()
+    while loc > floor {
+        loc -= 1u64
         if !tbl.entries[loc].alive { free.push(tbl.base_len + loc.to_u32()) }
     }
     tbl.free_ids = free
@@ -1967,11 +2017,11 @@ priv fn str_concat_str_i64(mut tbl: StrTable, a: u32, n: i64) -> u32 {
                             let cid: u32 = tbl.ci_id[slot]
                             if cid >= base {
                                 let ci: u64 = (cid - base).to_u64()
-                                if ci < tbl.entries.len() && tbl.entries[ci].alive && ci < tbl.grow_refs.len() {
+                                if ci < tbl.entries.len() && tbl.entries[ci].alive && tbl.entries[ci].is_ascii && ci < tbl.grow_refs.len() {
                                     let cr: StrGrowRef = tbl.grow_refs[ci]
                                     let cg: u64 = cr.buf_id.to_u64()
                                     let cl: u64 = cr.len.to_u64()
-                                    if cr.buf_id != STR_NO_GROW && cg < tbl.grow_bufs.len() && cl > an && cr.off.to_u64() + cl <= tbl.grow_bufs[cg].len() {
+                                    if cr.buf_id != STR_NO_GROW && cg < tbl.grow_bufs.len() && cl > an && cl <= an + 4u64 && cr.off.to_u64() + cl <= tbl.grow_bufs[cg].len() {
                                         let v: [u8] = tbl.grow_bufs[cg].view_range(cr.off.to_u64(), cr.off.to_u64() + cl)
                                         let pa: [u8] = if a < base { tbl.base.entries[a].utf8 } else { tbl.entries[(a - base).to_u64()].utf8 }
                                         if std.bytes.eq(v[0u64..an], pa) {
@@ -2147,7 +2197,7 @@ priv fn str_last_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i6
 ///
 /// The id is cached in `ascii_chars`, filled in on first use, so the common single-character
 /// result of `split`, `slice` and a per-character loop costs one table read. A cached id needs no
-/// check: `str_intern` put its text in the intern map, which a sweep always keeps, and a snapshot
+/// check: a sweep always keeps it, and a snapshot
 /// restore starts the cache empty again. A byte at or above U+0080 is not a whole UTF-8 string on
 /// its own, so it becomes the code unit of that value.
 @inline
@@ -2578,7 +2628,10 @@ priv fn str_unmap_id(mut tbl: StrTable, id: u32) {
     if at >= tbl.entries.len() { return }
     if !tbl.entries[at].interned { return }
     tbl.entries[at].interned = false
-    if tbl.entries[at].has_lone_surrogates { return }
+    if tbl.entries[at].has_lone_surrogates {
+        let _ = tbl.lone_intern.remove(str_lone_spelling(tbl, id))
+        return
+    }
     let key: str = tbl.entries[at].utf8.clone()
     if tbl.intern.lookup_str(key) is .Some(hit) {
         if hit == id {
@@ -3379,7 +3432,7 @@ test "str_concat_sole handles ascii, grow-backed rhs, and utf16" {
     }
     assert str_len_utf16(tbl, s) == 400u64
     assert str_is_grow(tbl, s)
-    assert str_last_alloc_bytes(tbl) == 4u64
+    assert str_last_alloc_bytes(tbl) == 20u64
     let z: u32 = str_intern(mut tbl, "ż")
     let u: u32 = s
     let j: u64 = 0u64
@@ -3426,7 +3479,7 @@ test "sweeping a dead large grow buffer frees its backing memory" {
     assert g != STR_NO_GROW
     assert tbl.grow_bufs[g.to_u64()].cap() > 65_536u64
     assert str_gc_sweep_release(mut tbl, s)
-    str_gc_after_sweep(mut tbl)
+    str_gc_after_sweep(mut tbl, true, false)
     assert tbl.grow_bufs[g.to_u64()].cap() == 0u64
 
     let s2: u32 = ATOM_EMPTY
@@ -3439,6 +3492,22 @@ test "sweeping a dead large grow buffer frees its backing memory" {
     assert g2 != STR_NO_GROW
     assert tbl.grow_bufs[g2.to_u64()].cap() > 65_536u64
     assert str_gc_sweep_release(mut tbl, s2)
-    str_gc_after_sweep(mut tbl)
+    str_gc_after_sweep(mut tbl, true, false)
     assert tbl.grow_bufs[g2.to_u64()].cap() == 0u64
+}
+
+test "the memo for a text and a number does not take a recycled id" {
+    for other in ["99999999999999999999999999", "8", "77", "x"] {
+        let tbl: StrTable = str_table_new()
+        let user: u32 = str_intern(mut tbl, "user-")
+        let _ = str_arena_ensure(mut tbl)
+        let old: u32 = str_concat_str_i64(mut tbl, user, 7i64)
+        assert str_concat_str_i64(mut tbl, user, 7i64) == old
+        let suffix: u32 = str_intern(mut tbl, other)
+        let _ = str_gc_sweep_release(mut tbl, old)
+        str_rebuild_free_ids(mut tbl)
+        assert str_concat(mut tbl, user, suffix) == old
+        assert str_get_utf8(tbl, str_concat_str_i64(mut tbl, user, 7i64)) == "user-7"
+        assert str_get_utf8(tbl, old) == "user-${other}"
+    }
 }

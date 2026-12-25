@@ -979,7 +979,7 @@ let own = "";
         assert f3.active_vm.strs.base_len == base_len
 
         // 6c. Snapshot with a user_strs entry id below base_len refused.
-        let low_id: str = snap_json.replace("\"user_strs\":[", "\"user_strs\":[{\"id\":1,\"alive\":true,\"ascii\":true,\"s\":\"x\"},")
+        let low_id: str = snap_json.replace("\"user_strs\":[", "\"user_strs\":[{\"id\":1,\"alive\":true,\"key\":true,\"ascii\":true,\"s\":\"x\"},")
         assert rt_snapshot_into_fork(mut f3, test_pack_snap(low_id).view_of()) is .Some(_)
         assert f3.active_vm.strs.base_len == base_len
 
@@ -1006,3 +1006,53 @@ let own = "";
     }
 }
 
+
+test "names: freed between calls, one id for one text after a restore, and half a surrogate pair" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let src: str = """
+const users = {}, literal = { "\\ud83d": 1, "\\ude00"() { return 5; } };
+let plain, one;
+({
+  churn(from) {
+    for (let i = from; i < from + 2000; i++) { const id = ["user", i].join("-"); users[id] = i; delete users[id]; }
+    users["user-7"] = 7;
+    return Object.keys(users).length;
+  },
+  copy() { plain = ["use", "r77"].join(""); one = "a"; users[["us", "er77"].join("")] = 1; return users.user77; },
+  read() { return [users.user77, users[plain], users["user-7"], Object.keys(users).map((k) => k.isWellFormed() ? k : "half").join(), one, "xay"[1] === one]; },
+  lone() {
+    const half = "\\ud83d\\ude00"[0], o = {};
+    for (const unit of [half, "\\ud83d", "\\ud83dx".slice(0, 1), half]) o[unit] = (o[unit] || 0) + 1;
+    users[half] = 1;
+    return [Object.keys(o).length, o["\\ud83d"], literal[half] + literal["\\ude00"](), half in literal, o["\\ufffd"] === undefined, JSON.parse('{"\\\\ud83d":2}')[half]];
+  },
+  loneAgain() { const k = "\\ud83d\\ude00".slice(0, 1); const was = users[k]; delete users[k]; return [was, users["\\ud83d"] === undefined]; }
+})
+"""
+        let rt: Runtime = rt_new()
+        assert rt_session_start(mut rt, src).ok
+        let _ = rt_gc_collect(mut rt)
+        rt_freeze_strings(mut rt)
+        let prog: Program = rt_take_program(mut rt)
+        let f: Runtime = rt_fork(rt, 1u64)
+        let g: Runtime = rt_fork(rt, 2u64)
+        rt_give_program(mut f, move prog)
+        for i in 0u32..4u32 {
+            assert rt_session_call(mut f, "churn", "[${i * 2000u32}]").value_json == "1"
+            let _ = rt_gc_collect(mut f)
+            assert str_live_count(f.active_vm.strs) - f.active_vm.strs.base_len.to_u64() < 100u64
+        }
+        assert rt_session_call(mut f, "copy", "[]").value_json == "1"
+        assert rt_session_call(mut f, "lone", "[]").value_json == "[1,4,6,true,true,2]"
+        let want: str = "[1,1,7,\"user-7,user77,half\",\"a\",true]"
+        assert rt_session_call(mut f, "read", "[]").value_json == want
+        let _ = rt_gc_collect(mut f)
+        assert rt_session_call(mut f, "read", "[]").value_json == want
+        let snap: Vec<u8> = match rt_snapshot_to_bytes(f) { .Ok(bytes) => bytes, .Err(_) => { assert false; [] } }
+        prog = rt_take_program(mut f)
+        rt_give_program(mut g, move prog)
+        assert rt_snapshot_into_fork(mut g, snap.view_of()) is .None
+        assert rt_session_call(mut g, "read", "[]").value_json == want
+        assert rt_session_call(mut g, "loneAgain", "[]").value_json == "[1,true]"
+    }
+}

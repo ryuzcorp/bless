@@ -92,6 +92,8 @@ priv struct GcState {
     colors: Vec<u8>
     str_marked: Vec<u8>
     str_base_len: u32
+    /// Whether this collection frees names, see `gc_sweep_strs`.
+    sweep_names: bool
     cell_marked: Vec<u8>
     live_objs: u64
     peak_objs: u64
@@ -130,6 +132,7 @@ priv fn gc_new() -> GcState {
         colors
         str_marked
         str_base_len: 0u32
+        sweep_names: false
         cell_marked
         live_objs: 0u64
         peak_objs: 0u64
@@ -332,6 +335,7 @@ priv fn gc_marks_for(heap: Heap, strs: StrTable, cells: Vec<Slot>) -> GcState {
         colors: gc_obj_marks(heap)
         str_marked: gc_str_marks(strs)
         str_base_len: strs.base_len
+        sweep_names: false
         // `GC_WHITE` is zero, so a zeroed vector is an unmarked cell arena.
         cell_marked: gc_zeroes(cells.len())
         live_objs: 0u64
@@ -1265,10 +1269,9 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
     }
 }
 
-/// Recycle unmarked strings. Base atoms and interned atoms stay alive forever: `str_intern` can hand
-/// the same id back for the rest of the run, so freeing one behind a live `intern` entry would make a
-/// later lookup return reclaimed text. Everything else loses its id to `strs.free_ids` and its UTF-16
-/// buffer, which is the only part that is really memory.
+/// Recycle unmarked strings. Base atoms stay alive forever, and so do interned atoms while a call runs: native code
+/// may hold the id of a name that no object has yet. Between calls, `gc.sweep_names`, a name that nothing has goes like
+/// any other string, or an object that keeps its users by id would only ever grow.
 ///
 /// The interned ids are taken from the map's own values, not by probing each dead string's text: one
 /// pass over the entries is proportional to the strings the program actually interned (atoms, bytecode
@@ -1278,19 +1281,19 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
 /// `str_take_slot` calls `str_unmap_id` before recycling an id, so an intern entry can never name a
 /// slot that now holds different text.
 priv fn gc_sweep_strs(mut gc: GcState, mut strs: StrTable) {
-    gc_mark_interned(mut gc, strs)
+    if gc.sweep_names {
+        for id in str_ascii_chars_view(strs) { gc_mark_str(mut gc, id) }
+    } else {
+        gc_mark_interned(mut gc, strs)
+    }
     let freed_grow: bool = false
     let n: u64 = str_own_len(strs)
     for i in str_own_floor(strs)..n {
         if !str_own_alive(strs, i) { continue }
         if gc.str_marked[i] != GC_WHITE { continue }
-        // A lone surrogate is never a key, so the intern table cannot speak for a wide literal or a
-        // slice of one; it stays alive through the roots instead, because `vm_collect_roots` packs
-        // every `vm.program.consts` slot. An unreachable lone-surrogate string built at runtime
-        // owns nothing but its own buffers, so it is swept like any other dead string.
         if str_gc_sweep_release(mut strs, str_own_id(strs, i)) { freed_grow = true }
     }
-    if freed_grow { str_gc_after_sweep(mut strs) }
+    str_gc_after_sweep(mut strs, freed_grow, gc.sweep_names)
 }
 
 /// Mark every `StrId` the intern map still hands out, so its text outlives the collection.
@@ -1299,11 +1302,8 @@ priv fn gc_sweep_strs(mut gc: GcState, mut strs: StrTable) {
 /// compiler interns them, and that intern entry is what keeps them alive. Marking the ids is one
 /// bounds-checked write each, and it keeps exactly the protection the old per-string probe gave.
 priv fn gc_mark_interned(mut gc: GcState, strs: StrTable) {
-    let ids: [u32] = str_intern_values_view(strs)
-    let n: u64 = ids.len()
-    for i in 0..n {
-        gc_mark_str(mut gc, ids[i])
-    }
+    for id in str_intern_values_view(strs) { gc_mark_str(mut gc, id) }
+    for id in str_lone_values_view(strs) { gc_mark_str(mut gc, id) }
 }
 
 // --- measurement -------------------------------------------------------------------------------
