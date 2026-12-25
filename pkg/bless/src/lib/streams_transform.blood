@@ -1,0 +1,409 @@
+/// TransformStream and TransformStreamDefaultController.
+namespace ps
+
+// TransformStream fields (CLASS_TS).
+priv const TS_BACKPRESSURE: u64 = 0
+priv const TS_BP_PROM: u64 = 1
+priv const TS_READABLE: u64 = 2
+priv const TS_CTRL: u64 = 3
+priv const TS_WRITABLE: u64 = 4
+priv const TS_FINISH_PROM: u64 = 5
+
+// TransformStreamDefaultController fields (CLASS_TS_DEFAULT_CTRL).
+priv const TCTRL_CANCEL: u64 = 0
+priv const TCTRL_FLUSH: u64 = 1
+priv const TCTRL_STREAM: u64 = 2
+priv const TCTRL_TRANSFORM: u64 = 3
+priv const TCTRL_UNDERLYING: u64 = 4
+priv const TCTRL_INTERNAL: u64 = 5
+
+priv const TCTRL_INT_JS: i32 = 0
+priv const TCTRL_INT_ENC: i32 = 1
+priv const TCTRL_INT_DEC: i32 = 2
+
+priv fn st_install_transform(mut vm: Vm) -> Slot {
+    let (ts, ts_p) = st_class(mut vm, "TransformStream", CLASS_TS, st_data(ST_NEW_TS, 0), 0u8, SLOT_UNDEF)
+    js_accessor(mut vm, ts_p, "readable", st_data(ST_TS_GET, 0), 0, true)
+    js_accessor(mut vm, ts_p, "writable", st_data(ST_TS_GET, 1), 0, true)
+
+    let (tctrl, tctrl_p) = st_class(mut vm, "TransformStreamDefaultController", CLASS_TS_DEFAULT_CTRL, st_data(ST_NEW_TCTRL, 0), 0u8, SLOT_UNDEF)
+    js_accessor(mut vm, tctrl_p, "desiredSize", st_data(ST_TCTRL_GET, 0), 0, true)
+    js_method(mut vm, tctrl_p, "enqueue", st_data(ST_TCTRL_METHOD, 0), 0u8, true)
+    js_method(mut vm, tctrl_p, "error", st_data(ST_TCTRL_METHOD, 1), 0u8, true)
+    js_method(mut vm, tctrl_p, "terminate", st_data(ST_TCTRL_METHOD, 2), 0u8, true)
+
+    vm_define_global(mut vm, "TransformStream", ts)
+    vm_define_global(mut vm, "TransformStreamDefaultController", tctrl)
+    ts
+}
+
+priv fn st_ts_create_pair(mut vm: Vm, w_hwm: f64, w_size: Slot, r_hwm: f64, r_size: Slot, internal: i32, underlying: Slot) -> Option<(Slot, Slot, Slot)> needs { Js } {
+    let start_prom = st_prom_new(mut vm)
+    let ts = js_new(mut vm, CLASS_TS, false, [SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF]) ?? return .None
+    let tctrl = js_new(mut vm, CLASS_TS_DEFAULT_CTRL, false, [SLOT_UNDEF, SLOT_UNDEF, ts, SLOT_UNDEF, underlying, val_int(internal)]) ?? return .None
+    let writable = st_ws_alloc(mut vm, false, SLOT_UNDEF) ?? return .None
+    let readable = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return .None
+    let wctrl = st_wctrl_new_raw(mut vm) ?? return .None
+    let rctrl = st_rctrl_new_raw(mut vm) ?? return .None
+    let _ = st_wctrl_setup(mut vm, writable, wctrl, w_hwm, w_size, start_prom, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, ts, WCTRL_INT_TRANSFORM)
+    let _ = st_rctrl_setup(mut vm, readable, rctrl, r_hwm, r_size, start_prom, SLOT_UNDEF, SLOT_UNDEF, ts, RCTRL_INT_TRANSFORM)
+    let tat = js_record(vm, ts, CLASS_TS) ?? return .None
+    js_set_field(mut vm, tat, TS_WRITABLE, writable)
+    js_set_field(mut vm, tat, TS_READABLE, readable)
+    js_set_field(mut vm, tat, TS_CTRL, tctrl)
+    st_ts_set_backpressure(mut vm, ts, true)
+    let _ = st_prom_resolve(mut vm, start_prom, SLOT_UNDEF)
+    .Some((ts, readable, writable))
+}
+
+priv fn st_ts_new(mut vm: Vm, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "TransformStream") { return SLOT_UNDEF }
+    let nt = ops_take_new_target(mut vm)
+    let transformer = bi_core_arg(args, 0)
+    if val_is_null(transformer) || (!val_is_undef(transformer) && !val_is_obj(transformer)) {
+        vm_throw_type(mut vm, "TransformStream transformer must be an object.")
+        return SLOT_UNDEF
+    }
+    let writable_strategy = bi_core_arg(args, 1)
+    let readable_strategy = bi_core_arg(args, 2)
+    if !st_require_dict(mut vm, writable_strategy, "writableStrategy") { return SLOT_UNDEF }
+    if !st_require_dict(mut vm, readable_strategy, "readableStrategy") { return SLOT_UNDEF }
+    let w_type = js_option(mut vm, transformer, "writableType") ?? return SLOT_UNDEF
+    if !val_is_undef(w_type) { vm_throw_range(mut vm, "Invalid writableType specified"); return SLOT_UNDEF }
+    let r_type = js_option(mut vm, transformer, "readableType") ?? return SLOT_UNDEF
+    if !val_is_undef(r_type) { vm_throw_range(mut vm, "Invalid readableType specified"); return SLOT_UNDEF }
+    let r_size = st_extract_size(mut vm, readable_strategy) ?? return SLOT_UNDEF
+    let r_hwm = st_extract_hwm(mut vm, readable_strategy, 0.0) ?? return SLOT_UNDEF
+    let w_size = st_extract_size(mut vm, writable_strategy) ?? return SLOT_UNDEF
+    let w_hwm = st_extract_hwm(mut vm, writable_strategy, 1.0) ?? return SLOT_UNDEF
+
+    let start_fn = st_get_method(mut vm, transformer, "start") ?? return SLOT_UNDEF
+    let transform_fn = st_get_method(mut vm, transformer, "transform") ?? return SLOT_UNDEF
+    let flush_fn = st_get_method(mut vm, transformer, "flush") ?? return SLOT_UNDEF
+    let cancel_fn = st_get_method(mut vm, transformer, "cancel") ?? return SLOT_UNDEF
+
+    let start_prom = st_prom_new(mut vm)
+    let ts_raw = js_new(mut vm, CLASS_TS, false, [SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF]) ?? return SLOT_UNDEF
+    let ts = ops_over_target(mut vm, nt, ts_raw)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let tctrl = js_new(mut vm, CLASS_TS_DEFAULT_CTRL, false, [cancel_fn, flush_fn, ts, transform_fn, transformer, val_int(TCTRL_INT_JS)]) ?? return SLOT_UNDEF
+    let writable = st_ws_alloc(mut vm, false, SLOT_UNDEF) ?? return SLOT_UNDEF
+    let readable = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return SLOT_UNDEF
+    let wctrl = st_wctrl_new_raw(mut vm) ?? return SLOT_UNDEF
+    let rctrl = st_rctrl_new_raw(mut vm) ?? return SLOT_UNDEF
+    let _ = st_wctrl_setup(mut vm, writable, wctrl, w_hwm, w_size, start_prom, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, ts, WCTRL_INT_TRANSFORM)
+    let _ = st_rctrl_setup(mut vm, readable, rctrl, r_hwm, r_size, start_prom, SLOT_UNDEF, SLOT_UNDEF, ts, RCTRL_INT_TRANSFORM)
+    let tat = js_record(vm, ts, CLASS_TS) ?? return SLOT_UNDEF
+    js_set_field(mut vm, tat, TS_WRITABLE, writable)
+    js_set_field(mut vm, tat, TS_READABLE, readable)
+    js_set_field(mut vm, tat, TS_CTRL, tctrl)
+    st_ts_set_backpressure(mut vm, ts, true)
+    let start_res = if val_is_undef(start_fn) { SLOT_UNDEF } else { js_call(mut vm, start_fn, transformer, [tctrl]) ?? return SLOT_UNDEF }
+    st_prom_resolve(mut vm, start_prom, start_res)
+    ts
+}
+
+priv fn st_ts_set_backpressure(mut vm: Vm, ts: Slot, backpressure: bool) needs { Js } {
+    let tat = js_record(vm, ts, CLASS_TS) ?? return
+    if !val_is_undef(js_field(vm, tat, TS_BP_PROM)) {
+        st_prom_resolve(mut vm, js_field(vm, tat, TS_BP_PROM), SLOT_UNDEF)
+    }
+    js_set_field(mut vm, tat, TS_BP_PROM, st_prom_new(mut vm))
+    js_set_field(mut vm, tat, TS_BACKPRESSURE, val_bool(backpressure))
+}
+
+priv fn st_ts_error(mut vm: Vm, ts: Slot, e: Slot) needs { Js } {
+    let tat = js_record(vm, ts, CLASS_TS) ?? return
+    let readable = js_field(vm, tat, TS_READABLE)
+    if js_record(vm, readable, CLASS_RS) is .Some(rat) {
+        st_rctrl_error(mut vm, js_field(vm, rat, RS_CTRL), e)
+    }
+    st_ts_error_writable_and_unblock(mut vm, ts, e)
+    let fp = js_field(vm, tat, TS_FINISH_PROM)
+    if !val_is_undef(fp) && st_prom_is_pending(vm, fp) {
+        let _ = fp
+    }
+}
+
+priv fn st_ts_error_writable_and_unblock(mut vm: Vm, ts: Slot, e: Slot) needs { Js } {
+    let tat = js_record(vm, ts, CLASS_TS) ?? return
+    st_tctrl_clear_algos(mut vm, js_field(vm, tat, TS_CTRL))
+    let writable = js_field(vm, tat, TS_WRITABLE)
+    if js_record(vm, writable, CLASS_WS) is .Some(wat) {
+        st_wctrl_error_if_needed(mut vm, js_field(vm, wat, WS_CTRL), e)
+    }
+    st_ts_unblock_write(mut vm, ts)
+}
+
+priv fn st_ts_unblock_write(mut vm: Vm, ts: Slot) needs { Js } {
+    let tat = js_record(vm, ts, CLASS_TS) ?? return
+    if js_field(vm, tat, TS_BACKPRESSURE) == SLOT_TRUE { st_ts_set_backpressure(mut vm, ts, false) }
+}
+
+priv fn st_tctrl_clear_algos(mut vm: Vm, tctrl: Slot) {
+    let cat = js_record(vm, tctrl, CLASS_TS_DEFAULT_CTRL) ?? return
+    js_set_field(mut vm, cat, TCTRL_TRANSFORM, SLOT_UNDEF)
+    js_set_field(mut vm, cat, TCTRL_FLUSH, SLOT_UNDEF)
+    js_set_field(mut vm, cat, TCTRL_CANCEL, SLOT_UNDEF)
+}
+
+priv fn st_tctrl_enqueue(mut vm: Vm, tctrl: Slot, chunk: Slot) -> bool needs { Js } {
+    let cat = js_record(vm, tctrl, CLASS_TS_DEFAULT_CTRL) ?? return false
+    let ts = js_field(vm, cat, TCTRL_STREAM)
+    let tat = js_record(vm, ts, CLASS_TS) ?? return false
+    let readable = js_field(vm, tat, TS_READABLE)
+    let rctrl = js_field(vm, js_record(vm, readable, CLASS_RS) ?? return false, RS_CTRL)
+    let rcat = js_record(vm, rctrl, CLASS_RS_DEFAULT_CTRL) ?? return false
+    if !st_rctrl_can_close_or_enqueue(vm, rcat) {
+        vm_throw_type(mut vm, "Readable side is not in readable state")
+        return false
+    }
+    if !st_rctrl_enqueue(mut vm, rctrl, chunk) {
+        let err = js_catch(mut vm) ?? return false
+        let rat = js_record(vm, readable, CLASS_RS) ?? return false
+        let stored = if val_as_num(js_field(vm, rat, RS_STATE)).to_i32() == RS_STATE_ERRORED { js_field(vm, rat, RS_STORED_ERROR) } else { err }
+        st_ts_error_writable_and_unblock(mut vm, ts, stored)
+        vm_throw(mut vm, stored)
+        return false
+    }
+    let backpressure = !st_rctrl_should_call_pull(vm, rcat)
+    if backpressure != (js_field(vm, tat, TS_BACKPRESSURE) == SLOT_TRUE) {
+        st_ts_set_backpressure(mut vm, ts, true)
+    }
+    true
+}
+
+priv fn st_tctrl_terminate(mut vm: Vm, tctrl: Slot) needs { Js } {
+    let cat = js_record(vm, tctrl, CLASS_TS_DEFAULT_CTRL) ?? return
+    let ts = js_field(vm, cat, TCTRL_STREAM)
+    let tat = js_record(vm, ts, CLASS_TS) ?? return
+    let readable = js_field(vm, tat, TS_READABLE)
+    let rctrl = js_field(vm, js_record(vm, readable, CLASS_RS) ?? return, RS_CTRL)
+    st_rctrl_close(mut vm, rctrl)
+    let err = st_type_error(mut vm, "TransformStream terminated")
+    st_ts_error_writable_and_unblock(mut vm, ts, err)
+}
+
+priv fn st_tctrl_perform_transform(mut vm: Vm, tctrl: Slot, chunk: Slot) -> Slot needs { Js } {
+    let cat = js_record(vm, tctrl, CLASS_TS_DEFAULT_CTRL) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
+    let internal = val_as_num(js_field(vm, cat, TCTRL_INTERNAL)).to_i32()
+    let transform_p = if internal == TCTRL_INT_JS {
+        let tf = js_field(vm, cat, TCTRL_TRANSFORM)
+        if val_is_undef(tf) {
+            if !st_tctrl_enqueue(mut vm, tctrl, chunk) { return st_prom_rejected_caught(mut vm) }
+            st_prom_resolved(mut vm, SLOT_UNDEF)
+        } else {
+            st_promise_call(mut vm, tf, js_field(vm, cat, TCTRL_UNDERLYING), [chunk, tctrl])
+        }
+    } else if internal == TCTRL_INT_ENC {
+        st_text_enc_transform(mut vm, js_field(vm, cat, TCTRL_UNDERLYING), tctrl, chunk)
+    } else {
+        st_text_dec_transform(mut vm, js_field(vm, cat, TCTRL_UNDERLYING), tctrl, chunk)
+    }
+    let on_err = st_closure(mut vm, ST_CB_TS_TRANSFORM_ERR, [js_field(vm, cat, TCTRL_STREAM)])
+    st_transform_promise(mut vm, transform_p, SLOT_UNDEF, on_err)
+}
+
+priv fn st_ts_writable_write(mut vm: Vm, ts: Slot, chunk: Slot) -> Slot needs { Js } {
+    let tat = js_record(vm, ts, CLASS_TS) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
+    let tctrl = js_field(vm, tat, TS_CTRL)
+    if js_field(vm, tat, TS_BACKPRESSURE) == SLOT_TRUE {
+        let bp_prom = js_field(vm, tat, TS_BP_PROM)
+        let on_ok = st_closure(mut vm, ST_CB_TS_START_TRANSFORM, [ts, tctrl, chunk])
+        return st_transform_promise(mut vm, bp_prom, on_ok, SLOT_UNDEF)
+    }
+    st_tctrl_perform_transform(mut vm, tctrl, chunk)
+}
+
+priv fn st_ts_cancel_once(mut vm: Vm, ts: Slot, reason: Slot, from_sink: bool) -> Slot needs { Js } {
+    let tat = js_record(vm, ts, CLASS_TS) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
+    let existing = js_field(vm, tat, TS_FINISH_PROM)
+    if !val_is_undef(existing) { return existing }
+    let fp = st_prom_new(mut vm)
+    js_set_field(mut vm, tat, TS_FINISH_PROM, fp)
+    let tctrl = js_field(vm, tat, TS_CTRL)
+    let cat = js_record(vm, tctrl, CLASS_TS_DEFAULT_CTRL) ?? return fp
+    let cancel_fn = js_field(vm, cat, TCTRL_CANCEL)
+    let underlying = js_field(vm, cat, TCTRL_UNDERLYING)
+    st_tctrl_clear_algos(mut vm, tctrl)
+    let had_cancel = !val_is_undef(cancel_fn)
+    let cancel_p = if !had_cancel { st_prom_resolved(mut vm, SLOT_UNDEF) } else {
+        st_promise_call(mut vm, cancel_fn, underlying, [reason])
+    }
+    let ok_op = if from_sink { ST_CB_TS_CANCEL_SINK_OK } else { ST_CB_TS_CANCEL_SRC_OK }
+    let err_op = if from_sink { ST_CB_TS_CANCEL_SINK_ERR } else { ST_CB_TS_CANCEL_SRC_ERR }
+    let on_ok = st_closure(mut vm, ok_op, [ts, reason, fp, val_bool(had_cancel)])
+    let on_err = st_closure(mut vm, err_op, [ts, fp])
+    st_upon_settlement(mut vm, cancel_p, on_ok, on_err)
+    fp
+}
+
+priv fn st_ts_writable_abort(mut vm: Vm, ts: Slot, reason: Slot) -> Slot needs { Js } {
+    st_ts_cancel_once(mut vm, ts, reason, true)
+}
+
+priv fn st_ts_writable_close(mut vm: Vm, ts: Slot) -> Slot needs { Js } {
+    let tat = js_record(vm, ts, CLASS_TS) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
+    let existing = js_field(vm, tat, TS_FINISH_PROM)
+    if !val_is_undef(existing) { return existing }
+    let fp = st_prom_new(mut vm)
+    js_set_field(mut vm, tat, TS_FINISH_PROM, fp)
+    let tctrl = js_field(vm, tat, TS_CTRL)
+    let cat = js_record(vm, tctrl, CLASS_TS_DEFAULT_CTRL) ?? return fp
+    let internal = val_as_num(js_field(vm, cat, TCTRL_INTERNAL)).to_i32()
+    let flush_fn = js_field(vm, cat, TCTRL_FLUSH)
+    let underlying = js_field(vm, cat, TCTRL_UNDERLYING)
+    st_tctrl_clear_algos(mut vm, tctrl)
+    let flush_p = if internal == TCTRL_INT_JS {
+        if val_is_undef(flush_fn) { st_prom_resolved(mut vm, SLOT_UNDEF) } else {
+            st_promise_call(mut vm, flush_fn, underlying, [tctrl])
+        }
+    } else if internal == TCTRL_INT_ENC {
+        st_text_enc_flush(mut vm, underlying, tctrl)
+    } else {
+        st_text_dec_flush(mut vm, underlying, tctrl)
+    }
+    let on_ok = st_closure(mut vm, ST_CB_TS_FLUSH_OK, [ts, fp])
+    let on_err = st_closure(mut vm, ST_CB_TS_FLUSH_ERR, [ts, fp])
+    st_upon_settlement(mut vm, flush_p, on_ok, on_err)
+    fp
+}
+
+priv fn st_ts_readable_pull(mut vm: Vm, ts: Slot) -> Slot needs { Js } {
+    let tat = js_record(vm, ts, CLASS_TS) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
+    st_ts_set_backpressure(mut vm, ts, false)
+    js_field(vm, tat, TS_BP_PROM)
+}
+
+priv fn st_ts_readable_cancel(mut vm: Vm, ts: Slot, reason: Slot) -> Slot needs { Js } {
+    st_ts_cancel_once(mut vm, ts, reason, false)
+}
+
+priv fn st_ts_get(mut vm: Vm, which: i64, this_val: Slot) -> Slot {
+    let tat = js_this(mut vm, this_val, CLASS_TS) ?? return SLOT_UNDEF
+    js_field(vm, tat, if which == 0 { TS_READABLE } else { TS_WRITABLE })
+}
+
+priv fn st_tctrl_get(mut vm: Vm, this_val: Slot) -> Slot {
+    let cat = js_this(mut vm, this_val, CLASS_TS_DEFAULT_CTRL) ?? return SLOT_UNDEF
+    let tat = js_record(vm, js_field(vm, cat, TCTRL_STREAM), CLASS_TS) ?? return SLOT_NULL
+    let rctrl = js_field(vm, js_record(vm, js_field(vm, tat, TS_READABLE), CLASS_RS) ?? return SLOT_NULL, RS_CTRL)
+    let rcat = js_record(vm, rctrl, CLASS_RS_DEFAULT_CTRL) ?? return SLOT_NULL
+    st_rctrl_desired_size(vm, rcat)
+}
+
+priv fn st_tctrl_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let cat = js_this(mut vm, this_val, CLASS_TS_DEFAULT_CTRL) ?? return SLOT_UNDEF
+    if which == 0 {
+        let _ = st_tctrl_enqueue(mut vm, this_val, bi_core_arg(args, 0))
+    } else if which == 1 {
+        st_ts_error(mut vm, js_field(vm, cat, TCTRL_STREAM), bi_core_arg(args, 0))
+    } else {
+        st_tctrl_terminate(mut vm, this_val)
+    }
+    SLOT_UNDEF
+}
+
+priv fn st_ts_cb(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    if op == ST_CB_TS_TRANSFORM_ERR {
+        let ts = bi_core_arg(args, 0)
+        let r = bi_core_arg(args, 1)
+        st_ts_error(mut vm, ts, r)
+        vm_throw(mut vm, r)
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_TS_START_TRANSFORM {
+        let ts = bi_core_arg(args, 0)
+        let tctrl = bi_core_arg(args, 1)
+        let chunk = bi_core_arg(args, 2)
+        let tat = js_record(vm, ts, CLASS_TS) ?? return SLOT_UNDEF
+        let writable = js_field(vm, tat, TS_WRITABLE)
+        let state = st_ws_state(vm, writable)
+        if state == WS_STATE_ERRORING {
+            let wat = js_record(vm, writable, CLASS_WS) ?? return SLOT_UNDEF
+            vm_throw(mut vm, js_field(vm, wat, WS_STORED_ERROR))
+            return SLOT_UNDEF
+        }
+        return st_tctrl_perform_transform(mut vm, tctrl, chunk)
+    }
+    if op == ST_CB_TS_FLUSH_OK {
+        let ts = bi_core_arg(args, 0)
+        let fp = bi_core_arg(args, 1)
+        let tat = js_record(vm, ts, CLASS_TS) ?? return SLOT_UNDEF
+        let readable = js_field(vm, tat, TS_READABLE)
+        if st_rs_state(vm, readable) == RS_STATE_ERRORED {
+            let rat = js_record(vm, readable, CLASS_RS) ?? return SLOT_UNDEF
+            st_prom_reject(mut vm, fp, js_field(vm, rat, RS_STORED_ERROR))
+            return SLOT_UNDEF
+        }
+        let rctrl = js_field(vm, js_record(vm, readable, CLASS_RS) ?? return SLOT_UNDEF, RS_CTRL)
+        st_rctrl_close(mut vm, rctrl)
+        st_prom_resolve(mut vm, fp, SLOT_UNDEF)
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_TS_FLUSH_ERR {
+        let ts = bi_core_arg(args, 0)
+        let fp = bi_core_arg(args, 1)
+        let r = bi_core_arg(args, 2)
+        st_ts_error(mut vm, ts, r)
+        let tat = js_record(vm, ts, CLASS_TS) ?? return SLOT_UNDEF
+        let readable = js_field(vm, tat, TS_READABLE)
+        let rat = js_record(vm, readable, CLASS_RS) ?? return SLOT_UNDEF
+        st_prom_reject(mut vm, fp, js_field(vm, rat, RS_STORED_ERROR))
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_TS_CANCEL_SINK_OK {
+        let ts = bi_core_arg(args, 0)
+        let reason = bi_core_arg(args, 1)
+        let fp = bi_core_arg(args, 2)
+        let tat = js_record(vm, ts, CLASS_TS) ?? return SLOT_UNDEF
+        let readable = js_field(vm, tat, TS_READABLE)
+        if st_rs_state(vm, readable) == RS_STATE_ERRORED {
+            let rat = js_record(vm, readable, CLASS_RS) ?? return SLOT_UNDEF
+            st_prom_reject(mut vm, fp, js_field(vm, rat, RS_STORED_ERROR))
+            return SLOT_UNDEF
+        }
+        let rctrl = js_field(vm, js_record(vm, readable, CLASS_RS) ?? return SLOT_UNDEF, RS_CTRL)
+        st_rctrl_error(mut vm, rctrl, reason)
+        st_ts_unblock_write(mut vm, ts)
+        st_prom_resolve(mut vm, fp, SLOT_UNDEF)
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_TS_CANCEL_SINK_ERR {
+        let ts = bi_core_arg(args, 0)
+        let fp = bi_core_arg(args, 1)
+        let r = bi_core_arg(args, 2)
+        let tat = js_record(vm, ts, CLASS_TS) ?? return SLOT_UNDEF
+        let readable = js_field(vm, tat, TS_READABLE)
+        let rctrl = js_field(vm, js_record(vm, readable, CLASS_RS) ?? return SLOT_UNDEF, RS_CTRL)
+        st_rctrl_error(mut vm, rctrl, r)
+        st_ts_unblock_write(mut vm, ts)
+        st_prom_reject(mut vm, fp, r)
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_TS_CANCEL_SRC_OK {
+        let ts = bi_core_arg(args, 0)
+        let reason = bi_core_arg(args, 1)
+        let fp = bi_core_arg(args, 2)
+        let had_cancel = bi_core_arg(args, 3) == SLOT_TRUE
+        let tat = js_record(vm, ts, CLASS_TS) ?? return SLOT_UNDEF
+        let writable = js_field(vm, tat, TS_WRITABLE)
+        if had_cancel && st_ws_state(vm, writable) == WS_STATE_ERRORED {
+            let wat = js_record(vm, writable, CLASS_WS) ?? return SLOT_UNDEF
+            st_prom_reject(mut vm, fp, js_field(vm, wat, WS_STORED_ERROR))
+            return SLOT_UNDEF
+        }
+        st_ts_error_writable_and_unblock(mut vm, ts, reason)
+        st_prom_resolve(mut vm, fp, SLOT_UNDEF)
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_TS_CANCEL_SRC_ERR {
+        let ts = bi_core_arg(args, 0)
+        let fp = bi_core_arg(args, 1)
+        let r = bi_core_arg(args, 2)
+        st_ts_error_writable_and_unblock(mut vm, ts, r)
+        st_prom_reject(mut vm, fp, r)
+        return SLOT_UNDEF
+    }
+    SLOT_UNDEF
+}

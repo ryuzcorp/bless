@@ -1,4 +1,4 @@
-/// The events of the web, which are in Blood: pkg/bless/src/lib/events.blood.
+/// The events and streams of the web, which are in Blood: pkg/bless/src/lib/{events,streams*}.blood.
 interface EventInit { bubbles?: unknown; cancelable?: unknown; composed?: unknown }
 interface EventListenerObject { handleEvent: (event: Event) => void }
 type EventListener = ((event: Event) => void) | EventListenerObject;
@@ -59,4 +59,145 @@ declare class URLPattern {
   readonly protocol: string; readonly username: string; readonly password: string; readonly hostname: string;
   readonly port: string; readonly pathname: string; readonly search: string; readonly hash: string;
   readonly hasRegExpGroups: boolean;
+}
+interface QueuingStrategy<T = unknown> { highWaterMark?: number; size?: (chunk: T) => number }
+interface QueuingStrategyInit { highWaterMark: number }
+interface ReadableStreamReadResult<T = unknown> { done: boolean; value: T }
+interface ReadableStreamPipeOptions { preventClose?: boolean; preventAbort?: boolean; preventCancel?: boolean; signal?: AbortSignal }
+interface ReadableWritablePair<R = unknown, W = unknown> { readable: ReadableStream<R>; writable: WritableStream<W> }
+interface UnderlyingSource<R = unknown> {
+  type?: "bytes";
+  autoAllocateChunkSize?: number;
+  start?(controller: ReadableStreamDefaultController<R> | ReadableByteStreamController): unknown;
+  pull?(controller: ReadableStreamDefaultController<R> | ReadableByteStreamController): unknown;
+  cancel?(reason?: unknown): unknown;
+}
+interface UnderlyingSink<W = unknown> {
+  start?(controller: WritableStreamDefaultController): unknown;
+  write?(chunk: W, controller: WritableStreamDefaultController): unknown;
+  close?(): unknown;
+  abort?(reason?: unknown): unknown;
+}
+interface Transformer<I = unknown, O = unknown> {
+  start?(controller: TransformStreamDefaultController<O>): unknown;
+  transform?(chunk: I, controller: TransformStreamDefaultController<O>): unknown;
+  flush?(controller: TransformStreamDefaultController<O>): unknown;
+  cancel?(reason?: unknown): unknown;
+}
+declare class ReadableStream<R = unknown> {
+  static from<T = unknown>(asyncIterable: Iterable<T> | AsyncIterable<T>): ReadableStream<T>;
+  constructor(underlyingSource?: UnderlyingSource<R>, strategy?: QueuingStrategy<R>);
+  readonly locked: boolean;
+  cancel(reason?: unknown): Promise<void>;
+  getReader(options: { mode: "byob" }): ReadableStreamBYOBReader;
+  getReader(options?: { mode?: undefined }): ReadableStreamDefaultReader<R>;
+  pipeThrough<T>(transform: ReadableWritablePair<T, R>, options?: ReadableStreamPipeOptions): ReadableStream<T>;
+  pipeTo(destination: WritableStream<R>, options?: ReadableStreamPipeOptions): Promise<void>;
+  tee(): [ReadableStream<R>, ReadableStream<R>];
+  values(options?: { preventCancel?: boolean }): AsyncIterableIterator<R>;
+  [Symbol.asyncIterator](options?: { preventCancel?: boolean }): AsyncIterableIterator<R>;
+}
+declare class ReadableStreamDefaultReader<R = unknown> {
+  constructor(stream: ReadableStream<R>);
+  readonly closed: Promise<void>;
+  cancel(reason?: unknown): Promise<void>;
+  read(): Promise<ReadableStreamReadResult<R>>;
+  releaseLock(): void;
+}
+declare class ReadableStreamBYOBReader {
+  constructor(stream: ReadableStream<Uint8Array>);
+  readonly closed: Promise<void>;
+  cancel(reason?: unknown): Promise<void>;
+  read<T extends ArrayBufferView>(view: T, options?: { min?: number }): Promise<ReadableStreamReadResult<T>>;
+  releaseLock(): void;
+}
+declare class ReadableStreamDefaultController<R = unknown> {
+  readonly desiredSize: number | null;
+  close(): void;
+  enqueue(chunk?: R): void;
+  error(e?: unknown): void;
+}
+declare class ReadableByteStreamController {
+  readonly byobRequest: ReadableStreamBYOBRequest | null;
+  readonly desiredSize: number | null;
+  close(): void;
+  enqueue(chunk: ArrayBufferView): void;
+  error(e?: unknown): void;
+}
+declare class ReadableStreamBYOBRequest {
+  readonly view: ArrayBufferView | null;
+  respond(bytesWritten: number): void;
+  respondWithNewView(view: ArrayBufferView): void;
+}
+declare class WritableStream<W = unknown> {
+  constructor(underlyingSink?: UnderlyingSink<W>, strategy?: QueuingStrategy<W>);
+  readonly locked: boolean;
+  abort(reason?: unknown): Promise<void>;
+  close(): Promise<void>;
+  getWriter(): WritableStreamDefaultWriter<W>;
+}
+declare class WritableStreamDefaultWriter<W = unknown> {
+  constructor(stream: WritableStream<W>);
+  readonly closed: Promise<void>;
+  readonly desiredSize: number | null;
+  readonly ready: Promise<void>;
+  abort(reason?: unknown): Promise<void>;
+  close(): Promise<void>;
+  releaseLock(): void;
+  write(chunk?: W): Promise<void>;
+}
+declare class WritableStreamDefaultController {
+  readonly signal: AbortSignal;
+  error(e?: unknown): void;
+}
+declare class TransformStream<I = unknown, O = unknown> {
+  constructor(transformer?: Transformer<I, O>, writableStrategy?: QueuingStrategy<I>, readableStrategy?: QueuingStrategy<O>);
+  readonly readable: ReadableStream<O>;
+  readonly writable: WritableStream<I>;
+}
+declare class TransformStreamDefaultController<O = unknown> {
+  readonly desiredSize: number | null;
+  enqueue(chunk?: O): void;
+  error(reason?: unknown): void;
+  terminate(): void;
+}
+declare class CountQueuingStrategy {
+  constructor(init: QueuingStrategyInit);
+  readonly highWaterMark: number;
+  readonly size: () => 1;
+}
+declare class ByteLengthQueuingStrategy {
+  constructor(init: QueuingStrategyInit);
+  readonly highWaterMark: number;
+  readonly size: (chunk: ArrayBufferView) => number;
+}
+declare class TextEncoderStream {
+  constructor();
+  readonly encoding: string;
+  readonly readable: ReadableStream<Uint8Array>;
+  readonly writable: WritableStream<string>;
+}
+declare class TextDecoderStream {
+  constructor(label?: string, options?: TextDecoderOptions);
+  readonly encoding: string;
+  readonly fatal: boolean;
+  readonly ignoreBOM: boolean;
+  readonly readable: ReadableStream<string>;
+  readonly writable: WritableStream<ArrayBuffer | ArrayBufferView>;
+}
+declare class CompressionStream {
+  constructor(format: string);
+  readonly readable: ReadableStream<Uint8Array>;
+  readonly writable: WritableStream<ArrayBuffer | ArrayBufferView>;
+}
+declare class DecompressionStream {
+  constructor(format: string);
+  readonly readable: ReadableStream<Uint8Array>;
+  readonly writable: WritableStream<ArrayBuffer | ArrayBufferView>;
+}
+declare class IdentityTransformStream extends TransformStream<ArrayBuffer | ArrayBufferView, Uint8Array> {
+  constructor(strategy?: QueuingStrategy | null);
+}
+declare class FixedLengthStream extends IdentityTransformStream {
+  constructor(expectedLength: unknown, strategy?: QueuingStrategy | null);
 }

@@ -1,0 +1,402 @@
+/// ReadableStream.prototype.pipeTo and pipeThrough.
+namespace ps
+
+// Pipe state fields (CLASS_STREAM_PIPE_STATE).
+priv const PIPE_SRC: u64 = 0
+priv const PIPE_DEST: u64 = 1
+priv const PIPE_READER: u64 = 2
+priv const PIPE_WRITER: u64 = 3
+priv const PIPE_PROM: u64 = 4
+priv const PIPE_PREVENT_CLOSE: u64 = 5
+priv const PIPE_PREVENT_ABORT: u64 = 6
+priv const PIPE_PREVENT_CANCEL: u64 = 7
+priv const PIPE_SIGNAL: u64 = 8
+priv const PIPE_ABORT_LISTENER: u64 = 9
+priv const PIPE_SHUTTING_DOWN: u64 = 10
+priv const PIPE_LAST_WRITE: u64 = 11
+priv const PIPE_ABORT_ERR: u64 = 12
+priv const PIPE_IN_READ: u64 = 13
+priv const PIPE_HAS_ERR: u64 = 14
+
+priv fn st_rs_pipe_through(mut vm: Vm, source: Slot, transform: Slot, options: Slot) -> Slot needs { Js } {
+    if !val_is_obj(transform) {
+        vm_throw_type(mut vm, "pipeThrough requires a transform object")
+        return SLOT_UNDEF
+    }
+    let readable = js_get(mut vm, transform, "readable") ?? return SLOT_UNDEF
+    if js_record(vm, readable, CLASS_RS) is .None {
+        vm_throw_type(mut vm, "pipeThrough transform.readable must be a ReadableStream")
+        return SLOT_UNDEF
+    }
+    let writable = js_get(mut vm, transform, "writable") ?? return SLOT_UNDEF
+    if js_record(vm, writable, CLASS_WS) is .None {
+        vm_throw_type(mut vm, "pipeThrough transform.writable must be a WritableStream")
+        return SLOT_UNDEF
+    }
+    if !st_require_dict(mut vm, options, "pipeTo options") { return SLOT_UNDEF }
+    let pa_v = js_option(mut vm, options, "preventAbort") ?? return SLOT_UNDEF
+    let px_v = js_option(mut vm, options, "preventCancel") ?? return SLOT_UNDEF
+    let pc_v = js_option(mut vm, options, "preventClose") ?? return SLOT_UNDEF
+    let signal = js_option(mut vm, options, "signal") ?? return SLOT_UNDEF
+    if !val_is_undef(signal) && js_record(vm, signal, CLASS_ABORT_SIGNAL) is .None {
+        vm_throw_type(mut vm, "pipeTo options.signal must be an AbortSignal")
+        return SLOT_UNDEF
+    }
+    if st_rs_is_locked(vm, source) {
+        vm_throw_type(mut vm, "This ReadableStream is currently locked to a reader.")
+        return SLOT_UNDEF
+    }
+    if st_ws_is_locked(vm, writable) {
+        vm_throw_type(mut vm, "This WritableStream is currently locked to a writer.")
+        return SLOT_UNDEF
+    }
+    let pipe_p = st_rs_pipe_to_opts(mut vm, source, writable, ops_truthy(vm, pc_v), ops_truthy(vm, pa_v), ops_truthy(vm, px_v), signal)
+    st_prom_set_handled(mut vm, pipe_p)
+    readable
+}
+
+priv fn st_rs_pipe_to_method(mut vm: Vm, source: Slot, dest: Slot, options: Slot) -> Slot needs { Js } {
+    if js_record(vm, source, CLASS_RS) is .None {
+        return st_prom_rejected(mut vm, st_type_error(mut vm, "Illegal invocation"))
+    }
+    if js_record(vm, dest, CLASS_WS) is .None {
+        return st_prom_rejected(mut vm, st_type_error(mut vm, "pipeTo requires a WritableStream"))
+    }
+    if !st_require_dict(mut vm, options, "pipeTo options") { return st_prom_rejected_caught(mut vm) }
+    let pa_opt = js_option(mut vm, options, "preventAbort")
+    let .Some(pa_v) = pa_opt else { return st_prom_rejected_caught(mut vm) }
+    let px_opt = js_option(mut vm, options, "preventCancel")
+    let .Some(px_v) = px_opt else { return st_prom_rejected_caught(mut vm) }
+    let pc_opt = js_option(mut vm, options, "preventClose")
+    let .Some(pc_v) = pc_opt else { return st_prom_rejected_caught(mut vm) }
+    let sig_opt = js_option(mut vm, options, "signal")
+    let .Some(signal) = sig_opt else { return st_prom_rejected_caught(mut vm) }
+    if !val_is_undef(signal) && js_record(vm, signal, CLASS_ABORT_SIGNAL) is .None {
+        return st_prom_rejected(mut vm, st_type_error(mut vm, "pipeTo options.signal must be an AbortSignal"))
+    }
+    if st_rs_is_locked(vm, source) {
+        return st_prom_rejected(mut vm, st_type_error(mut vm, "This ReadableStream is currently locked to a reader."))
+    }
+    if st_ws_is_locked(vm, dest) {
+        return st_prom_rejected(mut vm, st_type_error(mut vm, "This WritableStream is currently locked to a writer."))
+    }
+    st_rs_pipe_to_opts(mut vm, source, dest, ops_truthy(vm, pc_v), ops_truthy(vm, pa_v), ops_truthy(vm, px_v), signal)
+}
+
+priv fn st_rs_pipe_to_opts(mut vm: Vm, source: Slot, dest: Slot, prevent_close: bool, prevent_abort: bool, prevent_cancel: bool, signal: Slot) -> Slot needs { Js } {
+    let reader = st_rdr_create(mut vm, source) ?? return st_prom_rejected_caught(mut vm)
+    let writer = st_wwr_create(mut vm, dest) ?? return st_prom_rejected_caught(mut vm)
+    let p = st_prom_new(mut vm)
+    let ps = js_new(mut vm, CLASS_STREAM_PIPE_STATE, false, [
+        source, dest, reader, writer, p,
+        val_bool(prevent_close), val_bool(prevent_abort), val_bool(prevent_cancel),
+        signal, SLOT_UNDEF, SLOT_FALSE, st_prom_resolved(mut vm, SLOT_UNDEF),
+        SLOT_UNDEF, SLOT_FALSE, SLOT_FALSE,
+    ]) ?? return SLOT_UNDEF
+
+    if !val_is_undef(signal) {
+        let sat = js_record(vm, signal, CLASS_ABORT_SIGNAL) ?? return p
+        if js_field(vm, sat, SIGNAL_ABORTED) == SLOT_TRUE {
+            st_pipe_abort(mut vm, ps, js_field(vm, sat, SIGNAL_REASON))
+            return p
+        }
+        let listener_cb = st_closure(mut vm, ST_CB_PIPE_ABORT, [ps, signal])
+        let listener = target_add_once_kept(mut vm, signal, "abort", listener_cb)
+        if js_record(vm, ps, CLASS_STREAM_PIPE_STATE) is .Some(pat) {
+            js_set_field(mut vm, pat, PIPE_ABORT_LISTENER, listener)
+        }
+    }
+
+    st_pipe_attach_errors(mut vm, ps)
+    st_pipe_step(mut vm, ps)
+    p
+}
+
+priv fn st_pipe_attach_errors(mut vm: Vm, ps: Slot) needs { Js } {
+    let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return
+    let rat = js_record(vm, js_field(vm, pat, PIPE_READER), CLASS_RS_DEFAULT_READER) ?? return
+    let wat = js_record(vm, js_field(vm, pat, PIPE_WRITER), CLASS_WS_DEFAULT_WRITER) ?? return
+    let src_err = st_closure(mut vm, ST_CB_PIPE_ERR_PROP_SRC, [ps])
+    let src_close = st_closure(mut vm, ST_CB_PIPE_CLOSE_DEST, [ps])
+    st_upon_settlement(mut vm, js_field(vm, rat, RDR_CLOSED), src_close, src_err)
+    let dest_err = st_closure(mut vm, ST_CB_PIPE_ERR_PROP_DEST, [ps])
+    st_upon_rejection(mut vm, js_field(vm, wat, WWR_CLOSED), dest_err)
+}
+
+priv fn st_pipe_is_closing_or_closed(vm: Vm, dest: Slot) -> bool {
+    let sat = js_record(vm, dest, CLASS_WS) ?? return true
+    let state = val_as_num(js_field(vm, sat, WS_STATE)).to_i32()
+    state == WS_STATE_CLOSED || st_ws_close_queued_or_in_flight(vm, sat)
+}
+
+priv fn st_pipe_step(mut vm: Vm, ps: Slot) needs { Js } {
+    let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return
+    if js_field(vm, pat, PIPE_SHUTTING_DOWN) == SLOT_TRUE { return }
+    let dest = js_field(vm, pat, PIPE_DEST)
+    let dstate = st_ws_state(vm, dest)
+    let src = js_field(vm, pat, PIPE_SRC)
+    let sstate = st_rs_state(vm, src)
+    if sstate == RS_STATE_ERRORED {
+        let ssat = js_record(vm, src, CLASS_RS) ?? return
+        st_pipe_src_errored(mut vm, ps, js_field(vm, ssat, RS_STORED_ERROR))
+        return
+    }
+    if dstate == WS_STATE_ERRORING || dstate == WS_STATE_ERRORED {
+        let dsat = js_record(vm, dest, CLASS_WS) ?? return
+        st_pipe_dest_errored(mut vm, ps, js_field(vm, dsat, WS_STORED_ERROR))
+        return
+    }
+    if sstate == RS_STATE_CLOSED {
+        st_pipe_src_closed(mut vm, ps)
+        return
+    }
+    if st_pipe_is_closing_or_closed(vm, dest) {
+        st_pipe_dest_closed(mut vm, ps)
+        return
+    }
+    let writer = js_field(vm, pat, PIPE_WRITER)
+    let wat = js_record(vm, writer, CLASS_WS_DEFAULT_WRITER) ?? return
+    let ready = js_field(vm, wat, WWR_READY)
+    if !st_prom_is_fulfilled(vm, ready) {
+        let on_ready = st_closure(mut vm, ST_CB_PIPE_STEP, [ps])
+        st_upon_fulfillment(mut vm, ready, on_ready)
+        return
+    }
+    if js_field(vm, pat, PIPE_IN_READ) == SLOT_TRUE { return }
+    js_set_field(mut vm, pat, PIPE_IN_READ, SLOT_TRUE)
+    let req = st_req_new(mut vm, REQ_READ_PIPE, ps, SLOT_UNDEF, SLOT_UNDEF) ?? return
+    st_rdr_read(mut vm, js_field(vm, pat, PIPE_READER), req)
+}
+
+priv fn st_pipe_read_chunk(mut vm: Vm, ps: Slot, chunk: Slot) needs { Js } {
+    let cb = st_closure(mut vm, ST_CB_PIPE_DEST_WRITE_OK, [ps, chunk])
+    st_upon_fulfillment(mut vm, st_prom_resolved(mut vm, SLOT_UNDEF), cb)
+}
+
+priv fn st_pipe_write_chunk(mut vm: Vm, ps: Slot, chunk: Slot) needs { Js } {
+    let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return
+    js_set_field(mut vm, pat, PIPE_IN_READ, SLOT_FALSE)
+    if js_field(vm, pat, PIPE_SHUTTING_DOWN) == SLOT_TRUE { return }
+    let write_p = st_wwr_write(mut vm, js_field(vm, pat, PIPE_WRITER), chunk)
+    js_set_field(mut vm, pat, PIPE_LAST_WRITE, write_p)
+    st_prom_set_handled(mut vm, write_p)
+    let on_err = st_closure(mut vm, ST_CB_PIPE_DEST_WRITE_ERR, [ps])
+    st_upon_rejection(mut vm, write_p, on_err)
+    st_pipe_step(mut vm, ps)
+}
+
+priv fn st_pipe_read_close(mut vm: Vm, ps: Slot) needs { Js } {
+    let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return
+    js_set_field(mut vm, pat, PIPE_IN_READ, SLOT_FALSE)
+    st_pipe_src_closed(mut vm, ps)
+}
+
+priv fn st_pipe_read_error(mut vm: Vm, ps: Slot, e: Slot) needs { Js } {
+    let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return
+    js_set_field(mut vm, pat, PIPE_IN_READ, SLOT_FALSE)
+    st_pipe_src_errored(mut vm, ps, e)
+}
+
+priv fn st_pipe_abort(mut vm: Vm, ps: Slot, reason: Slot) needs { Js } {
+    let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return
+    if js_field(vm, pat, PIPE_SHUTTING_DOWN) == SLOT_TRUE { return }
+    js_set_field(mut vm, pat, PIPE_SHUTTING_DOWN, SLOT_TRUE)
+    let pa = js_field(vm, pat, PIPE_PREVENT_ABORT) == SLOT_TRUE
+    let px = js_field(vm, pat, PIPE_PREVENT_CANCEL) == SLOT_TRUE
+    let act = st_closure(mut vm, ST_CB_PIPE_ABORT_ACT, [ps, reason, val_bool(pa), val_bool(px)])
+    st_pipe_shutdown(mut vm, ps, act, true, reason)
+}
+
+priv fn st_pipe_src_errored(mut vm: Vm, ps: Slot, e: Slot) needs { Js } {
+    let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return
+    if js_field(vm, pat, PIPE_SHUTTING_DOWN) == SLOT_TRUE { return }
+    js_set_field(mut vm, pat, PIPE_SHUTTING_DOWN, SLOT_TRUE)
+    let dest = js_field(vm, pat, PIPE_DEST)
+    let dstate = st_ws_state(vm, dest)
+    if js_field(vm, pat, PIPE_PREVENT_ABORT) != SLOT_TRUE && (dstate == WS_STATE_WRITABLE || dstate == WS_STATE_ERRORING) {
+        let act = st_closure(mut vm, ST_CB_PIPE_ACTION_FINISH, [ps, val_int(0), e])
+        st_pipe_shutdown(mut vm, ps, act, true, e)
+    } else {
+        st_pipe_shutdown(mut vm, ps, SLOT_UNDEF, true, e)
+    }
+}
+
+priv fn st_pipe_dest_errored(mut vm: Vm, ps: Slot, e: Slot) needs { Js } {
+    let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return
+    if js_field(vm, pat, PIPE_SHUTTING_DOWN) == SLOT_TRUE { return }
+    js_set_field(mut vm, pat, PIPE_SHUTTING_DOWN, SLOT_TRUE)
+    let src = js_field(vm, pat, PIPE_SRC)
+    if js_field(vm, pat, PIPE_PREVENT_CANCEL) != SLOT_TRUE && st_rs_state(vm, src) == RS_STATE_READABLE {
+        let act = st_closure(mut vm, ST_CB_PIPE_CANCEL_ACT, [ps, e])
+        st_pipe_shutdown(mut vm, ps, act, true, e)
+    } else {
+        st_pipe_shutdown(mut vm, ps, SLOT_UNDEF, true, e)
+    }
+}
+
+priv fn st_pipe_dest_closed(mut vm: Vm, ps: Slot) needs { Js } {
+    let err = st_type_error(mut vm, "This destination writable stream is closed.")
+    st_pipe_dest_errored(mut vm, ps, err)
+}
+
+priv fn st_pipe_src_closed(mut vm: Vm, ps: Slot) needs { Js } {
+    let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return
+    if js_field(vm, pat, PIPE_SHUTTING_DOWN) == SLOT_TRUE { return }
+    js_set_field(mut vm, pat, PIPE_SHUTTING_DOWN, SLOT_TRUE)
+    if js_field(vm, pat, PIPE_PREVENT_CLOSE) != SLOT_TRUE {
+        let act = st_closure(mut vm, ST_CB_PIPE_ACTION_FINISH, [ps, val_int(1), SLOT_UNDEF])
+        st_pipe_shutdown(mut vm, ps, act, false, SLOT_UNDEF)
+    } else {
+        st_pipe_shutdown(mut vm, ps, SLOT_UNDEF, false, SLOT_UNDEF)
+    }
+}
+
+priv fn st_pipe_shutdown(mut vm: Vm, ps: Slot, action: Slot, is_err: bool, err: Slot) needs { Js } {
+    let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return
+    let last_write = js_field(vm, pat, PIPE_LAST_WRITE)
+    if !val_is_undef(last_write) && st_prom_is_pending(vm, last_write) {
+        let on_done = st_closure(mut vm, ST_CB_PIPE_SHUTDOWN_DONE, [ps, action, val_bool(is_err), err])
+        st_upon_settlement(mut vm, last_write, on_done, on_done)
+        return
+    }
+    st_pipe_run_action(mut vm, ps, action, is_err, err)
+}
+
+priv fn st_pipe_run_action(mut vm: Vm, ps: Slot, action: Slot, is_err: bool, err: Slot) needs { Js } {
+    if val_is_undef(action) {
+        st_pipe_finalize(mut vm, ps, is_err, err)
+        return
+    }
+    let out = js_call(mut vm, action, SLOT_UNDEF, []) ?? {
+        let thrown = js_catch(mut vm) ?? return
+        st_pipe_finalize(mut vm, ps, true, thrown)
+        return
+    }
+    let p = st_prom_from_value(mut vm, out)
+    let on_ok = st_closure(mut vm, ST_CB_PIPE_BOTH_CLOSED, [ps, val_bool(is_err), err])
+    let on_err = st_closure(mut vm, ST_CB_PIPE_SHUTDOWN_ERR, [ps])
+    st_upon_settlement(mut vm, p, on_ok, on_err)
+}
+
+priv fn st_pipe_finalize(mut vm: Vm, ps: Slot, is_err: bool, err: Slot) needs { Js } {
+    let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return
+    let writer = js_field(vm, pat, PIPE_WRITER)
+    let reader = js_field(vm, pat, PIPE_READER)
+    st_wwr_release(mut vm, writer)
+    st_rdr_release(mut vm, reader)
+    let listener = js_field(vm, pat, PIPE_ABORT_LISTENER)
+    let signal = js_field(vm, pat, PIPE_SIGNAL)
+    if !val_is_undef(listener) && !val_is_undef(signal) {
+        target_unlink(mut vm, signal, listener)
+        js_set_field(mut vm, pat, PIPE_ABORT_LISTENER, SLOT_UNDEF)
+    }
+    let prom = js_field(vm, pat, PIPE_PROM)
+    if is_err { st_prom_reject(mut vm, prom, err) } else { st_prom_resolve(mut vm, prom, SLOT_UNDEF) }
+}
+
+priv fn st_pipe_cb(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    if op == ST_CB_PIPE_ABORT {
+        let ps = bi_core_arg(args, 0)
+        let signal = bi_core_arg(args, 1)
+        let sat = js_record(vm, signal, CLASS_ABORT_SIGNAL) ?? return SLOT_UNDEF
+        st_pipe_abort(mut vm, ps, js_field(vm, sat, SIGNAL_REASON))
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_PIPE_STEP {
+        st_pipe_step(mut vm, bi_core_arg(args, 0))
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_PIPE_DEST_WRITE_OK {
+        st_pipe_write_chunk(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1))
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_PIPE_DEST_WRITE_ERR {
+        st_pipe_dest_errored(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1))
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_PIPE_ERR_PROP_SRC {
+        st_pipe_src_errored(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1))
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_PIPE_CLOSE_DEST {
+        let ps = bi_core_arg(args, 0)
+        let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return SLOT_UNDEF
+        if js_field(vm, pat, PIPE_IN_READ) != SLOT_TRUE { st_pipe_src_closed(mut vm, ps) }
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_PIPE_ERR_PROP_DEST {
+        st_pipe_dest_errored(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1))
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_PIPE_SHUTDOWN_DONE {
+        st_pipe_run_action(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1), bi_core_arg(args, 2) == SLOT_TRUE, bi_core_arg(args, 3))
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_PIPE_BOTH_CLOSED {
+        st_pipe_finalize(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1) == SLOT_TRUE, bi_core_arg(args, 2))
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_PIPE_SHUTDOWN_ERR {
+        st_pipe_finalize(mut vm, bi_core_arg(args, 0), true, bi_core_arg(args, 1))
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_PIPE_ACTION_FINISH {
+        let ps = bi_core_arg(args, 0)
+        let kind = val_as_num(bi_core_arg(args, 1)).to_i32()
+        let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return SLOT_UNDEF
+        let dest = js_field(vm, pat, PIPE_DEST)
+        if kind == 0 {
+            return st_ws_abort(mut vm, dest, bi_core_arg(args, 2))
+        }
+        let dstate = st_ws_state(vm, dest)
+        if dstate == WS_STATE_ERRORED || dstate == WS_STATE_ERRORING {
+            let dsat = js_record(vm, dest, CLASS_WS) ?? return SLOT_UNDEF
+            return st_prom_rejected(mut vm, js_field(vm, dsat, WS_STORED_ERROR))
+        }
+        if st_pipe_is_closing_or_closed(vm, dest) { return st_prom_resolved(mut vm, SLOT_UNDEF) }
+        return st_ws_close(mut vm, dest)
+    }
+    if op == ST_CB_PIPE_CANCEL_ACT {
+        let ps = bi_core_arg(args, 0)
+        let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return SLOT_UNDEF
+        return st_rs_cancel(mut vm, js_field(vm, pat, PIPE_SRC), bi_core_arg(args, 1))
+    }
+    if op == ST_CB_PIPE_ABORT_ACT {
+        let ps = bi_core_arg(args, 0)
+        let reason = bi_core_arg(args, 1)
+        let pa = bi_core_arg(args, 2) == SLOT_TRUE
+        let px = bi_core_arg(args, 3) == SLOT_TRUE
+        let pat = js_record(vm, ps, CLASS_STREAM_PIPE_STATE) ?? return SLOT_UNDEF
+        let p_list: Vec<Slot> = []
+        if !pa {
+            let d = js_field(vm, pat, PIPE_DEST)
+            if st_ws_state(vm, d) == WS_STATE_WRITABLE {
+                p_list.push(st_ws_abort(mut vm, d, reason))
+            }
+        }
+        if !px {
+            let s = js_field(vm, pat, PIPE_SRC)
+            if st_rs_state(vm, s) == RS_STATE_READABLE {
+                p_list.push(st_rs_cancel(mut vm, s, reason))
+            }
+        }
+        if p_list.is_empty() { return st_prom_resolved(mut vm, SLOT_UNDEF) }
+        if p_list.len() == 1 { return p_list[0] }
+        // Both may fail, and only the first counts.
+        st_prom_set_handled(mut vm, p_list[1])
+        let out = st_prom_new(mut vm)
+        let on_first_ok = st_closure(mut vm, ST_CB_PIPE_READ_ERR_CHECK, [p_list[1], out])
+        let on_err = st_closure(mut vm, ST_CB_WS_ABORT_ERR, [out])
+        st_upon_settlement(mut vm, p_list[0], on_first_ok, on_err)
+        return out
+    }
+    if op == ST_CB_PIPE_READ_ERR_CHECK {
+        let second = bi_core_arg(args, 0)
+        let out = bi_core_arg(args, 1)
+        let on_ok = st_closure(mut vm, ST_CB_WS_ABORT_OK, [out])
+        let on_err = st_closure(mut vm, ST_CB_WS_ABORT_ERR, [out])
+        st_upon_settlement(mut vm, second, on_ok, on_err)
+        return SLOT_UNDEF
+    }
+    SLOT_UNDEF
+}

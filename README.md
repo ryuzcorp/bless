@@ -103,7 +103,7 @@ npm ci && npm run check     # types of js/
 | `pkg/compress` | gzip and deflate in pieces |
 | `pkg/command`, `pkg/embed` | `bless`: files, timers, sockets, TLS and the loop. `embed` puts `js/` into it, compiled |
 | `pkg/guest` | The same engine as a WebAssembly library, without files, modules of Node and `Intl` |
-| `js/` | The runtime. `command/` is what only `bless` has, such as the module loader; `guest/` belongs to the WebAssembly library; `node/` has the `node:` modules, `intl/` the classes of `Intl`, `lib/` two finished libraries, and `host.d.ts` the functions that whoever embeds Bless provides |
+| `js/` | The runtime. `command/` is what only `bless` has, such as the module loader; `guest/` belongs to the WebAssembly library; `node/` has the `node:` modules, `intl/` the classes of `Intl`, and `host.d.ts` the functions that whoever embeds Bless provides |
 | `scripts/upstream.sh` | Merges what is new in PsychoScript |
 
 ## Where it comes from
@@ -114,6 +114,6 @@ leaves out on purpose, such as `Proxy`, private members and WebAssembly, and tha
 
 ## License
 
-[Apache-2.0](LICENSE). PsychoScript (`pkg/bless`) is under the [MIT license](pkg/bless/LICENSE), and so are the two libraries in
-`js/lib` and the files of [Node](https://github.com/nodejs/node) under `js/`, which say so. The helper functions for decorators are those of
+[Apache-2.0](LICENSE). PsychoScript (`pkg/bless`) is under the [MIT license](pkg/bless/LICENSE), and so are
+the files of [Node](https://github.com/nodejs/node) under `js/`, which say so. The helper functions for decorators are those of
 [TypeScript](https://github.com/microsoft/TypeScript) (Apache-2.0). `pkg/regex` and `pkg/rsa` come from [Blood](pkg/regex/LICENSE).

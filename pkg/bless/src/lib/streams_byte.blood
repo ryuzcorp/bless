@@ -1,0 +1,1127 @@
+/// ReadableByteStreamController, ReadableStreamBYOBReader, ReadableStreamBYOBRequest, and byte stream tee.
+namespace ps
+
+// ReadableStreamBYOBReader fields (CLASS_RS_BYOB_READER).
+priv const BYOB_CLOSED: u64 = 0
+priv const BYOB_STREAM: u64 = 1
+priv const BYOB_REQS: u64 = 2
+priv const BYOB_REQS_HEAD: u64 = 3
+
+// ReadableByteStreamController fields (CLASS_RS_BYTE_CTRL).
+priv const BCTRL_AUTO_ALLOC: u64 = 0
+priv const BCTRL_BYOB_REQ: u64 = 1
+priv const BCTRL_CANCEL: u64 = 2
+priv const BCTRL_CLOSE_REQ: u64 = 3
+priv const BCTRL_PENDING: u64 = 4
+priv const BCTRL_PENDING_HEAD: u64 = 5
+priv const BCTRL_PULL: u64 = 6
+priv const BCTRL_PULL_AGAIN: u64 = 7
+priv const BCTRL_PULLING: u64 = 8
+priv const BCTRL_QUEUE: u64 = 9
+priv const BCTRL_QUEUE_HEAD: u64 = 10
+priv const BCTRL_QUEUE_TOTAL: u64 = 11
+priv const BCTRL_STARTED: u64 = 12
+priv const BCTRL_HWM: u64 = 13
+priv const BCTRL_STREAM: u64 = 14
+priv const BCTRL_UNDERLYING: u64 = 15
+priv const BCTRL_INTERNAL: u64 = 16
+
+priv const BCTRL_INT_JS: i32 = 0
+priv const BCTRL_INT_TEE1: i32 = 1
+priv const BCTRL_INT_TEE2: i32 = 2
+priv const BCTRL_INT_EXTRA: i32 = 3
+
+// ReadableStreamBYOBRequest fields (CLASS_RS_BYOB_REQ).
+priv const BREQ_CTRL: u64 = 0
+priv const BREQ_VIEW: u64 = 1
+
+// PullIntoDescriptor fields (CLASS_STREAM_PULL_INTO).
+priv const PI_BUFFER: u64 = 0
+priv const PI_BUF_BYTE_LEN: u64 = 1
+priv const PI_BYTE_OFFSET: u64 = 2
+priv const PI_BYTE_LEN: u64 = 3
+priv const PI_BYTES_FILLED: u64 = 4
+priv const PI_MIN_FILL: u64 = 5
+priv const PI_ELEM_SIZE: u64 = 6
+priv const PI_ELEM_KIND: u64 = 7
+priv const PI_READER_TYPE: u64 = 8
+
+priv const PI_READER_DEFAULT: i32 = 0
+priv const PI_READER_BYOB: i32 = 1
+priv const PI_READER_NONE: i32 = 2
+
+// Byte queue entry fields (CLASS_STREAM_BYTE_ENTRY).
+priv const BE_BUFFER: u64 = 0
+priv const BE_OFFSET: u64 = 1
+priv const BE_LEN: u64 = 2
+
+priv fn st_install_byte(mut vm: Vm) {
+    let (br, br_p) = st_class(mut vm, "ReadableStreamBYOBReader", CLASS_RS_BYOB_READER, st_data(ST_NEW_BYOB_READER, 0), 1u8, SLOT_UNDEF)
+    js_accessor(mut vm, br_p, "closed", st_data(ST_BYOB_READER_GET, 0), 0, true)
+    js_method(mut vm, br_p, "cancel", st_data(ST_BYOB_READER_METHOD, 0), 0u8, true)
+    js_method(mut vm, br_p, "read", st_data(ST_BYOB_READER_METHOD, 1), 1u8, true)
+    js_method(mut vm, br_p, "releaseLock", st_data(ST_BYOB_READER_METHOD, 2), 0u8, true)
+
+    let (bc, bc_p) = st_class(mut vm, "ReadableByteStreamController", CLASS_RS_BYTE_CTRL, st_data(ST_NEW_BCTRL, 0), 0u8, SLOT_UNDEF)
+    js_accessor(mut vm, bc_p, "byobRequest", st_data(ST_BCTRL_GET, 0), 0, true)
+    js_accessor(mut vm, bc_p, "desiredSize", st_data(ST_BCTRL_GET, 1), 0, true)
+    js_method(mut vm, bc_p, "close", st_data(ST_BCTRL_METHOD, 0), 0u8, true)
+    js_method(mut vm, bc_p, "enqueue", st_data(ST_BCTRL_METHOD, 1), 1u8, true)
+    js_method(mut vm, bc_p, "error", st_data(ST_BCTRL_METHOD, 2), 0u8, true)
+
+    let (req, req_p) = st_class(mut vm, "ReadableStreamBYOBRequest", CLASS_RS_BYOB_REQ, st_data(ST_NEW_BYOB_REQ, 0), 0u8, SLOT_UNDEF)
+    js_accessor(mut vm, req_p, "view", st_data(ST_BYOB_REQ_GET, 0), 0, true)
+    js_method(mut vm, req_p, "respond", st_data(ST_BYOB_REQ_METHOD, 0), 1u8, true)
+    js_method(mut vm, req_p, "respondWithNewView", st_data(ST_BYOB_REQ_METHOD, 1), 1u8, true)
+
+    vm_define_global(mut vm, "ReadableStreamBYOBReader", br)
+    vm_define_global(mut vm, "ReadableByteStreamController", bc)
+    vm_define_global(mut vm, "ReadableStreamBYOBRequest", req)
+}
+
+// ---------------------------------------------------------------------------
+// ReadableStreamBYOBReader
+// ---------------------------------------------------------------------------
+
+priv fn st_byob_reader_create(mut vm: Vm, stream: Slot) -> Option<Slot> needs { Js } {
+    let closed = st_prom_new(mut vm)
+    let reqs = js_array(mut vm, [])
+    let reader = js_new(mut vm, CLASS_RS_BYOB_READER, false, [closed, SLOT_UNDEF, reqs, val_int(0)]) ?? return .None
+    if !st_byob_reader_setup(mut vm, reader, stream) { return .None }
+    .Some(reader)
+}
+
+priv fn st_byob_reader_setup(mut vm: Vm, reader: Slot, stream: Slot) -> bool needs { Js } {
+    let sat = js_record(vm, stream, CLASS_RS) ?? return false
+    if st_rs_is_locked(vm, stream) {
+        vm_throw_type(mut vm, "ReadableStream is locked")
+        return false
+    }
+    if js_record(vm, js_field(vm, sat, RS_CTRL), CLASS_RS_BYTE_CTRL) is .None {
+        vm_throw_type(mut vm, "Cannot use a BYOB reader with a non-byte stream")
+        return false
+    }
+    let bat = js_record(vm, reader, CLASS_RS_BYOB_READER) ?? return false
+    js_set_field(mut vm, sat, RS_READER, reader)
+    js_set_field(mut vm, bat, BYOB_STREAM, stream)
+    let state = val_as_num(js_field(vm, sat, RS_STATE)).to_i32()
+    if state == RS_STATE_READABLE {
+        js_set_field(mut vm, bat, BYOB_CLOSED, st_prom_new(mut vm))
+    } else if state == RS_STATE_CLOSED {
+        js_set_field(mut vm, bat, BYOB_CLOSED, st_prom_resolved(mut vm, SLOT_UNDEF))
+    } else {
+        let closed = st_prom_rejected(mut vm, js_field(vm, sat, RS_STORED_ERROR))
+        st_prom_set_handled(mut vm, closed)
+        js_set_field(mut vm, bat, BYOB_CLOSED, closed)
+    }
+    true
+}
+
+priv fn st_byob_reader_new(mut vm: Vm, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "ReadableStreamBYOBReader") { return SLOT_UNDEF }
+    let nt = ops_take_new_target(mut vm)
+    let stream = bi_core_arg(args, 0)
+    if js_record(vm, stream, CLASS_RS) is .None {
+        vm_throw_type(mut vm, "Failed to construct 'ReadableStreamBYOBReader': parameter 1 is not of type 'ReadableStream'.")
+        return SLOT_UNDEF
+    }
+    let closed = st_prom_new(mut vm)
+    let reqs = js_array(mut vm, [])
+    let reader = js_new(mut vm, CLASS_RS_BYOB_READER, false, [closed, SLOT_UNDEF, reqs, val_int(0)]) ?? return SLOT_UNDEF
+    let made = ops_over_target(mut vm, nt, reader)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if !st_byob_reader_setup(mut vm, made, stream) { return SLOT_UNDEF }
+    made
+}
+
+priv fn st_byob_reader_get(mut vm: Vm, this_val: Slot) -> Slot {
+    let bat = js_record(vm, this_val, CLASS_RS_BYOB_READER) ?? return st_prom_rejected(mut vm, st_type_error(mut vm, "Illegal invocation"))
+    js_field(vm, bat, BYOB_CLOSED)
+}
+
+priv fn st_byob_reader_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    if which == 2 {
+        let bat = js_this(mut vm, this_val, CLASS_RS_BYOB_READER) ?? return SLOT_UNDEF
+        if !val_is_undef(js_field(vm, bat, BYOB_STREAM)) { st_byob_release(mut vm, this_val) }
+        return SLOT_UNDEF
+    }
+    let bat = js_record(vm, this_val, CLASS_RS_BYOB_READER) ?? return st_prom_rejected(mut vm, st_type_error(mut vm, "Illegal invocation"))
+    let stream = js_field(vm, bat, BYOB_STREAM)
+    if val_is_undef(stream) {
+        return st_prom_rejected(mut vm, st_type_error(mut vm, "This ReadableStream reader has been released."))
+    }
+    if which == 0 { return st_rs_cancel(mut vm, stream, bi_core_arg(args, 0)) }
+    let view_slot = bi_core_arg(args, 0)
+    if !val_is_obj(view_slot) {
+        return st_prom_rejected(mut vm, st_type_error(mut vm, "view must be an ArrayBufferView"))
+    }
+    let .Some(view) = bi_typed_view_of(vm, val_as_id(view_slot)) else {
+        return st_prom_rejected(mut vm, st_type_error(mut vm, "view must be an ArrayBufferView"))
+    }
+    if view.byte_len == 0 {
+        return st_prom_rejected(mut vm, st_type_error(mut vm, "view must have non-zero byteLength"))
+    }
+    let ab = st_ab_of_view(mut vm, view_slot, view)
+    if st_is_detached_ab(vm, ab) {
+        return st_prom_rejected(mut vm, st_type_error(mut vm, "view's buffer is detached"))
+    }
+    let min_opt = js_option(mut vm, bi_core_arg(args, 1), "min")
+    let .Some(min_raw) = min_opt else { return st_prom_rejected_caught(mut vm) }
+    let min_val = 1u64
+    if !val_is_undef(min_raw) {
+        let .Some(m) = st_enforce_u64(mut vm, min_raw, "min") else { return st_prom_rejected_caught(mut vm) }
+        min_val = m
+        if min_val == 0 { return st_prom_rejected(mut vm, st_type_error(mut vm, "min must be greater than 0")) }
+        let elem_len = if view.elem_kind == ELEM_DATA_VIEW { view.byte_len } else { view.elem_len }
+        if min_val > elem_len { return st_prom_rejected(mut vm, st_range_error(mut vm, "min cannot be greater than view's length")) }
+    }
+    let p = st_prom_new(mut vm)
+    let req = st_req_new(mut vm, REQ_READ_INTO_PROMISE, p, SLOT_UNDEF, SLOT_UNDEF) ?? return SLOT_UNDEF
+    st_byob_read(mut vm, this_val, view_slot, min_val, req)
+    p
+}
+
+priv fn st_byob_read(mut vm: Vm, reader: Slot, view_slot: Slot, min_val: u64, req: Slot) needs { Js } {
+    let bat = js_record(vm, reader, CLASS_RS_BYOB_READER) ?? return
+    let stream = js_field(vm, bat, BYOB_STREAM)
+    let sat = js_record(vm, stream, CLASS_RS) ?? return
+    js_set_field(mut vm, sat, RS_DISTURBED, SLOT_TRUE)
+    let state = val_as_num(js_field(vm, sat, RS_STATE)).to_i32()
+    if state == RS_STATE_ERRORED {
+        st_req_error(mut vm, req, js_field(vm, sat, RS_STORED_ERROR))
+        return
+    }
+    st_bctrl_pull_into(mut vm, js_field(vm, sat, RS_CTRL), view_slot, min_val, req)
+}
+
+priv fn st_byob_req_close_all(mut vm: Vm, reader: Slot) needs { Js } {
+    let bat = js_record(vm, reader, CLASS_RS_BYOB_READER) ?? return
+    let reqs: Vec<Slot> = []
+    while !st_fifo_empty(vm, bat, BYOB_REQS, BYOB_REQS_HEAD) {
+        reqs.push(st_fifo_pop(mut vm, bat, BYOB_REQS, BYOB_REQS_HEAD))
+    }
+    for req in reqs { st_req_close(mut vm, req) }
+}
+
+priv fn st_byob_req_error_all(mut vm: Vm, reader: Slot, e: Slot) needs { Js } {
+    let bat = js_record(vm, reader, CLASS_RS_BYOB_READER) ?? return
+    let reqs: Vec<Slot> = []
+    while !st_fifo_empty(vm, bat, BYOB_REQS, BYOB_REQS_HEAD) {
+        reqs.push(st_fifo_pop(mut vm, bat, BYOB_REQS, BYOB_REQS_HEAD))
+    }
+    for req in reqs { st_req_error(mut vm, req, e) }
+}
+
+priv fn st_byob_release(mut vm: Vm, reader: Slot) needs { Js } {
+    let bat = js_record(vm, reader, CLASS_RS_BYOB_READER) ?? return
+    let stream = js_field(vm, bat, BYOB_STREAM)
+    if val_is_undef(stream) { return }
+    let sat = js_record(vm, stream, CLASS_RS) ?? return
+    let err = st_type_error(mut vm, "Reader was released and can no longer be used to monitor the stream's closedness")
+    st_rs_replace_closed_rejected(mut vm, bat, BYOB_CLOSED, err)
+    let req_err = st_type_error(mut vm, "Reader was released")
+    st_byob_req_error_all(mut vm, reader, req_err)
+    st_bctrl_release_steps(mut vm, js_field(vm, sat, RS_CTRL))
+    js_set_field(mut vm, sat, RS_READER, SLOT_UNDEF)
+    js_set_field(mut vm, bat, BYOB_STREAM, SLOT_UNDEF)
+}
+
+// ---------------------------------------------------------------------------
+// ReadableByteStreamController setup & helpers
+// ---------------------------------------------------------------------------
+
+priv fn st_bctrl_new_raw(mut vm: Vm) -> Option<Slot> needs { Js } {
+    let pending = js_array(mut vm, [])
+    let queue = js_array(mut vm, [])
+    js_new(mut vm, CLASS_RS_BYTE_CTRL, false, [
+        SLOT_UNDEF, SLOT_NULL, SLOT_UNDEF, SLOT_FALSE, pending, val_int(0),
+        SLOT_UNDEF, SLOT_FALSE, SLOT_FALSE, queue, val_int(0), val_num(0.0),
+        SLOT_FALSE, val_num(0.0), SLOT_UNDEF, SLOT_UNDEF, val_int(BCTRL_INT_JS),
+    ])
+}
+
+priv fn st_bctrl_setup(mut vm: Vm, stream: Slot, ctrl: Slot, hwm: f64, auto_alloc: Slot, start_res: Slot, pull_fn: Slot, cancel_fn: Slot, underlying: Slot, internal: i32) -> bool needs { Js } {
+    let sat = js_record(vm, stream, CLASS_RS) ?? return false
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return false
+    js_set_field(mut vm, cat, BCTRL_STREAM, stream)
+    js_set_field(mut vm, cat, BCTRL_HWM, val_num(hwm))
+    js_set_field(mut vm, cat, BCTRL_AUTO_ALLOC, auto_alloc)
+    js_set_field(mut vm, cat, BCTRL_PULL, pull_fn)
+    js_set_field(mut vm, cat, BCTRL_CANCEL, cancel_fn)
+    js_set_field(mut vm, cat, BCTRL_UNDERLYING, underlying)
+    js_set_field(mut vm, cat, BCTRL_INTERNAL, val_int(internal))
+    js_set_field(mut vm, sat, RS_CTRL, ctrl)
+    let start_p = st_prom_from_value(mut vm, start_res)
+    let on_ok = st_closure(mut vm, ST_CB_BCTRL_START_OK, [ctrl])
+    let on_err = st_closure(mut vm, ST_CB_BCTRL_START_ERR, [ctrl])
+    st_upon_settlement(mut vm, start_p, on_ok, on_err)
+    true
+}
+
+priv fn st_bctrl_setup_from_source(mut vm: Vm, stream: Slot, src: Slot, hwm: f64) -> bool needs { Js } {
+    let ctrl = st_bctrl_new_raw(mut vm) ?? return false
+    let aa_raw = js_option(mut vm, src, "autoAllocateChunkSize") ?? return false
+    let auto_alloc = if val_is_undef(aa_raw) { SLOT_UNDEF } else {
+        let aa = st_enforce_u64(mut vm, aa_raw, "autoAllocateChunkSize") ?? return false
+        if aa == 0 {
+            vm_throw_type(mut vm, "autoAllocateChunkSize must be positive")
+            return false
+        }
+        val_num(aa.to_f64())
+    }
+    let start_fn = st_get_method(mut vm, src, "start") ?? return false
+    let pull_fn = st_get_method(mut vm, src, "pull") ?? return false
+    let cancel_fn = st_get_method(mut vm, src, "cancel") ?? return false
+    let sat = js_record(vm, stream, CLASS_RS) ?? return false
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return false
+    js_set_field(mut vm, cat, BCTRL_STREAM, stream)
+    js_set_field(mut vm, cat, BCTRL_HWM, val_num(hwm))
+    js_set_field(mut vm, cat, BCTRL_AUTO_ALLOC, auto_alloc)
+    js_set_field(mut vm, cat, BCTRL_PULL, pull_fn)
+    js_set_field(mut vm, cat, BCTRL_CANCEL, cancel_fn)
+    js_set_field(mut vm, cat, BCTRL_UNDERLYING, src)
+    js_set_field(mut vm, cat, BCTRL_INTERNAL, val_int(BCTRL_INT_JS))
+    js_set_field(mut vm, sat, RS_CTRL, ctrl)
+    let start_res = if val_is_undef(start_fn) { SLOT_UNDEF } else { js_call(mut vm, start_fn, src, [ctrl]) ?? return false }
+    let start_p = st_prom_from_value(mut vm, start_res)
+    let on_ok = st_closure(mut vm, ST_CB_BCTRL_START_OK, [ctrl])
+    let on_err = st_closure(mut vm, ST_CB_BCTRL_START_ERR, [ctrl])
+    st_upon_settlement(mut vm, start_p, on_ok, on_err)
+    true
+}
+
+priv fn st_bctrl_setup_internal(mut vm: Vm, stream: Slot, hwm: f64, auto_alloc: Slot, underlying: Slot, internal: i32) -> Option<Slot> needs { Js } {
+    let ctrl = st_bctrl_new_raw(mut vm) ?? return .None
+    let _ = st_bctrl_setup(mut vm, stream, ctrl, hwm, auto_alloc, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, underlying, internal)
+    .Some(ctrl)
+}
+
+priv fn st_bctrl_clear_algos(mut vm: Vm, cat: u64) {
+    js_set_field(mut vm, cat, BCTRL_PULL, SLOT_UNDEF)
+    js_set_field(mut vm, cat, BCTRL_CANCEL, SLOT_UNDEF)
+}
+
+priv fn st_bctrl_invalidate_byob_req(mut vm: Vm, cat: u64) {
+    let req = js_field(vm, cat, BCTRL_BYOB_REQ)
+    if val_is_null(req) { return }
+    if js_record(vm, req, CLASS_RS_BYOB_REQ) is .Some(rat) {
+        js_set_field(mut vm, rat, BREQ_CTRL, SLOT_UNDEF)
+        js_set_field(mut vm, rat, BREQ_VIEW, SLOT_NULL)
+    }
+    js_set_field(mut vm, cat, BCTRL_BYOB_REQ, SLOT_NULL)
+}
+
+priv fn st_bctrl_desired_size(vm: Vm, cat: u64) -> Slot {
+    let state = st_rs_state(vm, js_field(vm, cat, BCTRL_STREAM))
+    if state == RS_STATE_ERRORED { return SLOT_NULL }
+    if state == RS_STATE_CLOSED { return val_num(0.0) }
+    val_num(val_as_num(js_field(vm, cat, BCTRL_HWM)) - val_as_num(js_field(vm, cat, BCTRL_QUEUE_TOTAL)))
+}
+
+priv fn st_bctrl_should_call_pull(vm: Vm, cat: u64) -> bool {
+    let stream = js_field(vm, cat, BCTRL_STREAM)
+    if st_rs_state(vm, stream) != RS_STATE_READABLE { return false }
+    if js_field(vm, cat, BCTRL_CLOSE_REQ) == SLOT_TRUE { return false }
+    if js_field(vm, cat, BCTRL_STARTED) != SLOT_TRUE { return false }
+    if st_rs_has_default_reader(vm, stream) && st_rs_get_num_read_reqs(vm, stream) > 0 { return true }
+    if st_rs_has_byob_reader(vm, stream) && st_bctrl_byob_req_count(vm, stream) > 0 { return true }
+    let ds = val_as_num(js_field(vm, cat, BCTRL_HWM)) - val_as_num(js_field(vm, cat, BCTRL_QUEUE_TOTAL))
+    ds > 0.0
+}
+
+priv fn st_bctrl_byob_req_count(vm: Vm, stream: Slot) -> u64 {
+    let sat = js_record(vm, stream, CLASS_RS) ?? return 0
+    let bat = js_record(vm, js_field(vm, sat, RS_READER), CLASS_RS_BYOB_READER) ?? return 0
+    st_fifo_len(vm, bat, BYOB_REQS, BYOB_REQS_HEAD)
+}
+
+priv fn st_bctrl_call_pull_if_needed(mut vm: Vm, ctrl: Slot) needs { Js } {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return
+    if !st_bctrl_should_call_pull(vm, cat) { return }
+    if js_field(vm, cat, BCTRL_PULLING) == SLOT_TRUE {
+        js_set_field(mut vm, cat, BCTRL_PULL_AGAIN, SLOT_TRUE)
+        return
+    }
+    js_set_field(mut vm, cat, BCTRL_PULLING, SLOT_TRUE)
+    let internal = val_as_num(js_field(vm, cat, BCTRL_INTERNAL)).to_i32()
+    let pull_p = if internal == BCTRL_INT_JS {
+        let pull_fn = js_field(vm, cat, BCTRL_PULL)
+        if val_is_undef(pull_fn) { st_prom_resolved(mut vm, SLOT_UNDEF) } else {
+            st_promise_call(mut vm, pull_fn, js_field(vm, cat, BCTRL_UNDERLYING), [ctrl])
+        }
+    } else if internal == BCTRL_INT_TEE1 || internal == BCTRL_INT_TEE2 {
+        st_btee_pull_branch(mut vm, js_field(vm, cat, BCTRL_UNDERLYING), internal == BCTRL_INT_TEE1)
+    } else {
+        st_extra_byte_pull(mut vm, js_field(vm, cat, BCTRL_UNDERLYING))
+    }
+    let on_ok = st_closure(mut vm, ST_CB_BCTRL_PULL_OK, [ctrl])
+    let on_err = st_closure(mut vm, ST_CB_BCTRL_PULL_ERR, [ctrl])
+    st_upon_settlement(mut vm, pull_p, on_ok, on_err)
+}
+
+priv fn st_bctrl_reset_queue(mut vm: Vm, cat: u64) {
+    st_fifo_clear(mut vm, cat, BCTRL_QUEUE, BCTRL_QUEUE_HEAD)
+    js_set_field(mut vm, cat, BCTRL_QUEUE_TOTAL, val_num(0.0))
+}
+
+priv fn st_bctrl_enqueue_bytes(mut vm: Vm, cat: u64, ab: Slot, off: u64, len: u64) needs { Js } {
+    let entry = js_new(mut vm, CLASS_STREAM_BYTE_ENTRY, false, [ab, val_num(off.to_f64()), val_num(len.to_f64())]) ?? return
+    st_fifo_push(mut vm, cat, BCTRL_QUEUE, entry)
+    let total = val_as_num(js_field(vm, cat, BCTRL_QUEUE_TOTAL)) + len.to_f64()
+    js_set_field(mut vm, cat, BCTRL_QUEUE_TOTAL, val_num(total))
+}
+
+priv fn st_bctrl_close(mut vm: Vm, ctrl: Slot) needs { Js } {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return
+    let stream = js_field(vm, cat, BCTRL_STREAM)
+    if js_field(vm, cat, BCTRL_CLOSE_REQ) == SLOT_TRUE || st_rs_state(vm, stream) != RS_STATE_READABLE { return }
+    if val_as_num(js_field(vm, cat, BCTRL_QUEUE_TOTAL)) > 0.0 {
+        js_set_field(mut vm, cat, BCTRL_CLOSE_REQ, SLOT_TRUE)
+        return
+    }
+    if !st_fifo_empty(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD) {
+        let first_at = js_record(vm, st_fifo_peek(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD), CLASS_STREAM_PULL_INTO) ?? return
+        let filled = val_as_num(js_field(vm, first_at, PI_BYTES_FILLED)).to_u64()
+        let esz = val_as_num(js_field(vm, first_at, PI_ELEM_SIZE)).to_u64()
+        if filled > 0 && filled % esz != 0 {
+            let err = st_type_error(mut vm, "Close called with pending non-empty BYOB request")
+            st_bctrl_error(mut vm, ctrl, err)
+            vm_throw(mut vm, err)
+            return
+        }
+    }
+    st_bctrl_clear_algos(mut vm, cat)
+    st_rs_close(mut vm, stream)
+}
+
+priv fn st_bctrl_error(mut vm: Vm, ctrl: Slot, e: Slot) needs { Js } {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return
+    let stream = js_field(vm, cat, BCTRL_STREAM)
+    if st_rs_state(vm, stream) != RS_STATE_READABLE { return }
+    st_bctrl_reset_queue(mut vm, cat)
+    st_bctrl_invalidate_byob_req(mut vm, cat)
+    st_fifo_clear(mut vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD)
+    st_bctrl_clear_algos(mut vm, cat)
+    st_rs_error(mut vm, stream, e)
+}
+
+priv fn st_bctrl_cancel_steps(mut vm: Vm, ctrl: Slot, reason: Slot) -> Slot needs { Js } {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
+    st_fifo_clear(mut vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD)
+    st_bctrl_invalidate_byob_req(mut vm, cat)
+    st_bctrl_reset_queue(mut vm, cat)
+    let internal = val_as_num(js_field(vm, cat, BCTRL_INTERNAL)).to_i32()
+    let underlying = js_field(vm, cat, BCTRL_UNDERLYING)
+    let cancel_fn = js_field(vm, cat, BCTRL_CANCEL)
+    st_bctrl_clear_algos(mut vm, cat)
+    if internal == BCTRL_INT_JS {
+        if val_is_undef(cancel_fn) { return st_prom_resolved(mut vm, SLOT_UNDEF) }
+        return st_promise_call(mut vm, cancel_fn, underlying, [reason])
+    }
+    if internal == BCTRL_INT_TEE1 || internal == BCTRL_INT_TEE2 { return st_tee_cancel(mut vm, underlying, reason, internal == BCTRL_INT_TEE1) }
+    st_extra_byte_cancel(mut vm, underlying)
+}
+
+priv fn st_bctrl_release_steps(mut vm: Vm, ctrl: Slot) {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return
+    if !st_fifo_empty(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD) {
+        let first = st_fifo_peek(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD)
+        if js_record(vm, first, CLASS_STREAM_PULL_INTO) is .Some(pat) {
+            js_set_field(mut vm, pat, PI_READER_TYPE, val_int(PI_READER_NONE))
+            st_fifo_clear(mut vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD)
+            st_fifo_push(mut vm, cat, BCTRL_PENDING, first)
+        }
+    }
+}
+
+priv fn st_bctrl_pull_steps(mut vm: Vm, ctrl: Slot, req: Slot) needs { Js } {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return
+    let stream = js_field(vm, cat, BCTRL_STREAM)
+    if val_as_num(js_field(vm, cat, BCTRL_QUEUE_TOTAL)) > 0.0 {
+        st_bctrl_fill_read_req_from_queue(mut vm, ctrl, req)
+        return
+    }
+    let aa = js_field(vm, cat, BCTRL_AUTO_ALLOC)
+    if !val_is_undef(aa) {
+        let sz = val_as_num(aa).to_u64()
+        let .Some(ab) = st_alloc_ab(mut vm, sz) else {
+            let err = js_catch(mut vm) ?? return
+            st_req_error(mut vm, req, err)
+            return
+        }
+        let desc = js_new(mut vm, CLASS_STREAM_PULL_INTO, false, [
+            ab, val_num(sz.to_f64()), val_num(0.0), val_num(sz.to_f64()),
+            val_num(0.0), val_num(1.0), val_num(1.0), val_int(ELEM_U8.to_i32()), val_int(PI_READER_DEFAULT),
+        ]) ?? return
+        st_fifo_push(mut vm, cat, BCTRL_PENDING, desc)
+    }
+    st_rs_add_read_req(mut vm, stream, req)
+    st_bctrl_call_pull_if_needed(mut vm, ctrl)
+}
+
+priv fn st_bctrl_fill_read_req_from_queue(mut vm: Vm, ctrl: Slot, req: Slot) needs { Js } {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return
+    let entry = st_fifo_pop(mut vm, cat, BCTRL_QUEUE, BCTRL_QUEUE_HEAD)
+    let eat = js_record(vm, entry, CLASS_STREAM_BYTE_ENTRY) ?? return
+    let ab = js_field(vm, eat, BE_BUFFER)
+    let off = val_as_num(js_field(vm, eat, BE_OFFSET)).to_u64()
+    let len = val_as_num(js_field(vm, eat, BE_LEN)).to_u64()
+    let total = val_as_num(js_field(vm, cat, BCTRL_QUEUE_TOTAL)) - len.to_f64()
+    js_set_field(mut vm, cat, BCTRL_QUEUE_TOTAL, val_num(if total < 0.0 { 0.0 } else { total }))
+    st_bctrl_handle_queue_drain(mut vm, ctrl, cat)
+    let view = st_make_view(mut vm, ab, ELEM_U8, off, len)
+    st_req_chunk(mut vm, req, view, false)
+}
+
+priv fn st_bctrl_handle_queue_drain(mut vm: Vm, ctrl: Slot, cat: u64) needs { Js } {
+    if val_as_num(js_field(vm, cat, BCTRL_QUEUE_TOTAL)) == 0.0 && js_field(vm, cat, BCTRL_CLOSE_REQ) == SLOT_TRUE {
+        st_bctrl_clear_algos(mut vm, cat)
+        st_rs_close(mut vm, js_field(vm, cat, BCTRL_STREAM))
+    } else {
+        st_bctrl_call_pull_if_needed(mut vm, ctrl)
+    }
+}
+
+priv fn st_bctrl_convert_pull_into(mut vm: Vm, pat: u64) -> Slot {
+    let filled = val_as_num(js_field(vm, pat, PI_BYTES_FILLED)).to_u64()
+    let ab = match st_transfer_ab(mut vm, js_field(vm, pat, PI_BUFFER)) {
+        .Some(next) => next
+        .None => js_field(vm, pat, PI_BUFFER)
+    }
+    let off = val_as_num(js_field(vm, pat, PI_BYTE_OFFSET)).to_u64()
+    let kind = val_as_num(js_field(vm, pat, PI_ELEM_KIND)).to_u8()
+    st_make_view(mut vm, ab, kind, off, filled)
+}
+
+priv fn st_bctrl_commit_pull_into(mut vm: Vm, ctrl: Slot, desc: Slot) needs { Js } {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return
+    let pat = js_record(vm, desc, CLASS_STREAM_PULL_INTO) ?? return
+    let rtype = val_as_num(js_field(vm, pat, PI_READER_TYPE)).to_i32()
+    if rtype == PI_READER_NONE { return }
+    let stream = js_field(vm, cat, BCTRL_STREAM)
+    let done = st_rs_state(vm, stream) == RS_STATE_CLOSED
+    let filled_view = st_bctrl_convert_pull_into(mut vm, pat)
+    if rtype == PI_READER_DEFAULT {
+        st_rs_fulfill_read_req(mut vm, stream, filled_view, done)
+    } else {
+        let sat = js_record(vm, stream, CLASS_RS) ?? return
+        let bat = js_record(vm, js_field(vm, sat, RS_READER), CLASS_RS_BYOB_READER) ?? return
+        let req = st_fifo_pop(mut vm, bat, BYOB_REQS, BYOB_REQS_HEAD)
+        st_req_chunk(mut vm, req, filled_view, done)
+    }
+}
+
+priv fn st_bctrl_fill_desc_from_queue(mut vm: Vm, cat: u64, pat: u64) -> bool {
+    let total_queue = val_as_num(js_field(vm, cat, BCTRL_QUEUE_TOTAL)).to_u64()
+    let filled = val_as_num(js_field(vm, pat, PI_BYTES_FILLED)).to_u64()
+    let blen = val_as_num(js_field(vm, pat, PI_BYTE_LEN)).to_u64()
+    let to_fill = std.num.min(total_queue, blen - filled)
+    let elem_sz = val_as_num(js_field(vm, pat, PI_ELEM_SIZE)).to_u64()
+    let aligned_end = filled + to_fill
+    let aligned = aligned_end - (aligned_end % elem_sz)
+    let ready = false
+    if aligned >= val_as_num(js_field(vm, pat, PI_MIN_FILL)).to_u64() {
+        to_fill = aligned - filled
+        ready = true
+    }
+    let dst_ab = js_field(vm, pat, PI_BUFFER)
+    let dst_off = val_as_num(js_field(vm, pat, PI_BYTE_OFFSET)).to_u64()
+    while to_fill > 0 {
+        let head_entry = st_fifo_peek(vm, cat, BCTRL_QUEUE, BCTRL_QUEUE_HEAD)
+        let eat = js_record(vm, head_entry, CLASS_STREAM_BYTE_ENTRY) ?? break
+        let src_ab = js_field(vm, eat, BE_BUFFER)
+        let src_off = val_as_num(js_field(vm, eat, BE_OFFSET)).to_u64()
+        let src_len = val_as_num(js_field(vm, eat, BE_LEN)).to_u64()
+        let n = std.num.min(to_fill, src_len)
+        st_copy_bytes(mut vm, dst_ab, dst_off + filled, src_ab, src_off, n)
+        if src_len == n {
+            let _ = st_fifo_pop(mut vm, cat, BCTRL_QUEUE, BCTRL_QUEUE_HEAD)
+        } else {
+            js_set_field(mut vm, eat, BE_OFFSET, val_num((src_off + n).to_f64()))
+            js_set_field(mut vm, eat, BE_LEN, val_num((src_len - n).to_f64()))
+        }
+        let next_total = val_as_num(js_field(vm, cat, BCTRL_QUEUE_TOTAL)) - n.to_f64()
+        js_set_field(mut vm, cat, BCTRL_QUEUE_TOTAL, val_num(if next_total < 0.0 { 0.0 } else { next_total }))
+        filled += n
+        to_fill -= n
+    }
+    js_set_field(mut vm, pat, PI_BYTES_FILLED, val_num(filled.to_f64()))
+    ready
+}
+
+priv fn st_bctrl_fill_desc_or_queue(mut vm: Vm, cat: u64, pat: u64) -> bool needs { Js } {
+    if !st_bctrl_fill_desc_from_queue(mut vm, cat, pat) { return false }
+    if val_as_num(js_field(vm, cat, BCTRL_QUEUE_TOTAL)) == 0.0 && js_field(vm, cat, BCTRL_CLOSE_REQ) == SLOT_TRUE {
+        st_bctrl_clear_algos(mut vm, cat)
+        st_rs_close(mut vm, js_field(vm, cat, BCTRL_STREAM))
+    }
+    true
+}
+
+priv fn st_bctrl_shift_pending(mut vm: Vm, cat: u64) -> Slot {
+    let desc = st_fifo_pop(mut vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD)
+    st_bctrl_invalidate_byob_req(mut vm, cat)
+    desc
+}
+
+priv fn st_bctrl_process_pending(mut vm: Vm, ctrl: Slot) needs { Js } {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return
+    let filled_descs: Vec<Slot> = []
+    while !st_fifo_empty(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD) {
+        if val_as_num(js_field(vm, cat, BCTRL_QUEUE_TOTAL)) == 0.0 { break }
+        let desc = st_fifo_peek(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD)
+        let pat = js_record(vm, desc, CLASS_STREAM_PULL_INTO) ?? break
+        let rtype = val_as_num(js_field(vm, pat, PI_READER_TYPE)).to_i32()
+        let prev_filled = val_as_num(js_field(vm, pat, PI_BYTES_FILLED))
+        if rtype == PI_READER_NONE && prev_filled == 0.0 {
+            let _ = st_bctrl_shift_pending(mut vm, cat)
+            continue
+        }
+        let ready = st_bctrl_fill_desc_from_queue(mut vm, cat, pat)
+        if val_as_num(js_field(vm, pat, PI_BYTES_FILLED)) != prev_filled {
+            st_bctrl_invalidate_byob_req(mut vm, cat)
+            if !ready {
+                if st_transfer_ab(mut vm, js_field(vm, pat, PI_BUFFER)) is .Some(next_ab) {
+                    js_set_field(mut vm, pat, PI_BUFFER, next_ab)
+                }
+            }
+        }
+        if !ready { break }
+        let _ = st_bctrl_shift_pending(mut vm, cat)
+        filled_descs.push(desc)
+    }
+    for desc in filled_descs {
+        st_bctrl_commit_pull_into(mut vm, ctrl, desc)
+    }
+}
+
+priv fn st_bctrl_pull_into(mut vm: Vm, ctrl: Slot, view_slot: Slot, min_val: u64, req: Slot) needs { Js } {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return
+    let stream = js_field(vm, cat, BCTRL_STREAM)
+    let .Some(view) = bi_typed_view_of(vm, val_as_id(view_slot)) else { return }
+    let esz = obj_elem_size(view.elem_kind)
+    let min_fill = min_val * esz
+    let ab = st_ab_of_view(mut vm, view_slot, view)
+    let .Some(xfer) = st_transfer_ab(mut vm, ab) else {
+        let err = js_catch(mut vm) ?? return
+        st_req_error(mut vm, req, err)
+        return
+    }
+    let desc = js_new(mut vm, CLASS_STREAM_PULL_INTO, false, [
+        xfer, val_num(view.byte_len.to_f64() + view.byte_offset.to_f64()),
+        val_num(view.byte_offset.to_f64()), val_num(view.byte_len.to_f64()),
+        val_num(0.0), val_num(min_fill.to_f64()), val_num(esz.to_f64()),
+        val_int(view.elem_kind.to_i32()), val_int(PI_READER_BYOB),
+    ]) ?? return
+    let pat = js_record(vm, desc, CLASS_STREAM_PULL_INTO) ?? return
+    js_set_field(mut vm, pat, PI_BUF_BYTE_LEN, val_num(vm.heap.storages[st_ab_store(vm, xfer).to_u64()].data.len().to_f64()))
+    if !st_fifo_empty(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD) {
+        st_fifo_push(mut vm, cat, BCTRL_PENDING, desc)
+        let sat = js_record(vm, stream, CLASS_RS) ?? return
+        let bat = js_record(vm, js_field(vm, sat, RS_READER), CLASS_RS_BYOB_READER) ?? return
+        st_fifo_push(mut vm, bat, BYOB_REQS, req)
+        return
+    }
+    if st_rs_state(vm, stream) == RS_STATE_CLOSED {
+        let empty = st_make_view(mut vm, xfer, view.elem_kind, view.byte_offset, 0)
+        st_req_chunk(mut vm, req, empty, true)
+        return
+    }
+    if val_as_num(js_field(vm, cat, BCTRL_QUEUE_TOTAL)) > 0.0 {
+        if st_bctrl_fill_desc_or_queue(mut vm, cat, pat) {
+            let filled_view = st_bctrl_convert_pull_into(mut vm, pat)
+            st_bctrl_invalidate_byob_req(mut vm, cat)
+            st_bctrl_handle_queue_drain(mut vm, ctrl, cat)
+            st_req_chunk(mut vm, req, filled_view, false)
+            return
+        }
+        if js_field(vm, cat, BCTRL_CLOSE_REQ) == SLOT_TRUE {
+            let err = st_type_error(mut vm, "Stream closed before filling minimum bytes")
+            st_bctrl_error(mut vm, ctrl, err)
+            st_req_error(mut vm, req, err)
+            return
+        }
+    }
+    st_fifo_push(mut vm, cat, BCTRL_PENDING, desc)
+    let sat = js_record(vm, stream, CLASS_RS) ?? return
+    let bat = js_record(vm, js_field(vm, sat, RS_READER), CLASS_RS_BYOB_READER) ?? return
+    st_fifo_push(mut vm, bat, BYOB_REQS, req)
+    st_bctrl_call_pull_if_needed(mut vm, ctrl)
+}
+
+priv fn st_bctrl_enqueue(mut vm: Vm, ctrl: Slot, chunk: Slot) -> bool needs { Js } {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return false
+    let stream = js_field(vm, cat, BCTRL_STREAM)
+    if js_field(vm, cat, BCTRL_CLOSE_REQ) == SLOT_TRUE || st_rs_state(vm, stream) != RS_STATE_READABLE {
+        vm_throw_type(mut vm, "Cannot enqueue to a closed or errored byte stream")
+        return false
+    }
+    if !val_is_obj(chunk) {
+        vm_throw_type(mut vm, "enqueue requires an ArrayBufferView")
+        return false
+    }
+    let .Some(view) = bi_typed_view_of(vm, val_as_id(chunk)) else {
+        vm_throw_type(mut vm, "enqueue requires an ArrayBufferView")
+        return false
+    }
+    if view.byte_len == 0 {
+        vm_throw_type(mut vm, "Cannot enqueue a zero-length view")
+        return false
+    }
+    let ab = st_ab_of_view(mut vm, chunk, view)
+    if st_is_detached_ab(vm, ab) {
+        vm_throw_type(mut vm, "Cannot enqueue a view over a detached buffer")
+        return false
+    }
+    if !st_fifo_empty(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD) {
+        let first_p = js_record(vm, st_fifo_peek(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD), CLASS_STREAM_PULL_INTO)
+        if first_p is .Some(fp) && st_is_detached_ab(vm, js_field(vm, fp, PI_BUFFER)) {
+            vm_throw_type(mut vm, "Cannot enqueue when the BYOB request buffer is detached")
+            return false
+        }
+    }
+    let .Some(xfer) = st_transfer_ab(mut vm, ab) else { return false }
+    if st_rs_has_default_reader(vm, stream) {
+        st_bctrl_process_read_reqs_using_queue(mut vm, ctrl)
+        if st_rs_get_num_read_reqs(vm, stream) == 0 {
+            st_bctrl_enqueue_bytes(mut vm, cat, xfer, view.byte_offset, view.byte_len)
+        } else {
+            let had_partial = false
+            while !st_fifo_empty(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD) {
+                let first = st_fifo_peek(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD)
+                let fp = js_record(vm, first, CLASS_STREAM_PULL_INTO) ?? break
+                let frtype = val_as_num(js_field(vm, fp, PI_READER_TYPE)).to_i32()
+                let ffilled = val_as_num(js_field(vm, fp, PI_BYTES_FILLED)).to_u64()
+                if frtype == PI_READER_BYOB { break }
+                let _ = st_bctrl_shift_pending(mut vm, cat)
+                if frtype == PI_READER_NONE {
+                    if ffilled > 0 {
+                        let foff = val_as_num(js_field(vm, fp, PI_BYTE_OFFSET)).to_u64()
+                        if st_clone_u8(mut vm, js_field(vm, fp, PI_BUFFER), foff, ffilled) is .Some(cl) {
+                            if bi_typed_view_of(vm, val_as_id(cl)) is .Some(cv) {
+                                st_bctrl_enqueue_bytes(mut vm, cat, st_ab_of_view(mut vm, cl, cv), 0, ffilled)
+                                had_partial = true
+                            }
+                        }
+                    }
+                    continue
+                }
+                if ffilled > 0 { st_bctrl_commit_pull_into(mut vm, ctrl, first) }
+                break
+            }
+            if had_partial {
+                st_bctrl_enqueue_bytes(mut vm, cat, xfer, view.byte_offset, view.byte_len)
+                st_bctrl_process_read_reqs_using_queue(mut vm, ctrl)
+            } else {
+                let transferred = st_make_view(mut vm, xfer, ELEM_U8, view.byte_offset, view.byte_len)
+                st_rs_fulfill_read_req(mut vm, stream, transferred, false)
+            }
+        }
+    } else if st_rs_has_byob_reader(vm, stream) {
+        st_bctrl_enqueue_bytes(mut vm, cat, xfer, view.byte_offset, view.byte_len)
+        st_bctrl_process_pending(mut vm, ctrl)
+    } else {
+        st_bctrl_enqueue_bytes(mut vm, cat, xfer, view.byte_offset, view.byte_len)
+    }
+    st_bctrl_call_pull_if_needed(mut vm, ctrl)
+    true
+}
+
+priv fn st_bctrl_process_read_reqs_using_queue(mut vm: Vm, ctrl: Slot) needs { Js } {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return
+    let stream = js_field(vm, cat, BCTRL_STREAM)
+    while st_rs_get_num_read_reqs(vm, stream) > 0 {
+        if val_as_num(js_field(vm, cat, BCTRL_QUEUE_TOTAL)) == 0.0 { return }
+        let sat = js_record(vm, stream, CLASS_RS) ?? return
+        let rat = js_record(vm, js_field(vm, sat, RS_READER), CLASS_RS_DEFAULT_READER) ?? return
+        let req = st_fifo_pop(mut vm, rat, RDR_REQS, RDR_REQS_HEAD)
+        st_bctrl_fill_read_req_from_queue(mut vm, ctrl, req)
+    }
+}
+
+priv fn st_bctrl_respond(mut vm: Vm, ctrl: Slot, bytes_written: f64) -> bool needs { Js } {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return false
+    let first = st_fifo_peek(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD)
+    let pat = js_record(vm, first, CLASS_STREAM_PULL_INTO) ?? return false
+    if st_is_detached_ab(vm, js_field(vm, pat, PI_BUFFER)) {
+        vm_throw_type(mut vm, "Cannot respond when the BYOB request buffer is detached")
+        return false
+    }
+    let stream = js_field(vm, cat, BCTRL_STREAM)
+    let filled = val_as_num(js_field(vm, pat, PI_BYTES_FILLED))
+    let blen = val_as_num(js_field(vm, pat, PI_BYTE_LEN))
+    if st_rs_state(vm, stream) == RS_STATE_CLOSED {
+        if bytes_written != 0.0 {
+            vm_throw_range(mut vm, "bytesWritten must be 0 when stream is closed")
+            return false
+        }
+    } else {
+        if bytes_written == 0.0 || filled + bytes_written > blen {
+            vm_throw_range(mut vm, "bytesWritten out of range")
+            return false
+        }
+    }
+    js_set_field(mut vm, pat, PI_BYTES_FILLED, val_num(filled + bytes_written))
+    st_bctrl_respond_internal(mut vm, ctrl, bytes_written)
+    true
+}
+
+priv fn st_bctrl_respond_with_view(mut vm: Vm, ctrl: Slot, view_slot: Slot) -> bool needs { Js } {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return false
+    let first = st_fifo_peek(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD)
+    let pat = js_record(vm, first, CLASS_STREAM_PULL_INTO) ?? return false
+    let .Some(view) = bi_typed_view_of(vm, val_as_id(view_slot)) else {
+        vm_throw_type(mut vm, "respondWithNewView requires an ArrayBufferView")
+        return false
+    }
+    let ab = st_ab_of_view(mut vm, view_slot, view)
+    if st_is_detached_ab(vm, ab) {
+        vm_throw_type(mut vm, "Cannot respond with a detached buffer")
+        return false
+    }
+    let stream = js_field(vm, cat, BCTRL_STREAM)
+    if st_rs_state(vm, stream) == RS_STATE_CLOSED {
+        if view.byte_len != 0 {
+            vm_throw_type(mut vm, "Cannot respond with non-empty view on a closed stream")
+            return false
+        }
+    } else if view.byte_len == 0 {
+        vm_throw_type(mut vm, "Cannot respond with empty view on an open stream")
+        return false
+    }
+    let ab_len = vm.heap.storages[st_ab_store(vm, ab).to_u64()].data.len().to_f64()
+    if ab_len != val_as_num(js_field(vm, pat, PI_BUF_BYTE_LEN)) {
+        vm_throw_range(mut vm, "The supplied view's buffer has a different length than the BYOB request's buffer")
+        return false
+    }
+    if ab_len == 0.0 {
+        vm_throw_range(mut vm, "Cannot respond with a view over a zero-length buffer")
+        return false
+    }
+    let filled = val_as_num(js_field(vm, pat, PI_BYTES_FILLED)).to_u64()
+    let offset = val_as_num(js_field(vm, pat, PI_BYTE_OFFSET)).to_u64()
+    let blen = val_as_num(js_field(vm, pat, PI_BYTE_LEN)).to_u64()
+    if offset + filled != view.byte_offset {
+        vm_throw_range(mut vm, "The region specified by view does not match byobRequest")
+        return false
+    }
+    if view.byte_len > blen - filled {
+        vm_throw_range(mut vm, "The view's byteLength is larger than remaining space")
+        return false
+    }
+    let .Some(xfer) = st_transfer_ab(mut vm, ab) else { return false }
+    js_set_field(mut vm, pat, PI_BUFFER, xfer)
+    js_set_field(mut vm, pat, PI_BYTES_FILLED, val_num((filled + view.byte_len).to_f64()))
+    st_bctrl_respond_internal(mut vm, ctrl, view.byte_len.to_f64())
+    true
+}
+
+priv fn st_bctrl_respond_internal(mut vm: Vm, ctrl: Slot, bytes_written: f64) needs { Js } {
+    let cat = js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) ?? return
+    let first = st_fifo_peek(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD)
+    let pat = js_record(vm, first, CLASS_STREAM_PULL_INTO) ?? return
+    let stream = js_field(vm, cat, BCTRL_STREAM)
+    st_bctrl_invalidate_byob_req(mut vm, cat)
+    let state = st_rs_state(vm, stream)
+    let rtype = val_as_num(js_field(vm, pat, PI_READER_TYPE)).to_i32()
+    if state == RS_STATE_CLOSED {
+        let filled_desc = st_bctrl_shift_pending(mut vm, cat)
+        if rtype != PI_READER_NONE { st_bctrl_commit_pull_into(mut vm, ctrl, filled_desc) }
+        while !st_fifo_empty(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD) {
+            let next_desc = st_bctrl_shift_pending(mut vm, cat)
+            let npat = js_record(vm, next_desc, CLASS_STREAM_PULL_INTO) ?? break
+            let nrtype = val_as_num(js_field(vm, npat, PI_READER_TYPE)).to_i32()
+            if nrtype != PI_READER_NONE { st_bctrl_commit_pull_into(mut vm, ctrl, next_desc) }
+        }
+    } else {
+        let filled = val_as_num(js_field(vm, pat, PI_BYTES_FILLED))
+        let min_fill = val_as_num(js_field(vm, pat, PI_MIN_FILL))
+        if filled >= min_fill {
+            let filled_desc = st_bctrl_shift_pending(mut vm, cat)
+            let esz = val_as_num(js_field(vm, pat, PI_ELEM_SIZE)).to_u64()
+            let remainder = filled.to_u64() % esz
+            if rtype == PI_READER_NONE {
+                let off = val_as_num(js_field(vm, pat, PI_BYTE_OFFSET)).to_u64()
+                st_bctrl_enqueue_bytes(mut vm, cat, js_field(vm, pat, PI_BUFFER), off, filled.to_u64())
+            } else {
+                if remainder > 0 {
+                    let end = val_as_num(js_field(vm, pat, PI_BYTE_OFFSET)).to_u64() + filled.to_u64()
+                    let .Some(cloned) = st_clone_u8(mut vm, js_field(vm, pat, PI_BUFFER), end - remainder, remainder) else { return }
+                    let .Some(cv) = bi_typed_view_of(vm, val_as_id(cloned)) else { return }
+                    let cab = st_ab_of_view(mut vm, cloned, cv)
+                    st_bctrl_enqueue_bytes(mut vm, cat, cab, 0, remainder)
+                    js_set_field(mut vm, pat, PI_BYTES_FILLED, val_num((filled.to_u64() - remainder).to_f64()))
+                }
+                st_bctrl_commit_pull_into(mut vm, ctrl, filled_desc)
+            }
+            st_bctrl_process_pending(mut vm, ctrl)
+        } else if st_transfer_ab(mut vm, js_field(vm, pat, PI_BUFFER)) is .Some(next_ab) {
+            js_set_field(mut vm, pat, PI_BUFFER, next_ab)
+        }
+    }
+    let _ = bytes_written
+    st_bctrl_call_pull_if_needed(mut vm, ctrl)
+}
+
+priv fn st_bctrl_get(mut vm: Vm, which: i64, this_val: Slot) -> Slot needs { Js } {
+    let cat = js_this(mut vm, this_val, CLASS_RS_BYTE_CTRL) ?? return SLOT_UNDEF
+    if which == 1 { return st_bctrl_desired_size(vm, cat) }
+    if val_is_null(js_field(vm, cat, BCTRL_BYOB_REQ)) && !st_fifo_empty(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD) {
+        let first = st_fifo_peek(vm, cat, BCTRL_PENDING, BCTRL_PENDING_HEAD)
+        let pat = js_record(vm, first, CLASS_STREAM_PULL_INTO) ?? return SLOT_NULL
+        let filled = val_as_num(js_field(vm, pat, PI_BYTES_FILLED)).to_u64()
+        let off = val_as_num(js_field(vm, pat, PI_BYTE_OFFSET)).to_u64() + filled
+        let len = val_as_num(js_field(vm, pat, PI_BYTE_LEN)).to_u64() - filled
+        let view = st_make_view(mut vm, js_field(vm, pat, PI_BUFFER), ELEM_U8, off, len)
+        let req = js_new(mut vm, CLASS_RS_BYOB_REQ, false, [this_val, view]) ?? return SLOT_NULL
+        js_set_field(mut vm, cat, BCTRL_BYOB_REQ, req)
+    }
+    js_field(vm, cat, BCTRL_BYOB_REQ)
+}
+
+priv fn st_bctrl_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let cat = js_this(mut vm, this_val, CLASS_RS_BYTE_CTRL) ?? return SLOT_UNDEF
+    if which == 2 {
+        st_bctrl_error(mut vm, this_val, bi_core_arg(args, 0))
+        return SLOT_UNDEF
+    }
+    if which == 0 {
+        if js_field(vm, cat, BCTRL_CLOSE_REQ) == SLOT_TRUE || st_rs_state(vm, js_field(vm, cat, BCTRL_STREAM)) != RS_STATE_READABLE {
+            vm_throw_type(mut vm, "Cannot close a closed or errored byte stream")
+            return SLOT_UNDEF
+        }
+        st_bctrl_close(mut vm, this_val)
+        return SLOT_UNDEF
+    }
+    let _ = st_bctrl_enqueue(mut vm, this_val, bi_core_arg(args, 0))
+    SLOT_UNDEF
+}
+
+priv fn st_byob_req_get(mut vm: Vm, this_val: Slot) -> Slot {
+    let rat = js_this(mut vm, this_val, CLASS_RS_BYOB_REQ) ?? return SLOT_UNDEF
+    js_field(vm, rat, BREQ_VIEW)
+}
+
+priv fn st_byob_req_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let rat = js_this(mut vm, this_val, CLASS_RS_BYOB_REQ) ?? return SLOT_UNDEF
+    let ctrl = js_field(vm, rat, BREQ_CTRL)
+    if val_is_undef(ctrl) {
+        vm_throw_type(mut vm, "This BYOB request has been invalidated")
+        return SLOT_UNDEF
+    }
+    if which == 0 {
+        let bw = st_enforce_u64(mut vm, bi_core_arg(args, 0), "bytesWritten") ?? return SLOT_UNDEF
+        let _ = st_bctrl_respond(mut vm, ctrl, bw.to_f64())
+    } else {
+        let _ = st_bctrl_respond_with_view(mut vm, ctrl, bi_core_arg(args, 0))
+    }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// Byte stream tee
+// ---------------------------------------------------------------------------
+
+priv fn st_byte_tee(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+    let reader = st_rdr_create(mut vm, stream) ?? return SLOT_UNDEF
+    let cancel_prom = st_prom_new(mut vm)
+    let ts = js_new(mut vm, CLASS_STREAM_TEE_STATE, false, [
+        stream, reader, SLOT_UNDEF, SLOT_UNDEF, SLOT_FALSE, val_int(0),
+        SLOT_FALSE, SLOT_FALSE, SLOT_UNDEF, SLOT_UNDEF, cancel_prom, SLOT_TRUE,
+    ]) ?? return SLOT_UNDEF
+    let b1 = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return SLOT_UNDEF
+    let b2 = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return SLOT_UNDEF
+    let c1 = st_bctrl_setup_internal(mut vm, b1, 0.0, SLOT_UNDEF, ts, BCTRL_INT_TEE1) ?? return SLOT_UNDEF
+    let c2 = st_bctrl_setup_internal(mut vm, b2, 0.0, SLOT_UNDEF, ts, BCTRL_INT_TEE2) ?? return SLOT_UNDEF
+    let tat = js_record(vm, ts, CLASS_STREAM_TEE_STATE) ?? return SLOT_UNDEF
+    js_set_field(mut vm, tat, TEE_BRANCH1, c1)
+    js_set_field(mut vm, tat, TEE_BRANCH2, c2)
+    st_btee_watch_closed(mut vm, ts, reader)
+    js_array(mut vm, [b1, b2])
+}
+
+priv fn st_btee_watch_closed(mut vm: Vm, ts: Slot, reader: Slot) needs { Js } {
+    let closed = if js_record(vm, reader, CLASS_RS_DEFAULT_READER) is .Some(rat) { js_field(vm, rat, RDR_CLOSED) }
+        else if js_record(vm, reader, CLASS_RS_BYOB_READER) is .Some(bat) { js_field(vm, bat, BYOB_CLOSED) }
+        else { return }
+    let on_err = st_closure(mut vm, ST_CB_BTEE_CLOSED, [ts, reader])
+    st_upon_rejection(mut vm, closed, on_err)
+}
+
+priv fn st_btee_pull_branch(mut vm: Vm, ts: Slot, is_b1: bool) -> Slot needs { Js } {
+    let tat = js_record(vm, ts, CLASS_STREAM_TEE_STATE) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
+    if js_field(vm, tat, TEE_READING) == SLOT_TRUE {
+        let mask = val_as_num(js_field(vm, tat, TEE_READ_AGAIN)).to_i32() | (if is_b1 { 1 } else { 2 })
+        js_set_field(mut vm, tat, TEE_READ_AGAIN, val_int(mask))
+        return st_prom_resolved(mut vm, SLOT_UNDEF)
+    }
+    js_set_field(mut vm, tat, TEE_READING, SLOT_TRUE)
+    let ctrl = js_field(vm, tat, if is_b1 { TEE_BRANCH1 } else { TEE_BRANCH2 })
+    let byob_req = st_bctrl_get(mut vm, 0, ctrl)
+    if val_is_null(byob_req) {
+        st_btee_pull_default(mut vm, ts, is_b1)
+    } else {
+        st_btee_pull_byob(mut vm, ts, byob_req, is_b1)
+    }
+    st_prom_resolved(mut vm, SLOT_UNDEF)
+}
+
+priv fn st_btee_pull_default(mut vm: Vm, ts: Slot, is_b1: bool) needs { Js } {
+    let tat = js_record(vm, ts, CLASS_STREAM_TEE_STATE) ?? return
+    let reader = js_field(vm, tat, TEE_READER)
+    if js_record(vm, reader, CLASS_RS_BYOB_READER) is .Some(_) {
+        st_byob_release(mut vm, reader)
+        let next = st_rdr_create(mut vm, js_field(vm, tat, TEE_STREAM)) ?? return
+        js_set_field(mut vm, tat, TEE_READER, next)
+        st_btee_watch_closed(mut vm, ts, next)
+        reader = next
+    }
+    let req = st_req_new(mut vm, REQ_READ_INTO_TEE_BYTE, ts, SLOT_FALSE, val_bool(is_b1)) ?? return
+    st_rdr_read(mut vm, reader, req)
+}
+
+priv fn st_btee_pull_byob(mut vm: Vm, ts: Slot, byob_req: Slot, is_b1: bool) needs { Js } {
+    let tat = js_record(vm, ts, CLASS_STREAM_TEE_STATE) ?? return
+    let reader = js_field(vm, tat, TEE_READER)
+    if js_record(vm, reader, CLASS_RS_DEFAULT_READER) is .Some(_) {
+        st_rdr_release(mut vm, reader)
+        let next = st_byob_reader_create(mut vm, js_field(vm, tat, TEE_STREAM)) ?? return
+        js_set_field(mut vm, tat, TEE_READER, next)
+        st_btee_watch_closed(mut vm, ts, next)
+        reader = next
+    }
+    let br = js_record(vm, byob_req, CLASS_RS_BYOB_REQ) ?? return
+    let view = js_field(vm, br, BREQ_VIEW)
+    let req = st_req_new(mut vm, REQ_READ_INTO_TEE_BYTE, ts, SLOT_TRUE, val_bool(is_b1)) ?? return
+    st_byob_read(mut vm, reader, view, 1, req)
+}
+
+priv fn st_btee_chunk(mut vm: Vm, ts: Slot, chunk: Slot, is_byob: bool, is_b1: bool) needs { Js } {
+    let cb = st_closure(mut vm, ST_CB_BTEE_CANCEL_1, [ts, chunk, val_bool(is_byob), val_bool(is_b1)])
+    st_upon_fulfillment(mut vm, st_prom_resolved(mut vm, SLOT_UNDEF), cb)
+}
+
+priv fn st_btee_close(mut vm: Vm, ts: Slot, is_byob: bool, is_b1: bool, chunk: Slot) needs { Js } {
+    let tat = js_record(vm, ts, CLASS_STREAM_TEE_STATE) ?? return
+    js_set_field(mut vm, tat, TEE_READING, SLOT_FALSE)
+    let b1 = js_field(vm, tat, TEE_BRANCH1)
+    let b2 = js_field(vm, tat, TEE_BRANCH2)
+    let c1 = js_field(vm, tat, TEE_CANCELED1) == SLOT_TRUE
+    let c2 = js_field(vm, tat, TEE_CANCELED2) == SLOT_TRUE
+    if is_byob && val_is_obj(chunk) {
+        let active = if is_b1 { b1 } else { b2 }
+        let other = if is_b1 { b2 } else { b1 }
+        let act_c = if is_b1 { c1 } else { c2 }
+        let oth_c = if is_b1 { c2 } else { c1 }
+        if !act_c {
+            st_bctrl_close(mut vm, active)
+            let _ = st_bctrl_respond_with_view(mut vm, active, chunk)
+        }
+        if !oth_c { st_close_bytes(mut vm, other) }
+    } else {
+        if !c1 { st_close_bytes(mut vm, b1) }
+        if !c2 { st_close_bytes(mut vm, b2) }
+    }
+    if !c1 || !c2 {
+        st_prom_resolve(mut vm, js_field(vm, tat, TEE_CANCEL_PROM), SLOT_UNDEF)
+    }
+}
+
+priv fn st_btee_error(mut vm: Vm, ts: Slot, _e: Slot) {
+    let tat = js_record(vm, ts, CLASS_STREAM_TEE_STATE) ?? return
+    js_set_field(mut vm, tat, TEE_READING, SLOT_FALSE)
+}
+
+priv fn st_byte_cb(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    if op == ST_CB_BCTRL_START_OK {
+        let ctrl = bi_core_arg(args, 0)
+        if js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) is .Some(cat) {
+            js_set_field(mut vm, cat, BCTRL_STARTED, SLOT_TRUE)
+            st_bctrl_call_pull_if_needed(mut vm, ctrl)
+        }
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_BCTRL_START_ERR {
+        st_bctrl_error(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1))
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_BCTRL_PULL_OK {
+        let ctrl = bi_core_arg(args, 0)
+        if js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) is .Some(cat) {
+            js_set_field(mut vm, cat, BCTRL_PULLING, SLOT_FALSE)
+            if js_field(vm, cat, BCTRL_PULL_AGAIN) == SLOT_TRUE {
+                js_set_field(mut vm, cat, BCTRL_PULL_AGAIN, SLOT_FALSE)
+                st_bctrl_call_pull_if_needed(mut vm, ctrl)
+            }
+        }
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_BCTRL_PULL_ERR {
+        st_bctrl_error(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1))
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_BTEE_CANCEL_1 {
+        let ts = bi_core_arg(args, 0)
+        let chunk = bi_core_arg(args, 1)
+        let is_byob = bi_core_arg(args, 2) == SLOT_TRUE
+        let is_b1 = bi_core_arg(args, 3) == SLOT_TRUE
+        let tat = js_record(vm, ts, CLASS_STREAM_TEE_STATE) ?? return SLOT_UNDEF
+        let mask = val_as_num(js_field(vm, tat, TEE_READ_AGAIN)).to_i32()
+        js_set_field(mut vm, tat, TEE_READ_AGAIN, val_int(0))
+        let c1 = js_field(vm, tat, TEE_CANCELED1) == SLOT_TRUE
+        let c2 = js_field(vm, tat, TEE_CANCELED2) == SLOT_TRUE
+        if is_byob {
+            let active = js_field(vm, tat, if is_b1 { TEE_BRANCH1 } else { TEE_BRANCH2 })
+            let other = js_field(vm, tat, if is_b1 { TEE_BRANCH2 } else { TEE_BRANCH1 })
+            let act_c = if is_b1 { c1 } else { c2 }
+            let oth_c = if is_b1 { c2 } else { c1 }
+            let cloned = SLOT_UNDEF
+            if !oth_c {
+                if bi_typed_view_of(vm, val_as_id(chunk)) is .Some(cv) {
+                    let ab = st_ab_of_view(mut vm, chunk, cv)
+                    if st_clone_u8(mut vm, ab, cv.byte_offset, cv.byte_len) is .Some(cl) { cloned = cl }
+                }
+            }
+            if !act_c { let _ = st_bctrl_respond_with_view(mut vm, active, chunk) }
+            if !oth_c && !val_is_undef(cloned) { let _ = st_bctrl_enqueue(mut vm, other, cloned) }
+        } else {
+            let chunk2 = chunk
+            if !c1 && !c2 {
+                if bi_typed_view_of(vm, val_as_id(chunk)) is .Some(cv) {
+                    let ab = st_ab_of_view(mut vm, chunk, cv)
+                    if st_clone_u8(mut vm, ab, cv.byte_offset, cv.byte_len) is .Some(cl) { chunk2 = cl }
+                }
+            }
+            if !c1 { let _ = st_bctrl_enqueue(mut vm, js_field(vm, tat, TEE_BRANCH1), chunk) }
+            if !c2 { let _ = st_bctrl_enqueue(mut vm, js_field(vm, tat, TEE_BRANCH2), chunk2) }
+        }
+        js_set_field(mut vm, tat, TEE_READING, SLOT_FALSE)
+        let b1 = js_field(vm, tat, TEE_BRANCH1)
+        let b2 = js_field(vm, tat, TEE_BRANCH2)
+        if (mask & 1) != 0 && !c1 {
+            if js_record(vm, b1, CLASS_RS_BYTE_CTRL) is .Some(cat1) && st_bctrl_should_call_pull(vm, cat1) {
+                let _ = st_btee_pull_branch(mut vm, ts, true)
+            }
+        }
+        if (mask & 2) != 0 && !c2 {
+            if js_record(vm, b2, CLASS_RS_BYTE_CTRL) is .Some(cat2) && st_bctrl_should_call_pull(vm, cat2) {
+                let _ = st_btee_pull_branch(mut vm, ts, false)
+            }
+        }
+        return SLOT_UNDEF
+    }
+    if op == ST_CB_BTEE_CLOSED {
+        let ts = bi_core_arg(args, 0)
+        let reader = bi_core_arg(args, 1)
+        let reason = bi_core_arg(args, 2)
+        let tat = js_record(vm, ts, CLASS_STREAM_TEE_STATE) ?? return SLOT_UNDEF
+        if js_field(vm, tat, TEE_READER) != reader { return SLOT_UNDEF }
+        if js_field(vm, tat, TEE_CANCELED1) != SLOT_TRUE { st_bctrl_error(mut vm, js_field(vm, tat, TEE_BRANCH1), reason) }
+        if js_field(vm, tat, TEE_CANCELED2) != SLOT_TRUE { st_bctrl_error(mut vm, js_field(vm, tat, TEE_BRANCH2), reason) }
+        if js_field(vm, tat, TEE_CANCELED1) != SLOT_TRUE || js_field(vm, tat, TEE_CANCELED2) != SLOT_TRUE {
+            st_prom_resolve(mut vm, js_field(vm, tat, TEE_CANCEL_PROM), SLOT_UNDEF)
+        }
+        return SLOT_UNDEF
+    }
+    SLOT_UNDEF
+}
