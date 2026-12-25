@@ -191,12 +191,21 @@ priv fn wasm_is_exported_func(vm: Vm, s: Slot) -> Option<(u32, u32)> {
 }
 
 /// Converts a JS value to `u64` according to WebAssembly `ToWebAssemblyValue`.
+/// A value that needs no conversion, which could run code of the program.
+priv fn wasm_plain_to_val(vm: Vm, s: Slot, vt: u8) -> Option<u64> {
+    if vt == 0u8 && val_is_num(s) { return .Some(ops_f64_to_i32(val_as_num(s)).to_u32().to_u64()) }
+    if vt == 1u8 && val_is_big(s) { return .Some(big_to_u64_wrap(vm.heap.bigints[val_as_id(s)])) }
+    if vt == 2u8 && val_is_num(s) { return .Some(val_as_num(s).to_f32().to_bits().to_u64()) }
+    if vt == 3u8 && val_is_num(s) { return .Some(val_as_num(s).to_bits()) }
+    if vt == 4u8 && val_is_null(s) { return .Some(wasm.REF_NULL) }
+    if vt == 4u8 && wasm_is_exported_func(vm, s) is .Some((inst_oid, func_idx)) { return .Some(wasm.ref_func(inst_oid, func_idx)) }
+    if vt == 5u8 { .Some(wasm_extern_encode(s)) } else { .None }
+}
+
 priv fn wasm_js_to_val(mut vm: Vm, s: Slot, vt: u8) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if wasm_plain_to_val(vm, s, vt) is .Some(raw) { return .Some(raw) }
     if vt == 0u8 {
         // ToInt32
-        if val_is_num(s) {
-            return .Some(ops_f64_to_i32(val_as_num(s)).to_u32().to_u64())
-        }
         let n_opt = ops_to_number(mut vm, s)
         let n = match n_opt { .Some(x) => x, .None => return .None }
         return .Some(ops_f64_to_i32(n).to_u32().to_u64())
@@ -220,20 +229,28 @@ priv fn wasm_js_to_val(mut vm: Vm, s: Slot, vt: u8) -> Option<u64> needs { ps.Ho
         return .Some(n.to_bits())
     }
     if vt == 4u8 {
-        // funcref: null or exported wasm function
-        if val_is_null(s) { return .Some(wasm.REF_NULL) }
-        if wasm_is_exported_func(vm, s) is .Some((inst_oid, func_idx)) {
-            return .Some(wasm.ref_func(inst_oid, func_idx))
-        }
         vm_throw_type(mut vm, "Argument must be null or a WebAssembly function")
         return .None
     }
-    if vt == 6u8 {
-        vm_throw_type(mut vm, "type incompatibility when transforming from/to JS")
-        return .None
+    vm_throw_type(mut vm, "type incompatibility when transforming from/to JS")
+    .None
+}
+
+/// What the object with the imports has for each of those that a module names. Getters may run, so nothing of the module
+/// is held meanwhile.
+priv fn wasm_find_imports(mut vm: Vm, mi: u64, imports: Slot) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let found: Vec<Slot> = []
+    for i in 0..vm.wasm_modules[mi].imports.len() {
+        let module = vm.wasm_modules[mi].imports[i].module.clone()
+        let name = str_intern(mut vm.strs, vm.wasm_modules[mi].imports[i].name)
+        let from = ops_get_prop(mut vm, imports, str_intern(mut vm.strs, module), false) ?? return .None
+        if !val_is_obj(from) {
+            vm_throw_type(mut vm, "WebAssembly.Instance(): Import #${i} \"${module}\": module is not an object or function")
+            return .None
+        }
+        found.push(ops_get_prop(mut vm, from, name, false) ?? return .None)
     }
-    // externref: any JS value
-    .Some(wasm_extern_encode(s))
+    .Some(found)
 }
 
 @overflow(wrap)
@@ -323,10 +340,17 @@ priv fn bi_wasm_validate(mut vm: Vm, args: Vec<Slot>) -> Slot {
     val_bool(parsed.is_ok())
 }
 
+/// Makes a module of one that came with the program, or of bytes. Answers with the reason if they are none.
 priv fn bi_wasm_mod_make(mut vm: Vm, args: Vec<Slot>) -> Slot {
     let idx_slot = bi_wasm_arg(args, 0u64)
     let proto_slot = bi_wasm_arg(args, 1u64)
-    let idx: u32 = if val_is_num(idx_slot) { val_as_num(idx_slot).to_u32() } else { 0u32 }
+    let idx: u32 = if val_is_num(idx_slot) { val_as_num(idx_slot).to_u32() } else { vm.wasm_modules.len().to_u32() }
+    if !val_is_num(idx_slot) {
+        if !vm.allows_units { return val_str(str_intern(mut vm.strs, "Wasm code generation disallowed by embedder")) }
+        let .Some(bytes) = wasm_read_buffer_source(mut vm, idx_slot, "WebAssembly.Module()") else { return SLOT_UNDEF }
+        let parsed = try { wasm.parse(bytes)? } catch { wasm.Invalid { why } => return val_str(str_intern(mut vm.strs, why)) }
+        vm.wasm_modules.push(move parsed)
+    }
     if idx.to_u64() >= vm.wasm_modules.len() {
         vm_throw_type(mut vm, "Invalid WebAssembly module index")
         return SLOT_UNDEF
@@ -993,16 +1017,19 @@ priv fn wasm_invoke_import(mut vm: Vm, callee: Slot, caller_mi: u64, import_idx:
     if !vm_check_limits(mut vm, 1u64) { return .None }
     let res_opt = vm_call(mut vm, callee, SLOT_UNDEF, js_args)
     let res = match res_opt { .Some(v) => v, .None => return .None }
-    let rcount: u64 = ft.results.len()
+    // Looked up again, as the function may have added modules.
+    let types = wasm.func_type(vm.wasm_modules[caller_mi], import_idx).results
+    let rcount: u64 = types.len()
     if rcount == 0u64 { return .Some([]) }
     if rcount == 1u64 {
-        let vt = wasm_vt_code(ft.results[0u64])
+        let vt = wasm_vt_code(types[0u64])
         let v = match wasm_js_to_val(mut vm, res, vt) { .Some(x) => x, .None => return .None }
         return .Some([v])
     }
+    let expected = types.clone()
     let iter = iter_get(mut vm, res) ?? return .None
     let flags = if val_is_obj(iter) { iter_hold(mut vm, val_as_id(iter)) } else { 0u8 }
-    let out = wasm_take_results(mut vm, iter, ft.results)
+    let out = wasm_take_results(mut vm, iter, expected)
     if val_is_obj(iter) { iter_unhold(mut vm, val_as_id(iter), flags) }
     out
 }
@@ -1035,13 +1062,15 @@ priv fn bi_wasm_call_export(mut vm: Vm, data: i64, args: Vec<Slot>) -> Slot need
     let pcount: u64 = ft.params.len()
     let raw_args: Vec<u64> = Vec.with_capacity(pcount)
     for i in 0..pcount {
-        let vt: u8 = wasm_vt_code(ft.params[i])
+        // Looked up again each time, as the conversion runs code, which may add modules.
+        let vt: u8 = wasm_vt_code(wasm.func_type(vm.wasm_modules[mi], func_idx).params[i])
         let s: Slot = if i < args.len() { args[i] } else { SLOT_UNDEF }
         let v = match wasm_js_to_val(mut vm, s, vt) { .Some(x) => x, .None => return SLOT_UNDEF }
         raw_args.push(v)
     }
     let out_opt = wasm_exec_func(mut vm, inst_oid, func_idx, raw_args)
     let out = match out_opt { .Some(v) => v, .None => return SLOT_UNDEF }
+    let ft = wasm.func_type(vm.wasm_modules[mi], func_idx)
     let rcount: u64 = ft.results.len()
     if rcount == 0u64 { return SLOT_UNDEF }
     if rcount == 1u64 {
@@ -1085,11 +1114,12 @@ priv fn bi_wasm_instantiate(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
     let tbl_proto: i32 = if val_is_obj(tbl_proto_s) { val_as_id(tbl_proto_s).to_i32() } else { vm.protos.object_proto.to_i32() }
     let glb_proto: i32 = if val_is_obj(glb_proto_s) { val_as_id(glb_proto_s).to_i32() } else { vm.protos.object_proto.to_i32() }
 
-    let m = vm.wasm_modules[mi]
-    if !val_is_obj(imports_s) && !m.imports.is_empty() {
+    if !val_is_obj(imports_s) && !vm.wasm_modules[mi].imports.is_empty() {
         vm_throw_type(mut vm, "WebAssembly.Instance(): Imports argument must be present and must be an object")
         return SLOT_UNDEF
     }
+    let values = wasm_find_imports(mut vm, mi, imports_s) ?? return SLOT_UNDEF
+    let m = vm.wasm_modules[mi]
     let import_funcs: Vec<Slot> = []
     let imported_table_objs: Vec<u32> = []
     let imported_mem_obj: i32 = -1i32
@@ -1101,18 +1131,7 @@ priv fn bi_wasm_instantiate(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
     // 1. Resolve and validate all imports in order.
     for i in 0..m.imports.len() {
         let imp = m.imports[i]
-        let mod_kid: u32 = str_intern(mut vm.strs, imp.module)
-        let mod_obj = if val_is_obj(imports_s) {
-            ops_get_prop(mut vm, imports_s, mod_kid, false) ?? return SLOT_UNDEF
-        } else {
-            SLOT_UNDEF
-        }
-        if !val_is_obj(mod_obj) {
-            vm_throw_type(mut vm, "WebAssembly.Instance(): Import #${i} \"${imp.module}\": module is not an object or function")
-            return SLOT_UNDEF
-        }
-        let name_kid: u32 = str_intern(mut vm.strs, imp.name)
-        let val = ops_get_prop(mut vm, mod_obj, name_kid, false) ?? return SLOT_UNDEF
+        let val = values[i]
         match imp.kind {
             .Func(_) => {
                 if !ops_is_callable(vm, val) {
@@ -1212,7 +1231,10 @@ priv fn bi_wasm_instantiate(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
                         wasm_throw_link(mut vm, "WebAssembly.Instance(): Import #${i} \"${imp.module}\" \"${imp.name}\": global import of type v128 must be a WebAssembly.Global")
                         return SLOT_UNDEF
                     }
-                    let cv = match wasm_js_to_val(mut vm, val, expect_vt) { .Some(x) => x, .None => return SLOT_UNDEF }
+                    let .Some(cv) = wasm_plain_to_val(vm, val, expect_vt) else {
+                        wasm_throw_link(mut vm, "WebAssembly.Instance(): Import #${i} \"${imp.module}\" \"${imp.name}\": the value is not of the type of the global")
+                        return SLOT_UNDEF
+                    }
                     imported_global_vals.push(cv)
                 }
             },

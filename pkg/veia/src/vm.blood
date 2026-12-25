@@ -372,6 +372,10 @@ priv struct Vm {
     global_obj: u32
     /// See `rt_allow_units`.
     allows_units: bool
+    /// Promises that were rejected while nobody listened, for a runtime that allows units.
+    rejections: Vec<u32>
+    /// Asked for the value of `stack` with the error and its text, if a loader has set it.
+    stack_hook: Slot
     /// Bounded LRU cache of compiled PCRE matchers (transient; never serialized, cleared on GC).
     re_cache: Vec<ReCacheEntry>
     re_cache_bytes: u64
@@ -387,7 +391,7 @@ priv const VM_MAX_CALL_DEPTH: u64 = 10_000u64
 /// Deepest built-in re-entry (a native calling program code that calls a native again). A native
 /// callback costs real host stack frames, so this stays far below the host's own budget: the
 /// RangeError arrives while there is still room to unwind.
-priv const VM_MAX_NATIVE_DEPTH: u32 = 120u32
+priv const VM_MAX_NATIVE_DEPTH: u32 = 400u32
 
 /// Instructions between limit and collector checks.
 priv const FUEL_CHECK_INTERVAL: u64 = 4096u64
@@ -662,6 +666,8 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         blood_ns_cache: Map.new<str, Resolved>()
         global_obj: 0xffff_ffffu32
         allows_units: false
+        rejections: []
+        stack_hook: SLOT_UNDEF
         re_cache: []
         re_cache_bytes: 0u64
     }
@@ -1360,22 +1366,6 @@ priv fn vm_current_offset(vm: Vm) -> u32 {
     vm.program.protos[pid.to_u64()].pos[at]
 }
 
-/// Returns `(module_name, source_text, module_id)` for prototype `pid`.
-priv fn vm_proto_module_info(vm: Vm, pid: u32) -> (str, str, u32) {
-    let idx: u64 = pid.to_u64()
-    if idx < vm.program.protos.len() {
-        let mid: u32 = vm.program.protos[idx].module_id
-        if mid > 0u32 {
-            let ei: u64 = (mid - 1u32).to_u64()
-            if ei < vm.extra_mod_names.len() && ei < vm.extra_mod_sources.len() {
-                return (vm.extra_mod_names[ei].clone(), vm.extra_mod_sources[ei].clone(), mid)
-            }
-        }
-    }
-    let name: str = if vm.program.module_name.len() > 0u64 { vm.program.module_name.clone() } else { "<program>" }
-    (move name, vm.program.source.clone(), 0u32)
-}
-
 /// Computes `(line, col, mod_name, mod_id, has_source)` for `pid` at byte `offset` using cached
 /// `line_starts` (built once per source, zero source-string cloning on stack/site capture).
 priv fn vm_proto_line_col(mut vm: Vm, pid: u32, offset: u32) -> (u32, u32, str, u32, bool) {
@@ -1411,14 +1401,8 @@ priv fn vm_proto_line_col(mut vm: Vm, pid: u32, offset: u32) -> (u32, u32, str, 
 }
 
 /// Returns the source text for `module_id` (`0` = main script, `1+` = loaded module).
-priv fn vm_module_source(vm: Vm, module_id: u32) -> str {
-    if module_id > 0u32 {
-        let ei: u64 = (module_id - 1u32).to_u64()
-        if ei < vm.extra_mod_sources.len() {
-            return vm.extra_mod_sources[ei].clone()
-        }
-    }
-    vm.program.source.clone()
+priv fn vm_source_of(vm: Vm, module_id: u32) -> view str from vm {
+    if module_id > 0 && (module_id - 1).to_u64() < vm.extra_mod_sources.len() { vm.extra_mod_sources[module_id - 1] } else { vm.program.source }
 }
 
 /// Immediately terminates the run uncatchably (bypassing all `try`/`catch`/`finally` blocks).
@@ -1605,6 +1589,21 @@ priv fn vm_fix_stack(mut vm: Vm, err_id: u32) {
     }
 }
 
+/// Whether a stack trace leaves a function out: one that the compiler made, or one of the runtime that loads the program.
+priv fn vm_hides_frame(vm: Vm, proto: u32) -> bool {
+    vm.program.protos[proto].implicit || (vm.allows_units && vm.program.protos[proto].module_id == 0u32)
+}
+
+/// What the hook makes of the stack that `id` has just got. An error in it leaves the text.
+priv fn vm_ask_stack_hook(mut vm: Vm, id: u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let hook = vm.stack_hook
+    if val_is_undef(hook) { return }
+    let .Some(prop) = obj_get_own(vm.heap, id, ATOM_STACK, false) else { return }
+    if vm_call(mut vm, hook, SLOT_UNDEF, [val_obj(id), prop.val]) is .Some(made) {
+        let _ = obj_set_prop_val(mut vm.heap, id, ATOM_STACK, false, made)
+    }
+}
+
 /// Records the pending trace lines on `err_id`; header is lazily formatted on first `stack` read.
 priv fn vm_capture_stack(mut vm: Vm, err_id: u32) {
     if !vm_obj_alive(vm, err_id) {
@@ -1634,7 +1633,7 @@ priv fn vm_capture_stack(mut vm: Vm, err_id: u32) {
             shown += 1u64
             continue
         }
-        if vm.program.protos[pid.to_u64()].implicit {
+        if vm_hides_frame(vm, pid) {
             continue
         }
         let count: u64 = vm.program.protos[pid.to_u64()].pos.len()
@@ -3006,12 +3005,18 @@ priv fn vm_unwind_to(mut vm: Vm, floor: u64) {
 
 /// Runs a normal (non-async, non-generator) closure to its return; `.None` on an exception.
 priv fn vm_invoke_closure(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>, is_ctor: bool, ctor_obj: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return .None
+    }
     let mark: u64 = vm.stack.len()
     let frame_index: u64 = vm.frames.len()
     if !vm_push_closure_frame(mut vm, callee, this_val, args, FRAME_NORMAL, 0u32, is_ctor, ctor_obj) {
         return .None
     }
+    vm.native_depth += 1
     vm_resume_loop(mut vm)
+    vm.native_depth -= 1
     if vm.has_exception || vm.has_fatal {
         while vm.frames.len() > frame_index {
             vm_pop_frame(mut vm)
@@ -3956,6 +3961,8 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
     }
     roots.push(vm.exception)
     roots.push(vm.program_result)
+    for id in vm.rejections { roots.push(val_obj(id)) }
+    roots.push(vm.stack_hook)
     roots.push(vm.session_exports)
     // The `new.target` a `super()` call staged for the native constructor it is about to run:
     // a getter on its `prototype` can run program code, which can collect.

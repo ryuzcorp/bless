@@ -1744,7 +1744,18 @@ priv fn bi_json_snap_str(mut vm: Vm, u: Vec<u16>, mut pos: u64) -> Option<u32> {
 }
 
 /// JSON.parse's reviver walk: children first, then the callback on `(key, value, context)`.
-priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, snap_idx: i32, snaps: Vec<BiJsonSnap>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+/// What a level of nested data takes of the stack that calls of the program's code share: a quarter of such a call.
+priv fn bi_json_charge(depth: u32) -> u32 { if depth & 3 == 3 { 1 } else { 0 } }
+
+priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, snap_idx: i32, snaps: Vec<BiJsonSnap>, depth: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let charge = bi_json_charge(depth)
+    vm.native_depth += charge
+    let made = bi_json_internalize_inner(mut vm, holder, key, reviver, snap_idx, snaps, depth)
+    vm.native_depth -= charge
+    made
+}
+
+priv fn bi_json_internalize_inner(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, snap_idx: i32, snaps: Vec<BiJsonSnap>, depth: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let got: Option<Slot> = bi_json_get(mut vm, holder, key)
     let value: Slot = match got { .Some(v) => v, .None => return .None }
     let ctx_oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
@@ -1775,7 +1786,7 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, s
                     let csnap: i32 = if snap_idx >= 0i32 && snap_idx.to_u64() < snaps.len() && snaps[snap_idx.to_u64()].is_array && i < snaps[snap_idx.to_u64()].child_snaps.len() {
                         snaps[snap_idx.to_u64()].child_snaps[i]
                     } else { -1i32 }
-                    let child: Option<Slot> = bi_json_internalize(mut vm, value, ik, reviver, csnap, snaps)
+                    let child: Option<Slot> = bi_json_internalize(mut vm, value, ik, reviver, csnap, snaps, depth + 1)
                     let cv: Slot = match child { .Some(v) => v, .None => return .None }
                     if val_is_undef(cv) {
                         bi_json_delete(mut vm, value, ik)
@@ -1798,7 +1809,7 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, s
                             ci += 1u64
                         }
                     }
-                    let child: Option<Slot> = bi_json_internalize(mut vm, value, k.key, reviver, csnap, snaps)
+                    let child: Option<Slot> = bi_json_internalize(mut vm, value, k.key, reviver, csnap, snaps, depth + 1)
                     let cv: Slot = match child { .Some(v) => v, .None => return .None }
                     if val_is_undef(cv) {
                         bi_json_delete(mut vm, value, k.key)
@@ -2356,6 +2367,14 @@ priv fn bi_json_resolve_member(mut vm: Vm, mut st: BiJsonEmitState, v: Slot, key
 
 /// Writes one already-prepared value at depth.
 priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u32) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let charge = bi_json_charge(depth)
+    vm.native_depth += charge
+    let wrote = bi_json_write_inner(mut vm, mut st, value, depth)
+    vm.native_depth -= charge
+    wrote
+}
+
+priv fn bi_json_write_inner(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u32) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if depth > st.max_depth {
         let text: str = val_f64_to_str(st.max_depth.to_f64())
         bi_json_raise_range(mut vm, st.raise, "Value exceeds the maximum depth of $text.")
@@ -2588,6 +2607,14 @@ priv fn bi_json_pack_key_prefix(xs: [u8]) -> (u64, u8) {
 /// `.false` means the write failed: the reason was raised, or `raise` is off and the whole
 /// document must be dropped, exactly as a `.None` from `bi_json_write` means it.
 priv fn bi_json_write_fast(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let charge = bi_json_charge(depth)
+    vm.native_depth += charge
+    let wrote = bi_json_write_fast_inner(mut vm, mut st, value, depth)
+    vm.native_depth -= charge
+    wrote
+}
+
+priv fn bi_json_write_fast_inner(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if depth > st.max_depth {
         let text: str = val_f64_to_str(st.max_depth.to_f64())
         bi_json_raise_range(mut vm, st.raise, "Value exceeds the maximum depth of $text.")
@@ -3045,7 +3072,7 @@ priv fn bi_json_m_parse(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
     let proto: i32 = vm.protos.object_proto.to_i32()
     let holder: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
     obj_define_prop(mut vm.heap, holder, ATOM_EMPTY, false, snap_val, PROP_DEFAULT)
-    let out: Option<Slot> = bi_json_internalize(mut vm, val_obj(holder), ATOM_EMPTY, reviver, root_snap, snaps)
+    let out: Option<Slot> = bi_json_internalize(mut vm, val_obj(holder), ATOM_EMPTY, reviver, root_snap, snaps, 0)
     match out { .Some(v) => v, .None => SLOT_UNDEF }
 }
 

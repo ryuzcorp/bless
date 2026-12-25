@@ -248,6 +248,102 @@ priv fn bi_re_copy_scalar(s: str, at: u64, mut out: str) -> u64 {
     at + w
 }
 
+/// How many ranges a class may get from the halves of pairs in a pattern.
+priv const RE_MAX_PAIR_RANGES: u64 = 4096
+
+/// Two halves in a row, each one unit or a class of such, like `[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]`: as the characters that they
+/// make, because the matcher goes by characters. The position after them, if that is what is at `at`.
+priv fn bi_re_pair(pat: str, at: u64, mut out: str) -> Option<u64> {
+    let (highs, middle) = bi_re_halves(pat, at, 55296, 56319) ?? return .None
+    let (lows, end) = bi_re_halves(pat, middle, 56320, 57343) ?? return .None
+    // A quantifier would be about the second half only.
+    if end < pat.len() && (pat.byte(end) == 42 || pat.byte(end) == 43 || pat.byte(end) == 63 || pat.byte(end) == 123) { return .None }
+    let is_whole = lows.len() == 1 && lows[0] == (56320u32, 57343u32)
+    let ranges: Vec<(u32, u32)> = []
+    for (first, last) in highs {
+        if is_whole { ranges.push((bi_re_joined(first, 56320), bi_re_joined(last, 57343))); continue }
+        for high in first..last + 1 {
+            if ranges.len() >= RE_MAX_PAIR_RANGES { return .None }
+            for (from, to) in lows { ranges.push((bi_re_joined(high, from), bi_re_joined(high, to))) }
+        }
+    }
+    out.push("[")
+    for (from, to) in ranges {
+        bi_re_emit_cp(mut out, from)
+        if to > from {
+            out.push("-")
+            bi_re_emit_cp(mut out, to)
+        }
+    }
+    out.push("]")
+    .Some(end)
+}
+
+priv fn bi_re_joined(high: u32, low: u32) -> u32 { 65536 + ((high - 55296) << 10) + (low - 56320) }
+
+/// The units between `least` and `most` that one escape or a class of only those names, and the position after it.
+priv fn bi_re_halves(pat: str, at: u64, least: i32, most: i32) -> Option<(Vec<(u32, u32)>, u64)> {
+    let is_class = at < pat.len() && pat.byte(at) == 91
+    let found: Vec<(u32, u32)> = []
+    let i = if is_class { at + 1 } else { at }
+    while bi_re_is_half(pat, i) {
+        let from = bi_re_hex4(pat, i + 2)
+        i += 6
+        let to = from
+        if is_class && i < pat.len() && pat.byte(i) == 45 && bi_re_is_half(pat, i + 1) {
+            to = bi_re_hex4(pat, i + 3)
+            i += 7
+        }
+        if from < least || to > most || to < from { return .None }
+        found.push((from.to_u32(), to.to_u32()))
+        if !is_class { return .Some((found, i)) }
+    }
+    if is_class && !found.is_empty() && i < pat.len() && pat.byte(i) == 93 { .Some((found, i + 1)) } else { .None }
+}
+
+priv fn bi_re_is_half(pat: str, at: u64) -> bool {
+    if at + 6 > pat.len() || pat.byte(at) != 92 || pat.byte(at + 1) != 117 { return false }
+    let unit = bi_re_hex4(pat, at + 2)
+    unit >= 55296 && unit <= 57343
+}
+
+/// Half of a pair at one end of a range in a class, like `[\\uD800-\\uFA6D]`. The matcher knows no halves: the range starts
+/// after them or ends before them, and U+FFFD, which stands for each, is added.
+priv fn bi_re_half_ends_range(pat: str, at: u64, mut out: str) -> bool {
+    let after = at + 6
+    if after + 1 < pat.len() && pat.byte(after) == 45 && pat.byte(after + 1) != 93 && !bi_re_is_half(pat, after + 1) {
+        out.push("\\x{FFFD}\\x{E000}")
+        return true
+    }
+    if at > 2 && pat.byte(at - 1) == 45 && pat.byte(at - 2) != 91 && !(at >= 7 && bi_re_is_half(pat, at - 7)) {
+        out.push("\\x{D7FF}\\x{FFFD}")
+        return true
+    }
+    false
+}
+
+/// Whether the number at `from` is more than the pattern has groups.
+priv fn bi_re_names_no_group(pat: str, from: u64) -> bool {
+    let named = 0u64
+    let to = from
+    while to < pat.len() && pat.byte(to) >= 48 && pat.byte(to) <= 57 && named < 100000 { named = named * 10 + (pat.byte(to) - 48).to_u64(); to += 1 }
+    let groups = 0u64
+    let in_class = false
+    let i = 0u64
+    while i < pat.len() {
+        let b = pat.byte(i)
+        if b == 92 { i += 2; continue }
+        if b == 91 { in_class = true } else if b == 93 { in_class = false }
+        if b == 40 && !in_class {
+            let is_plain = i + 1 >= pat.len() || pat.byte(i + 1) != 63
+            let is_named = !is_plain && i + 3 < pat.len() && pat.byte(i + 2) == 60 && pat.byte(i + 3) != 61 && pat.byte(i + 3) != 33
+            if is_plain || is_named { groups += 1 }
+        }
+        i += 1
+    }
+    named > groups
+}
+
 // Translate one backslash escape; returns the index after it.
 @overflow(wrap)
 priv fn bi_re_translate_escape(pat: str, at: u64, unicode: bool, in_class: bool, mut out: str) -> u64 {
@@ -291,6 +387,7 @@ priv fn bi_re_translate_escape(pat: str, at: u64, unicode: bool, in_class: bool,
             out.push("\\x{110000}")
             return at + 2u64
         }
+        if in_class && hi >= 55296i32 && hi <= 57343i32 && bi_re_half_ends_range(pat, at, mut out) { return at + 6u64 }
         if hi >= 55296i32 && hi <= 56319i32 {
             if at + 12u64 <= pat.len() && pat.byte(at + 6u64) == 92u8 && pat.byte(at + 7u64) == 117u8 {
                 let lo: i32 = bi_re_hex4(pat, at + 8u64)
@@ -309,6 +406,18 @@ priv fn bi_re_translate_escape(pat: str, at: u64, unicode: bool, in_class: bool,
         }
         bi_re_emit_cp(mut out, hi.to_u32())
         return at + 6u64
+    }
+    if !unicode && !in_class && c >= 49 && c <= 57 && bi_re_names_no_group(pat, at + 1) {
+        // What names no group is a character by its octal number, or the digit itself.
+        if c > 55 { out.push_byte(c); return at + 2 }
+        let code = 0u32
+        let to = at + 1
+        while to < pat.len() && to < at + 4 && pat.byte(to) >= 48 && pat.byte(to) <= 55 && code * 8 + (pat.byte(to) - 48).to_u32() < 256 {
+            code = code * 8 + (pat.byte(to) - 48).to_u32()
+            to += 1
+        }
+        bi_re_emit_cp(mut out, code)
+        return to
     }
     if c == 120u8 {
         out.push_byte(92u8)
@@ -814,6 +923,10 @@ priv fn bi_re_translate_pattern(pat: str, flags: u8, mut err: u8) -> str {
     let v_work: u64 = 0u64
     while i < pat.len() {
         let b: u8 = pat.byte(i)
+        if !unicode && !in_class && (b == 92 || b == 91) && bi_re_pair(pat, i, mut out) is .Some(after) {
+            i = after
+            continue
+        }
         if b == 92u8 {
             if vmode && !in_class && i + 1u64 < pat.len() {
                 // `\q` (and `\Q`) has no meaning outside a class in Unicode Sets mode.
@@ -1040,11 +1153,31 @@ priv fn bi_re_put_cached(mut vm: Vm, pattern: str, flags: u8, mode: u8, est_byte
     vm.re_cache_bytes = vm.re_cache_bytes + est_bytes
 }
 
+/// Properties that whole sequences of characters have, written as the patterns that Unicode builds those sequences
+/// after. It matches a few that no font draws, because the list of those in use is not part of the program.
+priv fn bi_re_spell_emoji(source: str) -> str {
+    if !source.contains("\\p{RGI_Emoji") && !source.contains("\\p{Basic_Emoji") && !source.contains("\\p{Emoji_Keycap") { return source.clone() }
+    let one = "\\p{Extended_Pictographic}(?:\\p{Emoji_Modifier}|\\uFE0F)?"
+    let zwj = "${one}(?:\\u200D${one})+"
+    let keycap = "[0-9#*]\\uFE0F\\u20E3"
+    let modified = "\\p{Emoji_Modifier_Base}\\p{Emoji_Modifier}"
+    let flag = "\\p{Regional_Indicator}{2}"
+    let tagged = "\\u{1F3F4}[\\u{E0061}-\\u{E007A}]+\\u{E007F}"
+    let basic = "\\p{Extended_Pictographic}\\uFE0F|(?!\\p{Regional_Indicator})\\p{Emoji_Presentation}"
+    source.replace("\\p{RGI_Emoji}", "(?:${zwj}|${tagged}|${flag}|${keycap}|${modified}|${basic})")
+        .replace("\\p{RGI_Emoji_ZWJ_Sequence}", "(?:${zwj})")
+        .replace("\\p{RGI_Emoji_Tag_Sequence}", "(?:${tagged})")
+        .replace("\\p{RGI_Emoji_Flag_Sequence}", "(?:${flag})")
+        .replace("\\p{RGI_Emoji_Modifier_Sequence}", "(?:${modified})")
+        .replace("\\p{Emoji_Keycap_Sequence}", "(?:${keycap})")
+        .replace("\\p{Basic_Emoji}", "(?:${basic})")
+}
+
 // Compile a pattern through the JS translation, writing its estimated retained size when measure is
 // true; None after a SyntaxError.
 priv fn bi_re_compile_inner(mut vm: Vm, source: str, flags: u8, need_captures: bool, measure: bool, mut out_bytes: u64) -> Option<regex.PcreMatcher> {
     let terr: u8 = V_OK
-    let translated: str = bi_re_translate_pattern(source, flags, mut terr)
+    let translated: str = bi_re_translate_pattern(if (flags & BI_RE_FLAG_V) != 0 { bi_re_spell_emoji(source) } else { source }, flags, mut terr)
     if terr != V_OK {
         vm_throw_syntax(mut vm, bi_re_invalid_message(source, bi_re_v_reason(terr)))
         return .None

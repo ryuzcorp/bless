@@ -12,6 +12,18 @@ priv const BI_UNIT_CELLS: i64 = 1i64
 priv const BI_UNIT_BIND: i64 = 2i64
 priv const BI_UNIT_GET: i64 = 3i64
 priv const BI_UNIT_SET: i64 = 4i64
+/// `__ps_rejections()`: `[promise, reason]` of every promise that was rejected and that nobody has listened to yet.
+/// Each is reported once.
+priv const BI_UNIT_REJECTIONS: i64 = 5i64
+
+/// `__ps_look(value)`: what an object is, whatever its prototype says, and what no other function tells about it.
+/// `["proxy", target, handler]`, `["promise", state, result]` with 0 for a pending one, 1 fulfilled and 2 rejected,
+/// `["map iterator", entries, whether they are pairs]`, `["set iterator", …]`, `["weakmap", entries]`, `["weakset", …]`,
+/// and just the name for others.
+priv const BI_UNIT_LOOK: i64 = 6i64
+
+/// `__ps_stack_hook(function)`: asked for the value of `stack`, see `Vm.stack_hook`.
+priv const BI_UNIT_STACKS: i64 = 7i64
 
 /// Lets the programs of `rt` compile more code while they run. It is never given back.
 pub fn rt_allow_units(mut rt: Runtime) { rt.allows_units = true }
@@ -23,13 +35,18 @@ priv const BI_EVAL: i64 = 4i64
 
 priv fn bi_unit_install(mut vm: Vm) {
     vm.allows_units = true
-    for (name, op, length) in [("__ps_compile", BI_UNIT_COMPILE, 3u8), ("__ps_cells", BI_UNIT_CELLS, 1u8), ("__ps_bind", BI_UNIT_BIND, 4u8), ("__ps_cell_get", BI_UNIT_GET, 2u8), ("__ps_cell_set", BI_UNIT_SET, 3u8)] {
+    // A host with units has modules of its own, and a `require` for those that have one.
+    let _ = vm.globals.remove(str_intern(mut vm.strs, "require"))
+    for (name, op, length) in [("__ps_compile", BI_UNIT_COMPILE, 3u8), ("__ps_cells", BI_UNIT_CELLS, 1u8), ("__ps_bind", BI_UNIT_BIND, 4u8), ("__ps_cell_get", BI_UNIT_GET, 2u8), ("__ps_cell_set", BI_UNIT_SET, 3u8), ("__ps_rejections", BI_UNIT_REJECTIONS, 0u8), ("__ps_look", BI_UNIT_LOOK, 1u8), ("__ps_stack_hook", BI_UNIT_STACKS, 1u8)] {
         vm_define_global(mut vm, name, bi_core_new_native(mut vm, name, BI_UNIT, op, length, false))
     }
 }
 
 priv fn bi_unit_dispatch(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot {
     if op == BI_UNIT_COMPILE { return bi_unit_compile(mut vm, args) }
+    if op == BI_UNIT_REJECTIONS { return bi_unit_rejections(mut vm) }
+    if op == BI_UNIT_LOOK { return bi_unit_look(mut vm, bi_core_arg(args, 0)) }
+    if op == BI_UNIT_STACKS { vm.stack_hook = bi_core_arg(args, 0); return SLOT_UNDEF }
     if op == BI_UNIT_CELLS {
         let id = heap_alloc_closure(mut vm.heap, vm.protos.function_proto.to_i32(), 0u32)
         let at = vm.heap.objs[id].payload
@@ -56,6 +73,79 @@ priv fn bi_unit_dispatch(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot {
     let at = vm.heap.objs[val_as_id(args[0])].payload
     vm.heap.closures[at].upvals[bi_unit_index(args, 1)] = other
     SLOT_UNDEF
+}
+
+priv fn bi_unit_rejections(mut vm: Vm) -> Slot {
+    let out = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let list = vm.heap.objs[out].payload
+    for id in std.mem.replace(mut vm.rejections, []) {
+        let at = vm.heap.objs[id].payload
+        if vm.heap.promises[at].handled { continue }
+        vm.heap.promises[at].handled = true
+        let pair = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+        let items = vm.heap.objs[pair].payload
+        vm.heap.arrays[items].push(val_obj(id))
+        vm.heap.arrays[items].push(vm.heap.promises[at].result)
+        vm.heap.arrays[list].push(val_obj(pair))
+    }
+    val_obj(out)
+}
+
+priv fn bi_unit_look(mut vm: Vm, value: Slot) -> Slot {
+    if !val_is_obj(value) { return SLOT_UNDEF }
+    let kind = vm_obj_kind(vm, val_as_id(value))
+    let at = vm.heap.objs[val_as_id(value)].payload
+    let told: Vec<Slot> = []
+    let name = ""
+    if kind == KIND_PROXY {
+        name = "proxy"
+        told = if vm.heap.proxies[at].revoked { [SLOT_NULL, SLOT_NULL] } else { [vm.heap.proxies[at].target, vm.heap.proxies[at].handler] }
+    } else if kind == KIND_PROMISE {
+        name = "promise"
+        told = [val_int(vm.heap.promises[at].state.to_i32()), vm.heap.promises[at].result]
+    } else if kind == KIND_ITER && (vm.heap.iters[at].kind == ITER_MAP || vm.heap.iters[at].kind == ITER_SET) {
+        let pairs = vm.heap.iters[at].sub_kind == 2
+        name = if vm.heap.iters[at].kind == ITER_MAP { "map iterator" } else { "set iterator" }
+        told = [bi_unit_entries(mut vm, vm.heap.iters[at].target, at, true), val_bool(pairs)]
+    } else if kind == KIND_WEAKMAP || kind == KIND_WEAKSET {
+        name = if kind == KIND_WEAKMAP { "weakmap" } else { "weakset" }
+        told = [bi_unit_entries(mut vm, value, 0, false)]
+    } else {
+        name = bi_unit_kind_name(kind)
+        if name == "" { return SLOT_UNDEF }
+    }
+    let out = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let list = vm.heap.objs[out].payload
+    vm.heap.arrays[list].push(val_str(str_intern(mut vm.strs, name)))
+    for item in told { vm.heap.arrays[list].push(item) }
+    val_obj(out)
+}
+
+priv fn bi_unit_kind_name(kind: u8) -> str {
+    for (k, name) in [
+        (KIND_MAP, "map"), (KIND_SET, "set"), (KIND_DATE, "date"), (KIND_REGEXP, "regexp"), (KIND_ERROR, "error"), (KIND_GENERATOR, "generator"),
+        (KIND_ASYNC_GENERATOR, "generator"), (KIND_ARGUMENTS, "arguments"), (KIND_BOXED_PRIM, "boxed"), (KIND_WEAKREF, "weakref"),
+    ] { if k == kind { return name.clone() } }
+    ""
+}
+
+/// The entries of a collection as one flat array, or those that the iterator `iter` still has to give.
+priv fn bi_unit_entries(mut vm: Vm, source: Slot, iter: u32, is_iterator: bool) -> Slot {
+    let out = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let list = vm.heap.objs[out].payload
+    if !val_is_obj(source) || is_iterator && vm.heap.iters[iter].done { return val_obj(out) }
+    let map = vm.heap.objs[val_as_id(source)].payload
+    let is_map = vm_obj_kind(vm, val_as_id(source)) == KIND_MAP || vm_obj_kind(vm, val_as_id(source)) == KIND_WEAKMAP
+    // 0 the values, 1 the keys, 2 both.
+    let what = if is_iterator { vm.heap.iters[iter].sub_kind } else if is_map { 2 } else { 0 }
+    let started = is_iterator && vm.heap.iters[iter].index > 0
+    for i in 0..vm.heap.maps[map].entries.len() {
+        if !vm.heap.maps[map].entries[i].alive || started && vm.heap.maps[map].entries[i].seq <= vm.heap.iters[iter].limit { continue }
+        let key = vm.heap.maps[map].entries[i].key
+        if what != 0 || !is_map { vm.heap.arrays[list].push(key) }
+        if what != 1 && (is_map || what == 2) { vm.heap.arrays[list].push(if is_map { vm.heap.maps[map].entries[i].val } else { key }) }
+    }
+    val_obj(out)
 }
 
 priv fn bi_unit_index(args: Vec<Slot>, at: u64) -> u64 {

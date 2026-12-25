@@ -203,6 +203,8 @@ priv const COMP_MAX_ARGS: u32 = 250u32
 /// Deepest AST recursion one compile takes. Every expression and statement level costs
 /// several native frames, so a source that nests deeper is refused instead of crashing.
 priv const COMP_MAX_DEPTH: u32 = 300u32
+/// How many operands of one kind of chain are compiled as ordinary expressions, with everything that makes them fast.
+priv const COMP_MAX_CHAIN: u32 = 100
 
 /// An instruction budget per source byte, plus a base, ceilings the whole program.
 priv const COMP_INSTS_PER_BYTE: u64 = 64u64
@@ -1277,6 +1279,12 @@ priv fn comp_scan_expr_body(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u
     }
     if k == EXPR_USING {
         if a.exprs[eid].b != AST_NONE { comp_scan_expr(mut c, a, mut strs, a.exprs[eid].b, mut ns) }
+        return
+    }
+    if comp_is_long_chain(a, eid) {
+        let steps = comp_chain_steps(a, eid)
+        comp_scan_expr(mut c, a, mut strs, a.exprs[steps[steps.len() - 1]].a, mut ns)
+        for i in 0..steps.len() { comp_scan_expr(mut c, a, mut strs, a.exprs[steps[steps.len() - 1 - i]].b, mut ns) }
         return
     }
     if k == EXPR_BINARY || k == EXPR_LOGICAL {
@@ -4134,6 +4142,7 @@ priv fn comp_binary(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let op: u8 = a.exprs[eid].op
     let l: u32 = a.exprs[eid].a
     let r: u32 = a.exprs[eid].b
+    if comp_is_long_chain(a, eid) { comp_long_chain(mut c, a, mut strs, eid); return }
     // Two literals fold before either one is emitted.
     let folded: Option<f64> = comp_fold_num(a, l, r, op)
     if folded is .Some(v) {
@@ -4230,6 +4239,38 @@ priv fn comp_binary(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     if comp_emit_imm_binop(mut c, a, mut strs, op, r, pos) { return }
     comp_expr(mut c, a, mut strs, r)
     comp_emit(mut c, comp_binop(op), 0u32, 0u32, pos)
+}
+
+/// Whether an expression is a chain like `a + b + c` that is too long to go down into step by step.
+priv fn comp_is_long_chain(a: AstArena, eid: u32) -> bool {
+    let at = eid
+    for _ in 0..COMP_MAX_CHAIN {
+        if at == AST_NONE || a.exprs[at].kind != EXPR_BINARY { return false }
+        at = a.exprs[at].a
+    }
+    true
+}
+
+/// The operations of a chain, from the last one back.
+priv fn comp_chain_steps(a: AstArena, eid: u32) -> Vec<u32> {
+    let steps: Vec<u32> = []
+    let at = eid
+    while at != AST_NONE && a.exprs[at].kind == EXPR_BINARY {
+        steps.push(at)
+        at = a.exprs[at].a
+    }
+    steps
+}
+
+/// A long chain, from its first operand on.
+priv fn comp_long_chain(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
+    let steps = comp_chain_steps(a, eid)
+    comp_expr(mut c, a, mut strs, a.exprs[steps[steps.len() - 1]].a)
+    for i in 0..steps.len() {
+        let step = steps[steps.len() - 1 - i]
+        comp_expr(mut c, a, mut strs, a.exprs[step].b)
+        comp_emit(mut c, comp_binop(a.exprs[step].op), 0u32, 0u32, a.exprs[step].pos)
+    }
 }
 
 /// `a && b`, `a || b`, `a ?? b`.

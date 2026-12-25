@@ -355,6 +355,10 @@ priv fn bi_core_setup_function(mut vm: Vm) {
         let tag: u32 = str_intern(mut vm.strs, name)
         bi_core_def_sym(mut vm, proto, SYM_TO_STRING_TAG, val_str(tag), 0u8)
     }
+    for (proto, results) in [(vm.protos.gen_fn_proto, vm.protos.gen_proto), (vm.protos.async_gen_fn_proto, vm.protos.async_gen_proto)] {
+        bi_core_def(mut vm, proto, "prototype", val_obj(results), 0u8)
+        bi_core_def(mut vm, results, "constructor", val_obj(proto), 0u8)
+    }
 }
 
 /// `Boolean`: a ToBoolean call, a boxed wrapper under `new`, and the prototype pair.
@@ -651,7 +655,7 @@ priv fn bi_core_capture_stack_trace(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
             shown += 1u64
             continue
         }
-        if vm.program.protos[pid.to_u64()].implicit {
+        if vm_hides_frame(vm, pid) {
             continue
         }
         let count: u64 = vm.program.protos[pid.to_u64()].pos.len()
@@ -689,6 +693,7 @@ priv fn bi_core_capture_stack_trace(mut vm: Vm, args: Vec<Slot>) -> Slot needs {
             vm.heap.errors[ep].stack_str = sid
         }
     }
+    vm_ask_stack_hook(mut vm, tid)
     SLOT_UNDEF
 }
 
@@ -1693,45 +1698,6 @@ priv fn bi_core_array_like(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> needs { ps.
         i = i + 1u64
     }
     .Some(out)
-}
-
-/// The source text between two offsets of prototype `proto_id`'s module, clamped to valid UTF-8 boundaries.
-priv fn bi_core_slice_source(vm: Vm, proto_id: u32, start: u32, end: u32) -> str {
-    let (_mname, src, _mid): (str, str, u32) = vm_proto_module_info(vm, proto_id)
-    let n: u64 = src.len()
-    let a: u64 = start.to_u64()
-    let b: u64 = end.to_u64()
-    if a >= n { return "" }
-    let hi: u64 = if b > n { n } else { b }
-    while a < hi && (src.byte(a) & 0xc0u8) == 0x80u8 { a += 1u64 }
-    while hi > a && hi < n && (src.byte(hi) & 0xc0u8) == 0x80u8 { hi -= 1u64 }
-    if hi <= a { return "" }
-    src[a..hi].clone()
-}
-
-/// String `id` without the whitespace after its last token: a function's source span ends where
-/// the next token starts, so it carries the spaces or newline between them.
-priv fn bi_core_trim_tail(mut vm: Vm, id: u32) -> u32 {
-    let units: Vec<u16> = str_to_utf16(vm.strs, id)
-    let n: u64 = units.len()
-    let keep: u64 = n
-    let going: bool = true
-    while going && keep > 0u64 {
-        let c: u16 = units[keep - 1u64]
-        if c == 32u16 || c == 9u16 || c == 10u16 || c == 13u16 {
-            keep = keep - 1u64
-        } else {
-            going = false
-        }
-    }
-    if keep == n { return id }
-    let head: Vec<u16> = Vec.new<u16>()
-    let i: u64 = 0u64
-    while i < keep {
-        head.push(units[i])
-        i = i + 1u64
-    }
-    str_alloc_utf16(mut vm.strs, head)
 }
 
 /// The decimal text of an unsigned integer.
@@ -3557,25 +3523,7 @@ priv fn bi_core_function_to_string(mut vm: Vm, this_val: Slot) -> Slot {
         vm_throw_type(mut vm, "Function.prototype.toString called on a non-function.")
         return SLOT_UNDEF
     }
-    let oid: u32 = val_as_id(this_val)
-    let kind: u8 = vm.heap.objs[oid.to_u64()].kind
-    if kind == KIND_NATIVE {
-        let at: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
-        let nm: str = str_get_utf8(vm.strs, vm.heap.natives[at].name)
-        let out: str = "function ${nm}() { [native code] }"
-        return val_str(str_intern(mut vm.strs, out))
-    }
-    if kind == KIND_CLOSURE {
-        let at: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
-        let pi: u64 = vm.heap.closures[at].proto_id.to_u64()
-        if pi >= vm.program.protos.len() { return val_str(str_intern(mut vm.strs, "function () { [native code] }")) }
-        let src: str = bi_core_slice_source(vm, pi.to_u32(), vm.program.protos[pi].source_start, vm.program.protos[pi].source_end)
-        let src_id: u32 = str_intern(mut vm.strs, src)
-        return val_str(bi_core_trim_tail(mut vm, src_id))
-    }
-    let bnm: str = ops_fn_name(vm, this_val)
-    let out: str = "function ${bnm}() { [native code] }"
-    val_str(str_intern(mut vm.strs, out))
+    val_str(str_intern(mut vm.strs, ops_fn_text(vm, this_val)))
 }
 
 // ---------------------------------------------------------------------------
