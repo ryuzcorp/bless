@@ -118,38 +118,6 @@ declare function __bless_compress(
 /// With the table `=sort` the sort key of `text` for a collator, and with `=cut` where its characters, words or sentences end.
 declare function __bless_intl(table: string, key: string, text?: string): unknown;
 
-/// Ambient type declarations for `cloudflare:sockets`, implemented in `js/sockets.ts`.
-declare module "cloudflare:sockets" {
-  export interface SocketAddress {
-    hostname: string;
-    port: number;
-  }
-  export interface SocketOptions {
-    secureTransport?: "off" | "on" | "starttls";
-    allowHalfOpen?: boolean;
-    highWaterMark?: number | bigint;
-  }
-  export interface TlsOptions {
-    expectedServerHostname?: string;
-  }
-  export interface SocketInfo {
-    remoteAddress?: string;
-    localAddress?: string;
-  }
-  export interface Socket {
-    readonly readable: ReadableStream;
-    readonly writable: WritableStream;
-    readonly opened: Promise<SocketInfo>;
-    readonly closed: Promise<void>;
-    readonly upgraded: boolean;
-    readonly secureTransport: "off" | "on" | "starttls";
-    readonly protocol: "tcp";
-    close(): Promise<void>;
-    startTls(options?: TlsOptions): Socket;
-  }
-  export function connect(address: string | SocketAddress, options?: SocketOptions): Socket;
-}
-
 /// The timers of the runtime itself, for `node:timers`, which takes their place among the globals.
 declare module "node:internal/timers" {
   export function setTimeout(run: (...args: unknown[]) => unknown, delay: number, ...args: unknown[]): number;

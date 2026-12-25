@@ -94,7 +94,7 @@ const _builtin = (name: string): ModuleRecord => {
   if (name in _made) record = _valuesModule(url, _made[name]());
   else if (text === null) record = _absent(name);
   else {
-    const find = (specifier: string): ModuleRecord => _builtin(specifier === "cloudflare:sockets" ? "sockets" : specifier.slice(5));
+    const find = (specifier: string): ModuleRecord => _builtin(specifier.slice(5));
     return _sourceModule(url, text, url, {}, undefined, find, _addRecord(url));
   }
   _records.set(url, record);

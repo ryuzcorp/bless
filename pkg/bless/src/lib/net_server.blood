@@ -1,0 +1,212 @@
+/// `net.Server`, and what TLS adds to a socket: see `net.blood`.
+namespace ps
+
+/// How many wait at most to be accepted, if the program does not say.
+priv const BACKLOG: i32 = 511
+/// What is accepted in one go, so that others get their turn.
+priv const ACCEPT_AT_ONCE: i32 = 64
+
+/// `new Server(options, listener)`.
+priv fn server_make(mut vm: Vm, class: u32, args: Vec<Slot>) -> Slot needs { Js } {
+    let nt = ops_take_new_target(mut vm)
+    let own = js_kept(mut vm, "class ${class}")
+    let target = if val_is_obj(nt) { nt } else { js_own(mut vm, own, "constructor") ?? SLOT_UNDEF }
+    let first = bi_core_arg(args, 0)
+    let options = if js_is_function(vm, first) { SLOT_UNDEF } else { first }
+    if !val_is_nullish(options) && !val_is_obj(options) { return lib_wrong_type(mut vm, "options", "Object", options) }
+    let listener = if js_is_function(vm, first) { first } else { bi_core_arg(args, 1) }
+    let emitter = js_own(mut vm, js_kept(mut vm, "host"), "EventEmitter") ?? return SLOT_UNDEF
+    let made = vm_construct_as(mut vm, emitter, [], target) ?? return SLOT_UNDEF
+    vm_hold(mut vm, made)
+    let handle = net_give_handle(mut vm, made, SLOT_UNDEF) ?? return SLOT_UNDEF
+    handle_set(mut vm, handle, HANDLE_OPTIONS, options)
+    lib_put(mut vm, val_as_id(made), "_connections", val_int(0))
+    for name in ["allowHalfOpen", "pauseOnConnect"] {
+        let given = if val_is_obj(options) { js_option(mut vm, options, name) ?? return SLOT_UNDEF } else { SLOT_UNDEF }
+        lib_put(mut vm, val_as_id(made), name, val_bool(ops_truthy(vm, given)))
+    }
+    if js_is_function(vm, listener) { let _ = js_call_method(mut vm, made, "on", [val_str(js_key(mut vm, "connection")), listener]) ?? return SLOT_UNDEF }
+    made
+}
+
+priv fn server_listen(mut vm: Vm, server: Slot, handle: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    if handle_phase(vm, handle) == PHASE_LISTENS || handle_flag(vm, handle, HANDLE_FLUSHES) { return lib_fail(mut vm, "ERR_SERVER_ALREADY_LISTEN", []) }
+    let (options, callback) = net_arguments(mut vm, args) ?? return SLOT_UNDEF
+    if js_is_function(vm, callback) { let _ = js_call_method(mut vm, server, "once", [val_str(js_key(mut vm, "listening")), callback]) ?? return SLOT_UNDEF }
+    let known: Vec<Slot> = []
+    for name in ["path", "port", "host", "backlog", "ipv6Only", "reusePort", "fd"] { known.push(js_option(mut vm, options, name) ?? return SLOT_UNDEF) }
+    let path = known[0]
+    let backlog = if val_is_num(known[3]) { known[3] } else { val_int(BACKLOG) }
+    let signal = js_option(mut vm, options, "signal") ?? return SLOT_UNDEF
+    if val_is_obj(signal) && !server_closes_with(mut vm, server, signal) { return SLOT_UNDEF }
+    if val_is_num(known[6]) { return server_begin(mut vm, server, handle, known[6], SLOT_UNDEF, SLOT_UNDEF) }
+    if val_is_str(path) {
+        let bytes = js_host_call(mut vm, "bytesOf", [path]) ?? return SLOT_UNDEF
+        let answer = host_ask(mut vm, "net", bytes, "listenPath", [backlog]) ?? return SLOT_UNDEF
+        return server_begin(mut vm, server, handle, answer, path, SLOT_UNDEF)
+    }
+    let is_empty = args.is_empty() || js_is_function(vm, bi_core_arg(args, 0)) || !val_is_obj(bi_core_arg(args, 0))
+    if val_is_undef(known[1]) && !is_empty {
+        let name = js_text(mut vm, "options")
+        let words = js_text(mut vm, "must have the property \"port\" or \"path\"")
+        return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [name, options, words])
+    }
+    let port = if val_is_nullish(known[1]) { val_int(0) } else { net_port(mut vm, known[1], "options.port") ?? return SLOT_UNDEF }
+    if val_is_nullish(known[2]) || lib_text(vm, known[2]) == "" {
+        // On every address: of both kinds if there is IPv6 here.
+        for ip in ["::", "0.0.0.0"] {
+            let shown = js_text(mut vm, ip)
+            let answer = host_ask(mut vm, "net", SLOT_NULL, "listen", [shown, port, backlog, SLOT_FALSE, known[5]]) ?? return SLOT_UNDEF
+            let refused = host_refused(mut vm, answer) ?? ""
+            if ip == "::" && (refused == "EAFNOSUPPORT" || refused == "EADDRNOTAVAIL" || refused == "EINVAL") { continue }
+            return server_begin(mut vm, server, handle, answer, shown, port)
+        }
+    }
+    let host = js_to_text(mut vm, known[2]) ?? return SLOT_UNDEF
+    let shown = js_text(mut vm, host)
+    // The flag says that it is about to listen.
+    handle_set(mut vm, handle, HANDLE_FLUSHES, SLOT_TRUE)
+    let asked: Vec<Slot> = [handle, port, backlog, val_bool(ops_truthy(vm, known[4])), known[5], shown]
+    if ip_version(host) > 0 { return server_found(mut vm, asked, [SLOT_NULL, shown]) }
+    let found = js_closure(mut vm, "", net_data(NET_HOST_FOUND, 0), asked, 3u8)
+    let family = js_object(mut vm)
+    let _ = js_host_call(mut vm, "lookup", [shown, val_obj(family), found]) ?? return SLOT_UNDEF
+    server
+}
+
+/// The address of the name that a server is to listen on. `asked` is what `server_listen` had.
+priv fn server_found(mut vm: Vm, asked: Vec<Slot>, answer: Vec<Slot>) -> Slot needs { Js } {
+    let handle = asked[0]
+    let server = handle_get(vm, handle, HANDLE_OWNER)
+    if !handle_flag(vm, handle, HANDLE_FLUSHES) { return server }
+    handle_set(mut vm, handle, HANDLE_FLUSHES, SLOT_FALSE)
+    if !val_is_nullish(bi_core_arg(answer, 0)) {
+        let _ = js_emit(mut vm, server, "error", [answer[0]])
+        return SLOT_UNDEF
+    }
+    let ip = bi_core_arg(answer, 1)
+    let listens = host_ask(mut vm, "net", SLOT_NULL, "listen", [ip, asked[1], asked[2], asked[3], asked[4]]) ?? return SLOT_UNDEF
+    server_begin(mut vm, server, handle, listens, ip, asked[1])
+}
+
+/// The host listens, or refused to. Either is heard once what runs now is done.
+priv fn server_begin(mut vm: Vm, server: Slot, handle: Slot, answer: Slot, address: Slot, port: Slot) -> Slot needs { Js } {
+    if host_refused(mut vm, answer) is .Some(code) {
+        let error = listen_error(mut vm, code, address, port)
+        net_emit_soon(mut vm, "nextTick", server, "error", [error])
+        return server
+    }
+    if handle_phase(vm, handle) == PHASE_CLOSED { handle_set(mut vm, handle, HANDLE_WATCHED, val_int(0)) }
+    handle_set(mut vm, handle, HANDLE_FD, answer)
+    handle_set(mut vm, handle, HANDLE_PEER, if val_is_undef(port) { address } else { SLOT_UNDEF })
+    handle_set(mut vm, handle, HANDLE_PHASE, val_int(PHASE_LISTENS))
+    let key = js_key(mut vm, "_handle")
+    obj_define_prop(mut vm.heap, val_as_id(server), key, false, handle, PROP_HIDDEN)
+    if !handle_watch(mut vm, handle) { return SLOT_UNDEF }
+    net_emit_soon(mut vm, "nextTick", server, "listening", [])
+    server
+}
+
+/// `listen EADDRINUSE: address already in use :::80`: with the words of the system, other than for a connection.
+priv fn listen_error(mut vm: Vm, code: str, address: Slot, port: Slot) -> Slot needs { Js } {
+    let error = net_error(mut vm, "listen", code, js_array(mut vm, [address, port]))
+    let words = ""
+    for (name, _, meaning) in SYSTEM_ERRORS { if name == code { words = meaning.clone() } }
+    let where = if val_is_num(port) { " ${lib_text(vm, address)}:${val_f64_to_str(val_as_num(port))}" } else if val_is_str(address) { " ${lib_text(vm, address)}" } else { "" }
+    let message = js_text(mut vm, "listen ${code}: ${words}${where}")
+    obj_define_prop(mut vm.heap, val_as_id(error), js_key(mut vm, "message"), false, message, PROP_HIDDEN)
+    // The stack begins with the message.
+    let stack = js_own(mut vm, error, "stack") ?? SLOT_UNDEF
+    if val_is_str(stack) {
+        let old = lib_text(vm, stack)
+        let rest = if (try old.find("\n    at ")).ok() is .Some(at) { old[at..old.len()].clone() } else { "" }
+        let anew = js_text(mut vm, "Error: ${lib_text(vm, message)}${rest}")
+        obj_define_prop(mut vm.heap, val_as_id(error), js_key(mut vm, "stack"), false, anew, PROP_HIDDEN)
+    }
+    error
+}
+
+priv fn server_closes_with(mut vm: Vm, server: Slot, signal: Slot) -> bool needs { Js } {
+    let aborted = js_get(mut vm, signal, "aborted") ?? return false
+    let close = js_closure(mut vm, "", net_data(NET_CLOSE_ON, 0), [server], 0u8)
+    if ops_truthy(vm, aborted) { return js_host_call(mut vm, "nextTick", [close]) is .Some(_) }
+    js_call_method(mut vm, signal, "addEventListener", [val_str(js_key(mut vm, "abort")), close]) is .Some(_)
+}
+
+/// Those who have knocked become sockets, and `connection` tells of each.
+priv fn server_accept(mut vm: Vm, handle: Slot) -> Slot needs { Js } {
+    let server = handle_get(vm, handle, HANDLE_OWNER)
+    for _ in 0..ACCEPT_AT_ONCE {
+        if handle_phase(vm, handle) != PHASE_LISTENS { return SLOT_UNDEF }
+        let answer = host_ask(mut vm, "net", SLOT_NULL, "accept", [handle_get(vm, handle, HANDLE_FD)]) ?? return SLOT_UNDEF
+        if host_refused(mut vm, answer) is .Some(code) {
+            // Nobody more, or one that has left again. With no descriptor left it is tried again when the system next tells.
+            if code == "ECONNABORTED" { continue }
+            return SLOT_UNDEF
+        }
+        let count = val_as_num(js_own(mut vm, server, "_connections") ?? val_int(0))
+        let most = js_get(mut vm, server, "maxConnections") ?? return SLOT_UNDEF
+        if val_is_num(most) && count >= val_as_num(most) {
+            let _ = host_ask(mut vm, "process", SLOT_NULL, "close", [answer]) ?? return SLOT_UNDEF
+            if !js_emit(mut vm, server, "drop", [SLOT_UNDEF]) { return SLOT_UNDEF }
+            continue
+        }
+        let options = js_object(mut vm)
+        lib_put(mut vm, options, "fd", answer)
+        for (from, to) in [("allowHalfOpen", "allowHalfOpen"), ("pauseOnConnect", "pauseOnCreate"), ("highWaterMark", "highWaterMark")] {
+            let value = js_get(mut vm, server, from) ?? return SLOT_UNDEF
+            if !val_is_undef(value) { lib_put(mut vm, options, to, value) }
+        }
+        let socket = socket_make(mut vm, CLASS_SOCKET, val_obj(options))
+        if vm.has_exception { return SLOT_UNDEF }
+        vm_hold(mut vm, socket)
+        let own = net_handle(mut vm, socket) ?? return SLOT_UNDEF
+        handle_set(mut vm, own, HANDLE_SERVER, server)
+        lib_put(mut vm, val_as_id(socket), "server", server)
+        lib_put(mut vm, val_as_id(server), "_connections", val_num(count + 1.0))
+        let of_server = handle_get(vm, handle, HANDLE_OPTIONS)
+        if val_is_obj(of_server) {
+            for (name, method) in [("noDelay", "setNoDelay"), ("keepAlive", "setKeepAlive")] {
+                let on = js_option(mut vm, of_server, name) ?? return SLOT_UNDEF
+                let delay = js_option(mut vm, of_server, "keepAliveInitialDelay") ?? return SLOT_UNDEF
+                if ops_truthy(vm, on) { let _ = js_call_method(mut vm, socket, method, [SLOT_TRUE, delay]) ?? return SLOT_UNDEF }
+            }
+        }
+        if !js_emit(mut vm, server, "connection", [socket]) { return SLOT_UNDEF }
+    }
+    SLOT_UNDEF
+}
+
+/// `close(callback)`: no more are accepted, and `close` comes when the last connection is over.
+priv fn server_close(mut vm: Vm, server: Slot, handle: Slot, callback: Slot) -> Slot needs { Js } {
+    let listens = handle_phase(vm, handle) == PHASE_LISTENS || handle_flag(vm, handle, HANDLE_FLUSHES)
+    if js_is_function(vm, callback) {
+        // Of a server that does not run, it hears so.
+        let args: Vec<Slot> = [server, callback]
+        if !listens { args.push(node_error_called(mut vm, "ERR_SERVER_NOT_RUNNING", []) ?? return SLOT_UNDEF) }
+        let once = js_closure(mut vm, "", net_data(NET_CLOSED, 0), args, 0u8)
+        let _ = js_call_method(mut vm, server, "once", [val_str(js_key(mut vm, "close")), once]) ?? return SLOT_UNDEF
+    }
+    handle_set(mut vm, handle, HANDLE_FLUSHES, SLOT_FALSE)
+    let path = handle_get(vm, handle, HANDLE_PEER)
+    if !handle_close(mut vm, handle) { return SLOT_UNDEF }
+    if listens && val_is_str(path) { let _ = js_host_call(mut vm, "unlink", [path]) ?? return SLOT_UNDEF }
+    handle_set(mut vm, handle, HANDLE_PEER, SLOT_UNDEF)
+    let key = js_key(mut vm, "_handle")
+    obj_define_prop(mut vm.heap, val_as_id(server), key, false, SLOT_NULL, PROP_HIDDEN)
+    server_maybe_closed(mut vm, server)
+    server
+}
+
+priv fn server_maybe_closed(mut vm: Vm, server: Slot) needs { Js } {
+    let handle = net_handle(mut vm, server) ?? return
+    if handle_phase(vm, handle) == PHASE_LISTENS || val_as_num(js_own(mut vm, server, "_connections") ?? val_int(0)) > 0.0 { return }
+    net_emit_soon(mut vm, "nextTick", server, "close", [])
+}
+
+/// One of its connections is over.
+priv fn server_forget_one(mut vm: Vm, server: Slot) needs { Js } {
+    let count = val_as_num(js_own(mut vm, server, "_connections") ?? val_int(1))
+    lib_put(mut vm, val_as_id(server), "_connections", val_num(count - 1.0))
+    server_maybe_closed(mut vm, server)
+}

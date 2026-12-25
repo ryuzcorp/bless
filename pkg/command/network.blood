@@ -1,0 +1,376 @@
+/// Sockets, and TLS over them: what `node:net`, `node:tls`, `node:dns` and `fetch` are made of. A socket is a descriptor, which the program
+/// watches, reads, writes and closes as it does a pipe (processes.blood). Nothing here ever waits.
+namespace command
+
+priv const AF_UNIX: i32 = 1
+priv const AF_INET: i32 = 2
+priv const AF_INET6: i32 = 10
+priv const SOCK_STREAM: i32 = 1
+priv const SOCK_DGRAM: i32 = 2
+priv const SOCK_NONBLOCK: i32 = 2048
+priv const SOCK_CLOEXEC: i32 = 524288
+priv const SOL_SOCKET: i32 = 1
+priv const SO_REUSEADDR: i32 = 2
+priv const SO_ERROR: i32 = 4
+priv const SO_BROADCAST: i32 = 6
+priv const SO_KEEPALIVE: i32 = 9
+priv const SO_REUSEPORT: i32 = 15
+priv const IPPROTO_TCP: i32 = 6
+priv const TCP_NODELAY: i32 = 1
+priv const TCP_KEEPIDLE: i32 = 4
+priv const IPPROTO_IPV6: i32 = 41
+priv const IPV6_V6ONLY: i32 = 26
+priv const EINPROGRESS: i32 = 115
+
+/// A length that the system writes to.
+@repr(C) @derive(Copy)
+pub struct Length { value: i32 }
+
+pub linear struct Network {
+    priv secured: Vec<Secured>
+    /// What the servers of the program show, by number.
+    priv identities: Vec<tls.TlsServer>
+    /// The certificates that the system trusts, read when the first connection needs them.
+    priv roots: Option<tls.TrustStore>
+}
+
+/// A socket that speaks TLS. Each step takes its state out and puts back what comes of it.
+priv linear struct Secured { fd: i32, state: SecureState }
+
+priv linear enum SecureState {
+    Handshake { hs: tls.io.Handshake },
+    Open { stream: tls.io.Stream },
+    /// What went wrong, for as long as the program has not closed it.
+    Broken { fd: std.os.Fd, why: str },
+}
+
+pub fn Network.new() -> Network { Network { secured: Vec.new_linear<Secured>(), identities: Vec.new_linear<tls.TlsServer>(), roots: .None } }
+
+pub fn Network.close(move n: Network) needs { World } {
+    let Network { secured, identities, roots: _ } = move n
+    std.Vec.drain_with<tls.TlsServer>(move identities) { move one => tls.TlsServer.close(move one) }
+    std.Vec.drain_with<Secured>(move secured) { move one => {
+        let Secured { fd: _, state } = move one
+        end_state(move state)
+    } }
+}
+
+/// `args` are those of the call behind the bytes and the operation.
+pub fn Network.run(mut n: Network, op: str, args: [std.json.Value], lent: [u8]) -> Reply needs { World } fails { Refused } {
+    try {
+        // `ip, port, options`: a number, or a refusal. The connection is there once it can be written to.
+        if op == "connect" {
+            let address = address_of(arg_text(args, 0) ?? "", arg_number(args, 1) ?? 0)?
+            let fd = System.socket(address.family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)?
+            if args.len() > 3 && args[2].as_str() is .Some(own) { try { let _ = System.bind(fd, address_of(own, arg_number(args, 3) ?? 0)?.bytes)? } catch { error => { let _ = try System.close(fd); fail error } } }
+            return begin(fd, address)?
+        }
+        if op == "connectPath" {
+            let address = path_address(lent)?
+            return begin(System.socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)?, address)?
+        }
+        // A socket for datagrams to and from one address, or from everywhere if there is none.
+        if op == "datagram" {
+            let address = address_of(arg_text(args, 0) ?? "", arg_number(args, 1) ?? 0)?
+            return begin(System.socket(address.family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)?, address)?
+        }
+        // `ip, port, backlog, only IPv6, shared`
+        if op == "listen" {
+            let address = address_of(arg_text(args, 0) ?? "", arg_number(args, 1) ?? 0)?
+            let fd = System.socket(address.family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)?
+            set_number(fd, SOL_SOCKET, SO_REUSEADDR, 1)?
+            if address.family == AF_INET6 { set_number(fd, IPPROTO_IPV6, IPV6_V6ONLY, if args[3].as_bool() ?? false { 1 } else { 0 })? }
+            if args[4].as_bool() ?? false { set_number(fd, SOL_SOCKET, SO_REUSEPORT, 1)? }
+            return listen(fd, address, arg_number(args, 2) ?? 511)?
+        }
+        if op == "listenPath" { return listen(System.socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)?, path_address(lent)?, arg_number(args, 0) ?? 511)? }
+        let fd = (arg_number(args, 0) ?? 0).to_i32()
+        if op == "accept" { return .Json { text: "${System.accept(fd, 0, 0, SOCK_NONBLOCK | SOCK_CLOEXEC)?}" } }
+        // What became of a connection that was begun: nothing, or a refusal.
+        if op == "connected" {
+            let error = Length { value: 0 }
+            let _ = System.option(fd, SOL_SOCKET, SO_ERROR, mut error, mut Length { value: 4 })?
+            if error.value != 0 { fail std.os.Errno { code: error.value } }
+            return done()
+        }
+        // `[ip, port, family]` of this side, or of the other.
+        if op == "address" { return .Json { text: name_of(fd, args[1].as_bool() ?? false)? } }
+        if op == "noDelay" { set_number(fd, IPPROTO_TCP, TCP_NODELAY, if args[1].as_bool() ?? true { 1 } else { 0 })?; return done() }
+        if op == "keepAlive" {
+            set_number(fd, SOL_SOCKET, SO_KEEPALIVE, if args[1].as_bool() ?? true { 1 } else { 0 })?
+            if arg_number(args, 2) is .Some(seconds) && seconds > 0 { set_number(fd, IPPROTO_TCP, TCP_KEEPIDLE, seconds.to_i32())? }
+            return done()
+        }
+        // `fd, name of the server, protocols, certificates to trust instead of the system's`
+        if op == "secure" { return n.secure(fd, arg_text(args, 1) ?? "", arg_list(args, 2), arg_text(args, 3))? }
+        if op == "identity" { return n.identity(arg_text(args, 0) ?? "", arg_text(args, 1) ?? "", arg_list(args, 2))? }
+        if op == "secureServer" { return n.secure_server(fd, arg_number(args, 1) ?? 1000000)? }
+        // Whether it can go on: "read" or "write" for what it waits for, or the protocol once it is there.
+        if op == "handshake" { return n.handshake(fd)? }
+        if op == "readSecure" { return n.read(fd)? }
+        if op == "writeSecure" { return n.write(fd, lent)? }
+        // Whether something is left to go out.
+        if op == "flushSecure" { return n.flush(fd)? }
+        if op == "closeSecure" { n.forget(fd); return done() }
+        fail Refused { code: "EINVAL" }
+    } catch {
+        std.os.Errno { code } => fail Refused { code: number_name(code) },
+        Refused { code } => fail Refused { code },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------
+
+/// An address as the system takes it.
+priv struct Address { family: i32, bytes: Vec<u8> }
+
+priv fn address_of(ip: str, port: u64) -> Address fails { Refused } {
+    let bytes: Vec<u8> = []
+    let (text, zone) = if ip.contains("%") { let parts = ip.split("%"); (parts[0].clone(), parts[1].clone()) } else { (ip.clone(), "") }
+    match std.sys.IpAddr.parse(text) catch { _ => fail Refused { code: "EINVAL" } } {
+        .V4(address) => {
+            bytes.push_bytes([AF_INET.to_u8(), 0, (port >> 8 & 255).to_u8(), (port & 255).to_u8()])
+            bytes.push_bytes(address.octets())
+            for _ in 0..8 { bytes.push(0) }
+            Address { family: AF_INET, bytes }
+        },
+        .V6(address) => {
+            bytes.push_bytes([AF_INET6.to_u8(), 0, (port >> 8 & 255).to_u8(), (port & 255).to_u8(), 0, 0, 0, 0])
+            bytes.push_bytes(address.octets())
+            let scope = zone_number(zone)
+            for shift in [0u32, 8u32, 16u32, 24u32] { bytes.push((scope >> shift & 255).to_u8()) }
+            Address { family: AF_INET6, bytes }
+        },
+    }
+}
+
+/// The number of a network interface that is given by its number.
+priv fn zone_number(zone: str) -> u32 {
+    let number = 0u32
+    for i in 0..zone.len() { if zone.byte(i) >= 48 && zone.byte(i) <= 57 && number < 100000000 { number = number * 10 + (zone.byte(i) - 48).to_u32() } }
+    number
+}
+
+/// Of a file, or in the abstract space of Linux if it begins with a zero.
+priv fn path_address(path: [u8]) -> Address fails { Refused } {
+    if path.len() > 107 || path.len() == 0 { fail Refused { code: "ENAMETOOLONG" } }
+    let bytes: Vec<u8> = [AF_UNIX.to_u8(), 0]
+    bytes.push_bytes(path)
+    if path[0] != 0 { bytes.push(0) }
+    Address { family: AF_UNIX, bytes }
+}
+
+priv fn name_of(fd: i32, is_other: bool) -> str needs { World } fails { std.os.Errno } {
+    let bytes: [u8; 128] = [0; 128]
+    let size = Length { value: 128 }
+    let _ = if is_other { System.other_name(fd, mut bytes, mut size)? } else { System.own_name(fd, mut bytes, mut size)? }
+    let port = bytes[2].to_u64() << 8 | bytes[3].to_u64()
+    if bytes[0].to_i32() == AF_INET { return "[\"${std.sys.Ipv4Addr.from_octets([bytes[4], bytes[5], bytes[6], bytes[7]]).text()}\",${port},4]" }
+    if bytes[0].to_i32() == AF_INET6 {
+        let octets: [u8; 16] = [0; 16]
+        for i in 0..16 { octets[i] = bytes[8 + i] }
+        return "[\"${std.sys.Ipv6Addr.from_octets(octets).text()}\",${port},6]"
+    }
+    "null"
+}
+
+// ---------------------------------------------------------------------------
+// Sockets
+// ---------------------------------------------------------------------------
+
+/// Starts to connect, and answers the number of the socket.
+priv fn begin(fd: i32, address: Address) -> Reply needs { World } fails { std.os.Errno } {
+    let _ = System.connect(fd, address.bytes) catch {
+        std.os.Errno { code } => {
+            if code != EINPROGRESS {
+                let _ = try System.close(fd)
+                fail std.os.Errno { code }
+            }
+            0i32
+        },
+    }
+    .Json { text: "${fd}" }
+}
+
+priv fn listen(fd: i32, address: Address, backlog: u64) -> Reply needs { World } fails { std.os.Errno } {
+    try {
+        let _ = System.bind(fd, address.bytes)?
+        let _ = System.listen(fd, std.num.min(backlog, 65535).to_i32())?
+    } catch { std.os.Errno { code } => {
+        let _ = try System.close(fd)
+        fail std.os.Errno { code }
+    } }
+    .Json { text: "${fd}" }
+}
+
+priv fn set_number(fd: i32, level: i32, option: i32, value: i32) needs { World } fails { std.os.Errno } {
+    let _ = System.set_option(fd, level, option, Length { value }, 4)?
+}
+
+// ---------------------------------------------------------------------------
+// TLS
+// ---------------------------------------------------------------------------
+
+priv fn end_state(move state: SecureState) needs { World } {
+    match move state {
+        .Handshake { hs } => tls.io.Handshake.close(move hs),
+        // Says goodbye as far as that goes at once.
+        .Open { stream } => { let _ = tls.io.Shutdown.close(tls.io.Stream.shutdown_write(move stream)) },
+        .Broken { fd, why: _ } => std.sys.Net.close_quiet(move fd),
+    }
+}
+
+/// The state of a socket, which the caller puts back with `keep`.
+priv fn Network.take(mut n: Network, fd: i32) -> Option<SecureState> {
+    for i in 0..n.secured.len() {
+        if n.secured[i].fd != fd { continue }
+        let Secured { fd: _, state } = move (n.secured.swap_remove(i) ?? return .None)
+        return .Some(move state)
+    }
+    .None
+}
+
+priv fn Network.take_open(mut n: Network, fd: i32) -> tls.io.Stream fails { Refused } {
+    let .Some(state) = move n.take(fd) else { fail Refused { code: "EBADF" } }
+    match move state {
+        .Open { stream } => move stream,
+        other => { n.keep(fd, move other); fail Refused { code: "EBADF" } },
+    }
+}
+
+priv fn Network.keep(mut n: Network, fd: i32, move state: SecureState) { n.secured.push_linear(Secured { fd, state: move state }) }
+
+priv fn Network.forget(mut n: Network, fd: i32) needs { World } { if move n.take(fd) is .Some(state) { end_state(move state) } }
+
+priv fn Network.trusted(mut n: Network, given: Option<str>) -> tls.TrustStore needs { World } {
+    if given is .Some(pem) { return (try tls.TrustStore.from_pem(std.bytes.of_str(pem))).ok() ?? tls.TrustStore.new() }
+    if n.roots is .None { n.roots = .Some((try tls.TrustStore.system()).ok() ?? tls.TrustStore.new()) }
+    n.roots.clone() ?? tls.TrustStore.new()
+}
+
+priv fn Network.secure(mut n: Network, fd: i32, name: str, protocols: Vec<str>, certificates: Option<str>) -> Reply needs { World } fails { Refused } {
+    let server_name = tls.ServerName.parse(name) catch { _ => fail Refused { code: "ERR_TLS_INVALID_NAME" } }
+    let drawn = std.sys.Random.bytes(32) catch { _ => fail Refused { code: "EIO" } }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = drawn[i] }
+    let config = tls.ClientConfig { server_name, roots: n.trusted(certificates), alpn: protocols.clone(), sig_schemes: [] }
+    let hs = tls.io.Handshake.client_manual(move config, std.os.from_raw(fd), seed, std.sys.Clock.wall())
+    n.keep(fd, .Handshake { hs: move hs })
+    n.handshake(fd)?
+}
+
+/// Certificates and their key, for a server to show.
+priv fn Network.identity(mut n: Network, chain: str, key: str, protocols: Vec<str>) -> Reply fails { Refused } {
+    let own = tls.ServerIdentity.from_pem(std.bytes.of_str(chain), std.bytes.of_str(key), []) catch { error => fail Refused { code: identity_failure(error) } }
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [move own], fallback: .Some(0), alpn: protocols.clone() }) catch { error => fail Refused { code: identity_failure(error) } }
+    n.identities.push_linear(move server)
+    .Json { text: "${n.identities.len() - 1}" }
+}
+
+/// OpenSSL's codes, for what programs look at.
+priv fn identity_failure(error: tls.ServerConfigError) -> str {
+    match error {
+        .KeyMismatch => "ERR_OSSL_X509_KEY_VALUES_MISMATCH key values mismatch"
+        .EncryptedKey => "ERR_OSSL_PEM_BAD_PASSWORD_READ bad password read"
+        .UnsupportedKey => "ERR_OSSL_UNSUPPORTED unsupported kind of key"
+        .BadChain { .. } => "ERR_OSSL_X509_CERT_VERIFY_FAILED the chain of certificates is not in order"
+        _ => "ERR_OSSL_PEM_NO_START_LINE no start line"
+    }
+}
+
+priv fn Network.secure_server(mut n: Network, fd: i32, which: u64) -> Reply needs { World } fails { Refused } {
+    if which >= n.identities.len() { fail Refused { code: "ERR_SSL_NO_SUITABLE_SIGNATURE_ALGORITHM no certificate was given" } }
+    let drawn = std.sys.Random.bytes(32) catch { _ => fail Refused { code: "EIO" } }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = drawn[i] }
+    let hs = tls.io.Handshake.server_manual(n.identities[which], std.os.from_raw(fd), seed)
+    n.keep(fd, .Handshake { hs: move hs })
+    n.handshake(fd)?
+}
+
+priv fn Network.handshake(mut n: Network, fd: i32) -> Reply needs { World } fails { Refused } {
+    let .Some(state) = move n.take(fd) else { fail Refused { code: "EBADF" } }
+    match move state {
+        .Handshake { hs } => {
+            // The descriptor is closed when this fails, but the program goes on with its number: it gets one of its own.
+            let spare = System.control(fd, F_DUPFD_CLOEXEC, 0) ?? -1i32
+            match move (try tls.io.Handshake.advance(move hs)) {
+                .Ok(.Waiting { hs: next }) => {
+                    if spare >= 0 { let _ = try System.close(spare) }
+                    let wants = if next.wants_write() { "write" } else { "read" }
+                    n.keep(fd, .Handshake { hs: move next })
+                    json(wants)
+                },
+                .Ok(.Open { stream }) => {
+                    if spare >= 0 { let _ = try System.close(spare) }
+                    let protocol = stream.alpn() ?? ""
+                    n.keep(fd, .Open { stream: move stream })
+                    .Json { text: "[${std.json.encode<str>(protocol)}]" }
+                },
+                .Err(error) => {
+                    if spare >= 0 { let _ = System.duplicate(spare, fd, std.os.O_CLOEXEC) ?? 0i32; let _ = try System.close(spare) }
+                    let (code, why) = tls_failure(error)
+                    fail Refused { code: "${code} ${why}" }
+                },
+            }
+        },
+        other => { n.keep(fd, move other); fail Refused { code: "EINVAL" } },
+    }
+}
+
+/// Node's code for what went wrong, and its words.
+priv fn tls_failure(error: tls.Error) -> (str, str) {
+    match error {
+        .Cert { fault, .. } => match fault {
+            .UnknownIssuer => ("UNABLE_TO_VERIFY_LEAF_SIGNATURE", "unable to verify the first certificate"),
+            .NameMismatch | .NameConstraints => ("ERR_TLS_CERT_ALTNAME_INVALID", "Hostname/IP does not match certificate's altnames"),
+            .Expired => ("CERT_HAS_EXPIRED", "certificate has expired"),
+            .NotYetValid => ("CERT_NOT_YET_VALID", "certificate is not yet valid"),
+            _ => ("ERR_SSL_CERTIFICATE_VERIFY_FAILED", "certificate verify failed"),
+        },
+        .Truncated { .. } | .Io { .. } => ("ECONNRESET", "Client network socket disconnected before secure TLS connection was established"),
+        _ => ("ERR_SSL_HANDSHAKE_FAILURE", "TLS handshake failed"),
+    }
+}
+
+/// What has come: nothing at the end, and a refusal if there is nothing now.
+priv fn Network.read(mut n: Network, fd: i32) -> Reply needs { World } fails { Refused } {
+    let stream = n.take_open(fd)?
+    let plain = std.bytes.Bytes.new()
+    let (next, flow) = tls.io.Stream.read(move stream, mut plain)
+    n.keep(fd, .Open { stream: move next })
+    if !plain.is_empty() { return .Raw { bytes: std.bytes.Bytes.into_vec(plain) } }
+    match flow {
+        .Ended => .Raw { bytes: [] },
+        .Moved { .. } | .Blocked => fail Refused { code: "EAGAIN" },
+        // An end without a goodbye is one all the same, as Node takes it.
+        .Failed { error: .Truncated { .. } } => .Raw { bytes: [] },
+        .Failed { error } => fail Refused { code: "${tls_failure(error).0} read failed" },
+    }
+}
+
+/// How much of it was taken. It takes nothing while something from before has not gone out.
+priv fn Network.write(mut n: Network, fd: i32, bytes: [u8]) -> Reply needs { World } fails { Refused } {
+    let stream = n.take_open(fd)?
+    let (next, flow) = tls.io.Stream.write(move stream, bytes)
+    n.keep(fd, .Open { stream: move next })
+    match flow {
+        .Moved { n: taken } => .Json { text: "${taken}" },
+        .Blocked => .Json { text: "0" },
+        .Ended => fail Refused { code: "EPIPE" },
+        .Failed { error } => fail Refused { code: "${tls_failure(error).0} write failed" },
+    }
+}
+
+priv fn Network.flush(mut n: Network, fd: i32) -> Reply needs { World } fails { Refused } {
+    let stream = n.take_open(fd)?
+    let flushed = stream.flush()
+    n.keep(fd, .Open { stream: move stream })
+    match flushed {
+        .Done => .Json { text: "false" },
+        .Pending => .Json { text: "true" },
+        .Failed { error } => fail Refused { code: "${tls_failure(error).0} write failed" },
+    }
+}

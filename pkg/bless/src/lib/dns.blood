@@ -1,0 +1,682 @@
+/// `node:dns` of the command: asks the name servers of `/etc/resolv.conf` itself, after a look at `/etc/hosts`. The messages are in
+/// `dns_message.blood`.
+namespace ps
+
+priv const DNS_LOOKUP: i64 = 0
+priv const DNS_RESOLVE: i64 = 1
+priv const DNS_REVERSE: i64 = 2
+priv const DNS_NEW: i64 = 3
+priv const DNS_SERVERS: i64 = 4
+priv const DNS_SET_SERVERS: i64 = 5
+priv const DNS_CANCEL: i64 = 6
+priv const DNS_ORDER: i64 = 7
+priv const DNS_SET_ORDER: i64 = 8
+priv const DNS_SERVICE: i64 = 9
+priv const DNS_READY: i64 = 10
+priv const DNS_LATE: i64 = 11
+priv const DNS_LOOKED: i64 = 12
+priv const DNS_RESOLVED: i64 = 13
+priv const DNS_SETTLE: i64 = 14
+
+/// How often every server is asked, and how long it has for an answer, if resolv.conf does not say.
+priv const DNS_ATTEMPTS: i32 = 2
+priv const DNS_TIMEOUT_MS: f64 = 5000.0
+
+// The fields of a question that is being asked.
+/// The names to try, in this order: those of the search list as well.
+priv const QUERY_NAMES: u64 = 0
+priv const QUERY_KIND: u64 = 1
+priv const QUERY_SERVERS: u64 = 2
+priv const QUERY_TRIES: u64 = 3
+priv const QUERY_FD: u64 = 4
+priv const QUERY_TIMER: u64 = 5
+/// Gets the code of what went wrong, or null and the answers.
+priv const QUERY_DONE: u64 = 6
+priv const QUERY_ID: u64 = 7
+priv const QUERY_WITH_TTL: u64 = 8
+/// Over TCP: what has still to go out, and what has come.
+priv const QUERY_LEFT: u64 = 9
+priv const QUERY_CAME: u64 = 10
+priv const QUERY_READY: u64 = 11
+/// What went wrong with the last server.
+priv const QUERY_WHY: u64 = 12
+priv const QUERY_RESOLVER: u64 = 13
+priv const QUERY_FIELDS: u64 = 14
+
+/// Of a `Resolver`: its servers, or undefined for those of the system, its timeout and tries, and the questions that it asks now.
+priv const RESOLVER_SERVERS: u64 = 0
+priv const RESOLVER_TIMEOUT: u64 = 1
+priv const RESOLVER_TRIES: u64 = 2
+priv const RESOLVER_ASKS: u64 = 3
+
+/// The functions of a `Resolver`, and of the module, that ask for one kind of record.
+priv const RESOLVES: [(str, str); 12] = [
+    ("resolve4", "A"), ("resolve6", "AAAA"), ("resolveAny", "ANY"), ("resolveCaa", "CAA"), ("resolveCname", "CNAME"), ("resolveMx", "MX"),
+    ("resolveNaptr", "NAPTR"), ("resolveNs", "NS"), ("resolvePtr", "PTR"), ("resolveSoa", "SOA"), ("resolveSrv", "SRV"), ("resolveTxt", "TXT"),
+]
+
+priv fn dns_data(op: i64, detail: i64) -> i64 { lib_data(LIB_DNS, op, detail) }
+
+/// `detail` of the functions: 1 for those that answer with a promise, and from the second bit the place in `RESOLVES`.
+priv fn lib_dns_open(mut vm: Vm, host: Slot) -> Slot {
+    js_keep(mut vm, "host", host)
+    let out = js_object(mut vm)
+    let promises = js_object(mut vm)
+    lib_put(mut vm, out, "promises", val_obj(promises))
+    for (on, detail, class) in [(out, 0i64, CLASS_RESOLVER), (promises, 1i64, CLASS_PROMISE_RESOLVER)] {
+        lib_put_function(mut vm, on, "lookup", dns_data(DNS_LOOKUP, detail), 3u8)
+        lib_put_function(mut vm, on, "lookupService", dns_data(DNS_SERVICE, detail), 3u8)
+        for (name, op) in [("getDefaultResultOrder", DNS_ORDER), ("setDefaultResultOrder", DNS_SET_ORDER)] { lib_put_function(mut vm, on, name, dns_data(op, 0), 0u8) }
+        let (ctor, proto) = js_class(mut vm, "Resolver", class, dns_data(DNS_NEW, detail), 0u8, SLOT_UNDEF)
+        let _ = obj_delete_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true)
+        lib_put(mut vm, on, "Resolver", ctor)
+        for target in [on, proto] {
+            for (name, op) in [("getServers", DNS_SERVERS), ("setServers", DNS_SET_SERVERS), ("cancel", DNS_CANCEL)] { if name != "cancel" || target == proto { js_method(mut vm, target, name, dns_data(op, detail), 0u8, true) } }
+            js_method(mut vm, target, "resolve", dns_data(DNS_RESOLVE, detail | 256), 3u8, true)
+            js_method(mut vm, target, "reverse", dns_data(DNS_REVERSE, detail), 2u8, true)
+            for i in 0..RESOLVES.len() { js_method(mut vm, target, RESOLVES[i].0, dns_data(DNS_RESOLVE, detail | i.to_i64() << 1), 2u8, true) }
+        }
+    }
+    val_obj(out)
+}
+
+priv fn lib_dns(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    if op == DNS_READY { return query_ready(mut vm, first) }
+    if op == DNS_LATE {
+        js_set_field(mut vm, listener_at(vm, first), QUERY_TIMER, SLOT_UNDEF)
+        return query_next_server(mut vm, first, "ETIMEOUT")
+    }
+    if op == DNS_LOOKED { return lookup_one(mut vm, first, args) }
+    if op == DNS_RESOLVED { return dns_resolved(mut vm, args) }
+    if op == DNS_SETTLE {
+        let promise = val_as_id(first)
+        let way = bi_core_arg(args, 1)
+        let error = bi_core_arg(args, 2)
+        if !val_is_nullish(error) { prom_reject(mut vm, promise, error); return SLOT_UNDEF }
+        let answer = bi_core_arg(args, 3)
+        if val_is_str(way) {
+            // `lookup` without `all`, and `lookupService`, have two things to say.
+            let names = lib_text(vm, way).split(",")
+            let both = js_object(mut vm)
+            lib_put(mut vm, both, names[0], answer)
+            lib_put(mut vm, both, names[1], bi_core_arg(args, 4))
+            answer = val_obj(both)
+        }
+        prom_resolve(mut vm, promise, answer)
+        return SLOT_UNDEF
+    }
+    if op == DNS_ORDER { return dns_order(mut vm) }
+    if op == DNS_SET_ORDER {
+        if !dns_order_ok(mut vm, first, "dnsOrder") { return SLOT_UNDEF }
+        js_keep(mut vm, "dns order", first)
+        return SLOT_UNDEF
+    }
+    if op == DNS_NEW { return resolver_new(mut vm, first, detail == 1, is_new) }
+    if op == DNS_SERVERS {
+        let shown: Vec<Slot> = []
+        for server in dns_servers(mut vm, this_val) { shown.push(js_text(mut vm, if server.ends_with(":53") { server_parts(server).0 } else { server })) }
+        return js_array(mut vm, shown)
+    }
+    if op == DNS_SET_SERVERS { return resolver_set_servers(mut vm, this_val, first) }
+    if op == DNS_CANCEL {
+        let at = resolver_at(vm, this_val) ?? return SLOT_UNDEF
+        for query in js_list(mut vm, js_field(vm, at, RESOLVER_ASKS)) ?? return SLOT_UNDEF { let _ = query_done(mut vm, query, "ECANCELLED", SLOT_UNDEF) }
+        return SLOT_UNDEF
+    }
+    // The rest has a callback, or answers with a promise.
+    let given: Vec<Slot> = []
+    for arg in args { given.push(arg) }
+    if detail & 1 == 1 {
+        let promise = js_promise(mut vm)
+        vm_hold(mut vm, val_obj(promise))
+        let way = SLOT_UNDEF
+        if op == DNS_SERVICE { way = js_text(mut vm, "hostname,service") }
+        if op == DNS_LOOKUP {
+            let all = if val_is_obj(bi_core_arg(args, 1)) { js_get(mut vm, args[1], "all") ?? return js_rejected(mut vm) } else { SLOT_UNDEF }
+            if !ops_truthy(vm, all) { way = js_text(mut vm, "address,family") }
+        }
+        given.push(js_closure(mut vm, "", dns_data(DNS_SETTLE, 0), [val_obj(promise), way], 2u8))
+        let _ = dns_ask(mut vm, op, detail, this_val, given)
+        if vm.has_exception { return js_rejected(mut vm) }
+        return val_obj(promise)
+    }
+    dns_ask(mut vm, op, detail, this_val, given)
+}
+
+priv fn dns_ask(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let done = if args.is_empty() { SLOT_UNDEF } else { args[args.len() - 1] }
+    if !js_is_function(vm, done) { return lib_wrong_type(mut vm, "callback", "Function", done) }
+    let first = bi_core_arg(args, 0)
+    if op == DNS_LOOKUP { return dns_lookup(mut vm, first, if args.len() > 2 { args[1] } else { SLOT_UNDEF }, done) }
+    if !val_is_str(first) { return lib_wrong_type(mut vm, if op == DNS_RESOLVE { "name" } else if op == DNS_REVERSE { "ip" } else { "address" }, "string", first) }
+    let options = if args.len() > 2 { args[1] } else { SLOT_UNDEF }
+    let name = lib_text(vm, first)
+    if op == DNS_RESOLVE {
+        let which = detail >> 1 & 127
+        let kind = RESOLVES[which.to_u64()].1.clone()
+        if detail & 256 != 0 {
+            kind = if val_is_undef(options) { "A" } else { lib_text(vm, options) }
+            let shown = js_text(mut vm, "rrtype")
+            if !val_is_undef(options) && !val_is_str(options) { return lib_wrong_type(mut vm, "rrtype", "string", options) }
+            if dns_type(kind) == 0 { return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [shown, options]) }
+            options = SLOT_UNDEF
+        }
+        let with_ttl = if val_is_obj(options) { ops_truthy(vm, js_get(mut vm, options, "ttl") ?? return SLOT_UNDEF) } else { false }
+        dns_query(mut vm, this_val, [name], kind, with_ttl, first, done)
+        return SLOT_UNDEF
+    }
+    let .Some((version, bytes)) = address_bytes(name) else {
+        if op == DNS_SERVICE {
+            let shown = js_text(mut vm, "address")
+            return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [shown, first])
+        }
+        let error = dns_error(mut vm, "getHostByAddr", "EINVAL", first)
+        vm_throw(mut vm, error)
+        return SLOT_UNDEF
+    }
+    let port = if op == DNS_SERVICE { net_port(mut vm, options, "Port") ?? return SLOT_UNDEF } else { SLOT_UNDEF }
+    // An address from /etc/hosts has its names there.
+    for (ip, names) in hosts_read(mut vm) {
+        if address_bytes(ip) is .Some((_, own)) && address_order(own, bytes) == 0 {
+            let found: Vec<Slot> = []
+            for one in names { found.push(js_text(mut vm, one)) }
+            let list = js_array(mut vm, found)
+            dns_answer_soon(mut vm, if op == DNS_SERVICE { "getnameinfo" } else { "getHostByAddr" }, first, done, port, list)
+            return SLOT_UNDEF
+        }
+    }
+    let asked = js_closure(mut vm, "", dns_data(DNS_RESOLVED, 0), [js_text(mut vm, if op == DNS_SERVICE { "getnameinfo" } else { "getHostByAddr" }), first, done, port], 2u8)
+    query_start(mut vm, this_val, [dns_reversed(version, bytes)], "PTR", false, asked)
+    SLOT_UNDEF
+}
+
+/// `4.3.2.1.in-addr.arpa`: the name that says which names an address has.
+priv fn dns_reversed(version: i32, bytes: [u8; 16]) -> str {
+    let out = ""
+    if version == 4 {
+        for i in 0..4 { out.push("${bytes[15 - i]}.") }
+        return "${out}in-addr.arpa"
+    }
+    for i in 0..16 { out.push("${hex_of(bytes[15 - i].to_u32() & 15)}.${hex_of(bytes[15 - i].to_u32() >> 4)}.") }
+    "${out}ip6.arpa"
+}
+
+/// What `getaddrinfo` and the servers refuse, with the words of Node.
+priv fn dns_error(mut vm: Vm, syscall: str, code: str, host: Slot) -> Slot {
+    let where = if val_is_str(host) { " ${lib_text(vm, host)}" } else { "" }
+    let id = error_make(mut vm, vm.protos.error_proto, "${syscall} ${code}${where}", "Error")
+    vm_hold(mut vm, val_obj(id))
+    let is_lookup = syscall == "getaddrinfo"
+    lib_put(mut vm, id, "errno", if is_lookup { val_int(if code == "EAI_AGAIN" { -3001 } else { -3008 }) } else { SLOT_UNDEF })
+    let shown = js_text(mut vm, code)
+    lib_put(mut vm, id, "code", shown)
+    let call = js_text(mut vm, syscall)
+    lib_put(mut vm, id, "syscall", call)
+    if val_is_str(host) { lib_put(mut vm, id, "hostname", host) }
+    val_obj(id)
+}
+
+priv fn dns_query(mut vm: Vm, resolver: Slot, names: Vec<str>, kind: str, with_ttl: bool, asked: Slot, done: Slot) needs { Js } {
+    let syscall = js_text(mut vm, "query${kind[0..1]}${std.text.lower(kind[1..kind.len()])}")
+    let told = js_closure(mut vm, "", dns_data(DNS_RESOLVED, 0), [syscall, asked, done, SLOT_UNDEF], 2u8)
+    query_start(mut vm, resolver, names, kind, with_ttl, told)
+}
+
+/// Tells the callback of the program how a question went: `args` has the call, what was asked for, the callback, a port for
+/// `lookupService`, then the code and the answers.
+priv fn dns_resolved(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let (asked, done, port, code) = (args[1], args[2], args[3], bi_core_arg(args, 4))
+    let answer = bi_core_arg(args, 5)
+    if val_is_str(code) {
+        let error = dns_error(mut vm, lib_text(vm, args[0]), lib_text(vm, code), asked)
+        return js_call(mut vm, done, SLOT_UNDEF, [error]) ?? SLOT_UNDEF
+    }
+    if val_is_num(port) {
+        let service = js_text(mut vm, service_name(val_as_num(port).to_i32()))
+        return js_call(mut vm, done, SLOT_UNDEF, [SLOT_NULL, array_item(vm, answer, 0), service]) ?? SLOT_UNDEF
+    }
+    // There is one SOA record at most, and it comes by itself.
+    if lib_text(vm, args[0]) == "querySoa" { answer = array_item(vm, answer, 0) }
+    js_call(mut vm, done, SLOT_UNDEF, [SLOT_NULL, answer]) ?? SLOT_UNDEF
+}
+
+priv fn dns_answer_soon(mut vm: Vm, syscall: str, asked: Slot, done: Slot, port: Slot, answer: Slot) needs { Js } {
+    let call = js_text(mut vm, syscall)
+    let told = js_closure(mut vm, "", dns_data(DNS_RESOLVED, 0), [call, asked, done, port, SLOT_NULL, answer], 0u8)
+    let _ = js_host_call(mut vm, "nextTick", [told])
+}
+
+/// The names of the ports that programs most often ask for.
+priv fn service_name(port: i32) -> str {
+    let names: [(i32, str); 12] = [(21, "ftp"), (22, "ssh"), (25, "smtp"), (53, "domain"), (80, "http"), (110, "pop3"), (143, "imap"), (443, "https"), (993, "imaps"), (3306, "mysql"), (5432, "postgresql"), (6379, "redis")]
+    for (known, name) in names {
+        if known == port { return name.clone() }
+    }
+    "${port}"
+}
+
+// ---------------------------------------------------------------------------
+// The files of the system
+// ---------------------------------------------------------------------------
+
+priv fn system_lines(mut vm: Vm, path: str) -> Vec<Vec<str>> needs { Js } {
+    let name = js_text(mut vm, path)
+    let text = js_host_call(mut vm, "readText", [name]) ?? return []
+    let out: Vec<Vec<str>> = []
+    for line in lib_text(vm, text).split("\n") {
+        let words: Vec<str> = []
+        for word in line.split("#")[0].split(";")[0].replace("\t", " ").replace("\r", "").split(" ") { if word != "" { words.push(word.clone()) } }
+        if words.len() > 1 { out.push(words) }
+    }
+    out
+}
+
+priv fn hosts_read(mut vm: Vm) -> Vec<(str, Vec<str>)> needs { Js } {
+    let out: Vec<(str, Vec<str>)> = []
+    for line in system_lines(mut vm, "/etc/hosts") { out.push((line[0].clone(), line.slice(1, line.len()))) }
+    out
+}
+
+/// What `/etc/resolv.conf` says.
+priv struct ResolvConf { servers: Vec<str>, search: Vec<str>, dots: i32, timeout: f64, tries: i32 }
+
+priv fn resolv_conf(mut vm: Vm) -> ResolvConf needs { Js } {
+    let conf = ResolvConf { servers: [], search: [], dots: 1, timeout: DNS_TIMEOUT_MS, tries: DNS_ATTEMPTS }
+    for line in system_lines(mut vm, "/etc/resolv.conf") {
+        if line[0] == "nameserver" { conf.servers.push(server_words(line[1], 53)) }
+        if line[0] == "search" || line[0] == "domain" { conf.search = line.slice(1, line.len()) }
+        if line[0] != "options" { continue }
+        for option in line {
+            let parts = option.split(":")
+            if parts.len() != 2 { continue }
+            let value = digits_value(parts[1]) ?? continue
+            if parts[0] == "ndots" { conf.dots = value }
+            if parts[0] == "timeout" && value > 0 { conf.timeout = value.to_f64() * 1000.0 }
+            if parts[0] == "attempts" && value > 0 { conf.tries = value }
+        }
+    }
+    if conf.servers.is_empty() { conf.servers.push("127.0.0.1:53") }
+    conf
+}
+
+priv fn server_words(ip: str, port: i32) -> str { if ip.contains(":") { "[${ip}]:${port}" } else { "${ip}:${port}" } }
+
+/// The address and the port of `1.2.3.4:53` or `[::1]:53`.
+priv fn server_parts(server: str) -> (str, i32) {
+    if server.starts_with("[") {
+        let parts = server[1..server.len()].clone().split("]")
+        return (parts[0].clone(), if parts.len() > 1 && parts[1].len() > 1 { digits_value(parts[1][1..parts[1].len()]) ?? 0 } else { 53 })
+    }
+    if ip_version(server) == 6 { return (server.clone(), 53) }
+    let parts = server.split(":")
+    (parts[0].clone(), if parts.len() > 1 { digits_value(parts[1]) ?? 0 } else { 53 })
+}
+
+// ---------------------------------------------------------------------------
+// `Resolver`
+// ---------------------------------------------------------------------------
+
+priv fn resolver_new(mut vm: Vm, options: Slot, gives_promises: bool, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "Resolver") { return SLOT_UNDEF }
+    let (timeout, tries) = (SLOT_UNDEF, SLOT_UNDEF)
+    if val_is_obj(options) {
+        timeout = js_get(mut vm, options, "timeout") ?? return SLOT_UNDEF
+        tries = js_get(mut vm, options, "tries") ?? return SLOT_UNDEF
+        if !val_is_undef(timeout) && !val_is_num(timeout) { return lib_wrong_type(mut vm, "options.timeout", "number", timeout) }
+        if !val_is_undef(tries) && !val_is_num(tries) { return lib_wrong_type(mut vm, "options.tries", "number", tries) }
+    }
+    js_new(mut vm, if gives_promises { CLASS_PROMISE_RESOLVER } else { CLASS_RESOLVER }, true, [SLOT_UNDEF, timeout, tries, js_array(mut vm, [])]) ?? SLOT_UNDEF
+}
+
+priv fn resolver_at(vm: Vm, resolver: Slot) -> Option<u64> {
+    if js_record(vm, resolver, CLASS_RESOLVER) is .Some(at) { return .Some(at) }
+    js_record(vm, resolver, CLASS_PROMISE_RESOLVER)
+}
+
+/// The servers of a resolver, or those that the program has set for all, or else those of the system.
+priv fn dns_servers(mut vm: Vm, resolver: Slot) -> Vec<str> needs { Js } {
+    let own = js_kept(mut vm, "dns servers")
+    if resolver_at(vm, resolver) is .Some(at) && !val_is_undef(js_field(vm, at, RESOLVER_SERVERS)) { own = js_field(vm, at, RESOLVER_SERVERS) }
+    let out: Vec<str> = []
+    let i = 0u64
+    while val_is_str(array_item(vm, own, i)) { out.push(lib_text(vm, array_item(vm, own, i))); i += 1 }
+    if out.is_empty() { resolv_conf(mut vm).servers } else { out }
+}
+
+priv fn resolver_set_servers(mut vm: Vm, resolver: Slot, list: Slot) -> Slot needs { Js } {
+    if !bi_arr_is_array(vm, list) { return lib_wrong_type(mut vm, "servers", "Array", list) }
+    let servers: Vec<Slot> = []
+    for given in js_list(mut vm, list) ?? return SLOT_UNDEF {
+        if !val_is_str(given) { return lib_wrong_type(mut vm, "servers[${servers.len()}]", "string", given) }
+        let (ip, port) = server_parts(lib_text(vm, given))
+        if ip_version(ip) == 0 || port < 1 || port > 65535 {
+            let error = error_coded(mut vm, [js_text(mut vm, "ERR_INVALID_IP_ADDRESS"), js_text(mut vm, "Invalid IP address: ${lib_text(vm, given)}"), error_class(vm, "TypeError")]) ?? return SLOT_UNDEF
+            vm_throw(mut vm, error)
+            return SLOT_UNDEF
+        }
+        servers.push(js_text(mut vm, server_words(ip, port)))
+    }
+    let kept = js_array(mut vm, servers)
+    if resolver_at(vm, resolver) is .Some(at) { js_set_field(mut vm, at, RESOLVER_SERVERS, kept) } else { js_keep(mut vm, "dns servers", kept) }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// Asking
+// ---------------------------------------------------------------------------
+
+priv fn query_start(mut vm: Vm, resolver: Slot, names: Vec<str>, kind: str, with_ttl: bool, done: Slot) needs { Js } {
+    let servers: Vec<Slot> = []
+    for server in dns_servers(mut vm, resolver) { servers.push(js_text(mut vm, server)) }
+    let shown: Vec<Slot> = []
+    for name in names { shown.push(js_text(mut vm, name)) }
+    let fields: Vec<Slot> = std.Vec.filled<Slot>(QUERY_FIELDS, SLOT_UNDEF)
+    fields[QUERY_NAMES] = js_array(mut vm, shown)
+    fields[QUERY_KIND] = val_int(dns_type(kind))
+    fields[QUERY_SERVERS] = js_array(mut vm, servers)
+    fields[QUERY_TRIES] = val_int(0)
+    fields[QUERY_DONE] = done
+    fields[QUERY_WITH_TTL] = val_bool(with_ttl)
+    fields[QUERY_RESOLVER] = resolver
+    let query = js_new(mut vm, CLASS_QUERY, false, fields) ?? return
+    js_set_field(mut vm, listener_at(vm, query), QUERY_READY, js_closure(mut vm, "", dns_data(DNS_READY, 0), [query], 2u8))
+    if resolver_at(vm, resolver) is .Some(at) { array_push(mut vm, js_field(vm, at, RESOLVER_ASKS), query) }
+    let _ = query_send(mut vm, query, false)
+}
+
+priv fn query_get(vm: Vm, query: Slot, field: u64) -> Slot { js_field(vm, listener_at(vm, query), field) }
+
+priv fn query_set(mut vm: Vm, query: Slot, field: u64, value: Slot) { js_set_field(mut vm, listener_at(vm, query), field, value) }
+
+/// How long one server has, and how often all are asked.
+priv fn query_patience(mut vm: Vm, query: Slot) -> (f64, i32) needs { Js } {
+    let conf = resolv_conf(mut vm)
+    let (timeout, tries) = (conf.timeout, conf.tries)
+    if resolver_at(vm, query_get(vm, query, QUERY_RESOLVER)) is .Some(at) {
+        let (own, own_tries) = (js_field(vm, at, RESOLVER_TIMEOUT), js_field(vm, at, RESOLVER_TRIES))
+        if val_is_num(own) && val_as_num(own) > 0.0 { timeout = val_as_num(own) }
+        if val_is_num(own_tries) && val_as_num(own_tries) >= 1.0 { tries = val_as_num(own_tries).to_i32() }
+    }
+    (timeout, tries)
+}
+
+/// Asks the server whose turn it is for the first of the names.
+priv fn query_send(mut vm: Vm, query: Slot, over_tcp: bool) -> Slot needs { Js } {
+    let (timeout, tries) = query_patience(mut vm, query)
+    let servers = query_get(vm, query, QUERY_SERVERS)
+    let count = 0i32
+    while val_is_str(array_item(vm, servers, count.to_u64())) { count += 1 }
+    let turn = val_as_num(query_get(vm, query, QUERY_TRIES)).to_i32()
+    if turn >= count * tries { return query_done(mut vm, query, lib_text(vm, query_get(vm, query, QUERY_WHY)), SLOT_UNDEF) }
+    let (ip, port) = server_parts(lib_text(vm, array_item(vm, servers, (turn % count).to_u64())))
+    let id = (vm_now_ms() * 40503 + turn.to_i64() * 7919 + val_as_id(query).to_i64() * 31).to_i32() & 65535
+    let drawn = js_host_call(mut vm, "random", []) ?? return SLOT_UNDEF
+    if val_is_num(drawn) { id = (val_as_num(drawn) * 65536.0).to_i32() & 65535 }
+    query_set(mut vm, query, QUERY_ID, val_int(id))
+    let name = lib_text(vm, array_item(vm, query_get(vm, query, QUERY_NAMES), 0))
+    let kind = val_as_num(query_get(vm, query, QUERY_KIND)).to_i32()
+    let .Some(message) = dns_question(name, kind, id) else { return query_done(mut vm, query, "EBADNAME", SLOT_UNDEF) }
+    let where = js_text(mut vm, ip)
+    let answer = host_ask(mut vm, "net", SLOT_NULL, if over_tcp { "connect" } else { "datagram" }, [where, val_int(port)]) ?? return SLOT_UNDEF
+    if host_refused(mut vm, answer) is .Some(_) { return query_next_server(mut vm, query, "ECONNREFUSED") }
+    query_set(mut vm, query, QUERY_FD, answer)
+    let late = js_closure(mut vm, "", dns_data(DNS_LATE, 0), [query], 0u8)
+    let timer = js_host_call(mut vm, "startWait", [late, val_num(timeout)]) ?? return SLOT_UNDEF
+    query_set(mut vm, query, QUERY_TIMER, timer)
+    if over_tcp {
+        // With its length before it, once there is a connection.
+        let whole: Vec<u8> = [(message.len() >> 8).to_u8(), (message.len() & 255).to_u8()]
+        whole.push_bytes(message)
+        query_set(mut vm, query, QUERY_LEFT, buf_made(mut vm, move whole))
+        query_set(mut vm, query, QUERY_CAME, buf_made(mut vm, []))
+        let _ = js_host_call(mut vm, "watch", [answer, SLOT_FALSE, SLOT_TRUE, SLOT_TRUE, query_get(vm, query, QUERY_READY)])
+        return SLOT_UNDEF
+    }
+    let bytes = buf_made(mut vm, move message)
+    vm_hold(mut vm, bytes)
+    let sent = host_ask(mut vm, "process", bytes, "write", [answer]) ?? return SLOT_UNDEF
+    if host_refused(mut vm, sent) is .Some(_) { return query_next_server(mut vm, query, "ECONNREFUSED") }
+    let _ = js_host_call(mut vm, "watch", [answer, SLOT_TRUE, SLOT_FALSE, SLOT_TRUE, query_get(vm, query, QUERY_READY)])
+    SLOT_UNDEF
+}
+
+/// Lets go of the socket and the timer.
+priv fn query_stop(mut vm: Vm, query: Slot) needs { Js } {
+    let (timer, fd) = (query_get(vm, query, QUERY_TIMER), query_get(vm, query, QUERY_FD))
+    if !val_is_undef(timer) { let _ = js_host_call(mut vm, "stopTimer", [timer]) }
+    if val_is_num(fd) {
+        let _ = js_host_call(mut vm, "unwatch", [fd])
+        let _ = host_ask(mut vm, "process", SLOT_NULL, "close", [fd])
+    }
+    for field in [QUERY_TIMER, QUERY_FD, QUERY_LEFT, QUERY_CAME] { query_set(mut vm, query, field, SLOT_UNDEF) }
+}
+
+priv fn query_next_server(mut vm: Vm, query: Slot, why: str) -> Slot needs { Js } {
+    query_stop(mut vm, query)
+    if vm.has_exception { return SLOT_UNDEF }
+    let shown = js_text(mut vm, why)
+    query_set(mut vm, query, QUERY_WHY, shown)
+    query_set(mut vm, query, QUERY_TRIES, val_num(val_as_num(query_get(vm, query, QUERY_TRIES)) + 1.0))
+    query_send(mut vm, query, false)
+}
+
+priv fn query_done(mut vm: Vm, query: Slot, code: str, answers: Slot) -> Slot needs { Js } {
+    let done = query_get(vm, query, QUERY_DONE)
+    if val_is_undef(done) { return SLOT_UNDEF }
+    vm_hold(mut vm, done)
+    query_stop(mut vm, query)
+    query_set(mut vm, query, QUERY_DONE, SLOT_UNDEF)
+    if resolver_at(vm, query_get(vm, query, QUERY_RESOLVER)) is .Some(at) {
+        let left: Vec<Slot> = []
+        for other in js_list(mut vm, js_field(vm, at, RESOLVER_ASKS)) ?? return SLOT_UNDEF { if other != query { left.push(other) } }
+        js_set_field(mut vm, at, RESOLVER_ASKS, js_array(mut vm, left))
+    }
+    let shown = if code == "" { SLOT_NULL } else { js_text(mut vm, code) }
+    // A question that ended before it was sent must not call back while the program still asks.
+    if val_as_num(query_get(vm, query, QUERY_TRIES)) == 0.0 && val_is_undef(query_get(vm, query, QUERY_ID)) { let _ = js_host_call(mut vm, "nextTick", [done, shown, answers]); return SLOT_UNDEF }
+    js_call(mut vm, done, SLOT_UNDEF, [shown, answers]) ?? SLOT_UNDEF
+}
+
+priv fn query_ready(mut vm: Vm, query: Slot) -> Slot needs { Js } {
+    let fd = query_get(vm, query, QUERY_FD)
+    if !val_is_num(fd) { return SLOT_UNDEF }
+    let is_tcp = !val_is_undef(query_get(vm, query, QUERY_CAME))
+    let left = query_get(vm, query, QUERY_LEFT)
+    if !val_is_undef(left) {
+        let sent = host_ask(mut vm, "process", left, "write", [fd]) ?? return SLOT_UNDEF
+        if host_refused(mut vm, sent) is .Some(code) { return if code == "EAGAIN" { SLOT_UNDEF } else { query_next_server(mut vm, query, "ECONNREFUSED") } }
+        // A question fits into what a new connection takes at once.
+        query_set(mut vm, query, QUERY_LEFT, SLOT_UNDEF)
+        return js_host_call(mut vm, "watch", [fd, SLOT_TRUE, SLOT_FALSE, SLOT_TRUE, query_get(vm, query, QUERY_READY)]) ?? SLOT_UNDEF
+    }
+    let came = host_ask(mut vm, "process", SLOT_NULL, "read", [fd, val_int(READ_AT_ONCE)]) ?? return SLOT_UNDEF
+    if host_refused(mut vm, came) is .Some(code) { return if code == "EAGAIN" { SLOT_UNDEF } else { query_next_server(mut vm, query, "ECONNREFUSED") } }
+    vm_hold(mut vm, came)
+    let range = buf_range(mut vm, came) ?? return SLOT_UNDEF
+    let whole: Vec<u8> = []
+    if is_tcp {
+        if range.from == range.to { return query_next_server(mut vm, query, "ECONNRESET") }
+        let before = buf_range(mut vm, query_get(vm, query, QUERY_CAME)) ?? return SLOT_UNDEF
+        whole.push_bytes(buf_view(vm, before))
+    }
+    whole.push_bytes(buf_view(vm, range))
+    let from = if is_tcp { 2u64 } else { 0 }
+    if is_tcp && whole.len() < 2 + dns_short(whole, 0).to_u64() {
+        query_set(mut vm, query, QUERY_CAME, buf_made(mut vm, move whole))
+        return SLOT_UNDEF
+    }
+    let id = val_as_num(query_get(vm, query, QUERY_ID)).to_i32()
+    let kind = val_as_num(query_get(vm, query, QUERY_KIND)).to_i32()
+    match dns_answer(mut vm, whole[from..whole.len()], id, kind, query_get(vm, query, QUERY_WITH_TTL) == SLOT_TRUE) {
+        .Other => SLOT_UNDEF
+        .CutOff => { query_stop(mut vm, query); query_send(mut vm, query, true) }
+        .Records { all } => { let list = js_array(mut vm, all); query_done(mut vm, query, "", list) }
+        .Failed { code } => {
+            if code != "ENOTFOUND" && code != "ENODATA" { return query_next_server(mut vm, query, code) }
+            // The next of the search list. That a name is there without such a record counts more than that others are not.
+            let names = query_get(vm, query, QUERY_NAMES)
+            let _ = array_shift(mut vm, names)
+            let said = if lib_text(vm, query_get(vm, query, QUERY_WHY)) == "ENODATA" { "ENODATA" } else { code }
+            if val_is_undef(array_item(vm, names, 0)) { return query_done(mut vm, query, said, SLOT_UNDEF) }
+            query_stop(mut vm, query)
+            let shown = js_text(mut vm, said)
+            query_set(mut vm, query, QUERY_WHY, shown)
+            query_send(mut vm, query, false)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `lookup`
+// ---------------------------------------------------------------------------
+
+// What a lookup has gathered: the callback, whether all are wanted, the order, the name, and the answers for IPv4 and IPv6.
+priv const LOOKUP_DONE: u64 = 0
+priv const LOOKUP_ALL: u64 = 1
+priv const LOOKUP_ORDER: u64 = 2
+priv const LOOKUP_NAME: u64 = 3
+priv const LOOKUP_FOUR: u64 = 4
+priv const LOOKUP_SIX: u64 = 5
+priv const LOOKUP_WAITS: u64 = 6
+priv const LOOKUP_WHY: u64 = 7
+
+priv fn dns_order(mut vm: Vm) -> Slot {
+    let kept = js_kept(mut vm, "dns order")
+    if val_is_str(kept) { kept } else { js_text(mut vm, "verbatim") }
+}
+
+priv fn dns_order_ok(mut vm: Vm, order: Slot, name: str) -> bool needs { Js } {
+    let text = lib_text(vm, order)
+    if text == "verbatim" || text == "ipv4first" || text == "ipv6first" { return true }
+    let shown = js_text(mut vm, name)
+    let words = js_text(mut vm, "must be one of: 'verbatim', 'ipv4first', 'ipv6first'")
+    let _ = lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [shown, order, words])
+    false
+}
+
+priv fn dns_lookup(mut vm: Vm, host: Slot, options: Slot, done: Slot) -> Slot needs { Js } {
+    if !val_is_nullish(host) && host != SLOT_FALSE && !val_is_str(host) { return lib_wrong_type(mut vm, "hostname", "string", host) }
+    let family = options
+    let (all, order) = (SLOT_FALSE, dns_order(mut vm))
+    if val_is_obj(options) {
+        family = js_get(mut vm, options, "family") ?? return SLOT_UNDEF
+        all = val_bool(ops_truthy(vm, js_get(mut vm, options, "all") ?? return SLOT_UNDEF))
+        let given = js_get(mut vm, options, "order") ?? return SLOT_UNDEF
+        let verbatim = js_get(mut vm, options, "verbatim") ?? return SLOT_UNDEF
+        if verbatim == SLOT_FALSE { order = js_text(mut vm, "ipv4first") }
+        if verbatim == SLOT_TRUE { order = js_text(mut vm, "verbatim") }
+        if !val_is_undef(given) {
+            if !dns_order_ok(mut vm, given, "options.order") { return SLOT_UNDEF }
+            order = given
+        }
+    }
+    let wanted = match lib_text(vm, family) { "IPv4" => 4, "IPv6" => 6, _ => if val_is_num(family) { val_as_num(family).to_i32() } else { 0 } }
+    if !val_is_nullish(family) && wanted != 4 && wanted != 6 && !(val_is_num(family) && val_as_num(family) == 0.0) {
+        let shown = js_text(mut vm, if val_is_obj(options) { "options.family" } else { "family" })
+        let words = js_text(mut vm, "must be one of: 0, 4, 6")
+        return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [shown, family, words])
+    }
+    let name = lib_text(vm, host)
+    let state: Vec<Slot> = [done, all, order, host, js_array(mut vm, []), js_array(mut vm, []), val_int(0), SLOT_UNDEF]
+    let looked = js_array(mut vm, state)
+    let version = ip_version(name)
+    if version > 0 || name == "" {
+        if version > 0 { array_push(mut vm, array_item(vm, looked, if version == 6 { LOOKUP_SIX } else { LOOKUP_FOUR }), host) }
+        return lookup_done(mut vm, looked, name == "")
+    }
+    let own = std.text.lower(if name.ends_with(".") { name[0..name.len() - 1].clone() } else { name })
+    let is_found = false
+    for (ip, names) in hosts_read(mut vm) {
+        let is_it = false
+        for one in names { if std.text.lower(one) == own { is_it = true } }
+        let kind = ip_version(ip)
+        if !is_it || kind == 0 || wanted != 0 && kind != wanted { continue }
+        is_found = true
+        let shown = js_text(mut vm, ip)
+        array_push(mut vm, array_item(vm, looked, if kind == 6 { LOOKUP_SIX } else { LOOKUP_FOUR }), shown)
+    }
+    // That name never leaves the machine (RFC 6761).
+    if !is_found && (own == "localhost" || own.ends_with(".localhost")) {
+        is_found = true
+        for (kind, ip) in [(4i32, "127.0.0.1"), (6, "::1")] {
+            if wanted != 0 && kind != wanted { continue }
+            let shown = js_text(mut vm, ip)
+            array_push(mut vm, array_item(vm, looked, if kind == 6 { LOOKUP_SIX } else { LOOKUP_FOUR }), shown)
+        }
+    }
+    if is_found { return lookup_done(mut vm, looked, false) }
+    let names: Vec<str> = []
+    let conf = resolv_conf(mut vm)
+    let dots = own.split(".").len().to_i32() - 1
+    if name.ends_with(".") || dots >= conf.dots { names.push(own.clone()) }
+    if !name.ends_with(".") { for domain in conf.search { if domain != "." { names.push("${own}.${domain}") } } }
+    if names.is_empty() || !name.ends_with(".") && dots < conf.dots { names.push(own) }
+    let kinds: Vec<(i32, str)> = []
+    for (kind, record) in [(4i32, "A"), (6, "AAAA")] { if wanted == 0 || wanted == kind { kinds.push((kind, record.clone())) } }
+    array_put(mut vm, looked, LOOKUP_WAITS, val_int(kinds.len().to_i32()))
+    for (kind, record) in kinds {
+        let told = js_closure(mut vm, "", dns_data(DNS_LOOKED, 0), [looked, val_int(kind)], 2u8)
+        query_start(mut vm, SLOT_UNDEF, names, record, false, told)
+        if vm.has_exception { return SLOT_UNDEF }
+    }
+    SLOT_UNDEF
+}
+
+/// Changes an element of an array that the library made for itself.
+priv fn array_put(mut vm: Vm, array: Slot, i: u64, value: Slot) {
+    let at = vm.heap.objs[val_as_id(array)].payload.to_u64()
+    vm.heap.arrays[at][i] = value
+}
+
+/// The answer for one of the two kinds of address has come: `args` has the lookup, the kind, the code and the answers.
+priv fn lookup_one(mut vm: Vm, looked: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let is_six = val_as_num(args[1]) == 6.0
+    if val_is_str(bi_core_arg(args, 2)) { array_put(mut vm, looked, LOOKUP_WHY, args[2]) } else { array_put(mut vm, looked, if is_six { LOOKUP_SIX } else { LOOKUP_FOUR }, bi_core_arg(args, 3)) }
+    let waits = val_as_num(array_item(vm, looked, LOOKUP_WAITS)).to_i32() - 1
+    array_put(mut vm, looked, LOOKUP_WAITS, val_int(waits))
+    if waits > 0 { return SLOT_UNDEF }
+    lookup_done(mut vm, looked, false)
+}
+
+/// Tells what was found, once what runs now is done. Of nothing at all (`lookup("")`) it says null.
+priv fn lookup_done(mut vm: Vm, looked: Slot, is_nothing: bool) -> Slot needs { Js } {
+    let (done, wants_all) = (array_item(vm, looked, LOOKUP_DONE), array_item(vm, looked, LOOKUP_ALL) == SLOT_TRUE)
+    let (four, six) = (array_item(vm, looked, LOOKUP_FOUR), array_item(vm, looked, LOOKUP_SIX))
+    if is_nothing { return js_host_call(mut vm, "nextTick", if wants_all { [done, SLOT_NULL, js_array(mut vm, [])] } else { [done, SLOT_NULL, SLOT_NULL, val_int(4)] }) ?? SLOT_UNDEF }
+    if val_is_undef(array_item(vm, four, 0)) && val_is_undef(array_item(vm, six, 0)) {
+        let why = lib_text(vm, array_item(vm, looked, LOOKUP_WHY))
+        let error = dns_error(mut vm, "getaddrinfo", if why == "" || why == "ENOTFOUND" || why == "ENODATA" || why == "EBADNAME" { "ENOTFOUND" } else { "EAI_AGAIN" }, array_item(vm, looked, LOOKUP_NAME))
+        return js_host_call(mut vm, "nextTick", [done, error]) ?? SLOT_UNDEF
+    }
+    let six_first = match lib_text(vm, array_item(vm, looked, LOOKUP_ORDER)) {
+        "ipv4first" => false
+        "ipv6first" => true
+        _ => val_is_undef(array_item(vm, four, 0)) || lookup_reaches(mut vm, array_item(vm, six, 0))
+    }
+    let found: Vec<Slot> = []
+    let kinds: [(Slot, i32); 2] = if six_first { [(six, 6), (four, 4)] } else { [(four, 4), (six, 6)] }
+    for (list, family) in kinds {
+        let i = 0u64
+        while !val_is_undef(array_item(vm, list, i)) {
+            let ip = array_item(vm, list, i)
+            if !wants_all { return js_host_call(mut vm, "nextTick", [done, SLOT_NULL, ip, val_int(family)]) ?? SLOT_UNDEF }
+            let one = js_object(mut vm)
+            lib_put(mut vm, one, "address", ip)
+            lib_put(mut vm, one, "family", val_int(family))
+            found.push(val_obj(one))
+            i += 1
+        }
+    }
+    let answer = js_array(mut vm, found)
+    js_host_call(mut vm, "nextTick", [done, SLOT_NULL, answer]) ?? SLOT_UNDEF
+}
+
+/// Whether there is a way to an IPv6 address from here: a socket for datagrams tells without sending anything.
+priv fn lookup_reaches(mut vm: Vm, ip: Slot) -> bool needs { Js } {
+    if !val_is_str(ip) { return false }
+    let answer = host_ask(mut vm, "net", SLOT_NULL, "datagram", [ip, val_int(53)]) ?? return false
+    if !val_is_num(answer) { return false }
+    let _ = host_ask(mut vm, "process", SLOT_NULL, "close", [answer])
+    true
+}

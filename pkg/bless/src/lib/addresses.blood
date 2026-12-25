@@ -1,0 +1,285 @@
+/// The addresses of `node:net`: `isIP`, `BlockList` and `SocketAddress`.
+namespace ps
+
+priv const ADDRESS_IS_IP: i64 = 0
+priv const ADDRESS_NEW_LIST: i64 = 1
+priv const ADDRESS_ADD: i64 = 2
+priv const ADDRESS_RANGE: i64 = 3
+priv const ADDRESS_SUBNET: i64 = 4
+priv const ADDRESS_CHECK: i64 = 5
+priv const ADDRESS_RULES: i64 = 6
+priv const ADDRESS_IS_LIST: i64 = 7
+priv const ADDRESS_NEW: i64 = 8
+priv const ADDRESS_GET: i64 = 9
+priv const ADDRESS_PARSE: i64 = 10
+priv const ADDRESS_IS_ADDRESS: i64 = 11
+priv const ADDRESS_FROM_JSON: i64 = 12
+
+/// The words of the rules, the newest first, and beside each its kind (4 or 6) with the first and the last address, as bytes.
+priv const LIST_TEXTS: u64 = 0
+priv const LIST_RULES: u64 = 1
+
+priv const SOCKET_ADDRESS_FIELDS: [str; 4] = ["address", "port", "family", "flowlabel"]
+
+priv fn address_data(op: i64, detail: i64) -> i64 { lib_data(LIB_ADDRESSES, op, detail) }
+
+priv fn lib_addresses_open(mut vm: Vm) -> Slot {
+    let out = js_object(mut vm)
+    for (name, detail) in [("isIP", 0i64), ("isIPv4", 4), ("isIPv6", 6)] { lib_put_function(mut vm, out, name, address_data(ADDRESS_IS_IP, detail), 1u8) }
+    let (list, proto) = js_class(mut vm, "BlockList", CLASS_BLOCK_LIST, address_data(ADDRESS_NEW_LIST, 0), 0u8, SLOT_UNDEF)
+    let _ = obj_delete_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true)
+    js_method(mut vm, val_as_id(list), "isBlockList", address_data(ADDRESS_IS_LIST, 0), 1u8, false)
+    for (name, op, length) in [("addAddress", ADDRESS_ADD, 1u8), ("addRange", ADDRESS_RANGE, 2u8), ("addSubnet", ADDRESS_SUBNET, 2u8), ("check", ADDRESS_CHECK, 1u8), ("toJSON", ADDRESS_RULES, 0u8), ("fromJSON", ADDRESS_FROM_JSON, 1u8)] {
+        js_method(mut vm, proto, name, address_data(op, 0), length, false)
+    }
+    js_accessor(mut vm, proto, "rules", address_data(ADDRESS_RULES, 0), 0, false)
+    lib_put(mut vm, out, "BlockList", list)
+    let (address, own) = js_class(mut vm, "SocketAddress", CLASS_SOCKET_ADDRESS, address_data(ADDRESS_NEW, 0), 0u8, SLOT_UNDEF)
+    let _ = obj_delete_prop(mut vm.heap, own, SYM_TO_STRING_TAG, true)
+    js_method(mut vm, val_as_id(address), "isSocketAddress", address_data(ADDRESS_IS_ADDRESS, 0), 1u8, false)
+    js_method(mut vm, val_as_id(address), "parse", address_data(ADDRESS_PARSE, 0), 1u8, false)
+    for i in 0..SOCKET_ADDRESS_FIELDS.len() { js_accessor(mut vm, own, SOCKET_ADDRESS_FIELDS[i], address_data(ADDRESS_GET, i.to_i64()), 0, false) }
+    lib_put(mut vm, out, "SocketAddress", address)
+    val_obj(out)
+}
+
+priv fn lib_addresses(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    if op == ADDRESS_IS_IP {
+        let version = if val_is_str(first) { ip_version(lib_text(vm, first)).to_i64() } else { 0 }
+        return if detail == 0 { val_int(version.to_i32()) } else { val_bool(version == detail) }
+    }
+    if op == ADDRESS_IS_LIST { return val_bool(js_record(vm, first, CLASS_BLOCK_LIST) is .Some(_)) }
+    if op == ADDRESS_IS_ADDRESS { return val_bool(js_record(vm, first, CLASS_SOCKET_ADDRESS) is .Some(_)) }
+    if op == ADDRESS_NEW_LIST {
+        if !js_is_new(mut vm, is_new, "BlockList") { return SLOT_UNDEF }
+        return js_new(mut vm, CLASS_BLOCK_LIST, true, [js_array(mut vm, []), js_array(mut vm, [])]) ?? SLOT_UNDEF
+    }
+    if op == ADDRESS_NEW { return socket_address_new(mut vm, first, is_new) }
+    if op == ADDRESS_PARSE { return socket_address_parse(mut vm, first) }
+    if op == ADDRESS_GET {
+        let at = js_this(mut vm, this_val, CLASS_SOCKET_ADDRESS) ?? return SLOT_UNDEF
+        return js_field(vm, at, detail.to_u64())
+    }
+    let at = js_this(mut vm, this_val, CLASS_BLOCK_LIST) ?? return SLOT_UNDEF
+    if op == ADDRESS_RULES { return js_array(mut vm, js_list(mut vm, js_field(vm, at, LIST_TEXTS)) ?? return SLOT_UNDEF) }
+    if op == ADDRESS_CHECK {
+        let .Some((kind, wanted)) = address_given(mut vm, first, "address", bi_core_arg(args, 1)) else { return SLOT_UNDEF }
+        return val_bool(list_has(mut vm, js_field(vm, at, LIST_RULES), kind, wanted))
+    }
+    if op == ADDRESS_FROM_JSON {
+        for rule in js_list(mut vm, first) ?? return SLOT_UNDEF { if !list_read_rule(mut vm, at, lib_text(vm, rule)) { return SLOT_UNDEF } }
+        return SLOT_UNDEF
+    }
+    if op == ADDRESS_ADD {
+        let (kind, bytes) = address_given(mut vm, first, "address", bi_core_arg(args, 1)) ?? return SLOT_UNDEF
+        list_add(mut vm, at, kind, bytes, bytes, "Address: IPv${kind} ${address_words(kind, bytes)}")
+    }
+    if op == ADDRESS_RANGE {
+        let (kind, from) = address_given(mut vm, first, "start", bi_core_arg(args, 2)) ?? return SLOT_UNDEF
+        let (_, to) = address_given(mut vm, bi_core_arg(args, 1), "end", bi_core_arg(args, 2)) ?? return SLOT_UNDEF
+        if address_order(from, to) > 0 {
+            let name = js_text(mut vm, "start")
+            let words = js_text(mut vm, "must come before end")
+            return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [name, first, words])
+        }
+        list_add(mut vm, at, kind, from, to, "Range: IPv${kind} ${address_words(kind, from)}-${address_words(kind, to)}")
+    }
+    if op == ADDRESS_SUBNET {
+        let (kind, base) = address_given(mut vm, first, "network", bi_core_arg(args, 2)) ?? return SLOT_UNDEF
+        let bits = bi_core_arg(args, 1)
+        let most: i32 = if kind == 4 { 32 } else { 128 }
+        if !val_is_num(bits) { return lib_wrong_type(mut vm, "prefix", "number", bits) }
+        if !is_whole(bits) || val_as_num(bits) < 0.0 || val_as_num(bits) > most.to_f64() { return lib_out_of_range(mut vm, "prefix", ">= 0 && <= ${most}", bits) }
+        list_add_subnet(mut vm, at, kind, base, val_as_num(bits).to_i32())
+    }
+    SLOT_UNDEF
+}
+
+/// An address as 16 bytes, an IPv4 one in the last four; none for what is no address.
+priv fn address_bytes(text: str) -> Option<(i32, [u8; 16])> {
+    let bytes: [u8; 16] = [0; 16]
+    let bare = if text.contains("%") { text.split("%")[0].clone() } else { text.clone() }
+    match (try std.sys.IpAddr.parse(bare)).ok() {
+        .Some(.V4(address)) => { let four = address.octets(); for i in 0..4 { bytes[12 + i] = four[i] }; .Some((4, bytes)) }
+        .Some(.V6(address)) => .Some((6, address.octets()))
+        .None => .None
+    }
+}
+
+/// The address that an argument is, of the family `ipv4` or `ipv6` that is said beside it, or a `SocketAddress`.
+priv fn address_given(mut vm: Vm, given: Slot, name: str, family: Slot) -> Option<(i32, [u8; 16])> needs { Js } {
+    let text = lib_text(vm, given)
+    let wanted = address_family(mut vm, family, "family") ?? return .None
+    if js_record(vm, given, CLASS_SOCKET_ADDRESS) is .Some(at) {
+        text = lib_text(vm, js_field(vm, at, 0))
+        wanted = if lib_text(vm, js_field(vm, at, 2)) == "ipv6" { 6 } else { 4 }
+    } else if !val_is_str(given) {
+        let _ = lib_wrong_type(mut vm, name, "string", given)
+        return .None
+    }
+    if address_bytes(text) is .Some((kind, bytes)) && kind == wanted { return .Some((kind, bytes)) }
+    let _ = lib_fail(mut vm, "ERR_INVALID_ADDRESS", [])
+    .None
+}
+
+priv fn address_family(mut vm: Vm, given: Slot, name: str) -> Option<i32> needs { Js } {
+    if val_is_undef(given) { return .Some(4) }
+    if !val_is_str(given) { let _ = lib_wrong_type(mut vm, name, "string", given); return .None }
+    let text = std.text.lower(lib_text(vm, given))
+    if text == "ipv4" { return .Some(4) }
+    if text == "ipv6" { return .Some(6) }
+    let shown = js_text(mut vm, name)
+    let _ = lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [shown, given])
+    .None
+}
+
+priv fn address_order(a: [u8; 16], b: [u8; 16]) -> i32 {
+    for i in 0..16 { if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } } }
+    0
+}
+
+/// As the system writes it: the longest run of zeros in an IPv6 address is left out.
+priv fn address_words(kind: i32, bytes: [u8; 16]) -> str {
+    if kind == 4 { return "${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}" }
+    let groups: [u32; 8] = [0; 8]
+    for i in 0..8 { groups[i] = bytes[i * 2].to_u32() << 8 | bytes[i * 2 + 1].to_u32() }
+    let (from, length) = (8u64, 1u64)
+    let run = 0u64
+    for i in 0..8 {
+        run = if groups[i] == 0 { run + 1 } else { 0 }
+        if run > length { length = run; from = i + 1 - run }
+    }
+    let out = ""
+    let i = 0u64
+    while i < 8 {
+        if i == from { out.push("::"); i += length; continue }
+        if i > 0 && !(from < 8 && i == from + length) { out.push(":") }
+        out.push(std.text.lower(hex_of(groups[i])))
+        i += 1
+    }
+    out
+}
+
+priv fn hex_of(value: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for shift in [12u32, 8, 4, 0] {
+        let digit = (value >> shift & 15).to_u64()
+        if digit > 0 || out != "" || shift == 0 { out.push(digits[digit..digit + 1]) }
+    }
+    out
+}
+
+priv fn list_add(mut vm: Vm, at: u64, kind: i32, from: [u8; 16], to: [u8; 16], words: str) {
+    let rule: Vec<u8> = [kind.to_u8()]
+    for byte in from { rule.push(byte) }
+    for byte in to { rule.push(byte) }
+    let made = buf_made(mut vm, move rule)
+    let text = js_text(mut vm, words)
+    array_unshift(mut vm, js_field(vm, at, LIST_RULES), made)
+    array_unshift(mut vm, js_field(vm, at, LIST_TEXTS), text)
+}
+
+priv fn list_add_subnet(mut vm: Vm, at: u64, kind: i32, base: [u8; 16], prefix: i32) {
+    let (from, to) = (base, base)
+    // The bits of an IPv4 address are the last ones.
+    let first = prefix + (if kind == 4 { 96 } else { 0 })
+    for bit in first..128 {
+        let mask = 128u8 >> (bit % 8).to_u8()
+        from[(bit / 8).to_u64()] = from[(bit / 8).to_u64()] & (255u8 ^ mask)
+        to[(bit / 8).to_u64()] = to[(bit / 8).to_u64()] | mask
+    }
+    list_add(mut vm, at, kind, from, to, "Subnet: IPv${kind} ${address_words(kind, from)}/${prefix}")
+}
+
+/// A rule as `rules` shows it.
+priv fn list_read_rule(mut vm: Vm, at: u64, text: str) -> bool needs { Js } {
+    let parts = text.split(" ")
+    if parts.len() == 3 {
+        let kind = if parts[1] == "IPv6" { 6 } else { 4 }
+        let ends = parts[2].split(if parts[0] == "Range:" { "-" } else { "/" })
+        if address_bytes(ends[0]) is .Some((own, from)) && own == kind {
+            if parts[0] == "Address:" { list_add(mut vm, at, kind, from, from, text); return true }
+            if parts[0] == "Range:" && ends.len() == 2 && address_bytes(ends[1]) is .Some((_, to)) { list_add(mut vm, at, kind, from, to, text); return true }
+            if parts[0] == "Subnet:" && ends.len() == 2 && digits_value(ends[1]) is .Some(prefix) && prefix >= 0 && prefix <= 128 { list_add_subnet(mut vm, at, kind, from, prefix); return true }
+        }
+    }
+    let name = js_text(mut vm, "data")
+    let shown = js_text(mut vm, text)
+    let _ = lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [name, shown])
+    false
+}
+
+priv fn list_has(mut vm: Vm, rules: Slot, kind: i32, address: [u8; 16]) -> bool needs { Js } {
+    // An IPv4 address may be written as an IPv6 one, `::ffff:1.2.3.4`: the rules of both kinds are for it.
+    let is_mapped = kind == 6 && address[10] == 255u8 && address[11] == 255u8
+    for i in 0..10 { if address[i] != 0u8 { is_mapped = false } }
+    let inner: [u8; 16] = [0; 16]
+    for i in 12..16 { inner[i] = address[i] }
+    let i = 0u64
+    while true {
+        let rule = array_item(vm, rules, i)
+        if val_is_undef(rule) { return false }
+        i += 1
+        let range = buf_range(mut vm, rule) ?? return false
+        let bytes = buf_view(vm, range)
+        let of = bytes[0].to_i32()
+        if of != kind && !(is_mapped && of == 4) { continue }
+        let one = if of == kind { address } else { inner }
+        let (from, to): ([u8; 16], [u8; 16]) = ([0; 16], [0; 16])
+        for j in 0..16 { from[j] = bytes[1 + j]; to[j] = bytes[17 + j] }
+        if address_order(from, one) <= 0 && address_order(one, to) <= 0 { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// `SocketAddress`
+// ---------------------------------------------------------------------------
+
+priv fn socket_address_new(mut vm: Vm, options: Slot, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "SocketAddress") { return SLOT_UNDEF }
+    if !val_is_undef(options) && !val_is_obj(options) { return lib_wrong_type(mut vm, "options", "Object", options) }
+    let given: Vec<Slot> = []
+    for name in SOCKET_ADDRESS_FIELDS { given.push(if val_is_undef(options) { SLOT_UNDEF } else { js_get(mut vm, options, name) ?? return SLOT_UNDEF }) }
+    let kind = address_family(mut vm, given[2], "options.family") ?? return SLOT_UNDEF
+    let family = js_text(mut vm, if kind == 6 { "ipv6" } else { "ipv4" })
+    let address = given[0]
+    if val_is_undef(address) { address = js_text(mut vm, if kind == 6 { "::" } else { "127.0.0.1" }) }
+    let (_, bytes) = address_given(mut vm, address, "options.address", family) ?? return SLOT_UNDEF
+    let shown = js_text(mut vm, address_words(kind, bytes))
+    let port = if val_is_undef(given[1]) { val_int(0) } else { net_port(mut vm, given[1], "options.port") ?? return SLOT_UNDEF }
+    let flow = if val_is_undef(given[3]) { val_int(0) } else { given[3] }
+    if !val_is_num(flow) { return lib_wrong_type(mut vm, "options.flowlabel", "number", flow) }
+    if !is_whole(flow) || val_as_num(flow) < 0.0 || val_as_num(flow) > 4294967295.0 { return lib_out_of_range(mut vm, "options.flowlabel", ">= 0 && <= 4294967295", flow) }
+    js_new(mut vm, CLASS_SOCKET_ADDRESS, true, [shown, port, family, flow]) ?? SLOT_UNDEF
+}
+
+/// `SocketAddress.parse("1.2.3.4:80")` and `"[::1]:80"`; undefined for anything else.
+priv fn socket_address_parse(mut vm: Vm, input: Slot) -> Slot needs { Js } {
+    if !val_is_str(input) { return lib_wrong_type(mut vm, "input", "string", input) }
+    let text = lib_text(vm, input)
+    let is_six = text.starts_with("[")
+    let parts = if is_six { text[1..text.len()].clone().split("]") } else { text.split(":") }
+    if parts.len() > 2 || is_six && parts.len() != 2 { return SLOT_UNDEF }
+    let port = if parts.len() == 1 || parts[1] == "" { "0" } else if is_six { if !parts[1].starts_with(":") { return SLOT_UNDEF }; parts[1][1..parts[1].len()].clone() } else { parts[1].clone() }
+    let .Some(number) = digits_value(port) else { return SLOT_UNDEF }
+    let .Some((kind, bytes)) = address_bytes(parts[0]) else { return SLOT_UNDEF }
+    if number < 0 || number > 65535 || (kind == 6) != is_six { return SLOT_UNDEF }
+    let shown = js_text(mut vm, address_words(kind, bytes))
+    let family = js_text(mut vm, "ipv${kind}")
+    js_new(mut vm, CLASS_SOCKET_ADDRESS, false, [shown, val_int(number), family, val_int(0)]) ?? SLOT_UNDEF
+}
+
+/// The number that a few digits say, or none if there is anything else.
+priv fn digits_value(text: str) -> Option<i32> {
+    if text == "" || text.len() > 9 { return .None }
+    let value = 0i32
+    for byte in std.bytes.of_str(text) {
+        let digit = byte.to_i32() - 48
+        if digit < 0 || digit > 9 { return .None }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}

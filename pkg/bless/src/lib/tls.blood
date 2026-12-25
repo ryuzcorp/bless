@@ -1,0 +1,304 @@
+/// `node:tls` of the command: options and classes. The handshake is in `net.blood`, and TLS itself in the host.
+namespace ps
+
+priv const TLS_CONNECT: i64 = 0
+priv const TLS_NEW: i64 = 1
+priv const TLS_NEW_SERVER: i64 = 2
+priv const TLS_CONTEXT: i64 = 3
+priv const TLS_IDENTITY: i64 = 4
+priv const TLS_TELL: i64 = 5
+priv const TLS_ACCEPT: i64 = 6
+priv const TLS_BEGIN: i64 = 7
+priv const TLS_SECURED: i64 = 8
+priv const TLS_FAILED: i64 = 9
+priv const TLS_CIPHERS: i64 = 10
+
+/// What a `TLSSocket` tells of its connection, by the place here.
+priv const TLS_TELLS: [str; 9] = ["getProtocol", "getCipher", "getPeerCertificate", "isSessionReused", "getSession", "getFinished", "getPeerFinished", "getTLSTicket", "getEphemeralKeyInfo"]
+/// Those that change nothing here.
+priv const TLS_DEAF: [str; 5] = ["setServername", "setSession", "setMaxSendFragment", "enableTrace", "disableRenegotiation"]
+
+priv fn tls_data(op: i64, detail: i64) -> i64 { lib_data(LIB_TLS, op, detail) }
+
+/// After `lib_net_open`, for its classes extend those of `node:net`.
+priv fn lib_tls_open(mut vm: Vm) -> Slot {
+    let out = js_object(mut vm)
+    let (socket_proto, server_proto) = (js_kept(mut vm, "class ${CLASS_SOCKET}"), js_kept(mut vm, "class ${CLASS_SERVER}"))
+    let above = js_own(mut vm, socket_proto, "constructor") ?? SLOT_UNDEF
+    let (socket, proto) = js_class(mut vm, "TLSSocket", CLASS_TLS_SOCKET, tls_data(TLS_NEW, 0), 2u8, above)
+    let _ = obj_delete_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true)
+    for i in 0..TLS_TELLS.len() { js_method(mut vm, proto, TLS_TELLS[i], tls_data(TLS_TELL, i.to_i64()), 0u8, true) }
+    for name in TLS_DEAF { js_method(mut vm, proto, name, tls_data(TLS_TELL, 100), 0u8, true) }
+    lib_put(mut vm, out, "TLSSocket", socket)
+    let above_server = js_own(mut vm, server_proto, "constructor") ?? SLOT_UNDEF
+    let (server, own) = js_class(mut vm, "Server", CLASS_TLS_SERVER, tls_data(TLS_NEW_SERVER, 0), 2u8, above_server)
+    let _ = obj_delete_prop(mut vm.heap, own, SYM_TO_STRING_TAG, true)
+    js_method(mut vm, own, "setSecureContext", tls_data(TLS_NEW_SERVER, 1), 1u8, true)
+    lib_put(mut vm, out, "Server", server)
+    for (name, op, length) in [("connect", TLS_CONNECT, 0u8), ("createSecureContext", TLS_CONTEXT, 1u8), ("checkServerIdentity", TLS_IDENTITY, 2u8), ("getCiphers", TLS_CIPHERS, 0u8)] {
+        lib_put_function(mut vm, out, name, tls_data(op, 0), length)
+    }
+    val_obj(out)
+}
+
+priv fn lib_tls(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    if op == TLS_CONNECT { return tls_connect(mut vm, args) }
+    if op == TLS_NEW { return tls_socket(mut vm, first, bi_core_arg(args, 1)) }
+    if op == TLS_NEW_SERVER {
+        if detail == 1 { return if tls_identity(mut vm, this_val, first) { SLOT_UNDEF } else { SLOT_UNDEF } }
+        return tls_server(mut vm, args)
+    }
+    if op == TLS_ACCEPT { return tls_accept(mut vm, first, bi_core_arg(args, 1)) }
+    if op == TLS_BEGIN { return tls_begin(mut vm, first) }
+    if op == TLS_SECURED {
+        let _ = js_emit(mut vm, first, "secureConnection", [bi_core_arg(args, 1)])
+        return SLOT_UNDEF
+    }
+    if op == TLS_FAILED {
+        let _ = js_emit(mut vm, first, "tlsClientError", [bi_core_arg(args, 2), bi_core_arg(args, 1)])
+        return SLOT_UNDEF
+    }
+    if op == TLS_CONTEXT {
+        let made = js_object(mut vm)
+        lib_put(mut vm, made, "context", if val_is_obj(first) { first } else { val_obj(js_object(mut vm)) })
+        return val_obj(made)
+    }
+    if op == TLS_IDENTITY { return tls_check_identity(mut vm, first, bi_core_arg(args, 1)) }
+    if op == TLS_CIPHERS {
+        let names: Vec<Slot> = []
+        for name in ["tls_aes_128_gcm_sha256", "tls_aes_256_gcm_sha384", "tls_chacha20_poly1305_sha256"] { names.push(js_text(mut vm, name)) }
+        return js_array(mut vm, names)
+    }
+    if detail == 100 { return SLOT_TRUE }
+    match TLS_TELLS[detail.to_u64()] {
+        "getProtocol" => js_text(mut vm, "TLSv1.3")
+        "getCipher" => {
+            let made = js_object(mut vm)
+            for (key, value) in [("name", "TLS_AES_128_GCM_SHA256"), ("standardName", "TLS_AES_128_GCM_SHA256"), ("version", "TLSv1.3")] { let text = js_text(mut vm, value); lib_put(mut vm, made, key, text) }
+            val_obj(made)
+        }
+        "getPeerCertificate" | "getEphemeralKeyInfo" => val_obj(js_object(mut vm))
+        "isSessionReused" => SLOT_FALSE
+        _ => SLOT_UNDEF
+    }
+}
+
+/// The options with those of their `secureContext`, which come second.
+priv fn tls_option(mut vm: Vm, options: Slot, name: str) -> Option<Slot> needs { Js } {
+    if !val_is_obj(options) { return .Some(SLOT_UNDEF) }
+    let own = js_get(mut vm, options, name) ?? return .None
+    if !val_is_undef(own) { return .Some(own) }
+    let context = js_get(mut vm, options, "secureContext") ?? return .None
+    if !val_is_obj(context) { return .Some(SLOT_UNDEF) }
+    let inner = js_get(mut vm, context, "context") ?? return .None
+    if val_is_obj(inner) { js_get(mut vm, inner, name) } else { .Some(SLOT_UNDEF) }
+}
+
+/// `connect(options, callback)`, `connect(port, host, options, callback)`.
+priv fn tls_connect(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let (options, callback) = net_arguments(mut vm, args) ?? return SLOT_UNDEF
+    let all = js_object(mut vm)
+    vm_hold(mut vm, val_obj(all))
+    let sources: Vec<Slot> = [options]
+    for i in 1..args.len() { if val_is_obj(args[i]) && !js_is_function(vm, args[i]) { sources.push(args[i]) } }
+    for source in sources {
+        for key in ops_own_keys_full(mut vm, val_as_id(source), false, true) ?? return SLOT_UNDEF {
+            let value = js_get_key(mut vm, source, key.key, key.is_sym) ?? return SLOT_UNDEF
+            obj_define_prop(mut vm.heap, all, key.key, key.is_sym, value, PROP_DEFAULT)
+        }
+    }
+    let whole = val_obj(all)
+    let below = js_own(mut vm, whole, "socket") ?? SLOT_UNDEF
+    let made = tls_socket(mut vm, below, whole)
+    if vm.has_exception { return SLOT_UNDEF }
+    vm_hold(mut vm, made)
+    if js_is_function(vm, callback) { let _ = js_call_method(mut vm, made, "once", [val_str(js_key(mut vm, "secureConnect")), callback]) ?? return SLOT_UNDEF }
+    if !val_is_nullish(below) { return made }
+    let ms = js_own(mut vm, whole, "timeout") ?? SLOT_UNDEF
+    if val_is_num(ms) { let _ = js_call_method(mut vm, made, "setTimeout", [ms]) ?? return SLOT_UNDEF }
+    let connect = js_own(mut vm, js_kept(mut vm, "class ${CLASS_SOCKET}"), "connect") ?? return SLOT_UNDEF
+    js_call(mut vm, connect, made, [whole]) ?? SLOT_UNDEF
+}
+
+/// `new TLSSocket(socket, options)`. Over a socket that is given, TLS begins as soon as that is connected.
+priv fn tls_socket(mut vm: Vm, below: Slot, options: Slot) -> Slot needs { Js } {
+    if !tls_can(mut vm, options) { return SLOT_UNDEF }
+    if !val_is_nullish(below) && net_handle(mut vm, below) is .None { return lib_wrong_type(mut vm, "socket", "net.Socket", below) }
+    let settings = js_object(mut vm)
+    let half_open = tls_option(mut vm, options, "allowHalfOpen") ?? return SLOT_UNDEF
+    lib_put(mut vm, settings, "allowHalfOpen", val_bool(ops_truthy(vm, half_open)))
+    let made = socket_make(mut vm, CLASS_TLS_SOCKET, val_obj(settings))
+    if vm.has_exception { return SLOT_UNDEF }
+    vm_hold(mut vm, made)
+    let id = val_as_id(made)
+    let key = js_key(mut vm, "_tls")
+    obj_define_prop(mut vm.heap, id, key, false, if val_is_obj(options) { options } else { val_obj(js_object(mut vm)) }, PROP_HIDDEN)
+    lib_put(mut vm, id, "encrypted", SLOT_TRUE)
+    lib_put(mut vm, id, "authorized", SLOT_FALSE)
+    lib_put(mut vm, id, "authorizationError", SLOT_NULL)
+    lib_put(mut vm, id, "alpnProtocol", SLOT_NULL)
+    if val_is_nullish(below) { return made }
+    let key_below = js_key(mut vm, "_below")
+    obj_define_prop(mut vm.heap, id, key_below, false, below, PROP_HIDDEN)
+    let begin = js_closure(mut vm, "", tls_data(TLS_BEGIN, 0), [made], 0u8)
+    let waits = (js_own(mut vm, below, "connecting") ?? SLOT_FALSE) == SLOT_TRUE
+    if waits { let _ = js_call_method(mut vm, below, "once", [val_str(js_key(mut vm, "connect")), begin]) ?? return SLOT_UNDEF } else { let _ = tls_begin(mut vm, made) }
+    made
+}
+
+/// Whether TLS can be as the options want it. What is trusted without a look would be no better than no TLS, and so it says that.
+priv fn tls_can(mut vm: Vm, options: Slot) -> bool needs { Js } {
+    let refused = tls_option(mut vm, options, "rejectUnauthorized") ?? return false
+    let server = tls_option(mut vm, options, "isServer") ?? return false
+    let cert = tls_option(mut vm, options, "cert") ?? return false
+    if ops_truthy(vm, server) { return true }
+    let why = if refused == SLOT_FALSE { "Bless always checks certificates: give the one to trust as `ca` instead of `rejectUnauthorized: false`" } else if !val_is_nullish(cert) { "Certificates of clients are not supported by Bless" } else { return true }
+    let error = error_coded(mut vm, [js_text(mut vm, "ERR_NOT_SUPPORTED"), js_text(mut vm, why)]) ?? return false
+    vm_throw(mut vm, error)
+    false
+}
+
+/// Shakes hands, on its own connection or on that of the socket below.
+priv fn tls_begin(mut vm: Vm, socket: Slot) -> Slot needs { Js } {
+    let options = js_own(mut vm, socket, "_tls") ?? return SLOT_UNDEF
+    let below = js_own(mut vm, socket, "_below") ?? SLOT_UNDEF
+    let handle = net_handle(mut vm, socket) ?? return SLOT_UNDEF
+    let identity = js_own(mut vm, socket, "_identity") ?? SLOT_UNDEF
+    if val_is_num(identity) { return socket_secure(mut vm, handle, [identity, SLOT_UNDEF, SLOT_UNDEF, below]) }
+    let known: Vec<Slot> = []
+    for name in ["servername", "host", "ALPNProtocols", "ca"] { known.push(tls_option(mut vm, options, name) ?? return SLOT_UNDEF) }
+    let name = if val_is_str(known[0]) && lib_text(vm, known[0]) != "" { known[0] } else if val_is_str(known[1]) { known[1] } else { js_text(mut vm, "localhost") }
+    lib_put(mut vm, val_as_id(socket), "servername", name)
+    let protocols = tls_protocols(mut vm, known[2]) ?? return SLOT_UNDEF
+    let trusted = tls_pem(mut vm, known[3]) ?? return SLOT_UNDEF
+    socket_secure(mut vm, handle, [name, protocols, if trusted == "" { SLOT_UNDEF } else { js_text(mut vm, trusted) }, below])
+}
+
+/// `["h2", "http/1.1"]`, or the same as bytes with a length before each.
+priv fn tls_protocols(mut vm: Vm, given: Slot) -> Option<Slot> needs { Js } {
+    if val_is_nullish(given) { return .Some(js_array(mut vm, [])) }
+    let names: Vec<Slot> = []
+    if bi_arr_is_array(vm, given) {
+        for one in js_list(mut vm, given) ?? return .None { names.push(js_text(mut vm, tls_words(mut vm, one) ?? return .None)) }
+        return .Some(js_array(mut vm, names))
+    }
+    let range = buf_range(mut vm, given) ?? return .None
+    let all = buf_view(vm, range).to_vec()
+    let at = 0u64
+    while at < all.len() {
+        let (name, next) = dns_text(all, at, all.len()) ?? break
+        names.push(js_text(mut vm, name))
+        at = next
+    }
+    .Some(js_array(mut vm, names))
+}
+
+/// The text of a string or of bytes.
+priv fn tls_words(mut vm: Vm, given: Slot) -> Option<str> needs { Js } {
+    if val_is_str(given) { return .Some(lib_text(vm, given)) }
+    let range = buf_range(mut vm, given) ?? return .None
+    .Some(std.text.from_utf8_lossy(buf_view(vm, range)))
+}
+
+/// Certificates: one, or a list of them.
+priv fn tls_pem(mut vm: Vm, given: Slot) -> Option<str> needs { Js } {
+    if val_is_nullish(given) { return .Some("") }
+    if !bi_arr_is_array(vm, given) { return tls_words(mut vm, given) }
+    let out = ""
+    for one in js_list(mut vm, given) ?? return .None { out.push("${tls_words(mut vm, one) ?? return .None}\n") }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// The server
+// ---------------------------------------------------------------------------
+
+priv fn tls_server(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    let options = if js_is_function(vm, first) { val_obj(js_object(mut vm)) } else { first }
+    let listener = if js_is_function(vm, first) { first } else { bi_core_arg(args, 1) }
+    let made = server_make(mut vm, CLASS_TLS_SERVER, [options])
+    if vm.has_exception { return SLOT_UNDEF }
+    vm_hold(mut vm, made)
+    if val_is_obj(options) && !tls_identity(mut vm, made, options) { return SLOT_UNDEF }
+    if js_is_function(vm, listener) { let _ = js_call_method(mut vm, made, "on", [val_str(js_key(mut vm, "secureConnection")), listener]) ?? return SLOT_UNDEF }
+    let accept = js_closure(mut vm, "", tls_data(TLS_ACCEPT, 0), [made], 1u8)
+    let _ = js_call_method(mut vm, made, "on", [val_str(js_key(mut vm, "connection")), accept]) ?? return SLOT_UNDEF
+    made
+}
+
+/// The certificate and the key that a server shows from now on. The host keeps them, under a number.
+priv fn tls_identity(mut vm: Vm, server: Slot, options: Slot) -> bool needs { Js } {
+    let (key, cert, protocols) = (tls_option(mut vm, options, "key") ?? return false, tls_option(mut vm, options, "cert") ?? return false, tls_option(mut vm, options, "ALPNProtocols") ?? return false)
+    if val_is_nullish(cert) { return true }
+    let list = tls_protocols(mut vm, protocols) ?? return false
+    let words = [js_text(mut vm, tls_pem(mut vm, cert) ?? return false), js_text(mut vm, tls_pem(mut vm, key) ?? return false)]
+    let answer = host_ask(mut vm, "net", SLOT_NULL, "identity", [words[0], words[1], list]) ?? return false
+    if host_refused(mut vm, answer) is .Some(code) {
+        let error = net_error(mut vm, "identity", code, SLOT_UNDEF)
+        vm_throw(mut vm, error)
+        return false
+    }
+    let name = js_key(mut vm, "_identity")
+    obj_define_prop(mut vm.heap, val_as_id(server), name, false, answer, PROP_HIDDEN)
+    true
+}
+
+/// Someone has connected: `secureConnection` tells of it once TLS stands.
+priv fn tls_accept(mut vm: Vm, server: Slot, below: Slot) -> Slot needs { Js } {
+    let settings = js_object(mut vm)
+    lib_put(mut vm, settings, "isServer", SLOT_TRUE)
+    let made = tls_socket(mut vm, SLOT_UNDEF, val_obj(settings))
+    if vm.has_exception { return SLOT_UNDEF }
+    vm_hold(mut vm, made)
+    let (key_below, key_identity) = (js_key(mut vm, "_below"), js_key(mut vm, "_identity"))
+    obj_define_prop(mut vm.heap, val_as_id(made), key_below, false, below, PROP_HIDDEN)
+    obj_define_prop(mut vm.heap, val_as_id(made), key_identity, false, js_own(mut vm, server, "_identity") ?? val_int(-1), PROP_HIDDEN)
+    lib_put(mut vm, val_as_id(made), "server", server)
+    let secured = js_closure(mut vm, "", tls_data(TLS_SECURED, 0), [server, made], 0u8)
+    let failed = js_closure(mut vm, "", tls_data(TLS_FAILED, 0), [server, made], 1u8)
+    let _ = js_call_method(mut vm, made, "once", [val_str(js_key(mut vm, "secure")), secured]) ?? return SLOT_UNDEF
+    let _ = js_call_method(mut vm, made, "once", [val_str(js_key(mut vm, "error")), failed]) ?? return SLOT_UNDEF
+    tls_begin(mut vm, made)
+}
+
+// ---------------------------------------------------------------------------
+// `checkServerIdentity(host, certificate)`
+// ---------------------------------------------------------------------------
+
+/// Undefined if the certificate is for `host`, and an error if not.
+priv fn tls_check_identity(mut vm: Vm, host: Slot, certificate: Slot) -> Slot needs { Js } {
+    let name = std.text.lower(js_to_text(mut vm, host) ?? return SLOT_UNDEF)
+    let names = js_get(mut vm, certificate, "subjectaltname") ?? return SLOT_UNDEF
+    let subject = js_get(mut vm, certificate, "subject") ?? return SLOT_UNDEF
+    let common = if val_is_obj(subject) { js_get(mut vm, subject, "CN") ?? return SLOT_UNDEF } else { SLOT_UNDEF }
+    let is_ip = address_bytes(name)
+    let (known, why) = (false, "Cert does not contain a DNS name")
+    for part in lib_text(vm, names).split(", ") {
+        if part.starts_with("DNS:") && is_ip is .None {
+            why = "Host: ${name}. is not in the cert's altnames: ${lib_text(vm, names)}"
+            if tls_name_fits(name, std.text.lower(part[4..part.len()])) { known = true }
+        }
+        if part.starts_with("IP Address:") && is_ip is .Some((_, own)) {
+            if address_bytes(part[11..part.len()]) is .Some((_, bytes)) && address_order(own, bytes) == 0 { known = true }
+        }
+    }
+    if is_ip is .Some(_) { why = "IP: ${name} is not in the cert's list: ${lib_text(vm, names)}" } else if !lib_text(vm, names).contains("DNS:") && val_is_str(common) {
+        known = tls_name_fits(name, std.text.lower(lib_text(vm, common)))
+        why = "Host: ${name}. is not cert's CN: ${lib_text(vm, common)}"
+    }
+    if known { return SLOT_UNDEF }
+    let error = error_coded(mut vm, [js_text(mut vm, "ERR_TLS_CERT_ALTNAME_INVALID"), js_text(mut vm, "Hostname/IP does not match certificate's altnames: ${why}")]) ?? return SLOT_UNDEF
+    let reason = js_text(mut vm, why)
+    for (key, value) in [("reason", reason), ("host", host), ("cert", certificate)] { lib_put(mut vm, val_as_id(error), key, value) }
+    error
+}
+
+/// A star stands for one label at the beginning.
+priv fn tls_name_fits(name: str, pattern: str) -> bool {
+    let bare = if name.ends_with(".") { name[0..name.len() - 1].clone() } else { name.clone() }
+    if !pattern.starts_with("*.") { return bare == pattern }
+    let labels = bare.split(".")
+    labels.len() > 2 && labels[0].len() > 0 && bare[labels[0].len()..bare.len()] == pattern[1..pattern.len()]
+}

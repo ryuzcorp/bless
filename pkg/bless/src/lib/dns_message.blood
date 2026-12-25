@@ -1,0 +1,173 @@
+/// The messages of the DNS (RFC 1035): a question as bytes, and what an answer says as values of a program.
+namespace ps
+
+/// The kinds of records that Node knows, by the name in `resolve` and by number.
+priv const DNS_TYPES: [(str, i32); 12] = [
+    ("A", 1), ("AAAA", 28), ("CNAME", 5), ("MX", 15), ("NS", 2), ("TXT", 16), ("PTR", 12), ("SRV", 33), ("SOA", 6), ("CAA", 257), ("NAPTR", 35), ("ANY", 255),
+]
+
+priv fn dns_type(name: str) -> i32 {
+    for (known, number) in DNS_TYPES { if known == name { return number } }
+    0
+}
+
+priv fn dns_type_name(kind: i32) -> str {
+    for (name, number) in DNS_TYPES { if number == kind { return name.clone() } }
+    ""
+}
+
+/// The question for a name, or none if the name cannot be one.
+priv fn dns_question(name: str, kind: i32, id: i32) -> Option<Vec<u8>> {
+    // One question, and "please ask others as well".
+    let out: Vec<u8> = [(id >> 8).to_u8(), (id & 255).to_u8(), 1u8, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    let bare = if name.ends_with(".") { name[0..name.len() - 1].clone() } else { name.clone() }
+    if bare.len() > 253 { return .None }
+    for label in bare.split(".") {
+        if label == "" || label.len() > 63 { return .None }
+        out.push(label.len().to_u8())
+        out.push_bytes(std.bytes.of_str(label))
+    }
+    for byte in [0u8, (kind >> 8).to_u8(), (kind & 255).to_u8(), 0, 1] { out.push(byte) }
+    .Some(out)
+}
+
+/// What an answer says: how it went, or that it was cut off and has to be asked for over TCP.
+priv enum DnsAnswer { Records { all: Vec<Slot> }, Failed { code: str }, CutOff, Other }
+
+priv fn dns_answer(mut vm: Vm, of: [u8], id: i32, kind: i32, with_ttl: bool) -> DnsAnswer {
+    if of.len() < 12 || dns_short(of, 0) != id || of[2] < 128u8 { return .Other }
+    if of[2] & 2u8 != 0u8 { return .CutOff }
+    match of[3].to_i32() & 15 {
+        0 => {}
+        1 => return .Failed { code: "EFORMERR" }
+        3 => return .Failed { code: "ENOTFOUND" }
+        4 => return .Failed { code: "ENOTIMP" }
+        5 => return .Failed { code: "EREFUSED" }
+        _ => return .Failed { code: "ESERVFAIL" }
+    }
+    let at = 12u64
+    for _ in 0..dns_short(of, 4) { at = (dns_name(of, at) ?? return .Failed { code: "EBADRESP" }).1 + 4 }
+    let all: Vec<Slot> = []
+    for _ in 0..dns_short(of, 6) {
+        let (_, next) = dns_name(of, at) ?? return .Failed { code: "EBADRESP" }
+        if next + 10 > of.len() { return .Failed { code: "EBADRESP" } }
+        let own = dns_short(of, next)
+        let ttl = dns_long(of, next + 4)
+        let from = next + 10
+        at = from + dns_short(of, next + 8).to_u64()
+        if at > of.len() { return .Failed { code: "EBADRESP" } }
+        if own != kind && kind != 255 { continue }
+        let value = dns_record(mut vm, of, own, from, at, ttl, with_ttl, kind == 255) ?? return .Failed { code: "EBADRESP" }
+        if !val_is_undef(value) { vm_hold(mut vm, value); all.push(value) }
+    }
+    if all.is_empty() { .Failed { code: "ENODATA" } } else { .Records { all } }
+}
+
+priv fn dns_short(of: [u8], at: u64) -> i32 { if at + 2 > of.len() { 0 } else { of[at].to_i32() << 8 | of[at + 1].to_i32() } }
+
+priv fn dns_long(of: [u8], at: u64) -> f64 { dns_short(of, at).to_f64() * 65536.0 + dns_short(of, at + 2).to_f64() }
+
+/// A name and what comes after it. It may go on somewhere before (a "pointer"), but only so often.
+priv fn dns_name(of: [u8], from: u64) -> Option<(str, u64)> {
+    let out: Vec<u8> = []
+    let (at, after) = (from, 0u64)
+    for _ in 0..128 {
+        if at >= of.len() { return .None }
+        let length = of[at].to_u64()
+        if length == 0 { return .Some((std.text.from_utf8_lossy(out), if after > 0 { after } else { at + 1 })) }
+        if length >= 192 {
+            if after == 0 { after = at + 2 }
+            at = dns_short(of, at).to_u64() & 16383
+            continue
+        }
+        if at + 1 + length > of.len() { return .None }
+        if !out.is_empty() { out.push(46u8) }
+        out.push_bytes(of[at + 1..at + 1 + length])
+        at += 1 + length
+    }
+    .None
+}
+
+/// A piece of text with its length before it.
+priv fn dns_text(of: [u8], at: u64, end: u64) -> Option<(str, u64)> {
+    if at >= end { return .None }
+    let to = at + 1 + of[at].to_u64()
+    if to > end { return .None }
+    .Some((std.text.from_utf8_lossy(of[at + 1..to]), to))
+}
+
+/// The value of one record, as Node gives it; undefined for a kind that it does not know.
+priv fn dns_record(mut vm: Vm, of: [u8], kind: i32, from: u64, end: u64, ttl: f64, with_ttl: bool, is_any: bool) -> Option<Slot> {
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    let kind_name = dns_type_name(kind)
+    if kind_name == "" { return .Some(SLOT_UNDEF) }
+    if kind == 1 || kind == 28 {
+        let bytes: [u8; 16] = [0; 16]
+        let size = if kind == 1 { 4u64 } else { 16u64 }
+        if end - from != size { return .None }
+        for i in 0..size { bytes[16 - size + i] = of[from + i] }
+        let text = js_text(mut vm, address_words(if kind == 1 { 4 } else { 6 }, bytes))
+        if !with_ttl && !is_any { return .Some(text) }
+        lib_put(mut vm, out, "address", text)
+        lib_put(mut vm, out, "ttl", val_num(ttl))
+    } else if kind == 2 || kind == 5 || kind == 12 {
+        let (name, _) = dns_name(of, from)?
+        let text = js_text(mut vm, name)
+        if !is_any { return .Some(text) }
+        lib_put(mut vm, out, "value", text)
+    } else if kind == 16 {
+        let parts: Vec<Slot> = []
+        let at = from
+        while at < end {
+            let (part, next) = dns_text(of, at, end)?
+            parts.push(js_text(mut vm, part))
+            at = next
+        }
+        let list = js_array(mut vm, parts)
+        if !is_any { return .Some(list) }
+        lib_put(mut vm, out, "entries", list)
+    } else if kind == 15 {
+        dns_put_name(mut vm, out, "exchange", of, from + 2)?
+        lib_put(mut vm, out, "priority", val_int(dns_short(of, from)))
+    } else if kind == 33 {
+        dns_put_name(mut vm, out, "name", of, from + 6)?
+        for (name, at) in [("port", 4u64), ("priority", 0), ("weight", 2)] { lib_put(mut vm, out, name, val_int(dns_short(of, from + at))) }
+    } else if kind == 6 {
+        let next = dns_put_name(mut vm, out, "nsname", of, from)?
+        let at = dns_put_name(mut vm, out, "hostmaster", of, next)?
+        for name in ["serial", "refresh", "retry", "expire", "minttl"] {
+            lib_put(mut vm, out, name, val_num(dns_long(of, at)))
+            at += 4
+        }
+    } else if kind == 257 {
+        let (tag, at) = dns_text(of, from + 1, end)?
+        lib_put(mut vm, out, "critical", val_int(of[from].to_i32()))
+        let value = js_text(mut vm, std.text.from_utf8_lossy(of[at..end]))
+        lib_put(mut vm, out, tag, value)
+    } else if kind == 35 {
+        let at = from + 4
+        for name in ["flags", "service", "regexp"] {
+            let (part, next) = dns_text(of, at, end)?
+            let value = js_text(mut vm, part)
+            lib_put(mut vm, out, name, value)
+            at = next
+        }
+        dns_put_name(mut vm, out, "replacement", of, at)?
+        lib_put(mut vm, out, "order", val_int(dns_short(of, from)))
+        lib_put(mut vm, out, "preference", val_int(dns_short(of, from + 2)))
+    }
+    if is_any {
+        let shown = js_text(mut vm, kind_name)
+        lib_put(mut vm, out, "type", shown)
+    }
+    .Some(val_obj(out))
+}
+
+/// Puts the name at `at` on the object, and answers with what comes after it.
+priv fn dns_put_name(mut vm: Vm, on: u32, name: str, of: [u8], at: u64) -> Option<u64> {
+    let (text, next) = dns_name(of, at)?
+    let value = js_text(mut vm, text)
+    lib_put(mut vm, on, name, value)
+    .Some(next)
+}
