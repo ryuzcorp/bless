@@ -1,0 +1,583 @@
+/// `node:path`, for POSIX and for Windows. It follows Node's own, step by step where that decides about odd paths. Paths
+/// are code units here, so that a name which is no text keeps its bytes.
+namespace ps
+
+/// Where the function is kept that says which directory the program is in, see `LIB_FAIL`.
+priv const PATH_CWD: str = "ps cwd"
+
+priv const PATH_RESOLVE: i64 = 0
+priv const PATH_NORMALIZE: i64 = 1
+priv const PATH_IS_ABSOLUTE: i64 = 2
+priv const PATH_JOIN: i64 = 3
+priv const PATH_RELATIVE: i64 = 4
+priv const PATH_NAMESPACED: i64 = 5
+priv const PATH_DIRNAME: i64 = 6
+priv const PATH_BASENAME: i64 = 7
+priv const PATH_EXTNAME: i64 = 8
+priv const PATH_FORMAT: i64 = 9
+priv const PATH_PARSE: i64 = 10
+
+priv const SLASH: u16 = 47
+priv const BACKSLASH: u16 = 92
+priv const DOT: u16 = 46
+priv const COLON: u16 = 58
+
+/// The functions of one kind of path, for `node:path` to put the rest beside.
+priv fn lib_path_open(mut vm: Vm, name: str, cwd: Slot) -> Slot {
+    let cwd_name = str_intern(mut vm.strs, PATH_CWD)
+    vm.globals.insert(cwd_name, cwd)
+    let is_win = name == "path/win32"
+    let out = bi_core_new_object(mut vm, vm.protos.object_proto.to_i32())
+    for (name, op, length) in [
+        ("resolve", PATH_RESOLVE, 0u8), ("normalize", PATH_NORMALIZE, 1u8), ("isAbsolute", PATH_IS_ABSOLUTE, 1u8), ("join", PATH_JOIN, 0u8), ("relative", PATH_RELATIVE, 2u8), ("toNamespacedPath", PATH_NAMESPACED, 1u8),
+        ("dirname", PATH_DIRNAME, 1u8), ("basename", PATH_BASENAME, 2u8), ("extname", PATH_EXTNAME, 1u8), ("format", PATH_FORMAT, 1u8), ("parse", PATH_PARSE, 1u8),
+    ] {
+        lib_put_function(mut vm, out, name, lib_data(LIB_PATH, op, if is_win { 1 } else { 0 }), length)
+    }
+    val_obj(out)
+}
+
+priv fn lib_path(mut vm: Vm, op: i64, is_win: bool, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first = bi_core_arg(args, 0)
+    if op == PATH_RESOLVE || op == PATH_JOIN {
+        let parts: Vec<Vec<u16>> = []
+        // `resolve` reads from the end, and no further than to what is absolute.
+        let i = args.len()
+        while op == PATH_RESOLVE && i > 0 {
+            i -= 1
+            let part = path_arg(mut vm, "paths[${i}]", args[i]) ?? return SLOT_UNDEF
+            parts.push(move part)
+            if !is_win && path_is_absolute(parts[parts.len() - 1], false) { break }
+        }
+        if op == PATH_JOIN { for arg in args { let part = path_arg(mut vm, "path", arg) ?? return SLOT_UNDEF; parts.push(move part) } }
+        if op == PATH_JOIN { return path_slot(mut vm, if is_win { path_join_win(parts) } else { path_join(parts, SLASH, false) }) }
+        let cwd = path_cwd(mut vm) ?? return SLOT_UNDEF
+        return path_slot(mut vm, path_resolve(parts, cwd, is_win))
+    }
+    if op == PATH_FORMAT { return path_format(mut vm, is_win, first) }
+    if op == PATH_NAMESPACED {
+        if !is_win || !val_is_str(first) || val_as_id(first) == ATOM_EMPTY { return first }
+        let cwd = path_cwd(mut vm) ?? return SLOT_UNDEF
+        let resolved = path_resolve([path_units(mut vm, val_as_id(first))], cwd, true)
+        let to = path_namespaced(resolved)
+        return if to.is_empty() { first } else { path_slot(mut vm, to) }
+    }
+    if op == PATH_RELATIVE {
+        let from = path_arg(mut vm, "from", first) ?? return SLOT_UNDEF
+        let to = path_arg(mut vm, "to", bi_core_arg(args, 1)) ?? return SLOT_UNDEF
+        if from == to { return val_str(ATOM_EMPTY) }
+        let cwd = path_cwd(mut vm) ?? return SLOT_UNDEF
+        let from_whole = path_resolve([from], cwd, is_win)
+        let to_whole = path_resolve([to], cwd, is_win)
+        return path_slot(mut vm, if is_win { path_relative_win(mut vm, from_whole, to_whole) } else { path_relative(from_whole, to_whole) })
+    }
+    let suffix = if op == PATH_BASENAME && !val_is_undef(bi_core_arg(args, 1)) { path_arg(mut vm, "suffix", args[1]) ?? return SLOT_UNDEF } else { [] }
+    let path = path_arg(mut vm, "path", first) ?? return SLOT_UNDEF
+    if op == PATH_IS_ABSOLUTE { return val_bool(path_is_absolute(path, is_win)) }
+    if op == PATH_NORMALIZE { return path_slot(mut vm, if is_win { path_normalize_win(path) } else { path_normalize(path) }) }
+    if op == PATH_PARSE { return path_parse(mut vm, val_as_id(first), path, is_win) }
+    let (from, to) = if op == PATH_DIRNAME {
+        match path_dirname(path, is_win) { .Some(end) => (0u64, end), .None => return lib_string(mut vm, ".") }
+    } else if op == PATH_BASENAME { path_basename(path, suffix, is_win) } else { path_last(path, path_drive(path, is_win), path_drive(path, is_win), is_win).ext() }
+    val_str(str_slice_utf16(mut vm.strs, val_as_id(first), from, to))
+}
+
+// ---------------------------------------------------------------------------
+// Paths and their parts
+// ---------------------------------------------------------------------------
+
+priv fn path_units(mut vm: Vm, id: u32) -> Vec<u16> {
+    if str_ascii_bytes(vm.strs, id) is .Some(ascii) { return path_of(ascii) }
+    str_flatten_wide(mut vm.strs, id)
+    str_utf16_view(vm.strs, id).to_vec()
+}
+
+priv fn path_of(ascii: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(ascii.len() + 8)
+    for byte in ascii { out.push(byte.to_u16()) }
+    out
+}
+
+priv fn path_arg(mut vm: Vm, name: str, value: Slot) -> Option<Vec<u16>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_str(value) { return .Some(path_units(mut vm, val_as_id(value))) }
+    let _ = lib_wrong_type(mut vm, name, "string", value)
+    .None
+}
+
+priv fn path_slot(mut vm: Vm, move path: Vec<u16>) -> Slot { val_str(str_alloc_utf16(mut vm.strs, move path)) }
+
+priv fn path_cwd(mut vm: Vm) -> Option<Vec<u16>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cwd_name = str_intern(mut vm.strs, PATH_CWD)
+    let ask = vm.globals.lookup(cwd_name) ?? SLOT_UNDEF
+    let answer = vm_call(mut vm, ask, SLOT_UNDEF, []) ?? return .None
+    .Some(if val_is_str(answer) { path_units(mut vm, val_as_id(answer)) } else { [SLASH] })
+}
+
+priv fn path_push(mut to: Vec<u16>, part: [u16]) { for unit in part { to.push(unit) } }
+
+priv fn path_push_text(mut to: Vec<u16>, text: str) { for i in 0..text.len() { to.push(text.byte(i).to_u16()) } }
+
+priv fn path_with(before: str, part: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    path_push_text(mut out, before)
+    path_push(mut out, part)
+    out
+}
+
+priv fn path_is_sep(unit: u16, is_win: bool) -> bool { unit == SLASH || is_win && unit == BACKSLASH }
+
+priv fn path_sep_at(path: [u16], i: u64, is_win: bool) -> bool { i < path.len() && path_is_sep(path[i], is_win) }
+
+priv fn path_is_letter(unit: u16) -> bool { unit >= 65 && unit <= 90 || unit >= 97 && unit <= 122 }
+
+/// Whether it begins with a drive, as `C:`.
+priv fn path_has_drive(path: [u16]) -> bool { path.len() >= 2 && path_is_letter(path[0]) && path[1] == COLON }
+
+/// Where the names begin behind a drive.
+priv fn path_drive(path: [u16], is_win: bool) -> u64 { if is_win && path_has_drive(path) { 2 } else { 0 } }
+
+priv fn path_find(path: [u16], unit: u16, from: u64) -> Option<u64> {
+    let i = from
+    while i < path.len() { if path[i] == unit { return .Some(i) }; i += 1 }
+    .None
+}
+
+/// The two names of `\\server\share`: where the first one ends, and where the other begins and ends.
+priv fn path_share(path: [u16]) -> Option<(u64, u64, u64)> {
+    if !path_sep_at(path, 0, true) || !path_sep_at(path, 1, true) { return .None }
+    let i = 2u64
+    while i < path.len() && !path_is_sep(path[i], true) { i += 1 }
+    if i == path.len() || i == 2 { return .None }
+    let server_end = i
+    while path_sep_at(path, i, true) { i += 1 }
+    if i == path.len() { return .None }
+    let from = i
+    while i < path.len() && !path_is_sep(path[i], true) { i += 1 }
+    .Some((server_end, from, i))
+}
+
+/// `\\server\share` of what `path_share` has found, or `\\.` and `\\?`, with the place behind it.
+priv fn path_device(path: [u16], share: (u64, u64, u64)) -> (Vec<u16>, u64) {
+    let (server_end, from, to) = share
+    let device = path_with("\\\\", path[2..server_end])
+    if server_end == 3 && (path[2] == DOT || path[2] == 63) { return (device, 4) }
+    device.push(BACKSLASH)
+    path_push(mut device, path[from..to])
+    (device, to)
+}
+
+priv fn path_upper(unit: u16) -> u16 { if unit >= 97 && unit <= 122 { unit - 32 } else { unit } }
+
+/// Whether the text in front of the colon at `colon` names a device, as `NUL:` does. Without a colon it is all but the last unit, as in Node.
+priv fn path_is_reserved(path: [u16], colon: Option<u64>) -> bool {
+    let len = colon ?? (path.len() - std.num.min(path.len(), 1))
+    if len != 3 && len != 4 { return false }
+    let name = ""
+    for i in 0..3u64 { if path[i] > 127 { return false }; name = "${name}${std.text.from_utf8_lossy([path_upper(path[i]).to_u8()])}" }
+    if len == 3 { return name == "CON" || name == "PRN" || name == "AUX" || name == "NUL" }
+    let last = path[3]
+    (name == "COM" || name == "LPT") && (last >= 49 && last <= 57 || last == 0xb9 || last == 0xb2 || last == 0xb3)
+}
+
+/// Without `.`, `..` and separators that say nothing. `above` keeps a `..` that leads out of it.
+priv fn path_normalized(path: [u16], above: bool, is_win: bool) -> Vec<u16> {
+    let sep = if is_win { BACKSLASH } else { SLASH }
+    let out: Vec<u16> = Vec.with_capacity<u16>(path.len() + 1)
+    let i = 0u64
+    while i < path.len() {
+        while path_sep_at(path, i, is_win) { i += 1 }
+        let from = i
+        while i < path.len() && !path_is_sep(path[i], is_win) { i += 1 }
+        let len = i - from
+        if len == 0 || len == 1 && path[from] == DOT { continue }
+        if len == 2 && path[from] == DOT && path[from + 1] == DOT {
+            let start = out.len()
+            while start > 0 && out[start - 1] != sep { start -= 1 }
+            let is_up = out.len() - start == 2 && out[start] == DOT && out[start + 1] == DOT
+            if !out.is_empty() && !is_up { out.truncate(std.num.max(start, 1) - 1); continue }
+            if !above { continue }
+        }
+        if !out.is_empty() { out.push(sep) }
+        path_push(mut out, path[from..i])
+    }
+    out
+}
+
+priv fn path_normalize(path: [u16]) -> Vec<u16> {
+    if path.is_empty() { return [DOT] }
+    let is_absolute = path[0] == SLASH
+    let names = path_normalized(path, !is_absolute, false)
+    if names.is_empty() && !is_absolute { names.push(DOT) }
+    if path[path.len() - 1] == SLASH && !names.is_empty() { names.push(SLASH) }
+    if is_absolute { path_with("/", names) } else { names }
+}
+
+priv fn path_normalize_win(path: [u16]) -> Vec<u16> {
+    if path.is_empty() { return [DOT] }
+    if path.len() == 1 { return [if path[0] == SLASH { BACKSLASH } else { path[0] }] }
+    let root = 0u64
+    let device: Vec<u16> = []
+    let is_absolute = path_is_sep(path[0], true)
+    let colon = path_find(path, COLON, 0)
+    if path_share(path) is .Some(share) {
+        let (found, end) = path_device(path, share)
+        device = found
+        root = end
+        if root == 4 && share.0 == 3 {
+            // `\\.\NUL:`
+            let end = match colon { .Some(at) => std.num.max(at + 1, 4), .None => 4 }
+            let name = path[std.num.min(4, path.len())..std.num.min(end, path.len())]
+            if name.len() > 0 && path_is_reserved(name, .Some(name.len() - 1)) { device = path_with("\\\\?\\", name); root = 4 + name.len() }
+        } else if root == path.len() { device.push(BACKSLASH); return device }
+    } else if is_absolute { root = 1 } else if colon is .Some(at) && at > 0 {
+        if at == 1 && path_is_letter(path[0]) {
+            root = 2
+            is_absolute = path_sep_at(path, 2, true)
+        } else if path_is_reserved(path, .Some(at)) { root = at + 1 }
+        device = path[0..root].to_vec()
+        if is_absolute { root = 3 }
+    }
+    let tail = if root < path.len() { path_normalized(path[root..path.len()], !is_absolute, true) } else { [] }
+    if tail.is_empty() && !is_absolute { tail.push(DOT) }
+    if !tail.is_empty() && path_is_sep(path[path.len() - 1], true) { tail.push(BACKSLASH) }
+    if !is_absolute && device.is_empty() {
+        // What was no drive must not become one.
+        if colon is .Some(_) && path_has_drive(tail) { return path_with(".\\", tail) }
+        let next = colon
+        while next is .Some(at) {
+            if at + 1 == path.len() || path_is_sep(path[at + 1], true) { return path_with(".\\", tail) }
+            next = path_find(path, COLON, at + 1)
+        }
+    }
+    if path_is_reserved(path, colon) { return path_joined([path_with(".\\", device), tail], .None) }
+    if is_absolute { device.push(BACKSLASH) }
+    path_push(mut device, tail)
+    device
+}
+
+priv fn path_joined(parts: [Vec<u16>], sep: Option<u16>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..parts.len() {
+        if i > 0 && sep is .Some(unit) { out.push(unit) }
+        path_push(mut out, parts[i])
+    }
+    out
+}
+
+priv fn path_join(parts: [Vec<u16>], sep: u16, is_raw: bool) -> Vec<u16> {
+    let full: Vec<Vec<u16>> = []
+    for part in parts { if !part.is_empty() { full.push(part.clone()) } }
+    let joined = path_joined(full, .Some(sep))
+    if is_raw { joined } else { path_normalize(joined) }
+}
+
+priv fn path_join_win(parts: [Vec<u16>]) -> Vec<u16> {
+    let joined = path_join(parts, BACKSLASH, true)
+    if joined.is_empty() { return [DOT] }
+    let first: Vec<u16> = []
+    for part in parts { if first.is_empty() { first = part.clone() } }
+    // Two separators at the beginning mean a server only if the first part has them, with a name behind.
+    if !(path_sep_at(first, 0, true) && path_sep_at(first, 1, true) && first.len() > 2 && !path_is_sep(first[2], true)) {
+        let slashes = 0u64
+        while path_sep_at(joined, slashes, true) { slashes += 1 }
+        if slashes >= 2 { joined = path_with("\\", joined[slashes..joined.len()]) }
+    }
+    let from = 0u64
+    for i in 0..joined.len() + 1 {
+        if i < joined.len() && joined[i] != BACKSLASH { continue }
+        let part = joined[from..i]
+        if path_find(part, COLON, 0) is .Some(colon) && path_is_reserved(part, .Some(colon)) {
+            for at in 0..joined.len() { if joined[at] == SLASH { joined[at] = BACKSLASH } }
+            return joined
+        }
+        from = i + 1
+    }
+    path_normalize_win(joined)
+}
+
+/// `parts` are the last one first.
+priv fn path_resolve(parts: [Vec<u16>], cwd: Vec<u16>, is_win: bool) -> Vec<u16> {
+    let says_nothing = parts.is_empty() || parts.len() == 1 && (parts[0].is_empty() || parts[0].len() == 1 && parts[0][0] == DOT)
+    if is_win { return path_resolve_win(parts, cwd, says_nothing) }
+    if says_nothing && path_is_absolute(cwd, false) { return cwd.clone() }
+    let whole: Vec<Vec<u16>> = []
+    let is_absolute = false
+    for part in parts {
+        if is_absolute || part.is_empty() { continue }
+        is_absolute = part[0] == SLASH
+        whole.insert(0, part.clone()) ?? ()
+    }
+    if !is_absolute { is_absolute = path_is_absolute(cwd, false); whole.insert(0, cwd.clone()) ?? () }
+    let names = path_normalized(path_joined(whole, .Some(SLASH)), !is_absolute, false)
+    if is_absolute { path_with("/", names) } else if names.is_empty() { [DOT] } else { names }
+}
+
+priv fn path_resolve_win(parts: [Vec<u16>], cwd: Vec<u16>, says_nothing: bool) -> Vec<u16> {
+    let device: Vec<u16> = []
+    let tail: Vec<u16> = []
+    let is_absolute = false
+    for i in 0..parts.len() + 1 {
+        let path = if i < parts.len() { parts[i].clone() } else { cwd.clone() }
+        if path.is_empty() { continue }
+        if i == parts.len() && device.is_empty() {
+            if parts.is_empty() || says_nothing && path_is_sep(path[0], true) {
+                for at in 0..path.len() { if path[at] == SLASH { path[at] = BACKSLASH } }
+                return path
+            }
+        } else if i == parts.len() && path.len() > 2 && path[2] == BACKSLASH && !path_same(path[0..2], device) {
+            // The program is on another drive.
+            path = device.clone()
+            path.push(BACKSLASH)
+        }
+        let root = 0u64
+        let own: Vec<u16> = []
+        let is_own_absolute = path_is_sep(path[0], true)
+        if path_share(path) is .Some(share) { let (found, end) = path_device(path, share); own = found; root = end } else if is_own_absolute {
+            root = if path_sep_at(path, 1, true) { 0 } else { 1 }
+        } else if path_has_drive(path) {
+            own = path[0..2].to_vec()
+            is_own_absolute = path_sep_at(path, 2, true)
+            root = if is_own_absolute { 3 } else { 2 }
+        }
+        if !own.is_empty() {
+            if device.is_empty() { device = own } else if !path_same(own, device) { continue }
+        }
+        if is_absolute { if device.is_empty() { continue }; break }
+        let longer = path[std.num.min(root, path.len())..path.len()].to_vec()
+        longer.push(BACKSLASH)
+        path_push(mut longer, tail)
+        tail = longer
+        is_absolute = is_own_absolute
+        if is_absolute && !device.is_empty() { break }
+    }
+    if is_absolute { device.push(BACKSLASH) }
+    path_push(mut device, path_normalized(tail, !is_absolute, true))
+    if device.is_empty() { [DOT] } else { device }
+}
+
+/// Whether they are the same but for the case of their letters.
+priv fn path_same(a: [u16], b: [u16]) -> bool {
+    a.len() == b.len() && std.text.lower(str_utf16_to_utf8_lossy(a.to_vec())) == std.text.lower(str_utf16_to_utf8_lossy(b.to_vec()))
+}
+
+/// In lower case as `toLowerCase` has it, which makes some longer.
+priv fn path_lower(mut vm: Vm, path: [u16]) -> Vec<u16> {
+    let is_ascii = true
+    let out: Vec<u16> = Vec.with_capacity<u16>(path.len())
+    for unit in path { if unit > 127 { is_ascii = false }; out.push(if unit >= 65 && unit <= 90 { unit + 32 } else { unit }) }
+    if is_ascii { return out }
+    let id = str_alloc_utf16(mut vm.strs, path.to_vec())
+    match bi_str_case_id(mut vm, id, false) { .Some(lower) => path_units(mut vm, lower), .None => out }
+}
+
+priv fn path_is_absolute(path: [u16], is_win: bool) -> bool {
+    path_sep_at(path, 0, is_win) || is_win && path_has_drive(path) && path_sep_at(path, 2, true)
+}
+
+priv fn path_namespaced(path: Vec<u16>) -> Vec<u16> {
+    if path.len() <= 2 { return [] }
+    if path[0] == BACKSLASH && path[1] == BACKSLASH && path[2] != 63 && path[2] != DOT { return path_with("\\\\?\\UNC\\", path[2..path.len()]) }
+    if path_has_drive(path) && path[2] == BACKSLASH { return path_with("\\\\?\\", path) }
+    path.clone()
+}
+
+// ---------------------------------------------------------------------------
+// From one path to another
+// ---------------------------------------------------------------------------
+
+/// Both are absolute.
+priv fn path_relative(from: [u16], to: [u16]) -> Vec<u16> {
+    if from == to { return [] }
+    let from_len = from.len() - 1
+    let to_len = to.len() - 1
+    let both = std.num.min(from_len, to_len)
+    // The last separator in what they share, counted from behind the first one.
+    let shared: Option<u64> = .None
+    let i = 0u64
+    while i < both && from[1 + i] == to[1 + i] { if from[1 + i] == SLASH { shared = .Some(i) }; i += 1 }
+    if i == both {
+        if to_len > both {
+            if to[1 + i] == SLASH { return to[2 + i..to.len()].to_vec() }
+            if i == 0 { return to[1..to.len()].to_vec() }
+        } else if from_len > both {
+            if from[1 + i] == SLASH { shared = .Some(i) } else if i == 0 { shared = .Some(0) }
+        }
+    }
+    let out = path_ups(from, match shared { .Some(at) => at + 2, .None => 1 }, from.len(), SLASH)
+    path_push(mut out, to[(match shared { .Some(at) => at + 1, .None => 0 })..to.len()])
+    out
+}
+
+/// `..` for each name in `from[start..end]`.
+priv fn path_ups(from: [u16], start: u64, end: u64, sep: u16) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i = start
+    while i <= end {
+        if i == end || from[i] == sep {
+            if !out.is_empty() { out.push(sep) }
+            out.push(DOT)
+            out.push(DOT)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn path_names(path: [u16]) -> Vec<Vec<u16>> {
+    let names: Vec<Vec<u16>> = [[]]
+    for unit in path { if unit == BACKSLASH { names.push([]) } else { let last = names.len() - 1; names[last].push(unit) } }
+    if names[names.len() - 1].is_empty() { names.truncate(names.len() - 1) }
+    names
+}
+
+priv fn path_relative_win(mut vm: Vm, from_whole: [u16], to_whole: [u16]) -> Vec<u16> {
+    let from = path_lower(mut vm, from_whole)
+    let to = path_lower(mut vm, to_whole)
+    if from == to { return [] }
+    if from.len() != from_whole.len() || to.len() != to_whole.len() { return path_relative_names(mut vm, path_names(from_whole), path_names(to_whole), to_whole) }
+    let (from_start, from_end) = path_trimmed(from)
+    let (to_start, to_end) = path_trimmed(to)
+    let from_len = from_end - from_start
+    let to_len = to_end - to_start
+    let both = std.num.min(from_len, to_len)
+    let shared: Option<u64> = .None
+    let i = 0u64
+    while i < both && from[from_start + i] == to[to_start + i] { if from[from_start + i] == BACKSLASH { shared = .Some(i) }; i += 1 }
+    if i != both {
+        // Nothing in common, not even the drive.
+        if shared is .None { return to_whole.to_vec() }
+    } else {
+        if to_len > both {
+            if to[to_start + i] == BACKSLASH { return to_whole[to_start + i + 1..to_whole.len()].to_vec() }
+            if i == 2 { return to_whole[to_start + i..to_whole.len()].to_vec() }
+        }
+        if from_len > both { if from[from_start + i] == BACKSLASH { shared = .Some(i) } else if i == 2 { shared = .Some(3) } }
+    }
+    let at = shared ?? 0
+    let out = path_ups(from, from_start + at + 1, from_end, BACKSLASH)
+    let begin = to_start + at
+    if out.is_empty() && begin < to_whole.len() && to_whole[begin] == BACKSLASH { begin += 1 }
+    if begin < to_end { path_push(mut out, to_whole[begin..to_end]) }
+    out
+}
+
+/// Without the separators at its ends.
+priv fn path_trimmed(path: [u16]) -> (u64, u64) {
+    let start = 0u64
+    while start < path.len() && path[start] == BACKSLASH { start += 1 }
+    let end = path.len()
+    while end > start + 1 && path[end - 1] == BACKSLASH { end -= 1 }
+    (start, end)
+}
+
+/// By their names, for those that are longer in lower case.
+priv fn path_relative_names(mut vm: Vm, from: [Vec<u16>], to: [Vec<u16>], to_whole: [u16]) -> Vec<u16> {
+    let i = 0u64
+    while i < from.len() && i < to.len() && path_lower(mut vm, from[i]) == path_lower(mut vm, to[i]) { i += 1 }
+    if i == 0 { return to_whole.to_vec() }
+    let names: Vec<Vec<u16>> = []
+    for _ in i..from.len() { names.push([DOT, DOT]) }
+    for at in i..to.len() { names.push(to[at].clone()) }
+    path_joined(names, .Some(BACKSLASH))
+}
+
+// ---------------------------------------------------------------------------
+// The last name
+// ---------------------------------------------------------------------------
+
+/// The last name of a path: from `start` to `end`, with its last dot if it has one.
+@derive(Copy)
+priv struct LastName { start: u64, end: Option<u64>, dot: Option<u64>, is_plain: bool }
+
+/// Where the extension is.
+priv fn LastName.ext(n: LastName) -> (u64, u64) {
+    let .Some(end) = n.end else { return (0, 0) }
+    match n.dot { .Some(dot) => if n.is_plain { (0, 0) } else { (dot, end) }, .None => (0, 0) }
+}
+
+/// `from` is where names begin, and `start` where this one does if there is no separator.
+priv fn path_last(path: [u16], from: u64, start: u64, is_win: bool) -> LastName {
+    let end: Option<u64> = .None
+    let dot: Option<u64> = .None
+    // What is in front of the last dot: nothing, a dot, or something else.
+    let before = 0u8
+    let begin = start
+    let i = path.len()
+    while i > from {
+        i -= 1
+        let unit = path[i]
+        if path_is_sep(unit, is_win) {
+            if end is .Some(_) { begin = i + 1; break }
+            continue
+        }
+        if end is .None { end = .Some(i + 1) }
+        if unit == DOT { if dot is .None { dot = .Some(i) } else if before != 1 { before = 1 } } else if dot is .Some(_) { before = 2 }
+    }
+    let is_plain = match (dot, end) { (.Some(at), .Some(last)) => before == 0 || before == 1 && at + 1 == last && at == begin + 1, _ => true }
+    LastName { start: begin, end, dot, is_plain }
+}
+
+priv fn path_basename(path: [u16], suffix: [u16], is_win: bool) -> (u64, u64) {
+    let from = path_drive(path, is_win)
+    let last = path_last(path, from, from, is_win)
+    if suffix.is_empty() || suffix.len() > path.len() { return match last.end { .Some(end) => (last.start, end), .None => (0, 0) } }
+    if suffix == path { return (0, 0) }
+    let .Some(end) = last.end else { return (from, path.len()) }
+    let len = end - last.start
+    // One that is all of the name stays. Node looks no further than the name, and forgets its end if the suffix goes on.
+    if suffix.len() > len && suffix[suffix.len() - len..suffix.len()] == path[last.start..end] { return (last.start, path.len()) }
+    if suffix.len() >= len || path[end - suffix.len()..end] != suffix { return (last.start, end) }
+    (last.start, end - suffix.len())
+}
+
+/// Where the root of a path of Windows ends, as `dirname` and `parse` see it. None for a share alone, which is all root.
+priv fn path_root_win(path: [u16]) -> Option<u64> {
+    if path_share(path) is .Some((_, _, end)) { return if end == path.len() { .None } else { .Some(end + 1) } }
+    if path_is_sep(path[0], true) { return .Some(1) }
+    .Some(if path_has_drive(path) { if path_sep_at(path, 2, true) { 3 } else { 2 } } else { 0 })
+}
+
+/// Where the name of the directory ends, or None for `.`.
+priv fn path_dirname(path: [u16], is_win: bool) -> Option<u64> {
+    if path.is_empty() { return .None }
+    let root = if is_win { path_root_win(path) ?? return .Some(path.len()) } else if path[0] == SLASH { 1 } else { 0 }
+    let i = path.len()
+    let is_name = false
+    while i > (if is_win { root } else { 1 }) {
+        i -= 1
+        if !path_is_sep(path[i], is_win) { is_name = true } else if is_name { return .Some(if !is_win && root == 1 && i == 1 { 2 } else { i }) }
+    }
+    if root == 0 { .None } else { .Some(root) }
+}
+
+priv fn path_parse(mut vm: Vm, id: u32, path: [u16], is_win: bool) -> Slot {
+    let root = if path.is_empty() { 0 } else if is_win { path_root_win(path) ?? path.len() } else if path[0] == SLASH { 1 } else { 0 }
+    let last = path_last(path, root, if is_win { root } else { 0 }, is_win)
+    let start = if last.start == 0 { root } else { last.start }
+    let dir = if last.start > 0 && (last.start != root || !is_win) { last.start - 1 } else { root }
+    // The separator behind a drive or in front of all is not that of a directory in it.
+    let out = bi_core_new_object(mut vm, vm.protos.object_proto.to_i32())
+    let end = last.end ?? start
+    let name_end = if last.is_plain { end } else { last.dot ?? end }
+    for (name, from, to) in [("root", 0u64, root), ("dir", 0u64, dir), ("base", start, end), ("ext", name_end, end), ("name", start, name_end)] {
+        lib_put(mut vm, out, name, val_str(str_slice_utf16(mut vm.strs, id, from, to)))
+    }
+    val_obj(out)
+}
+
+priv fn path_format(mut vm: Vm, is_win: bool, given: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(given) || ops_is_callable(vm, given) || bi_arr_is_array(vm, given) { return lib_wrong_type(mut vm, "pathObject", "Object", given) }
+    let texts: Vec<str> = []
+    let values: Vec<Slot> = []
+    for name in ["dir", "root", "base", "name", "ext"] {
+        let key = str_intern(mut vm.strs, name)
+        let value = ops_get_prop(mut vm, given, key, false) ?? return SLOT_UNDEF
+        values.push(value)
+        texts.push(if ops_truthy(vm, value) { str_get_utf8(vm.strs, ops_to_string(mut vm, value) ?? return SLOT_UNDEF) } else { "" })
+    }
+    let dot = if texts[4] == "" || texts[4].starts_with(".") { "" } else { "." }
+    let base = if texts[2] == "" { "${texts[3]}${dot}${texts[4]}" } else { texts[2] }
+    let dir = if texts[0] == "" { texts[1] } else { texts[0] }
+    let is_root = texts[0] == "" || ops_strict_eq(vm, values[0], values[1])
+    lib_string(mut vm, "${dir}${if dir == "" || is_root { "" } else if is_win { "\\" } else { "/" }}${base}")
+}

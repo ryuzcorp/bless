@@ -63,6 +63,12 @@ const format = (message, args) => {
   return message.replace(/%[sdjo]/g, (kind) => (kind === '%s' || kind === '%d' ? String(args[at++]) : kind === '%j' ? JSON.stringify(args[at++]) : inspect(args[at++])));
 };
 
+/// What the library in Blood calls to throw one of them, see `lib_fail` in pkg/bless/src/lib/lib.blood.
+export const fail = (code, ...args) => {
+  // Node names no argument there, although it is one.
+  if (code === "ERR_INDEX") throw Object.assign(new codes.ERR_OUT_OF_RANGE("index", ">= 0", args[0]), { message: "Index out of range" });
+  throw new codes[code](...args);
+};
 export const hideStackFrames = (fn) => Object.assign(fn, { withoutStackTrace: fn });
 
 /// A failed call into the system, by libuv's number.

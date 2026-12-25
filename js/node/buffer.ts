@@ -17,16 +17,16 @@
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 import { codes, validateArray, validateBuffer, validateInteger, validateNumber, validateString, normalizeEncoding } from "node:internal/codes";
 import { inspectCustom, notImplemented } from "node:internal/errors";
-import { FastBuffer, addBufferPrototypeMethods } from "node:internal/buffer";
-import {
-  asciiEncode, base64Encode, base64urlEncode, byteLengthUtf8, compareBytes as _compare, compareOffset, copyBytes as _copy, encodingsMap, fillBytes as bindingFill, hexEncode,
-  indexOfBuffer, indexOfNumber, indexOfString, isAsciiBytes as bindingIsAscii, isUtf8Bytes as bindingIsUtf8, latin1Encode, transcodeBytes, utf16leEncode, utf8Encode,
-} from "node:internal/buffer_bytes";
+import { FastBuffer, encodingsMap, native } from "node:internal/buffer";
 import { inspect as utilInspect, ownNamedProperties } from "node:internal/inspect";
 import { isInsidePackage, isLikeWorkerd } from "node:internal/host";
 import { types } from "node:internal/types";
 
 const { ERR_BUFFER_OUT_OF_BOUNDS, ERR_INVALID_ARG_TYPE, ERR_INVALID_ARG_VALUE, ERR_INVALID_BUFFER_SIZE, ERR_OUT_OF_RANGE, ERR_UNKNOWN_ENCODING } = codes;
+const {
+  byteLengthUtf8, compare: _compare, compareOffset, copy: _copy, fill: bindingFill, indexOfBuffer, indexOfNumber, indexOfString, isAscii: bindingIsAscii, isUtf8: bindingIsUtf8,
+  transcode: transcodeBytes,
+} = native;
 const { isAnyArrayBuffer, isArrayBufferView, isUint8Array, isTypedArray } = types;
 const kMaxLength = 2 ** 31 - 1;
 const kStringMaxLength = 2 ** 29 - 24;
@@ -37,7 +37,6 @@ const validateOffset = (value, name, min = 0, max = kMaxLength) =>
 
 FastBuffer.prototype.constructor = Buffer;
 Buffer.prototype = FastBuffer.prototype;
-addBufferPrototypeMethods(Buffer.prototype);
 
 const constants = Object.defineProperties({}, {
   MAX_LENGTH: {
@@ -426,7 +425,7 @@ const encodingOps = {
   utf8: {
     encoding: 'utf8',
     encodingVal: encodingsMap.utf8,
-    encode: utf8Encode,
+    encode: (text) => native.encode(text, "utf8"),
     byteLength: byteLengthUtf8,
     write: (buf, string, offset, len) => buf.utf8Write(string, offset, len),
     slice: (buf, start, end) => buf.utf8Slice(start, end),
@@ -436,7 +435,7 @@ const encodingOps = {
   ucs2: {
     encoding: 'ucs2',
     encodingVal: encodingsMap.utf16le,
-    encode: utf16leEncode,
+    encode: (text) => native.encode(text, "utf16le"),
     byteLength: (string) => string.length * 2,
     write: (buf, string, offset, len) => buf.ucs2Write(string, offset, len),
     slice: (buf, start, end) => buf.ucs2Slice(start, end),
@@ -446,7 +445,7 @@ const encodingOps = {
   utf16le: {
     encoding: 'utf16le',
     encodingVal: encodingsMap.utf16le,
-    encode: utf16leEncode,
+    encode: (text) => native.encode(text, "utf16le"),
     byteLength: (string) => string.length * 2,
     write: (buf, string, offset, len) => buf.ucs2Write(string, offset, len),
     slice: (buf, start, end) => buf.ucs2Slice(start, end),
@@ -456,7 +455,7 @@ const encodingOps = {
   latin1: {
     encoding: 'latin1',
     encodingVal: encodingsMap.latin1,
-    encode: latin1Encode,
+    encode: (text) => native.encode(text, "latin1"),
     byteLength: (string) => string.length,
     write: (buf, string, offset, len) => buf.latin1Write(string, offset, len),
     slice: (buf, start, end) => buf.latin1Slice(start, end),
@@ -466,7 +465,7 @@ const encodingOps = {
   ascii: {
     encoding: 'ascii',
     encodingVal: encodingsMap.ascii,
-    encode: asciiEncode,
+    encode: (text) => native.encode(text, "ascii"),
     byteLength: (string) => string.length,
     write: (buf, string, offset, len) => buf.asciiWrite(string, offset, len),
     slice: (buf, start, end) => buf.asciiSlice(start, end),
@@ -480,7 +479,7 @@ const encodingOps = {
   base64: {
     encoding: 'base64',
     encodingVal: encodingsMap.base64,
-    encode: base64Encode,
+    encode: (text) => native.encode(text, "base64"),
     byteLength: (string) => base64ByteLength(string, string.length),
     write: (buf, string, offset, len) => buf.base64Write(string, offset, len),
     slice: (buf, start, end) => buf.base64Slice(start, end),
@@ -494,7 +493,7 @@ const encodingOps = {
   base64url: {
     encoding: 'base64url',
     encodingVal: encodingsMap.base64url,
-    encode: base64urlEncode,
+    encode: (text) => native.encode(text, "base64url"),
     byteLength: (string) => base64ByteLength(string, string.length),
     write: (buf, string, offset, len) =>
       buf.base64urlWrite(string, offset, len),
@@ -509,7 +508,7 @@ const encodingOps = {
   hex: {
     encoding: 'hex',
     encodingVal: encodingsMap.hex,
-    encode: hexEncode,
+    encode: (text) => native.encode(text, "hex"),
     byteLength: (string) => string.length >>> 1,
     write: (buf, string, offset, len) => buf.hexWrite(string, offset, len),
     slice: (buf, start, end) => buf.hexSlice(start, end),

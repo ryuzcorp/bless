@@ -1,0 +1,77 @@
+/// The parts of the runtime's library that are written in Blood. `__ps_lib(name, fail, ...)` gives the functions of one
+/// group, and a module of js/ hands them on. Nothing goes through JSON here: they work on the strings and bytes of the VM.
+namespace ps
+
+/// Where the function is kept that throws Node's errors. It is among the globals so that a snapshot has it too, and has
+/// a space in its name, so that no program comes across it.
+priv const LIB_FAIL: str = "ps fail"
+
+/// `data` of a native function of the library: the group, the function in it, and what else there is to know.
+priv fn lib_data(group: i64, op: i64, detail: i64) -> i64 { group | op << 8 | detail << 16 }
+
+priv const LIB_OPEN: i64 = 0
+priv const LIB_BUFFER: i64 = 1
+priv const LIB_PATH: i64 = 2
+
+priv fn lib_install(mut vm: Vm) {
+    vm_define_global(mut vm, "__ps_lib", bi_core_new_native(mut vm, "__ps_lib", BI_LIB, LIB_OPEN, 2u8, false))
+}
+
+priv fn lib_dispatch(mut vm: Vm, data: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let group = data & 255
+    let op = data >> 8 & 255
+    let detail = data >> 16
+    if group == LIB_BUFFER { return lib_buffer(mut vm, op, detail, this_val, args) }
+    if group == LIB_PATH { return lib_path(mut vm, op, detail == 1, args) }
+    let fail_name = str_intern(mut vm.strs, LIB_FAIL)
+    if val_is_obj(bi_core_arg(args, 1)) { vm.globals.insert(fail_name, args[1]) }
+    let name = lib_text(vm, bi_core_arg(args, 0))
+    if name.starts_with("path/") { return lib_path_open(mut vm, name, bi_core_arg(args, 2)) }
+    if name == "buffer" { return lib_buffer_open(mut vm, bi_core_arg(args, 2)) }
+    vm_throw_type(mut vm, "There is no such part of the library")
+    SLOT_UNDEF
+}
+
+/// Throws the error of Node that has this code, made from `args`.
+priv fn lib_fail(mut vm: Vm, code: str, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let fail_name = str_intern(mut vm.strs, LIB_FAIL)
+    let .Some(fail) = vm.globals.lookup(fail_name) else {
+        vm_throw_type(mut vm, code)
+        return SLOT_UNDEF
+    }
+    let all: Vec<Slot> = [lib_string(mut vm, code)]
+    for arg in args { all.push(arg) }
+    let _ = vm_call(mut vm, fail, SLOT_UNDEF, all)
+    SLOT_UNDEF
+}
+
+/// Something that is not what it should be: `kind` is a type, or the name of a class.
+priv fn lib_wrong_type(mut vm: Vm, name: str, kind: str, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let args: Vec<Slot> = [lib_string(mut vm, name), lib_string(mut vm, kind), value]
+    lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", args)
+}
+
+priv fn lib_out_of_range(mut vm: Vm, name: str, range: str, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let args: Vec<Slot> = [lib_string(mut vm, name), lib_string(mut vm, range), value]
+    lib_fail(mut vm, "ERR_OUT_OF_RANGE", args)
+}
+
+priv fn lib_string(mut vm: Vm, text: str) -> Slot { val_str(str_alloc(mut vm.strs, text)) }
+
+/// The text of a string, and nothing for what is none.
+priv fn lib_text(vm: Vm, value: Slot) -> str { if val_is_str(value) { str_get_utf8(vm.strs, val_as_id(value)) } else { "" } }
+
+/// A property of an object that the library makes, which is enumerable as one that a program sets.
+priv fn lib_put(mut vm: Vm, on: u32, name: str, value: Slot) {
+    let id = str_intern(mut vm.strs, name)
+    obj_define_prop(mut vm.heap, on, id, false, value, PROP_DEFAULT)
+}
+
+priv fn lib_put_function(mut vm: Vm, on: u32, name: str, data: i64, length: u8) {
+    lib_put(mut vm, on, name, bi_core_new_native(mut vm, name, BI_LIB, data, length, false))
+}
+
+/// An argument as a whole number, or `otherwise` when there is none. None if turning it into a number threw.
+priv fn lib_whole(mut vm: Vm, args: Vec<Slot>, i: u64, otherwise: f64) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    match bi_typed_arg_integer(mut vm, args, i) { .Some((given, value)) => .Some(if given { value } else { otherwise }), .None => .None }
+}
