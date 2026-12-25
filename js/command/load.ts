@@ -50,11 +50,31 @@ const _absent = (name: string): ModuleRecord => {
 const _valuesModule = (name: string, values: Record<string, unknown>): ModuleRecord =>
   _madeModule(name, Object.keys(values), (set) => { for (const [key, value] of Object.entries(values)) set(key, value); });
 
+/// The text of `-e`, which is in no file.
+let _evalText = "";
+/// The first line of the call that a stack begins at, outside of the built-in modules.
+const _sourceExpression = (stack: string): string | undefined => {
+  const at = /\n    at (?:.* \()?(?!node:)((?:file:\/)?\/[^\n]*|\[eval\]):(\d+):(\d+)\)?(?=\n|$)/.exec(stack);
+  if (!at) return undefined;
+  let line: string | undefined;
+  try { line = (at[1].endsWith("[eval]") ? _evalText : _readFile(at[1].startsWith("file:") ? _toPath(at[1]) : at[1])).split("\n")[Number(at[2]) - 1]; } catch { return undefined; }
+  if (line === undefined) return undefined;
+  let depth = 0;
+  const token = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[();]/g, start = token.lastIndex = Number(at[3]) - 1;
+  for (let found = token.exec(line); found; found = token.exec(line)) {
+    if (found[0] === "(") depth++;
+    else if (found[0] === ";" && depth === 0) return line.slice(start, found.index);
+    else if (found[0] === ")" && --depth === 0) return line.slice(start, found.index + 1);
+  }
+  return line.slice(start);
+};
+
 /// The modules that are made here.
 const _made: Record<string, () => Record<string, unknown>> = {
   "async_hooks": () => _ASYNC_HOOKS_MODULE as unknown as Record<string, unknown>,
   "internal/timers": () => ({ setTimeout, setInterval, clearTimeout, setRef: (id: number, on: boolean) => { __bless_system("ref", id, on); } }),
   "internal/command": () => ({ loader: { Module: _Module, exportsOf: _builtinExports, names: _builtinNames, formatOf: _formatOfCode, registerHooks: _registerHooks, syncBuiltins: _syncBuiltins, clearUncaught: (handler: ((e: unknown) => void) | null) => { _capture = handler; }, events: _events, cwd: () => _cwd, encode: _encode, decode: _decode, ports: _ports } }),
+  "internal/source": () => ({ sourceExpression: _sourceExpression }),
   // js/node/net.ts asks for it, and says that there are no connections when one is made.
   "sockets": () => ({ connect: () => { throw new Error("Connections are not supported by Bless"); } }),
 };
@@ -195,12 +215,18 @@ const _resolveUrl = (specifier: string, { parentURL, conditions }: ResolveContex
 const _loadUrl = (url: string, { format }: LoadContext): Loaded => {
   const { Buffer } = _builtinExports("buffer") as { Buffer: { from: (text: string, encoding?: string) => Uint8Array } };
   if (url.startsWith("node:")) return { format: "builtin", source: null };
-  if (url.startsWith("data:")) { const { type, text } = _dataOf(url); return { format: { "text/javascript": "module", "application/json": "json" }[type], source: Buffer.from(text) }; }
+  if (url.startsWith("data:")) {
+    const { type, text } = _dataOf(url), format = { "text/javascript": "module", "application/json": "json" }[type];
+    if (format === undefined) throw _unknownFormat(type, url);
+    return { format, source: Buffer.from(text) };
+  }
   if (!url.startsWith("file:")) throw _wrongScheme(url);
   const path = _toPath(url.replace(/[?#].*$/, "")), text = _readFile(path);
   const found = format ?? _namedFormat(path);
   return { format: found ?? _formatOf(path, () => _toCode(text, _isTypeScript(path))) + (_isTypeScript(path) ? "-typescript" : ""), source: Buffer.from(text) };
 };
+const _unknownFormat = (format: string | undefined, url: string): Error =>
+  Object.assign(new TypeError(`Unknown module format: ${format} for URL ${url}`), { code: "ERR_UNKNOWN_MODULE_FORMAT" });
 const _wrongScheme = (url: string): Error =>
   Object.assign(new Error(`Only URLs with a scheme in: file, data, and node are supported by the default ESM loader. Received protocol '${_scheme(url)}'`), { code: "ERR_UNSUPPORTED_ESM_URL_SCHEME" });
 
@@ -235,7 +261,7 @@ const _moduleAt = (url: string, named: string | undefined, importAttributes: Rec
     return _sourceModule(url, code, path, meta, _importInto(path, url), _importedFrom(path, url), _addRecord(key));
   }
   if (format === "json" && importAttributes.type !== "json") throw _needsAttribute(url);
-  if (format !== "commonjs" && format !== "json") throw Object.assign(new TypeError(`Unknown module format: ${format} for URL ${url}`), { code: "ERR_UNKNOWN_MODULE_FORMAT" });
+  if (format !== "commonjs" && format !== "json") throw _unknownFormat(format, url);
   const record = format === "json" ? _madeModule(url, ["default"], (set) => { set("default", _jsonIn(code, path)); }) : _commonModule(path, code, url);
   _records.set(key, record);
   return record;
@@ -269,7 +295,7 @@ const _dataModule = (url: string): ModuleRecord => {
   if (known) return known;
   const { type, text } = _dataOf(url);
   if (type === "text/javascript") return _sourceModule(url, text, url, Object.assign(Object.create(null), { url }), _importInto("/", url), _importedFrom("/", url), _addRecord(url));
-  if (type !== "application/json") throw Object.assign(new TypeError(`Unknown module format: ${type} for URL ${url}`), { code: "ERR_UNKNOWN_MODULE_FORMAT" });
+  if (type !== "application/json") throw _unknownFormat(type, url);
   const record = _madeModule(url, ["default"], (set) => { set("default", JSON.parse(text)); });
   _records.set(url, record);
   return record;

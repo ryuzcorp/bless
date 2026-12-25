@@ -890,7 +890,7 @@ function formatRaw(ctx, value, recurseTimes, typedArray) {
       }
     } else if (isRegExp(value)) {
       // Make RegExps say that they are RegExps
-      base = (constructor !== null ? value : new RegExp(value)).toString();
+      base = RegExp.prototype.toString.call(constructor !== null ? value : new RegExp(value));
       const prefix = getPrefix(constructor, tag, 'RegExp');
       if (prefix !== 'RegExp ')
         base = `${prefix}${base}`;
@@ -900,7 +900,7 @@ function formatRaw(ctx, value, recurseTimes, typedArray) {
       }
     } else if (isDate(value)) {
       // Make dates with properties first say the date
-      base = Number.isNaN(value.getTime()) ?
+      base = Number.isNaN(Date.prototype.getTime.call(value)) ?
         Date.prototype.toString.call(value) :
         Date.prototype.toISOString.call(value);
       const prefix = getPrefix(constructor, tag, 'Date');
@@ -1299,9 +1299,9 @@ function getStackString(ctx, error) {
     const result = formatValue(ctx, stack);
     ctx.indentationLvl -= 4;
     ctx.seen.pop();
-    return `${error.toString()}\n    ${result}`;
+    return `${Error.prototype.toString.call(error)}\n    ${result}`;
   }
-  return error.toString();
+  return Error.prototype.toString.call(error);
 }
 
 function getStackFrames(ctx, err, stack) {
@@ -1474,7 +1474,7 @@ function formatError(err, constructor, tag, ctx, keys) {
   try {
     stack = getStackString(ctx, err);
   } catch {
-    return err.toString();
+    return Object.prototype.toString.call(err);
   }
 
   let messageIsGetterThatThrows = false;

@@ -234,8 +234,8 @@ function objectComparisonStart(val1, val2, mode, memos) {
     }
   }
 
-  const val1Tag = val1.toString();
-  const val2Tag = val2.toString();
+  const val1Tag = Object.prototype.toString.call(val1);
+  const val2Tag = Object.prototype.toString.call(val2);
 
   if (val1Tag !== val2Tag) {
     return false;

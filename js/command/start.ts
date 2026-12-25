@@ -169,7 +169,7 @@ const _optionsOf = (args: string[], isNode: boolean, isFromEnvironment = false) 
     else if (name === "--no-deprecation") _wanted.noDeprecation = true;
     else if (name === "--trace-warnings") _wanted.traceWarnings = true;
     // They ask for what Bless does anyway, or are about warnings that it does not have.
-    else if (!/^--(?:disable-warning|enable-source-maps|experimental-[\w-]+|no-experimental-[\w-]+|trace-[\w-]+|stack-trace-limit|max-old-space-size)$/.test(name) && !isFromEnvironment) refuse(`bad option: ${name}`);
+    else if (!/^--(?:disable-warning|enable-source-maps|experimental-[\w-]+|no-experimental-[\w-]+|trace-[\w-]+|js-[\w-]+|harmony[\w-]*|stack-trace-limit|max-old-space-size)$/.test(name) && !isFromEnvironment) refuse(`bad option: ${name}`);
   }
   return { ...options, rest };
 };
@@ -280,7 +280,7 @@ const _EVAL = "[eval]";
 const _compiles = (code: string): boolean => { try { __ps_compile(code, _EVAL, _wrapped); return true; } catch { return false; } };
 const _runCode = (given: string, isPrinted: boolean, inputType: string): Promise<unknown> | undefined => {
   const from = `${_cwd}/${_EVAL}`;
-  let code = given;
+  let code = _evalText = given;
   if (!_compiles(code)) {
     // It may have types in it, and is told of its own mistakes if not.
     const stripped = __bless_module("strip", code);
