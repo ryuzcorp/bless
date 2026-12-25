@@ -4,5 +4,6 @@
 export const sourceExpression = (_stack: string): string | undefined => undefined;
 /// Whether the code that a stack begins at is that of a package, which is not told of what is deprecated.
 export const isInsidePackage = (_stack: string): boolean => true;
-/// `[Symbol(a)]: 1` as Node 22 shows a key, or `Symbol(a): 1` as those after it do.
-export const areSymbolKeysInBrackets = false;
+/// Whether to be as workerd is where it differs from Node 22: `assert.equal` is strict, no buffer comes from a pool, and
+/// an object is shown with `Symbol(a): 1`.
+export const isLikeWorkerd = true;

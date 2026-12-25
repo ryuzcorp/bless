@@ -1,12 +1,12 @@
 // Pipes to other processes, and those processes: what Node's own files stand on, over pkg/command/processes.blood.
 import { Duplex } from "node:stream";
 import { loader } from "node:internal/command";
-import { errors, signals } from "node:internal/system";
+import { errorsByName, signals } from "node:internal/system";
 
 const { events } = loader;
 const _ask = (bytes: Uint8Array | null, operation: string, ...args: unknown[]): unknown => __bless_process(bytes, operation, ...args);
 const _codeOf = (answer: unknown): string | undefined => (typeof answer === "object" && answer !== null && !(answer instanceof Uint8Array) ? (answer as HostRefusal).code : undefined);
-const _failure = (code: string, syscall: string): Error => Object.assign(new Error(`${syscall} ${code}`), { errno: errors[code]?.[0] ?? -1, code, syscall });
+const _failure = (code: string, syscall: string): Error => Object.assign(new Error(`${syscall} ${code}`), { errno: errorsByName()[code]?.[0] ?? -1, code, syscall });
 
 /// One end of a pipe. It is open from the moment that a process has the other.
 export class Pipe {
@@ -140,14 +140,14 @@ export class Process {
   onexit: ((code: number, signal: string | undefined) => void) | null = null;
   spawn(options: SpawnOptions): number {
     const made = _start(options);
-    if (typeof made === "string") return errors[made]?.[0] ?? -1;
+    if (typeof made === "string") return errorsByName()[made]?.[0] ?? -1;
     const [pid, ours] = made;
     this.pid = pid;
     options.stdio.forEach(({ type, handle }, i) => { if (type !== "wrap" && handle instanceof Pipe) handle.fd = ours[i]; });
     events.child(pid, (code, signal) => { this.onexit?.(code, signal === 0 ? undefined : _nameOf(signal)); });
     return 0;
   }
-  kill(signal: number): number { return this.pid !== undefined && __bless_system("kill", this.pid, signal) === true ? 0 : errors.ESRCH[0]; }
+  kill(signal: number): number { return this.pid !== undefined && __bless_system("kill", this.pid, signal) === true ? 0 : errorsByName().ESRCH[0]; }
   ref(): void { if (this.pid) _ask(null, "awaitChild", this.pid, true); }
   unref(): void { if (this.pid) _ask(null, "awaitChild", this.pid, false); }
   close(): void { this.onexit = null; }
@@ -159,14 +159,14 @@ interface SyncResult { pid: number; status: number | null; signal: string | null
 /// Runs a child to its end while nothing else happens.
 export const spawnSync = (options: SyncOptions): SyncResult => {
   const made = _start(options);
-  if (typeof made === "string") return { pid: 0, status: null, signal: null, output: null, error: errors[made]?.[0] ?? -1 };
+  if (typeof made === "string") return { pid: 0, status: null, signal: null, output: null, error: errorsByName()[made]?.[0] ?? -1 };
   const [pid, ours] = made;
   const most = options.maxBuffer ?? Infinity, until = options.timeout ? performance.now() + options.timeout : Infinity;
   const pipes = ours.map((fd) => new Pipe(fd)), left = options.stdio.map(({ input }) => input && new Uint8Array(input.buffer, input.byteOffset, input.byteLength));
   const parts: Uint8Array[][] = ours.map(() => []), sizes = ours.map(() => 0);
   let error: number | undefined, isKilled = false, end: [number, number] | null = null;
   const kill = (why: string): void => {
-    error ??= errors[why][0];
+    error ??= errorsByName()[why][0];
     if (!isKilled) __bless_system("kill", pid, options.killSignal || signals.SIGTERM);
     isKilled = true;
   };

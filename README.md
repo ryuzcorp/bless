@@ -46,7 +46,7 @@ interpreter.
 
 | | |
 |---|---|
-| [test262](https://github.com/tc39/test262), the language | 37,027 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
+| [test262](https://github.com/tc39/test262), the language | 37,048 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
 | [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), for the modules that Bless has | 633 of 1,230 pass; `tests/node/passing.txt` lists them |
 | [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |
 

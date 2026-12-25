@@ -24,6 +24,7 @@ const CHAR_FORWARD_SLASH = 47, CHAR_BACKWARD_SLASH = 92, CHAR_LOWERCASE_A = 97, 
 
 const FORWARD_SLASH = /\//g;
 
+const urlOf = (text) => { try { return new URL(text); } catch { throw Object.assign(new TypeError('Invalid URL'), { code: 'ERR_INVALID_URL', input: text }); } };
 /// The host as a URL has it, or nothing.
 const hostOf = (domain) => { try { return new URL(`ws://${domain}`).hostname; } catch { return ''; } };
 /// What a URL would take for its own is escaped.
@@ -274,7 +275,7 @@ function getPathBufferFromURLPosix(url) {
 function fileURLToPath(path, options = {}) {
   const windows = options?.windows;
   if (typeof path === 'string')
-    path = new URL(path);
+    path = urlOf(path);
   else if (!isURL(path))
     throw new ERR_INVALID_ARG_TYPE('path', ['string', 'URL'], path);
   if (path.protocol !== 'file:')
@@ -285,7 +286,7 @@ function fileURLToPath(path, options = {}) {
 function fileURLToPathBuffer(path, options = {}) {
   const windows = options?.windows;
   if (typeof path === 'string') {
-    path = new URL(path);
+    path = urlOf(path);
   } else if (!isURL(path)) {
     throw new ERR_INVALID_ARG_TYPE('path', ['string', 'URL'], path);
   }

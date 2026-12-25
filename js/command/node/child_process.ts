@@ -23,12 +23,12 @@ import { Channel, ChildProcess, getValidStdio, setupChannel, spawnSync as spawnC
 import {
   AbortError, codes, convertToValidSignal, isInt32, validateAbortSignal, validateArray, validateBoolean, validateFunction, validateObject, validateString,
 } from "node:internal/codes";
-import { systemErrors } from "node:internal/system";
+import { errorsByNumber } from "node:internal/system";
 
 const { ERR_CHILD_PROCESS_IPC_REQUIRED, ERR_CHILD_PROCESS_STDIO_MAXBUFFER, ERR_INVALID_ARG_TYPE, ERR_INVALID_ARG_VALUE, ERR_OUT_OF_RANGE } = codes;
 const kEmptyObject = Object.freeze({ __proto__: null });
 const isArrayBufferView = ArrayBuffer.isView;
-const getSystemErrorName = (errno) => systemErrors.get(errno)?.[0];
+const getSystemErrorName = (errno) => errorsByNumber().get(errno)?.[0];
 const genericNodeError = (message, properties) => Object.assign(new Error(message), properties);
 const assignFunctionName = (name, fn) => Object.defineProperty(fn, 'name', { __proto__: null, value: name, configurable: true });
 const getValidatedPath = (path, name) => {

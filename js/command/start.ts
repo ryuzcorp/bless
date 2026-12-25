@@ -1,6 +1,6 @@
 // Starts the program, runs its timers, and says what becomes of an error that nobody catches.
 
-interface Started { args: string[]; env: Record<string, string>; cwd: string; execPath: string; argv0: string; pid: number }
+interface Started { args: string[]; env: Record<string, string>; cwd: string; execPath: string; argv0: string; arch: string; pid: number }
 interface Emitter { emit: (name: string, ...args: unknown[]) => boolean; listenerCount: (name: string) => number }
 type CommandProcess = Emitter & Record<string, unknown> & { exitCode: number | string | undefined };
 
@@ -214,11 +214,11 @@ const _execPath = ({ argv0, execPath, env }: Started): string => {
 };
 const _isFile = (path: string): boolean => Array.isArray(__bless_file(null, "stat", path, true));
 
-const _prepare = ({ env, execPath, argv0, pid }: Started): void => {
+const _prepare = ({ env, execPath, argv0, arch, pid }: Started): void => {
   _process = _builtinExports("process") as CommandProcess;
   const stream = _builtinExports("internal/stdio") as { stdin: unknown; stdout: unknown; stderr: unknown };
   Object.assign(_process, {
-    ..._wanted, env: _environment(env), execPath, argv0, pid, title: "bless",
+    ..._wanted, env: _environment(env), execPath, argv0, arch, pid, title: "bless",
     openStdin: () => (_process.stdin as { resume: () => unknown }).resume(),
     cwd: () => _cwd,
     chdir: (to: string) => {

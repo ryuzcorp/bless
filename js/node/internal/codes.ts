@@ -15,58 +15,49 @@
 // WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 // COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-import { signals, systemErrors } from "node:internal/system";
+import { signals, errorsByNumber } from "node:internal/system";
 import { inspect } from "node:internal/inspect";
 import { types } from "node:internal/types";
 
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
-class HideStackFramesError extends Error {}
 const SystemError = null;
 const isArrayBufferView = ArrayBuffer.isView;
 const isAsyncFunction = (value) => types.isAsyncFunction(value);
 
-export const codes = {};
-/// A class for a code, made when it is first asked for. It takes what the message needs.
-const E = (code, message, Base, ...others) => {
-  const define = (Base) => {
-    const made = class NodeError extends Base {
-      constructor(...args) {
-        super();
-        const text = typeof message === 'function' ? Reflect.apply(message, this, args) : args.length === 0 ? message : format(message, args);
-        Object.defineProperty(this, 'message', { __proto__: null, value: text, enumerable: false, writable: true, configurable: true });
-        this.code = code;
-        // The stack begins with the code, and nothing else has it in its name.
-        const { name } = this;
-        Object.defineProperty(this, 'name', { __proto__: null, value: `${name} [${code}]`, enumerable: false, writable: true, configurable: true });
-        Error.captureStackTrace(this, new.target);
-        void this.stack;
-        delete this.name;
-      }
-      get ['constructor']() { return Base; }
-      toString() { return `${this.name} [${code}]: ${this.message}`; }
-    };
-    made.HideStackFramesError = made;
-    return made;
-  };
-  let made;
-  Object.defineProperty(codes, code, {
-    __proto__: null,
-    enumerable: true,
-    get() {
-      if (made) return made;
-      if (Base === null) return made = class NodeError extends Error {
-        constructor({ syscall, code: of, message: what, errno, path, dest }) {
-          super(`${message}: ${syscall} returned ${of} (${what})${path === undefined ? '' : ` ${path}`}${dest === undefined ? '' : ` => ${dest}`}`);
-          Object.assign(this, { code, info: { syscall, code: of, message: what, errno, path, dest }, errno, syscall, ...(path === undefined ? {} : { path }), ...(dest === undefined ? {} : { dest }) });
-          this.name = 'SystemError';
-        }
-      };
-      made = define(Base);
-      for (const Other of others) if (Other !== HideStackFramesError) made[Other.name] = define(Other);
-      return made;
-    },
-  });
+/// Every error that something here throws, by its code: a function that makes one, of the class that the code has. The
+/// messages are read when the first is thrown, because most programs throw none.
+const _definitions = new Map();
+const _classOf = (code) => {
+  if (_definitions.size === 0) _define((code, message, Base) => { _definitions.set(code, { message, Base }); });
+  const found = _definitions.get(code);
+  return found.made ??= found.Base === null ? _systemError(code, found) : _nodeError(code, found);
 };
+const _nodeError = (code, { message, Base }) => class NodeError extends Base {
+  constructor(...args) {
+    super();
+    const text = typeof message === 'function' ? Reflect.apply(message, this, args) : args.length === 0 ? message : format(message, args);
+    Object.defineProperty(this, 'message', { __proto__: null, value: text, enumerable: false, writable: true, configurable: true });
+    this.code = code;
+    // The stack begins with the code, and nothing else has it in its name.
+    const { name } = this;
+    Object.defineProperty(this, 'name', { __proto__: null, value: `${name} [${code}]`, enumerable: false, writable: true, configurable: true });
+    Error.captureStackTrace(this, codes[code]);
+    void this.stack;
+    delete this.name;
+  }
+  get ['constructor']() { return Base; }
+  toString() { return `${this.name} [${code}]: ${this.message}`; }
+};
+const _systemError = (code, { message }) => class NodeError extends Error {
+  constructor({ syscall, code: of, message: what, errno, path, dest }) {
+    super(`${message}: ${syscall} returned ${of} (${what})${path === undefined ? '' : ` ${path}`}${dest === undefined ? '' : ` => ${dest}`}`);
+    Object.assign(this, { code, info: { syscall, code: of, message: what, errno, path, dest }, errno, syscall, ...(path === undefined ? {} : { path }), ...(dest === undefined ? {} : { dest }) });
+    this.name = 'SystemError';
+  }
+};
+export const codes = new Proxy({}, {
+  get: (made, code) => made[code] ??= function (...args) { return new (_classOf(code))(...args); },
+});
 const format = (message, args) => {
   let at = 0;
   return message.replace(/%[sdjo]/g, (kind) => (kind === '%s' || kind === '%d' ? String(args[at++]) : kind === '%j' ? JSON.stringify(args[at++]) : inspect(args[at++])));
@@ -77,7 +68,7 @@ export const hideStackFrames = (fn) => Object.assign(fn, { withoutStackTrace: fn
 /// A failed call into the system, by libuv's number.
 export class ErrnoException extends Error {
   constructor(errno, syscall, original) {
-    const [code] = systemErrors.get(errno) ?? ['UNKNOWN'];
+    const [code] = errorsByNumber().get(errno) ?? ['UNKNOWN'];
     super(original ? `${syscall} ${code} ${original}` : `${syscall} ${code}`);
     this.errno = errno;
     this.code = code;
@@ -171,6 +162,7 @@ export class AbortError extends Error {
 const kTypes = ['string', 'function', 'number', 'object', 'Function', 'Object', 'boolean', 'bigint', 'symbol'];
 const classRegExp = /^[A-Z][a-zA-Z0-9]*$/;
 
+function _define(E) {
 E('ERR_AMBIGUOUS_ARGUMENT', 'The "%s" argument is ambiguous. %s', TypeError);
 E('ERR_ARG_NOT_ITERABLE', '%s must be iterable', TypeError);
 E('ERR_ASSERTION', '%s', Error);
@@ -196,13 +188,13 @@ E('ERR_CRYPTO_HASH_FINALIZED', 'Digest already called', Error);
 E('ERR_FALSY_VALUE_REJECTION', function(reason) {
   this.reason = reason;
   return 'Promise was rejected with falsy value';
-}, Error, HideStackFramesError);
+}, Error);
 E('ERR_FEATURE_UNAVAILABLE_ON_PLATFORM',
   'The feature %s is unavailable on the current platform' +
   ', which is being used to run Node.js',
   TypeError);
 E('ERR_FS_CP_EEXIST', 'Target already exists', SystemError);
-E('ERR_FS_EISDIR', 'Path is a directory', SystemError, HideStackFramesError);
+E('ERR_FS_EISDIR', 'Path is a directory', SystemError);
 E('ERR_IMPORT_ATTRIBUTE_MISSING',
   'Module "%s" needs an import attribute of "%s: %s"', TypeError);
 E('ERR_INTERNAL_ASSERTION', (message) => {
@@ -282,7 +274,7 @@ E('ERR_INVALID_ARG_TYPE',
     msg += `. Received ${determineSpecificType(actual)}`;
 
     return msg;
-  }, TypeError, HideStackFramesError);
+  }, TypeError);
 E('ERR_INVALID_ARG_VALUE', (name, value, reason = 'is invalid') => {
   let inspected = inspect(value);
   if (inspected.length > 128) {
@@ -290,7 +282,7 @@ E('ERR_INVALID_ARG_VALUE', (name, value, reason = 'is invalid') => {
   }
   const type = name.includes('.') ? 'property' : 'argument';
   return `The ${type} '${name}' ${reason}. Received ${inspected}`;
-}, TypeError, RangeError, HideStackFramesError);
+}, TypeError, RangeError);
 E('ERR_INVALID_BUFFER_SIZE',
   'Buffer size must be a multiple of %s', RangeError);
 E('ERR_INVALID_FILE_URL_HOST',
@@ -315,7 +307,7 @@ E('ERR_INVALID_SYNC_FORK_INPUT',
     'Buffer, TypedArray, DataView or string input: %s',
   TypeError);
 E('ERR_INVALID_STATE', 'Invalid state: %s', Error, TypeError, RangeError);
-E('ERR_INVALID_THIS', 'Value of "this" must be of type %s', TypeError, HideStackFramesError);
+E('ERR_INVALID_THIS', 'Value of "this" must be of type %s', TypeError);
 E('ERR_INVALID_TUPLE', '%s must be an iterable %s tuple', TypeError);
 E('ERR_INVALID_TYPESCRIPT_SYNTAX', '%s', SyntaxError);
 E('ERR_INVALID_URI', 'URI malformed', URIError);
@@ -379,7 +371,7 @@ E('ERR_OUT_OF_RANGE',
     }
     msg += ` It must be ${range}. Received ${received}`;
     return msg;
-  }, RangeError, HideStackFramesError);
+  }, RangeError);
 E('ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL', "Unexpected argument '%s'. This " +
   'command does not take positional arguments', TypeError);
 E('ERR_PARSE_ARGS_UNKNOWN_OPTION', (option, allowPositionals) => {
@@ -405,7 +397,7 @@ E('ERR_SOCKET_BAD_PORT', (name, port, allowZero = true) => {
          "The 'allowZero' argument must be of type boolean.");
   const operator = allowZero ? '>=' : '>';
   return `${name} should be ${operator} 0 and < 65536. Received ${determineSpecificType(port)}.`;
-}, RangeError, HideStackFramesError);
+}, RangeError);
 E('ERR_STREAM_ALREADY_FINISHED',
   'Cannot call %s after a stream was finished',
   Error);
@@ -429,7 +421,7 @@ E('ERR_UNKNOWN_BUILTIN_MODULE', 'No such built-in module: %s', Error);
 E('ERR_UNKNOWN_ENCODING', 'Unknown encoding: %s', TypeError);
 E('ERR_UNKNOWN_MODULE_FORMAT', 'Unknown module format: %s for URL %s',
   RangeError);
-E('ERR_UNKNOWN_SIGNAL', 'Unknown signal: %s', TypeError, HideStackFramesError);
+E('ERR_UNKNOWN_SIGNAL', 'Unknown signal: %s', TypeError);
 E('ERR_UNSUPPORTED_ESM_URL_SCHEME', (url, supported) => {
   let msg = `Only URLs with a scheme in: ${formatList(supported)} are supported by the default ESM loader`;
   msg += `. Received protocol '${url.protocol}'`;
@@ -452,6 +444,7 @@ E('ERR_WORKER_UNSERIALIZABLE_ERROR',
   'Serializing an uncaught exception failed', Error);
 E('ERR_WORKER_UNSUPPORTED_OPERATION',
   '%s is not supported in workers', TypeError);
+}
 
 const { ERR_INVALID_ARG_TYPE, ERR_INVALID_ARG_VALUE, ERR_INVALID_THIS, ERR_OUT_OF_RANGE, ERR_SOCKET_BAD_PORT, ERR_UNKNOWN_SIGNAL } = codes;
 export const convertToValidSignal = (signal) => {

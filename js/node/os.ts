@@ -8,6 +8,7 @@
 
 import { signals } from "node:internal/system";
 import { Buffer as _Buffer } from "node:buffer";
+import process from "node:process";
 import { invalidArgType, invalidArgValue } from "node:internal/errors";
 
 // We always assume POSIX in the workers environment
@@ -19,7 +20,7 @@ export function availableParallelism(): number {
 }
 
 export function arch(): string {
-  return "x64";
+  return process.arch;
 }
 
 export function cpus(): unknown[] {
@@ -54,7 +55,7 @@ export function loadavg(): number[] {
 }
 
 export function machine(): string {
-  return "x86_64";
+  return process.arch === "arm64" ? "aarch64" : "x86_64";
 }
 
 export function networkInterfaces(): Record<string, unknown> {

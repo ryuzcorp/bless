@@ -7,7 +7,13 @@ export const signals: Record<string, number> = {
   SIGPROF: 27, SIGWINCH: 28, SIGIO: 29, SIGPOLL: 29, SIGPWR: 30, SIGSYS: 31,
 };
 
-export const errors: Record<string, [errno: number, text: string]> = {
+type Errors = Record<string, [errno: number, text: string]>;
+// Most programs never ask, so these are made when one does.
+let _byName: Errors | undefined;
+let _byNumber: Map<number, [code: string, text: string]> | undefined;
+
+/// The errors by their names.
+export const errorsByName = (): Errors => _byName ??= {
   E2BIG: [-7, "argument list too long"],
   EACCES: [-13, "permission denied"],
   EADDRINUSE: [-98, "address already in use"],
@@ -96,4 +102,5 @@ export const errors: Record<string, [errno: number, text: string]> = {
 };
 
 /// The same by the number.
-export const systemErrors = new Map<number, [code: string, text: string]>(Object.entries(errors).map(([code, [errno, text]]) => [errno, [code, text]]));
+export const errorsByNumber = (): Map<number, [code: string, text: string]> =>
+  _byNumber ??= new Map(Object.entries(errorsByName()).map(([code, [errno, text]]) => [errno, [code, text]]));

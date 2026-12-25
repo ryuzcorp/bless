@@ -81,7 +81,7 @@ const _made: Record<string, () => Record<string, unknown>> = {
   "internal/host": () => ({
     sourceExpression: _sourceExpression,
     isInsidePackage: (stack: string) => _FRAME.exec(stack)?.[1].includes("/node_modules/") === true,
-    areSymbolKeysInBrackets: true,
+    isLikeWorkerd: false,
   }),
   // js/node/net.ts asks for it, and says that there are no connections when one is made.
   "sockets": () => ({ connect: () => { throw new Error("Connections are not supported by Bless"); } }),

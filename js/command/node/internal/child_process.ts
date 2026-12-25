@@ -23,7 +23,7 @@ import { loader } from "node:internal/command";
 import { codes, convertToValidSignal, ErrnoException, validateArray, validateObject, validateOneOf, validateString } from "node:internal/codes";
 import { inspect } from "node:internal/inspect";
 import { Pipe, PipeStream, Process, spawnSync as spawnPipedSync } from "node:internal/pipe";
-import { errors } from "node:internal/system";
+import { errorsByName } from "node:internal/system";
 
 const {
   ERR_INVALID_ARG_TYPE, ERR_INVALID_ARG_VALUE, ERR_INVALID_HANDLE_TYPE, ERR_INVALID_SYNC_FORK_INPUT, ERR_IPC_CHANNEL_CLOSED, ERR_IPC_DISCONNECTED,
@@ -167,16 +167,16 @@ ChildProcess.prototype.spawn = function spawn(options) {
   const err = this._handle.spawn(options);
 
   // Run-time errors should emit an error, not throw an exception.
-  if (err === errors.EACCES[0] ||
-      err === errors.EAGAIN[0] ||
-      err === errors.EMFILE[0] ||
-      err === errors.ENFILE[0] ||
-      err === errors.ENOENT[0]) {
+  if (err === errorsByName().EACCES[0] ||
+      err === errorsByName().EAGAIN[0] ||
+      err === errorsByName().EMFILE[0] ||
+      err === errorsByName().ENFILE[0] ||
+      err === errorsByName().ENOENT[0]) {
     process.nextTick(onErrorNT, this, err);
 
     // There is no point in continuing when we've hit EMFILE or ENFILE
     // because we won't be able to set up the stdio file descriptors.
-    if (err === errors.EMFILE[0] || err === errors.ENFILE[0])
+    if (err === errorsByName().EMFILE[0] || err === errorsByName().ENFILE[0])
       return err;
   } else if (err) {
     // Close all opened fds on error
@@ -268,9 +268,9 @@ ChildProcess.prototype.kill = function kill(sig) {
       this.killed = true;
       return true;
     }
-    if (err === errors.ESRCH[0]) {
+    if (err === errorsByName().ESRCH[0]) {
       /* Already dead. */
-    } else if (err === errors.EINVAL[0] || err === errors.ENOSYS[0]) {
+    } else if (err === errorsByName().EINVAL[0] || err === errorsByName().ENOSYS[0]) {
       /* The underlying platform doesn't support this signal. */
       throw new ErrnoException(err, 'kill');
     } else {

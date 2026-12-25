@@ -16,7 +16,7 @@
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 import { inspectCustom, invalidArgType, validateObject, validateString } from "node:internal/errors";
-import { areSymbolKeysInBrackets } from "node:internal/host";
+import { isLikeWorkerd } from "node:internal/host";
 import { look, types } from "node:internal/types";
 
 const {
@@ -2124,7 +2124,7 @@ function formatProperty(ctx, value, recurseTimes, key, type, desc,
   }
   if (typeof key === 'symbol') {
     const tmp = key.toString().replace(strEscapeSequencesReplacer, escapeFn);
-    name = areSymbolKeysInBrackets ? `[${ctx.stylize(tmp, 'symbol')}]` : ctx.stylize(tmp, 'symbol');
+    name = isLikeWorkerd ? ctx.stylize(tmp, 'symbol') : `[${ctx.stylize(tmp, 'symbol')}]`;
   } else if (key === '__proto__') {
     name = "['__proto__']";
   } else if (desc.enumerable === false) {

@@ -1,6 +1,6 @@
 // `node:fs` over the operations of pkg/command/files.blood. Those are done when they return: the variants with a callback
 // or a promise only bring the news later, so that a program sees the order that it expects.
-import { errors } from "node:internal/system";
+import { errorsByName } from "node:internal/system";
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { invalidArgType, outOfRange, validateFunction, validateInteger } from "node:internal/errors";
@@ -29,7 +29,7 @@ export const { F_OK, R_OK, W_OK, X_OK } = constants;
 // ---------------------------------------------------------------------------
 
 const _fail = (code: string, syscall: string, path?: string, dest?: string): never => {
-  const [errno, text] = errors[code] ?? [0, "unknown error"];
+  const [errno, text] = errorsByName()[code] ?? [0, "unknown error"];
   const shown = path === undefined ? "" : ` '${path}'${dest === undefined ? "" : ` -> '${dest}'`}`;
   throw Object.assign(new Error(`${code}: ${text}, ${syscall}${shown}`), { errno, code, syscall, ...(path === undefined ? {} : { path }), ...(dest === undefined ? {} : { dest }) });
 };

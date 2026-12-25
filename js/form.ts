@@ -28,6 +28,7 @@ const _blobTypes = new WeakMap<Blob, string>();
 class Blob {
   declare [Symbol.toStringTag]: string;
   constructor(parts?: BlobPart[] | null, options?: BlobOptions) {
+    if (parts !== undefined && Object(parts) !== parts && parts !== null) throw new TypeError(`The parts of a Blob must be a sequence, not ${typeof parts}`);
     _blobBytes.set(this, _join(Array.from(parts ?? [], (part) => {
       if (part instanceof Blob) return part._bytes;
       return part instanceof ArrayBuffer || ArrayBuffer.isView(part) ? _view(part) : _utf8(String(part));
