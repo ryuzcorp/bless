@@ -2,7 +2,7 @@
 import { lookup } from "node:dns";
 import { EventEmitter } from "node:events";
 import { BlockList, isIP, isIPv4, isIPv6, SocketAddress } from "node:internal/addresses";
-import { invalidArgType } from "node:internal/errors";
+import { invalidArgType, outOfRange } from "node:internal/errors";
 import { host } from "node:internal/network";
 import { Duplex } from "node:stream";
 
@@ -43,7 +43,8 @@ export const setDefaultAutoSelectFamily = (value: boolean): void => {
 export const getDefaultAutoSelectFamilyAttemptTimeout = (): number => _patience;
 export const setDefaultAutoSelectFamilyAttemptTimeout = (value: number): void => {
   if (typeof value !== "number") throw invalidArgType("value", "of type number", value);
-  _patience = Math.max(10, value);
+  if (!(value >= 1 && value <= 2147483647)) throw outOfRange("value", ">= 1 && <= 2147483647", value);
+  host.patience = _patience = Math.max(10, value);
 };
 
 export default {

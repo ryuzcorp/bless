@@ -31,7 +31,13 @@ priv const HANDLE_OPTIONS: u64 = 18
 /// The address that it is connecting to, or the server that it came from.
 priv const HANDLE_PEER: u64 = 19
 priv const HANDLE_SERVER: u64 = 20
-priv const HANDLE_FIELDS: u64 = 21
+/// How long what goes out was, before some of it had gone.
+priv const HANDLE_SIZE: u64 = 21
+/// `[ip, port, family]` of the other side, once somebody has asked for it.
+priv const HANDLE_OTHER: u64 = 22
+/// The timer after which the next address is tried.
+priv const HANDLE_ATTEMPT: u64 = 23
+priv const HANDLE_FIELDS: u64 = 24
 
 priv const PHASE_CLOSED: i32 = 0
 priv const PHASE_CONNECTS: i32 = 1
@@ -96,7 +102,7 @@ priv fn handle_new(mut vm: Vm, fd: Slot, owner: Slot) -> Option<Slot> needs { Js
     fields[HANDLE_PHASE] = val_int(if val_is_num(fd) { PHASE_OPEN } else { PHASE_CLOSED })
     for field in [HANDLE_READS, HANDLE_SECURE, HANDLE_FLUSHES] { fields[field] = SLOT_FALSE }
     fields[HANDLE_AWAITED] = SLOT_TRUE
-    for field in [HANDLE_WATCHED, HANDLE_BYTES_READ, HANDLE_BYTES_WRITTEN, HANDLE_TIMEOUT] { fields[field] = val_int(0) }
+    for field in [HANDLE_WATCHED, HANDLE_BYTES_READ, HANDLE_BYTES_WRITTEN, HANDLE_TIMEOUT, HANDLE_SIZE] { fields[field] = val_int(0) }
     fields[HANDLE_USED_AT] = val_num(vm_now_ms().to_f64())
     let made = js_new(mut vm, CLASS_HANDLE, false, fields)?
     js_set_field(mut vm, listener_at(vm, made), HANDLE_READY, js_closure(mut vm, "", net_data(NET_READY, 0), [made], 2u8))
@@ -142,13 +148,21 @@ priv fn handle_watch_for(mut vm: Vm, handle: Slot, reads: bool, writes: bool) ->
 /// Closes the descriptor. The handle stays, for the numbers in it.
 priv fn handle_close(mut vm: Vm, handle: Slot) -> bool needs { Js } {
     let fd = handle_get(vm, handle, HANDLE_FD)
-    handle_stop_timer(mut vm, handle)
+    handle_stop_timer(mut vm, handle, HANDLE_TIMER)
+    handle_stop_timer(mut vm, handle, HANDLE_ATTEMPT)
     if handle_phase(vm, handle) == PHASE_CLOSED || !val_is_num(fd) { return !vm.has_exception }
     handle_set(mut vm, handle, HANDLE_PHASE, val_int(PHASE_CLOSED))
     handle_set(mut vm, handle, HANDLE_FD, SLOT_UNDEF)
     let host = js_kept(mut vm, "host")
     if js_own(mut vm, host, "unwatch") is .Some(unwatch) { let _ = js_call(mut vm, unwatch, SLOT_UNDEF, [fd]) ?? return false }
     let _ = if handle_flag(vm, handle, HANDLE_SECURE) { host_ask(mut vm, "net", SLOT_NULL, "closeSecure", [fd]) } else { host_ask(mut vm, "process", SLOT_NULL, "close", [fd]) } ?? return false
+    true
+}
+
+/// Closes it so that the other side hears of an error.
+priv fn handle_reset(mut vm: Vm, handle: Slot) -> bool needs { Js } {
+    let fd = handle_get(vm, handle, HANDLE_FD)
+    if val_is_num(fd) { let _ = host_ask(mut vm, "net", SLOT_NULL, "reset", [fd]) ?? return false }
     true
 }
 
@@ -188,7 +202,7 @@ priv fn handle_flush(mut vm: Vm, handle: Slot) -> bool needs { Js } {
         let taken = if val_is_num(answer) { val_as_num(answer) } else { 0.0 }
         if is_secure { handle_set(mut vm, handle, HANDLE_FLUSHES, SLOT_TRUE) }
         if taken > 0.0 {
-            handle_count(mut vm, handle, HANDLE_BYTES_WRITTEN, taken)
+            handle_set(mut vm, handle, HANDLE_USED_AT, val_num(vm_now_ms().to_f64()))
             let rest = js_call_method(mut vm, left, "subarray", [val_num(taken)]) ?? return false
             handle_set(mut vm, handle, HANDLE_LEFT, rest)
         } else if !is_secure { return handle_watch(mut vm, handle) }
@@ -200,6 +214,7 @@ priv fn handle_flush(mut vm: Vm, handle: Slot) -> bool needs { Js } {
 priv fn handle_written(mut vm: Vm, handle: Slot, code: str) -> bool needs { Js } {
     let done = handle_get(vm, handle, HANDLE_DONE)
     vm_hold(mut vm, done)
+    if code == "" { handle_count(mut vm, handle, HANDLE_BYTES_WRITTEN, val_as_num(handle_get(vm, handle, HANDLE_SIZE))) }
     for field in [HANDLE_LEFT, HANDLE_DONE] { handle_set(mut vm, handle, field, SLOT_UNDEF) }
     if code != "" { handle_set(mut vm, handle, HANDLE_FLUSHES, SLOT_FALSE) }
     if !handle_watch(mut vm, handle) { return false }
@@ -215,7 +230,7 @@ priv fn handle_written(mut vm: Vm, handle: Slot, code: str) -> bool needs { Js }
 /// `ms` without anything coming or going, after which the owner emits `timeout`; 0 for never. One timer runs at a time, and looks when it
 /// is due how long it has been: nothing is done for each piece that comes.
 priv fn handle_set_timeout(mut vm: Vm, handle: Slot, ms: f64) -> bool needs { Js } {
-    handle_stop_timer(mut vm, handle)
+    handle_stop_timer(mut vm, handle, HANDLE_TIMER)
     handle_set(mut vm, handle, HANDLE_TIMEOUT, val_num(ms))
     handle_set(mut vm, handle, HANDLE_USED_AT, val_num(vm_now_ms().to_f64()))
     if ms <= 0.0 { return !vm.has_exception }
@@ -231,10 +246,10 @@ priv fn handle_start_timer(mut vm: Vm, handle: Slot, ms: f64) -> bool needs { Js
     true
 }
 
-priv fn handle_stop_timer(mut vm: Vm, handle: Slot) needs { Js } {
-    let timer = handle_get(vm, handle, HANDLE_TIMER)
+priv fn handle_stop_timer(mut vm: Vm, handle: Slot, which: u64) needs { Js } {
+    let timer = handle_get(vm, handle, which)
     if val_is_undef(timer) { return }
-    handle_set(mut vm, handle, HANDLE_TIMER, SLOT_UNDEF)
+    handle_set(mut vm, handle, which, SLOT_UNDEF)
     let host = js_kept(mut vm, "host")
     if js_own(mut vm, host, "stopTimer") is .Some(stop) { let _ = js_call(mut vm, stop, SLOT_UNDEF, [timer]) }
 }

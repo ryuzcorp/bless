@@ -38,15 +38,17 @@ priv fn server_listen(mut vm: Vm, server: Slot, handle: Slot, args: Vec<Slot>) -
     let path = known[0]
     let backlog = if val_is_num(known[3]) { known[3] } else { val_int(BACKLOG) }
     let signal = js_option(mut vm, options, "signal") ?? return SLOT_UNDEF
+    if !val_is_undef(signal) && (!val_is_obj(signal) || val_is_undef(js_get(mut vm, signal, "aborted") ?? return SLOT_UNDEF)) { return lib_wrong_type(mut vm, "options.signal", "AbortSignal", signal) }
     if val_is_obj(signal) && !server_closes_with(mut vm, server, signal) { return SLOT_UNDEF }
     if val_is_num(known[6]) { return server_begin(mut vm, server, handle, known[6], SLOT_UNDEF, SLOT_UNDEF) }
-    if val_is_str(path) {
+    if val_is_str(path) && val_is_nullish(known[1]) {
         let bytes = js_host_call(mut vm, "bytesOf", [path]) ?? return SLOT_UNDEF
         let answer = host_ask(mut vm, "net", bytes, "listenPath", [backlog]) ?? return SLOT_UNDEF
+        if host_refused(mut vm, answer) is .None && !server_open_path(mut vm, options, path) { return SLOT_UNDEF }
         return server_begin(mut vm, server, handle, answer, path, SLOT_UNDEF)
     }
     let is_empty = args.is_empty() || js_is_function(vm, bi_core_arg(args, 0)) || !val_is_obj(bi_core_arg(args, 0))
-    if val_is_undef(known[1]) && !is_empty {
+    if val_is_undef(known[1]) && !is_empty && js_own(mut vm, options, "port") is .None {
         let name = js_text(mut vm, "options")
         let words = js_text(mut vm, "must have the property \"port\" or \"path\"")
         return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [name, options, words])
@@ -103,7 +105,13 @@ priv fn server_begin(mut vm: Vm, server: Slot, handle: Slot, answer: Slot, addre
     let key = js_key(mut vm, "_handle")
     obj_define_prop(mut vm.heap, val_as_id(server), key, false, handle, PROP_HIDDEN)
     if !handle_watch(mut vm, handle) { return SLOT_UNDEF }
-    net_emit_soon(mut vm, "nextTick", server, "listening", [])
+    if val_is_num(port) {
+        let ip = lib_text(vm, address)
+        let shown = js_text(mut vm, "${ip_version(ip)}:${ip}:${val_f64_to_str(val_as_num(port))}")
+        lib_put(mut vm, val_as_id(server), "_connectionKey", shown)
+    }
+    let tell = js_closure(mut vm, "", net_data(NET_LISTENS, 0), [handle], 0u8)
+    let _ = js_host_call(mut vm, "nextTick", [tell])
     server
 }
 
@@ -147,9 +155,18 @@ priv fn server_accept(mut vm: Vm, handle: Slot) -> Slot needs { Js } {
         let count = val_as_num(js_own(mut vm, server, "_connections") ?? val_int(0))
         let most = js_get(mut vm, server, "maxConnections") ?? return SLOT_UNDEF
         if val_is_num(most) && count >= val_as_num(most) {
+            let told = server_dropped(mut vm, answer) ?? return SLOT_UNDEF
             let _ = host_ask(mut vm, "process", SLOT_NULL, "close", [answer]) ?? return SLOT_UNDEF
-            if !js_emit(mut vm, server, "drop", [SLOT_UNDEF]) { return SLOT_UNDEF }
+            if !js_emit(mut vm, server, "drop", [told]) { return SLOT_UNDEF }
             continue
+        }
+        let blocked = if val_is_obj(handle_get(vm, handle, HANDLE_OPTIONS)) { js_get(mut vm, handle_get(vm, handle, HANDLE_OPTIONS), "blockList") ?? return SLOT_UNDEF } else { SLOT_UNDEF }
+        if val_is_obj(blocked) {
+            let other = host_ask(mut vm, "net", SLOT_NULL, "address", [answer, SLOT_TRUE]) ?? return SLOT_UNDEF
+            if address_blocked(mut vm, blocked, array_item(vm, other, 0)) ?? return SLOT_UNDEF {
+                let _ = host_ask(mut vm, "process", SLOT_NULL, "close", [answer]) ?? return SLOT_UNDEF
+                continue
+            }
         }
         let options = js_object(mut vm)
         lib_put(mut vm, options, "fd", answer)
@@ -175,6 +192,25 @@ priv fn server_accept(mut vm: Vm, handle: Slot) -> Slot needs { Js } {
         if !js_emit(mut vm, server, "connection", [socket]) { return SLOT_UNDEF }
     }
     SLOT_UNDEF
+}
+
+/// Whom a server had no place for.
+priv fn server_dropped(mut vm: Vm, fd: Slot) -> Option<Slot> needs { Js } {
+    let told = js_object(mut vm)
+    vm_hold(mut vm, val_obj(told))
+    for (side, is_other) in [("local", false), ("remote", true)] {
+        let address = host_ask(mut vm, "net", SLOT_NULL, "address", [fd, val_bool(is_other)])?
+        let family = net_family(mut vm, address)
+        for (name, value) in [("Address", array_item(vm, address, 0)), ("Port", array_item(vm, address, 1)), ("Family", family)] { lib_put(mut vm, told, "${side}${name}", value) }
+    }
+    .Some(val_obj(told))
+}
+
+/// Who may use the path: `readableAll`, `writableAll`.
+priv fn server_open_path(mut vm: Vm, options: Slot, path: Slot) -> bool needs { Js } {
+    let (reads, writes) = (js_option(mut vm, options, "readableAll") ?? return false, js_option(mut vm, options, "writableAll") ?? return false)
+    if !ops_truthy(vm, reads) && !ops_truthy(vm, writes) { return true }
+    js_host_call(mut vm, "allow", [path, val_int((if ops_truthy(vm, reads) { 292 } else { 0 }) + (if ops_truthy(vm, writes) { 146 } else { 0 }))]) is .Some(_)
 }
 
 /// `close(callback)`: no more are accepted, and `close` comes when the last connection is over.

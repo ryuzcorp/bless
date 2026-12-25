@@ -1,6 +1,6 @@
 // What the network of pkg/bless/src/lib/ has from the rest: `net.blood`, `tls.blood` and `dns.blood` stand on it.
 import { Buffer } from "node:buffer";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { loader } from "node:internal/command";
 import { nextTick } from "node:internal/next_tick";
 import { clearTimeout, setImmediate, setTimeout } from "node:timers";
@@ -22,6 +22,7 @@ export const host: Record<string, unknown> = {
   startWait: setTimeout,
   stopTimer: clearTimeout,
   unlink: (path: string) => { if (existsSync(path)) unlinkSync(path); },
+  allow: (path: string, more: number) => { chmodSync(path, (statSync(path)!.mode & 0o777) | more); },
   /// Nothing of a file that is not there.
   readText: (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : ""),
 };
