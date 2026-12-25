@@ -1,0 +1,261 @@
+/// Which file a module specifier means: the algorithms of Node's documentation, "Resolution and loading algorithm" for
+/// `import` and "All together" for `require`.
+namespace command
+
+/// What a package.json says that matters here.
+priv struct PackageJson {
+    dir: str
+    name: str
+    /// Its `type`: "module", "commonjs", or empty.
+    kind: str
+    main: str
+    exports: Option<std.json.Value>
+    imports: Option<std.json.Value>
+}
+
+/// The package.json files read so far, by directory. A program does not see one change while it runs, as in Node.
+pub struct Packages { priv known: Map<str, Option<PackageJson>> }
+
+pub fn Packages.new() -> Packages { Packages { known: Map.new() } }
+
+/// Why there is no such module, with Node's error code.
+pub struct Unresolved { pub code: str, pub message: str }
+
+pub struct Query {
+    pub specifier: str
+    /// The file that asks, or one in the directory from which something else does.
+    pub from: str
+    /// `import` finds only what is written out, and `require` tries extensions and directories.
+    pub is_import: bool
+    pub conditions: Vec<str>
+    pub extensions: Vec<str>
+}
+
+@derive(Copy)
+priv enum Kind { Nothing, File, Dir }
+
+priv fn kind_of(path: str) -> Kind needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(stat) => if stat.kind == .Dir { .Dir } else { .File },
+        .Err(_) => .Nothing,
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .File }
+
+priv fn text_of(value: std.json.Value, key: str) -> str {
+    match (try value.get(key)) { .Ok(found) => found.as_str() ?? "", .Err(_) => "" }
+}
+
+priv fn Packages.read(mut p: Packages, dir: str) -> Option<PackageJson> needs { std.sys.Fs } fails { Unresolved } {
+    if p.known.lookup(dir) is .Some(known) { return known }
+    let path = std.path.join(dir, "package.json")
+    let found: Option<PackageJson> = .None
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    if read is .Some(text) {
+        let json = try { std.json.Value.parse(text)? } catch {
+            _ => fail Unresolved { code: "ERR_INVALID_PACKAGE_CONFIG", message: "Invalid package config ${path}." }
+        }
+        found = .Some(PackageJson {
+            dir: dir.clone(), name: text_of(json, "name"), kind: text_of(json, "type"), main: text_of(json, "main"),
+            exports: match (try json.get("exports")) { .Ok(v) => if v is .Null { .None } else { .Some(v) }, .Err(_) => .None },
+            imports: match (try json.get("imports")) { .Ok(v) => .Some(v), .Err(_) => .None },
+        })
+    }
+    p.known.insert(dir.clone(), found.clone())
+    found
+}
+
+/// The package that a file belongs to: that of the nearest package.json above it.
+priv fn Packages.around(mut p: Packages, file: str) -> Option<PackageJson> needs { std.sys.Fs } fails { Unresolved } {
+    let at = file.clone()
+    while (try std.path.parent(at)) is .Ok(dir) {
+        if dir == at || (try std.path.file_name(dir)) is .Ok("node_modules") { break }
+        if p.read(dir)? is .Some(found) { return .Some(found) }
+        at = dir
+    }
+    .None
+}
+
+/// "module", "commonjs", "json", "wasm", or empty for a `.js` file of which nobody says which of the first two it is.
+pub fn Packages.format(mut p: Packages, file: str) -> str needs { std.sys.Fs } fails { Unresolved } {
+    let name = std.path.file_name(file) ?? ""
+    for (end, format) in [(".mjs", "module"), (".mts", "module"), (".cjs", "commonjs"), (".cts", "commonjs"), (".json", "json"), (".wasm", "wasm"), (".node", "addon")] {
+        if name.ends_with(end) { return format.clone() }
+    }
+    match p.around(file)? { .Some(found) => found.kind, .None => "" }
+}
+
+pub fn Packages.resolve(mut p: Packages, q: Query) -> str needs { std.sys.Fs } fails { Unresolved } {
+    let dir = std.path.parent(q.from) ?? "/"
+    if q.specifier.starts_with("#") { return real(q, p.internal(q)?) }
+    let is_relative = q.specifier == "." || q.specifier == ".." || q.specifier.starts_with("./") || q.specifier.starts_with("../")
+    if is_relative || q.specifier.starts_with("/") {
+        let path = std.path.normalize(std.path.join(dir, q.specifier))
+        if q.is_import { return exact(q, path)? }
+        // With the slash it can only be a directory.
+        let only_dir = q.specifier.ends_with("/") || q.specifier == "." || q.specifier == ".." || q.specifier.ends_with("/.") || q.specifier.ends_with("/..")
+        if !only_dir && with_extension(q.extensions, path) is .Some(file) { return real(q, file) }
+        if p.directory(q, path)? is .Some(file) { return real(q, file) }
+        fail missing(q)
+    }
+    real(q, p.package(q, dir)?)
+}
+
+/// Node knows a file by its real path, so that one linked into many places is one module.
+priv fn real(q: Query, path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path }
+
+priv fn exact(q: Query, path: str) -> str needs { std.sys.Fs } fails { Unresolved } {
+    match kind_of(path) {
+        .File => real(q, path),
+        .Dir => fail Unresolved { code: "ERR_UNSUPPORTED_DIR_IMPORT", message: "Directory import '${path}' is not supported resolving ES modules imported from ${q.from}" },
+        .Nothing => fail Unresolved { code: "ERR_MODULE_NOT_FOUND", message: "Cannot find module '${path}' imported from ${q.from}" },
+    }
+}
+
+priv fn missing(q: Query) -> Unresolved {
+    if q.is_import { return Unresolved { code: "ERR_MODULE_NOT_FOUND", message: "Cannot find package '${package_name(q.specifier).0}' imported from ${q.from}" } }
+    Unresolved { code: "MODULE_NOT_FOUND", message: "Cannot find module '${q.specifier}'" }
+}
+
+priv fn with_extension(extensions: Vec<str>, path: str) -> Option<str> needs { std.sys.Fs } {
+    if is_file(path) { return .Some(path.clone()) }
+    for extension in extensions { if is_file("${path}${extension}") { return .Some("${path}${extension}") } }
+    .None
+}
+
+priv fn Packages.directory(mut p: Packages, q: Query, dir: str) -> Option<str> needs { std.sys.Fs } fails { Unresolved } {
+    if !(kind_of(dir) is .Dir) { return .None }
+    // `import` finds the main file of an old package in the same way as `require`.
+    let endings: Vec<str> = [".js", ".json", ".node"]
+    if !q.is_import { endings = q.extensions.clone() }
+    if p.read(dir)? is .Some(package) && package.main != "" {
+        let main = std.path.normalize(std.path.join(dir, package.main))
+        if with_extension(endings, main) is .Some(file) { return .Some(file) }
+        for extension in endings { if is_file("${main}/index${extension}") { return .Some("${main}/index${extension}") } }
+    }
+    for extension in endings { if is_file("${dir}/index${extension}") { return .Some("${dir}/index${extension}") } }
+    .None
+}
+
+/// `@scope/name/a/b` in the name of the package and `./a/b`.
+priv fn package_name(specifier: str) -> (str, str) {
+    let parts = specifier.split("/")
+    let taken: u64 = if specifier.starts_with("@") && parts.len() > 1 { 2 } else { 1 }
+    let name = if taken == 2 { "${parts[0]}/${parts[1]}" } else { parts[0].clone() }
+    let below = ".${specifier[name.len()..specifier.len()]}"
+    (name, below)
+}
+
+priv fn Packages.package(mut p: Packages, q: Query, start: str) -> str needs { std.sys.Fs } fails { Unresolved } {
+    let (name, sub) = package_name(q.specifier)
+    if name == "" || name.contains("\\") || name.contains("%") {
+        fail Unresolved { code: "ERR_INVALID_MODULE_SPECIFIER", message: "Invalid module \"${q.specifier}\" is not a valid package name imported from ${q.from}" }
+    }
+    // A package may use its own name, if it says what it exports.
+    if p.around(q.from)? is .Some(own) && own.name == name && own.exports is .Some(exports) { return exported(q, own, exports, sub)? }
+    let dir = start.clone()
+    while true {
+        let is_modules = (try std.path.file_name(dir)) is .Ok("node_modules")
+        let root = std.path.join(std.path.join(dir, "node_modules"), name)
+        if !is_modules && kind_of(root) is .Dir {
+            let package = p.read(root)?
+            if package is .Some(found) && found.exports is .Some(exports) { return exported(q, found, exports, sub)? }
+            let path = if sub == "." { root } else { std.path.normalize(std.path.join(root, sub)) }
+            if q.is_import && sub != "." { return exact(q, path)? }
+            if sub != "." && !sub.ends_with("/") && with_extension(q.extensions, path) is .Some(file) { return file }
+            if p.directory(q, path)? is .Some(file) { return file }
+        } else if !is_modules && !q.is_import && with_extension(q.extensions, root) is .Some(file) {
+            return file
+        }
+        match (try std.path.parent(dir)) { .Ok(up) => { if up == dir { break }; dir = up }, .Err(_) => break }
+    }
+    fail missing(q)
+}
+
+// ---------------------------------------------------------------------------
+// "exports" and "imports"
+// ---------------------------------------------------------------------------
+
+/// `#name`, which the package of the file that asks explains.
+priv fn Packages.internal(mut p: Packages, q: Query) -> str needs { std.sys.Fs } fails { Unresolved } {
+    let around = p.around(q.from)?
+    if around is .Some(package) && package.imports is .Some(imports) && q.specifier != "#" && !q.specifier.starts_with("#/") {
+        if p.matching(q, package, q.specifier, imports)? is .Some(path) { return path }
+    }
+    let where_ = match around { .Some(package) => " in package ${package.dir}/package.json", .None => "" }
+    fail Unresolved { code: "ERR_PACKAGE_IMPORT_NOT_DEFINED", message: "Package import specifier \"${q.specifier}\" is not defined${where_} imported from ${q.from}" }
+}
+
+priv fn exported(q: Query, package: PackageJson, exports: std.json.Value, sub: str) -> str needs { std.sys.Fs } fails { Unresolved } {
+    // Without names in it, it is what the package itself is.
+    let is_main = match exports { .Object { keys, .. } => keys.len() == 0 || !keys.get(0).starts_with("."), _ => true }
+    let packages = Packages.new()
+    let found: Option<str> = if !is_main {
+        packages.matching(q, package, sub, exports)?
+    } else if sub == "." {
+        packages.target(q, package, exports, .None)?
+    } else { .None }
+    if found is .Some(path) { return exact(q, path)? }
+    let what = if sub == "." { "No \"exports\" main defined" } else { "Package subpath '${sub}' is not defined by \"exports\"" }
+    fail Unresolved { code: "ERR_PACKAGE_PATH_NOT_EXPORTED", message: "${what} in ${package.dir}/package.json" }
+}
+
+/// PACKAGE_IMPORTS_EXPORTS_RESOLVE: the entry for `name`, or the pattern that fits it best.
+priv fn Packages.matching(mut p: Packages, q: Query, package: PackageJson, name: str, entries: std.json.Value) -> Option<str> needs { std.sys.Fs } fails { Unresolved } {
+    let .Object { keys, values } = entries else { return .None }
+    if !name.contains("*") {
+        for i in 0..keys.len() { if keys.get(i) == name { return p.target(q, package, values.get(i), .None)? } }
+    }
+    let best: Option<u64> = .None
+    let best_base: u64 = 0
+    for i in 0..keys.len() {
+        let parts = keys.get(i).split("*")
+        if parts.len() != 2 || !name.starts_with(parts[0]) || !name.ends_with(parts[1]) || name.len() < parts[0].len() + parts[1].len() || name == parts[0] { continue }
+        if best is .None || parts[0].len() > best_base || (parts[0].len() == best_base && keys.get(i).len() > keys.get(best ?? 0).len()) {
+            best = .Some(i)
+            best_base = parts[0].len()
+        }
+    }
+    let .Some(at) = best else { return .None }
+    let tail = keys.get(at).len() - best_base - 1
+    p.target(q, package, values.get(at), .Some(name[best_base..name.len() - tail].clone()))?
+}
+
+/// PACKAGE_TARGET_RESOLVE. `star` is what `*` stands for.
+priv fn Packages.target(mut p: Packages, q: Query, package: PackageJson, target: std.json.Value, star: Option<str>) -> Option<str> needs { std.sys.Fs } fails { Unresolved } {
+    match target {
+        .Str { value } => {
+            let text = match star { .Some(with) => value.replace("*", with), .None => value.clone() }
+            if !text.starts_with("./") {
+                if !q.specifier.starts_with("#") || text.starts_with("../") || text.starts_with("/") {
+                    fail Unresolved { code: "ERR_INVALID_PACKAGE_TARGET", message: "Invalid \"exports\" target \"${value}\" defined in the package config ${package.dir}/package.json" }
+                }
+                // An import may stand for another package.
+                let other = Query { specifier: text, from: "${package.dir}/package.json", is_import: q.is_import, conditions: q.conditions.clone(), extensions: q.extensions.clone() }
+                return .Some(p.package(other, package.dir)?)
+            }
+            let below: str = text[2..text.len()].clone()
+            for part in below.split("/") {
+                if part == "." || part == ".." || part == "node_modules" {
+                    fail Unresolved { code: "ERR_INVALID_MODULE_SPECIFIER", message: "Invalid module \"${q.specifier}\" request is not a valid match in the package config ${package.dir}/package.json" }
+                }
+            }
+            .Some(std.path.join(package.dir, below))
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys.get(i) != "default" && !q.conditions.contains(keys.get(i).clone()) { continue }
+                if p.target(q, package, values.get(i), star)? is .Some(path) { return .Some(path) }
+            }
+            .None
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                if (try p.target(q, package, items.get(i), star)) is .Ok(.Some(path)) { return .Some(path) }
+            }
+            .None
+        },
+        .Null | .Bool { .. } | .Number { .. } => .None,
+    }
+}

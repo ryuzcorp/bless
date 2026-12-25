@@ -1,0 +1,169 @@
+/// The disk, for `node:fs` (js/command/fs.ts): one operation for each call, all of them at once and in order.
+namespace command
+
+/// What went wrong, by the name that Node gives it.
+pub struct Refused { code: str }
+
+/// The answer of an operation: JSON, or bytes.
+pub enum Reply {
+    Json { text: str },
+    Raw { bytes: Vec<u8> },
+}
+
+/// What the standard library has no function for.
+pub extern service Modes {
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+}
+
+/// The files that the program has open. Descriptors 0 to 2 are the standard streams.
+pub linear struct Files { priv open: Vec<Open> }
+
+/// `number` is the descriptor that the program knows it by.
+priv linear struct Open { number: u64, file: std.os.Fd }
+
+priv const FIRST_FILE: u64 = 3
+
+pub fn Files.new() -> Files { Files { open: Vec.new_linear<Open>() } }
+
+/// The error of a call into the system. `during` is for the few that say too little.
+priv fn refusal(e: std.sys.IoError) -> Refused {
+    let code = match e.kind {
+        .NotFound => "ENOENT", .Denied => "EACCES", .Exists => "EEXIST", .NotDir => "ENOTDIR", .IsDir => "EISDIR", .Invalid => "EINVAL",
+        .NotEmpty => "ENOTEMPTY", .TimedOut => "ETIMEDOUT", .BrokenPipe => "EPIPE", .WouldBlock => "EAGAIN", .UnexpectedEof => "EIO",
+        .Other(code) => number_name(code),
+    }
+    Refused { code }
+}
+
+/// Linux's numbers, for what `std.sys.IoKind` has no name for.
+priv fn number_name(code: i32) -> str {
+    for (number, name) in [
+        (1i32, "EPERM"), (5i32, "EIO"), (9i32, "EBADF"), (12i32, "ENOMEM"), (16i32, "EBUSY"), (18i32, "EXDEV"), (22i32, "EINVAL"), (23i32, "ENFILE"), (24i32, "EMFILE"),
+        (26i32, "ETXTBSY"), (27i32, "EFBIG"), (28i32, "ENOSPC"), (29i32, "ESPIPE"), (30i32, "EROFS"), (31i32, "EMLINK"), (36i32, "ENAMETOOLONG"), (38i32, "ENOSYS"), (40i32, "ELOOP"), (95i32, "ENOTSUP"),
+    ] {
+        if number == code { return name.clone() }
+    }
+    "EIO"
+}
+
+priv fn stat_json(s: std.sys.Stat) -> str {
+    let kind = match s.kind { .File => "file", .Dir => "dir", .Symlink => "link", .Other => "other" }
+    // As text, for no number of JavaScript holds nanoseconds since 1970.
+    "[\"${kind}\",${s.len},\"${s.modified.ns}\",\"${s.changed.ns}\",${s.inode},${s.mode},${s.dev},${s.nlink}]"
+}
+
+priv fn when(ms: Option<f64>) -> std.sys.FileTime {
+    match ms { .Some(at) => .At { value: std.time.Timestamp { ns: (at * 1000000.0).to_i64() } }, .None => .Now }
+}
+
+priv fn how_to_open(flags: str) -> Option<std.sys.OpenHow> {
+    for (name, how) in [
+        ("r", std.sys.OpenHow.Read), ("r+", std.sys.OpenHow.ReadWrite), ("w", std.sys.OpenHow.Truncate), ("w+", std.sys.OpenHow.ReadWriteCreateTrunc),
+        ("a", std.sys.OpenHow.Append), ("wx", std.sys.OpenHow.CreateNew), ("wx+", std.sys.OpenHow.ReadWriteCreateNew),
+    ] {
+        if name == flags { return .Some(how) }
+    }
+    .None
+}
+
+priv fn os(path: str) -> std.path.OsPath { std.path.OsPath.from_str(path) }
+
+priv fn done() -> Reply { Reply.Json { text: "null" } }
+
+/// `args` are those of the call behind the bytes and the operation.
+pub fn Files.run(mut f: Files, op: str, args: [std.json.Value], lent: [u8]) -> Reply needs { Modes, std.sys.Fs, std.sys.Stdio } fails { Refused } {
+    let path = arg_text(args, 0) ?? ""
+    try {
+        if op == "read" { return .Raw { bytes: std.sys.Fs.read(path)? } }
+        if op == "stat" { return .Json { text: stat_json(if args[1].as_bool() ?? true { std.sys.Fs.stat_follow_os(os(path))? } else { std.sys.Fs.stat(path)? }) } }
+        if op == "list" {
+            let out = "["
+            for entry in std.sys.Fs.list(path)? {
+                let kind = match entry.kind { .File => "file", .Dir => "dir", .Symlink => "link", .Other => "other" }
+                out = "${out}${if out.len() > 1 { "," } else { "" }}[${std.json.encode<str>(entry.name)},\"${kind}\"]"
+            }
+            return .Json { text: "${out}]" }
+        }
+        if op == "mkdir" { std.sys.Fs.create_dir_mode(path, (arg_number(args, 1) ?? 511).to_u32())?; return done() }
+        if op == "remove" { std.sys.Fs.remove(path)?; return done() }
+        if op == "removeTree" { std.sys.Fs.remove_tree(path)?; return done() }
+        if op == "rename" { std.sys.Fs.rename(path, arg_text(args, 1) ?? "")?; return done() }
+        if op == "readlink" { return .Json { text: std.json.encode<str>(std.sys.Fs.read_link(path)?) } }
+        if op == "realpath" {
+            // `resolve` accepts that the end of a path is missing.
+            let _ = std.sys.Fs.stat_follow_os(os(path))?
+            return .Json { text: std.json.encode<str>(std.sys.Fs.resolve(path)?) }
+        }
+        if op == "symlink" { std.sys.Fs.symlink(path, arg_text(args, 1) ?? "")?; return done() }
+        if op == "link" { std.sys.Fs.link_os(os(path), os(arg_text(args, 1) ?? ""))?; return done() }
+        if op == "times" { std.sys.Fs.set_times(path, when(args[1].as_f64()), when(args[2].as_f64()))?; return done() }
+        if op == "mode" {
+            provide { std.mem.Arena } { let _ = Modes.chmod(std.ffi.CStr.from_str(path)?, (arg_number(args, 1) ?? 0).to_u32())? }
+            return done()
+        }
+        if op == "open" {
+            let .Some(how) = how_to_open(arg_text(args, 1) ?? "r") else { fail Refused { code: "EINVAL" } }
+            let file = std.sys.Fs.open_mode_os(os(path), how, (arg_number(args, 2) ?? 438).to_u32())?
+            return .Json { text: "${f.keep(move file)}" }
+        }
+        f.on_open(op, args, lent)?
+    } catch {
+        std.Malformed { .. } => fail Refused { code: "ENOENT" },
+        std.os.Errno { code } => fail Refused { code: if code == 1 { "EPERM" } else if code == 2 { "ENOENT" } else if code == 13 { "EACCES" } else { "EIO" } },
+        std.sys.IoError { kind, path } => fail refusal(std.sys.IoError { kind, path }),
+        Refused { code } => fail Refused { code },
+    }
+}
+
+/// Remembers an open file under the lowest free descriptor, as a system does.
+priv fn Files.keep(mut f: Files, move file: std.os.Fd) -> u64 {
+    let number = FIRST_FILE
+    while f.find(number) is .Some(_) { number += 1 }
+    f.open.push_linear(Open { number, file: move file })
+    number
+}
+
+priv fn Files.find(f: Files, number: u64) -> Option<u64> {
+    for i in 0..f.open.len() { if f.open[i].number == number { return .Some(i) } }
+    .None
+}
+
+/// The operations on a descriptor.
+priv fn Files.on_open(mut f: Files, op: str, args: [std.json.Value], lent: [u8]) -> Reply needs { Modes, std.sys.Fs, std.sys.Stdio } fails { Refused, std.os.Errno, std.sys.IoError } {
+    let fd = arg_number(args, 0) ?? std.u64.MAX
+    let into = std.bytes.Bytes.new()
+    if fd < FIRST_FILE {
+        if op == "readFile" && fd == 0 { let _ = std.sys.Stdio.read_in_max(mut into, arg_number(args, 1) ?? 65536)?; return .Raw { bytes: std.bytes.Bytes.into_vec(move into) } }
+        if op == "writeFile" && fd == 1 { std.sys.Stdio.write_out(lent)?; return done() }
+        if op == "writeFile" && fd == 2 { std.sys.Stdio.write_err_bytes(lent)?; return done() }
+        if op == "isTerminal" { return .Json { text: "${std.sys.Stdio.is_tty(fd.to_i32())}" } }
+        fail Refused { code: "EBADF" }
+    }
+    let .Some(at) = f.find(fd) else { fail Refused { code: "EBADF" } }
+    if op == "closeFile" {
+        let Open { file, .. } = move (f.open.swap_remove(at) catch { _ => fail Refused { code: "EBADF" } })
+        std.sys.Fs.close(move file)?
+        return done()
+    }
+    let position = arg_number(args, 2)
+    if op == "readFile" {
+        let most = arg_number(args, 1) ?? 0
+        let _ = match position { .Some(from) => std.sys.Fs.read_at(f.open[at].file, from, most, mut into)?, .None => std.sys.Fs.read_some_max(f.open[at].file, mut into, most)? }
+        return .Raw { bytes: std.bytes.Bytes.into_vec(move into) }
+    }
+    if op == "writeFile" {
+        match position { .Some(from) => { let _ = std.sys.Fs.write_at(f.open[at].file, from, lent)? }, .None => std.sys.Fs.write_all(f.open[at].file, lent)? }
+        return done()
+    }
+    if op == "statFile" { return .Json { text: stat_json(std.sys.Fs.stat_fd(f.open[at].file)?) } }
+    if op == "truncateFile" { std.sys.Fs.truncate(f.open[at].file, arg_number(args, 1) ?? 0)?; return done() }
+    if op == "syncFile" { std.sys.Fs.sync(f.open[at].file, .Stable)?; return done() }
+    if op == "modeFile" {
+        let _ = Modes.fchmod(f.open[at].file.borrow().raw_fd(), (arg_number(args, 1) ?? 0).to_u32())?
+        return done()
+    }
+    if op == "timesFile" { std.sys.Fs.set_times_fd(f.open[at].file, when(args[1].as_f64()), when(args[2].as_f64()))?; return done() }
+    if op == "isTerminal" { return .Json { text: "false" } }
+    fail Refused { code: "EINVAL" }
+}

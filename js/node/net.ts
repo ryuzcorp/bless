@@ -1,10 +1,10 @@
 // `node:net`: TCP client sockets over `cloudflare:sockets`, matching Node's `Duplex` events and
 // argument forms for database and cache clients.
-import { connect as cfConnect, Socket as CfSocket, SocketInfo as CfSocketInfo } from "cloudflare:sockets";
+import { connect as cfConnect, type Socket as CfSocket, type SocketInfo as CfSocketInfo } from "cloudflare:sockets";
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
-import { coded, invalidArgType, invalidArgValue, outOfRange, AnyFn, VoidFn } from "node:internal/errors";
-import { Duplex, DuplexOptions } from "node:internal/stream_duplex";
+import { coded, invalidArgType, invalidArgValue, outOfRange, type AnyFn, type VoidFn } from "node:internal/errors";
+import { Duplex, type DuplexOptions } from "node:internal/stream_duplex";
 
 interface ConnectOptions {
   port?: number;

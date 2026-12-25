@@ -152,4 +152,6 @@ declare module "node:internal/timers" {
   export function setTimeout(run: (...args: unknown[]) => unknown, delay: number, ...args: unknown[]): number;
   export function setInterval(run: (...args: unknown[]) => unknown, delay: number, ...args: unknown[]): number;
   export function clearTimeout(id: number): void;
+  /// Whether the timer keeps the program running, where one ends when it has nothing left to do.
+  export const setRef: ((id: number, on: boolean) => void) | undefined;
 }

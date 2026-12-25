@@ -4,7 +4,7 @@
 import { AssertionError, failWith } from "node:internal/assert";
 import { deepEqual as _deepEqual, partialEqual } from "node:internal/equal";
 import { inspect } from "node:util";
-import { invalidArgType, AnyFn, Thunk } from "node:internal/errors";
+import { invalidArgType, type AnyFn, type Thunk } from "node:internal/errors";
 
 export { AssertionError };
 

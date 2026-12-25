@@ -1,24 +1,8 @@
-// `node:path/posix`, after Node's own: the POSIX spelling of every path function.
-import { makePath } from "node:internal/path";
-import { notImplemented } from "node:internal/errors";
+// `node:path/posix`.
+import { posix, win32 } from "node:internal/path";
 
-export const posix = makePath("/", ":", false);
-
-export const win32 = makePath("\\", ";", true);
-
-/// Glob matching stays a named refusal: workerd matches for real, which needs a real globber.
-export const matchesGlob = (_pattern: unknown, ..._paths: unknown[]): never => {
-  throw notImplemented("path.matchesGlob");
-};
-
+export { posix, win32 };
 export const {
-  sep, delimiter, normalize, join, resolve, isAbsolute, relative, dirname, basename, extname,
-  format, parse, toNamespacedPath,
+  sep, delimiter, normalize, join, resolve, isAbsolute, relative, dirname, basename, extname, format, parse, toNamespacedPath, matchesGlob,
 } = posix;
-
-const _namespace = {
-  sep, delimiter, normalize, join, resolve, isAbsolute, relative, dirname, basename, extname,
-  format, parse, toNamespacedPath, posix, win32, matchesGlob,
-};
-
-export default _namespace;
+export default posix;

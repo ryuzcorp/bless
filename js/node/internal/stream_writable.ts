@@ -1,11 +1,12 @@
 // The side of a stream that data goes into. After Node's own.
+import { nextTick } from "node:internal/next_tick";
 import { Buffer } from "node:buffer";
 import { captureRejectionSymbol } from "node:events";
-import { coded, invalidArgType, notImplemented, unknownEncoding, AnyFn } from "node:internal/errors";
+import { coded, invalidArgType, notImplemented, unknownEncoding, type AnyFn } from "node:internal/errors";
 import { defineAccessors, defineMethods, disposeStream, startStream, Stream, takeMethods } from "node:internal/stream_readable";
 import {
-  Buffered, destroy, Done, errorOrDestroy, highWaterMarkOf, multipleCallback, nextTick, NodeStream, nop, nullValues, streamDestroyed, StreamOptions,
-  undestroy, WritableState,
+  type Buffered, destroy, type Done, errorOrDestroy, highWaterMarkOf, multipleCallback, type NodeStream, nop, nullValues, streamDestroyed, type StreamOptions,
+  undestroy, type WritableState,
 } from "node:internal/stream_state";
 
 export interface WritableOptions extends StreamOptions {

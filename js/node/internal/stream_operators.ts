@@ -1,7 +1,7 @@
 // The methods of `Readable` that work as those of an array do. After Node's own.
-import { coded, outOfRange, validateFunction, validateInteger, validateObject, AnyFn } from "node:internal/errors";
+import { coded, outOfRange, validateFunction, validateInteger, validateObject, type AnyFn } from "node:internal/errors";
 import { finishedPromise, validateSignal } from "node:internal/stream_finished";
-import { AbortError, NodeStream, nop, Undo } from "node:internal/stream_state";
+import { AbortError, type NodeStream, nop, type Undo } from "node:internal/stream_state";
 
 interface OperatorOptions {
   concurrency?: number;

@@ -1,7 +1,7 @@
 // `node:timers`, after Node's own: handles with `ref`/`unref`/`refresh` for the worker's timers, plus `setImmediate`.
 // Times are the worker's frozen clock, like every other timer here. A handle's number is that of its timer.
-import { abortError, invalidArgType, VoidFn } from "node:internal/errors";
-import { setTimeout as _startOnce, setInterval as _startEvery, clearTimeout as _stop } from "node:internal/timers";
+import { abortError, invalidArgType, type VoidFn } from "node:internal/errors";
+import { setTimeout as _startOnce, setInterval as _startEvery, clearTimeout as _stop, setRef as _setRef } from "node:internal/timers";
 
 const _asFunction = (run: unknown): VoidFn => {
   if (typeof run !== "function") throw invalidArgType("callback", "of type function", run);
@@ -11,43 +11,47 @@ const _asFunction = (run: unknown): VoidFn => {
 const _asDelay = (delay: unknown): number => {
   const ms = delay === undefined ? 0 : Number(delay);
   if (Number.isNaN(ms)) throw invalidArgType("delay", "a number", delay);
-  return ms < 0 || ms >= 2 ** 31 ? 0 : Math.floor(ms);
+  return !(ms >= 1 && ms < 2 ** 31) ? 1 : Math.floor(ms);
 };
 
 export class Timeout {
   declare private _id: number;
   declare private _refed: boolean;
   declare private _begin: () => number;
+  declare _destroyed: boolean;
   constructor(begin: () => number) {
     this._begin = begin;
+    this._destroyed = false;
     this._id = begin();
     this._refed = true;
   }
-  ref(): this { this._refed = true; return this; }
-  unref(): this { this._refed = false; return this; }
+  ref(): this { this._refed = true; _setRef?.(this._id, true); return this; }
+  unref(): this { this._refed = false; _setRef?.(this._id, false); return this; }
   hasRef(): boolean { return this._refed; }
   refresh(): this {
     _stop(this._id);
     this._id = this._begin();
+    if (!this._refed) this.unref();
     return this;
   }
   close(): this {
     _stop(this._id);
+    this._destroyed = true;
     return this;
   }
   [Symbol.toPrimitive](): number { return this._id; }
-  [Symbol.dispose](): void { _stop(this._id); }
+  [Symbol.dispose](): void { this.close(); }
 }
 
 class Immediate {
   declare private _id: number;
   declare private _refed: boolean;
   constructor(run: VoidFn, args: unknown[]) {
-    this._id = _startOnce(run, 0, ...args);
+    this._id = _startOnce(() => { Reflect.apply(run, this, args); }, 0);
     this._refed = true;
   }
-  ref(): this { this._refed = true; return this; }
-  unref(): this { this._refed = false; return this; }
+  ref(): this { this._refed = true; _setRef?.(this._id, true); return this; }
+  unref(): this { this._refed = false; _setRef?.(this._id, false); return this; }
   hasRef(): boolean { return this._refed; }
   close(): void { _stop(this._id); }
   [Symbol.toPrimitive](): number { return this._id; }
@@ -56,7 +60,8 @@ class Immediate {
 
 export const setTimeout = (run: unknown, delay?: unknown, ...args: unknown[]): Timeout => {
   const [f, ms] = [_asFunction(run), _asDelay(delay)];
-  return new Timeout(() => _startOnce(f, ms, ...args));
+  const timer: Timeout = new Timeout(() => _startOnce(() => { timer._destroyed = true; Reflect.apply(f, timer, args); }, ms));
+  return timer;
 };
 export const clearTimeout = (id: unknown): void => {
   if (id instanceof Timeout) id.close();
@@ -64,7 +69,8 @@ export const clearTimeout = (id: unknown): void => {
 };
 export const setInterval = (run: unknown, delay?: unknown, ...args: unknown[]): Timeout => {
   const [f, ms] = [_asFunction(run), _asDelay(delay)];
-  return new Timeout(() => _startEvery(f, ms, ...args));
+  const timer: Timeout = new Timeout(() => _startEvery(() => { Reflect.apply(f, timer, args); }, ms));
+  return timer;
 };
 export const clearInterval = (id: unknown): void => clearTimeout(id);
 export const setImmediate = (run: unknown, ...args: unknown[]): Immediate =>

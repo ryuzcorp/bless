@@ -10,14 +10,25 @@ It has two halves:
 - **The runtime** (`js/`): the web's interfaces, `Intl` and the `node:` modules, in TypeScript on top of a few functions in
   Blood.
 
-**Early.** There is no command to run a file with yet: Veia is embedded.
-[BLADE](https://github.com/ryuzcorp/blade), a runtime for Durable Objects, runs on it.
+**Early.** [BLADE](https://github.com/ryuzcorp/blade), a runtime for Durable Objects, runs on it.
+
+## Running a program
+
+```sh
+./scripts/build.sh      # bin/veia, one file that needs nothing else
+bin/veia app.js
+```
+
+It takes CommonJS, ES modules, packages from `node_modules` and TypeScript whose types can be left out, and has Node's
+timers, streams, events, files, exit codes and messages. What it does not have yet: sockets, `child_process`, threads,
+watching files, `node:vm` and `node:test`. It compiles nothing to machine code, so work that keeps the processor busy is many times slower
+than in Node.
 
 ## Where it goes
 
-A small `node`: `veia app.js`, with files, sockets, processes and Node's module loader, close enough that
-[Nub](https://nubjs.com) can drive it like the real one. Nub has the TypeScript, the scripts and the packages. So Veia has
-no package manager, bundler or test runner, and no interfaces of its own that a program could come to depend on.
+A small `node`, close enough that [Nub](https://nubjs.com) can drive it like the real one. Nub has the scripts and the
+packages. So Veia has no package manager, bundler or test runner, and no interfaces of its own that a program could come
+to depend on.
 
 Native addons (`.node`) need foreign code, so Veia will not load them. Those that also come as WebAssembly can run in its
 interpreter.
@@ -26,7 +37,8 @@ interpreter.
 
 | | |
 |---|---|
-| [test262](https://github.com/tc39/test262), the language | 36,799 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
+| [test262](https://github.com/tc39/test262), the language | 36,849 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
+| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), for the modules that Veia has | 382 of 984 pass; `tests/node/passing.txt` lists them |
 | [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |
 
 About 12,000 files of test262 are not run: `Temporal`, shared memory and a few
@@ -39,7 +51,9 @@ Needs Blood 0.0.22, clang, git and Node 24.
 ```sh
 ./scripts/check.sh          # check, lint and test every package
 npm ci && npm run check     # types of js/
-./tests/wasm/run.sh         # WebAssembly's own tests
+./tests/command/run.sh      # programs, against what Node prints for them
+./tests/node/run.sh         # Node's own tests; --update rewrites the list of what passes
+./tests/wasm/run.sh         # WebAssembly's
 ./tests/test262/run.sh      # the language's; --update rewrites the list of what fails
 ```
 
@@ -51,7 +65,8 @@ npm ci && npm run check     # types of js/
 | `pkg/intl` | What `Intl` knows, in packed tables, with sort keys and text segmentation |
 | `pkg/crypto`, `pkg/rsa` | The arithmetic of `crypto.subtle` |
 | `pkg/compress` | gzip and deflate in pieces |
-| `js/` | The runtime. `node/` has the `node:` modules, `intl/` the classes of `Intl`, `lib/` two finished libraries, and `host.d.ts` the functions that whoever embeds Veia provides |
+| `pkg/command`, `pkg/embed` | `veia`: files, timers and the loop. `embed` puts `js/` into it |
+| `js/` | The runtime. `command/` is what only `veia` has, such as the module loader; `node/` has the `node:` modules, `intl/` the classes of `Intl`, `lib/` two finished libraries, and `host.d.ts` the functions that whoever embeds Veia provides |
 | `scripts/upstream.sh` | Merges what is new in PsychoScript |
 
 ## Where it comes from
@@ -63,4 +78,4 @@ leaves out on purpose, such as `Proxy`, private members and WebAssembly, and tha
 ## License
 
 [Apache-2.0](LICENSE). PsychoScript (`pkg/veia`) is under the [MIT license](pkg/veia/LICENSE), and so are the two libraries in
-`js/lib`. `pkg/regex` and `pkg/rsa` come from [Blood](pkg/regex/LICENSE).
+`js/lib` and the files of [Node](https://github.com/nodejs/node) that `js/node/internal` names as such. `pkg/regex` and `pkg/rsa` come from [Blood](pkg/regex/LICENSE).

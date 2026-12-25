@@ -1,0 +1,27 @@
+const fs = require("fs"), os = require("os"), path = require("path"), { promisify } = require("util");
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "veia-")), file = path.join(dir, "a.txt");
+const code = (run) => { try { return run(); } catch (e) { return [e.code, e.syscall, e.errno]; } };
+(async () => {
+  fs.writeFileSync(file, "zero one two");
+  fs.chmodSync(file, 0o600);
+  console.log((fs.statSync(file).mode & 0o777).toString(8), fs.statSync(file).size, fs.lstatSync(file).isFile());
+  console.log(code(() => fs.readFileSync(path.join(dir, "none"))), code(() => fs.rmdirSync(dir)), code(() => fs.readdirSync(file)), code(() => fs.closeSync(99)));
+  const fd = fs.openSync(file, "r+");
+  const buffer = Buffer.alloc(3);
+  console.log(fs.readSync(fd, buffer, 0, 3, 5), buffer.toString(), await promisify(fs.read)(fd, buffer, 0, 3, 9));
+  fs.writeSync(fd, "1", 0); fs.ftruncateSync(fd, 8); fs.closeSync(fd);
+  console.log(fs.readFileSync(file, "utf8"));
+  fs.mkdirSync(path.join(dir, "x/y"), { recursive: true });
+  fs.symlinkSync("../a.txt", path.join(dir, "x/link"));
+  fs.cpSync(path.join(dir, "x"), path.join(dir, "z"), { recursive: true });
+  console.log(fs.readdirSync(dir, { recursive: true }).sort(), fs.realpathSync(path.join(dir, "x/link")) === fs.realpathSync(file));
+  const out = fs.createWriteStream(path.join(dir, "s"));
+  out.write("first "); out.end("last");
+  await require("events").once(out, "close");
+  let text = "";
+  for await (const part of fs.createReadStream(path.join(dir, "s"), { encoding: "utf8", start: 2, end: 8 })) text += part;
+  console.log(text, out.bytesWritten);
+  const handle = await fs.promises.open(path.join(dir, "h"), "w+");
+  await handle.write("abc"); console.log((await handle.stat()).size); await handle.close();
+  fs.rmSync(dir, { recursive: true }); console.log(fs.existsSync(dir));
+})();

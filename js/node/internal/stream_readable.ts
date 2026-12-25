@@ -1,11 +1,12 @@
 // The side of a stream that data comes out of. After Node's own.
+import { nextTick } from "node:internal/next_tick";
 import { Buffer } from "node:buffer";
 import { captureRejectionSymbol, EventEmitter } from "node:events";
-import { coded, invalidArgType, notImplemented, outOfRange, unknownEncoding, validateObject, AnyFn } from "node:internal/errors";
-import { addAbortSignal, finished, FinishedOptions } from "node:internal/stream_finished";
+import { coded, invalidArgType, notImplemented, outOfRange, unknownEncoding, validateObject, type AnyFn } from "node:internal/errors";
+import { addAbortSignal, finished, type FinishedOptions } from "node:internal/stream_finished";
 import {
-  AbortError, bothErrors, construct, destroy, destroyer, Done, errorOrDestroy, highWaterMarkOf, isIterable, nextTick, NodeStream, nop, nullValues,
-  ReadableState, StreamOptions, undestroy,
+  AbortError, bothErrors, construct, destroy, destroyer, type Done, errorOrDestroy, highWaterMarkOf, isIterable, type NodeStream, nop, nullValues,
+  type ReadableState, type StreamOptions, undestroy,
 } from "node:internal/stream_state";
 import { StringDecoder } from "node:string_decoder";
 

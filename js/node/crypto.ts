@@ -2,7 +2,7 @@
 // family, key derivation, randomness and timing-safe comparison. Ciphers, public-key operations
 // and key objects stay errors that name the method, as workerd reports them.
 import { Buffer } from "node:buffer";
-import { invalidArgType, missingArgs, notImplemented, outOfRange, AnyFn, VoidFn } from "node:internal/errors";
+import { invalidArgType, missingArgs, notImplemented, outOfRange, type AnyFn, type VoidFn } from "node:internal/errors";
 
 type DigestName = "MD5" | "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512";
 

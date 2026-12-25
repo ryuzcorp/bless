@@ -1,13 +1,14 @@
 // `pipeline` and `compose` of `node:stream`: streams, iterables and functions one after another, which end
 // and fail together. After Node's own.
+import { nextTick } from "node:internal/next_tick";
 import { addAbortListener } from "node:events";
-import { coded, invalidArgType, missingArgs, validateFunction, AnyFn } from "node:internal/errors";
+import { coded, invalidArgType, missingArgs, validateFunction, type AnyFn } from "node:internal/errors";
 import { Duplex, duplexFrom, notReadable, PassThrough } from "node:internal/stream_duplex";
 import { finished, validateSignal } from "node:internal/stream_finished";
 import { Readable } from "node:internal/stream_readable";
 import {
-  AbortError, bothErrors, destroyer, Done, invalidReturn, isIterable, isNodeStream, isReadable, isReadableFinished, isReadableNode, isReadableStream,
-  isTransformStream, isWebStream, isWritable, isWritableStream, nextTick, NodeStream, onlyOnce, prematureClose, streamDestroyed, Undo,
+  AbortError, bothErrors, destroyer, type Done, invalidReturn, isIterable, isNodeStream, isReadable, isReadableFinished, isReadableNode, isReadableStream,
+  isTransformStream, isWebStream, isWritable, isWritableStream, type NodeStream, onlyOnce, prematureClose, streamDestroyed, type Undo,
 } from "node:internal/stream_state";
 
 export interface PipelineOptions {

@@ -1,9 +1,10 @@
 // `finished` of `node:stream`: tells when a stream is over, whichever way it ends.
+import { nextTick } from "node:internal/next_tick";
 import { addAbortListener } from "node:events";
-import { coded, invalidArgType, validateFunction, validateObject, AnyFn } from "node:internal/errors";
+import { coded, invalidArgType, validateFunction, validateObject, type AnyFn } from "node:internal/errors";
 import {
-  AbortError, destroyer, Done, erroredWith, isClosed, isNodeStream, isReadable, isReadableFinished, isReadableNode, isReadableStream, isWebStream,
-  isWritable, isWritableFinished, isWritableNode, isWritableStream, NodeStream, nextTick, nop, onlyOnce, prematureClose, willEmitClose, Undo,
+  AbortError, destroyer, type Done, erroredWith, isClosed, isNodeStream, isReadable, isReadableFinished, isReadableNode, isReadableStream, isWebStream,
+  isWritable, isWritableFinished, isWritableNode, isWritableStream, type NodeStream, nop, onlyOnce, prematureClose, willEmitClose, type Undo,
 } from "node:internal/stream_state";
 
 export interface FinishedOptions {

@@ -1,7 +1,8 @@
 // What the streams of `node:stream` share: their state, what a stream is, and how one ends. After Node's
 // own streams, whose order of events packages rely on.
+import { nextTick } from "node:internal/next_tick";
 import { EventEmitter } from "node:events";
-import { coded, AnyFn } from "node:internal/errors";
+import { coded, type AnyFn } from "node:internal/errors";
 
 /// The end of a step: with an error, or a value.
 export interface Done {
@@ -138,8 +139,6 @@ export interface StreamOptions {
 
 export const nop = (): void => {};
 
-/// `process.nextTick`, which is the next microtask here as in workerd.
-export const nextTick = (fn: AnyFn, ...args: unknown[]): void => { queueMicrotask(() => { fn(...args); }); };
 
 export class AbortError extends Error {
   declare code: string;

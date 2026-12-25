@@ -1,7 +1,7 @@
 // `node:diagnostics_channel`, after Node's own: named channels with subscribers, and the tracing
 // channels that bracket work. Async context propagation stays out: that is the interpreter's
 // module, so the store a handler runs with is always undefined.
-import { invalidArgType, validateFunction, validateObject, validateString, AnyFn } from "node:internal/errors";
+import { invalidArgType, validateFunction, validateObject, validateString, type AnyFn } from "node:internal/errors";
 
 export type ChannelListener = (message: unknown, name: string | symbol) => void;
 

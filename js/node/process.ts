@@ -2,7 +2,7 @@
 // in a worker are fixed; `env` holds the string bindings and vars from the config, like workerd's
 // `nodejs_compat_populate_process_env`, and only when the compatibility date is new enough.
 import { EventEmitter } from "node:events";
-import { invalidArgType, notImplemented, AnyFn } from "node:internal/errors";
+import { invalidArgType, notImplemented, type AnyFn } from "node:internal/errors";
 
 declare const require: (name: string) => unknown;
 

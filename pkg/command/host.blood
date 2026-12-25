@@ -1,0 +1,209 @@
+/// What a program reaches of the world outside of the interpreter: the functions of js/host.d.ts and js/command/host.d.ts.
+namespace command
+
+/// Veia never calls a `cb_fn` below 4096 as a pointer. Nothing here is a pointer either: `Outside.invoke` tells the
+/// functions apart by `user_data`.
+priv const HOST_CB: u64 = 4096
+priv const FN_RANDOM: u64 = 1
+priv const FN_LOG: u64 = 2
+priv const FN_TIMER: u64 = 3
+priv const FN_HOLD: u64 = 4
+priv const FN_CRYPTO: u64 = 5
+priv const FN_COMPRESS: u64 = 6
+priv const FN_INTL: u64 = 7
+priv const FN_FILE: u64 = 8
+priv const FN_MODULE: u64 = 9
+priv const FN_SYSTEM: u64 = 10
+
+priv const CB_FAILED: i64 = -2
+priv const CB_REPLY: i64 = -102
+priv const CB_BYTES: i64 = -103
+
+/// What an interrupted program would have run at its time.
+@derive(Copy)
+priv struct Timer { id: u64, at_ns: u64 }
+
+/// When an immediate is due: in order they are before all others.
+priv const IMMEDIATE: u64 = 0
+
+/// `last` is the immediate that ends it. Those that they make wait for the next one.
+@derive(Copy)
+priv struct Turn { began_ns: u64, last: u64 }
+
+pub linear struct Host {
+    /// By the time, and by the order of asking where that is the same.
+    timers: Vec<Timer>
+    /// Those that the program does not wait for.
+    unawaited: Vec<u64>
+    turn: Option<Turn>
+    /// An answer until the VM fetches it.
+    reply: Vec<u8>
+    files: Files
+    packages: Packages
+    codecs: compress.Table
+    digests: crypto.Md5Table
+    languages: intl.Tables
+}
+
+pub fn Host.new() -> Host {
+    Host {
+        timers: [], unawaited: [], turn: .None, reply: [], files: Files.new(), packages: Packages.new(), codecs: compress.Table.new(1), digests: crypto.Md5Table.new(),
+        languages: intl.Tables.new(),
+    }
+}
+
+pub fn Host.close(move h: Host) needs { std.sys.Fs } {
+    let Host { files, .. } = move h
+    let Files { open } = move files
+    std.Vec.drain_with<Open>(move open) { move one => {
+        let Open { file, .. } = move one
+        let _ = try std.sys.Fs.close(move file)
+    } }
+}
+
+/// Takes the timer that is next, and when it is due. There is none if the program waits for none of them.
+/// The immediates that are there have their turn together, after every timer that is due when it comes.
+pub fn Host.next_timer(mut h: Host) -> Option<(u64, u64)> needs { std.sys.Clock } {
+    let waits = false
+    for timer in h.timers { if !h.unawaited.contains(timer.id) { waits = true } }
+    if !waits { return .None }
+    let immediates = 0u64
+    while immediates < h.timers.len() && h.timers[immediates].at_ns == IMMEDIATE { immediates += 1 }
+    let at = 0u64
+    if immediates > 0 {
+        if h.turn is .None { h.turn = .Some(Turn { began_ns: std.sys.Clock.now(), last: h.timers[immediates - 1].id }) }
+        let .Some(turn) = h.turn else { return .None }
+        if immediates < h.timers.len() && h.timers[immediates].at_ns <= turn.began_ns { at = immediates } else if h.timers[0].id >= turn.last { h.turn = .None }
+    }
+    let next = h.timers[at]
+    let _ = try h.timers.remove(at)
+    .Some((next.id, next.at_ns))
+}
+
+priv fn Host.set_timer(mut h: Host, id: u64, delay_ms: Option<u64>) needs { std.sys.Clock } {
+    let kept: Vec<Timer> = []
+    for timer in h.timers { if timer.id != id { kept.push(timer) } }
+    h.timers = kept
+    let .Some(delay) = delay_ms else { h.await_timer(id, true); return }
+    let at_ns = if delay == 0 { IMMEDIATE } else { std.sys.Clock.now() + delay * 1000000 }
+    let place = h.timers.len()
+    while place > 0 && h.timers[place - 1].at_ns > at_ns { place -= 1 }
+    h.timers.insert(place, Timer { id, at_ns }) ?? ()
+}
+
+priv fn Host.await_timer(mut h: Host, id: u64, on: bool) {
+    let kept: Vec<u64> = []
+    for other in h.unawaited { if other != id { kept.push(other) } }
+    if !on { kept.push(id) }
+    h.unawaited = kept
+}
+
+priv fn arg_text(args: [std.json.Value], i: u64) -> Option<str> { if i < args.len() { args[i].as_str() } else { .None } }
+
+priv fn arg_number(args: [std.json.Value], i: u64) -> Option<u64> { if i < args.len() { args[i].as_u64() } else { .None } }
+
+priv fn arg_list(args: [std.json.Value], i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if i < args.len() { for at in 0..args[i].len() { if args[i].at_view(at) is .Some(v) { out.push(v.as_str() ?? "") } } }
+    out
+}
+
+priv fn json(text: str) -> Reply { Reply.Json { text: std.json.encode<str>(text) } }
+
+/// The first of `args` stands for the lent bytes.
+priv fn Host.call(mut h: Host, op: u64, args: [std.json.Value], lent: [u8]) -> Reply needs { Modes, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Refused, Unresolved } {
+    if op == FN_FILE { return h.files.run(arg_text(args, 1) ?? "", args[std.num.min(args.len(), 2)..args.len()], lent)? }
+    if op == FN_MODULE { return h.module(arg_text(args, 0) ?? "", args[1..args.len()])? }
+    if op == FN_SYSTEM && arg_text(args, 0) == .Some("ref") { h.await_timer(arg_number(args, 1) ?? 0, args[2].as_bool() ?? true); return done() }
+    if op == FN_SYSTEM { return system(arg_text(args, 0) ?? "", args[1..args.len()]) }
+    if op == FN_TIMER { h.set_timer(arg_number(args, 0) ?? 0, arg_number(args, 1)); return done() }
+    if op == FN_RANDOM {
+        let bytes = std.sys.Random.bytes(arg_number(args, 0) ?? 0) catch { _ => fail Refused { code: "EIO" } }
+        return json(std.enc.base64_str(bytes, .Standard))
+    }
+    if op == FN_LOG { std.sys.Stdio.eprintln(arg_text(args, 1) ?? ""); return done() }
+    if op == FN_HOLD { return done() }
+    if op == FN_CRYPTO {
+        let name = arg_text(args, 1) ?? ""
+        let rest = args[2..args.len()]
+        return .Json { text: if name.starts_with("md5") { crypto.call_md5(mut h.digests, name, rest, lent) ?? "null" } else { crypto.call(name, rest, lent) } }
+    }
+    if op == FN_COMPRESS { return .Json { text: compress.call(mut h.codecs, arg_text(args, 1) ?? "", arg_text(args, 2) ?? "", arg_text(args, 3) ?? "", lent) } }
+    .Json { text: h.languages.answer(arg_text(args, 0) ?? "", arg_text(args, 1) ?? "", arg_text(args, 2) ?? "") }
+}
+
+/// `__veia_module`: where a module is, and the text of those that are part of Veia.
+priv fn Host.module(mut h: Host, op: str, args: [std.json.Value]) -> Reply needs { std.sys.Fs } fails { Unresolved } {
+    let first = arg_text(args, 0) ?? ""
+    if op == "resolve" {
+        let query = Query { specifier: first, from: arg_text(args, 1) ?? "/", is_import: args[2].as_bool() ?? false, conditions: arg_list(args, 3), extensions: arg_list(args, 4) }
+        return json(h.packages.resolve(query)?)
+    }
+    if op == "format" { return json(h.packages.format(first)?) }
+    if op == "strip" {
+        match ps.ps_strip_types(first) {
+            .Ok(text) => return json(text),
+            .Err(message) => fail Unresolved { code: "ERR_INVALID_TYPESCRIPT_SYNTAX", message },
+        }
+    }
+    match module_source(first) { .Some(text) => json(text), .None => done() }
+}
+
+/// `__veia_system`: the process and the machine.
+priv fn system(op: str, args: [std.json.Value]) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if op == "exit" { std.sys.Process.exit((arg_number(args, 0) ?? 0 & 255).to_u8()) }
+    if op == "hostname" { return json(std.sys.Env.hostname() ?? "localhost") }
+    if op == "clock" { return .Json { text: "[${std.sys.Clock.now()},${std.sys.Clock.wall().ns}]" } }
+    if op == "sleep" { std.sys.Clock.sleep(std.time.Duration { ns: (args[0].as_f64() ?? 0.0 * 1e6).to_i64() }); return done() }
+    if op == "kill" {
+        return .Json { text: "${(try std.sys.Process.kill(arg_number(args, 0) ?? 0, (arg_number(args, 1) ?? 15).to_i32())).is_ok()}" }
+    }
+    done()
+}
+
+/// The reply for the VM: a code, after which it fetches what `h.reply` holds.
+priv fn Host.answer(mut h: Host, op: u64, args_json: [u8], lent: [u8]) -> i64 needs { Modes, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let parsed = std.json.Value.parse_bytes(args_json) ?? std.json.Value.Null
+    let args: Vec<std.json.Value> = []
+    for i in 0..parsed.len() { if parsed.at_view(i) is .Some(v) { args.push(v.to_owned()) } }
+    let reply = try { h.call(op, args, lent)? } catch {
+        // js/command makes the errors from these, with what it knows of the call.
+        Refused { code } => Reply.Json { text: "{\"code\":\"${code}\"}" },
+        Unresolved { code, message } => Reply.Json { text: "{\"code\":\"${code}\",\"message\":${std.json.encode<str>(message)}}" },
+    }
+    match move reply {
+        .Json(text) => { h.reply = std.bytes.of_str(text); CB_REPLY },
+        .Raw(bytes) => { h.reply = move bytes; CB_BYTES },
+    }
+}
+
+priv layer Outside(state: std.sync.Shared<std.sync.Mutex<Host>>): ps.OsAbi needs { ps.OsAbi, Modes, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    fn invoke(_fp: u64, user_data: u64, _call_id: u64, _path: [u8], args_json: [u8], lent: [u8], _kind: u32, mut _out_buf: [u8]) -> i64 {
+        std.sync.Shared.with_mutex<Host, i64>(state, |mut h: Host| -> i64 { h.answer(user_data, args_json, lent) })
+    }
+    fn reply_len() -> i64 { std.sync.Shared.with_mutex<Host, i64>(state, |mut h: Host| -> i64 { h.reply.len().to_i64() }) }
+    fn take_reply(mut out_buf: [u8]) -> i64 {
+        let reply = std.sync.Shared.with_mutex<Host, Vec<u8>>(state, |mut h: Host| -> Vec<u8> { std.mem.replace(mut h.reply, []) })
+        std.slice.copy_bytes(mut out_buf, reply).to_i64()
+    }
+    ..
+}
+
+priv fn new_runtime() -> ps.Runtime needs { std.sys.Clock } {
+    let rt = ps.rt_new()
+    let limits = ps.diag_limits_default()
+    limits.has_timeout_ms = false
+    limits.has_max_heap_bytes = false
+    limits.has_max_output_bytes = false
+    limits.max_source_bytes = 268_435_456
+    let _ = ps.rt_set_limits(mut rt, limits)
+    ps.rt_allow_units(mut rt)
+    for (name, arity, id) in [
+        ("__veia_random", 1u32, FN_RANDOM), ("__veia_log", 2u32, FN_LOG), ("__veia_timer", 2u32, FN_TIMER), ("__veia_hold", 1u32, FN_HOLD),
+        ("__veia_crypto", 7u32, FN_CRYPTO), ("__veia_compress", 4u32, FN_COMPRESS), ("__veia_intl", 3u32, FN_INTL), ("__veia_file", 5u32, FN_FILE),
+        ("__veia_module", 6u32, FN_MODULE), ("__veia_system", 3u32, FN_SYSTEM),
+    ] {
+        ps.rt_register_host_fn(mut rt, name, arity, ps.HOST_FLAG_SYNC, HOST_CB, id)
+    }
+    rt
+}

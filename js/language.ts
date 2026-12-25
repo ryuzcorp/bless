@@ -13,8 +13,8 @@ _defineGlobals({
   Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry, Promise, Proxy, Iterator,
   Error, AggregateError, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError,
   ArrayBuffer, DataView, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array,
-  Float32Array, Float64Array, BigInt64Array, BigUint64Array,
-  parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent, encodeURI, decodeURI,
+  Float16Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array,
+  parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent, encodeURI, decodeURI, escape, unescape,
   NaN, Infinity, undefined, globalThis: _globalThis,
 });
 for (const name of ["NaN", "Infinity", "undefined"]) Object.defineProperty(_globalThis, name, { writable: false, configurable: false });

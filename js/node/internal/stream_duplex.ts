@@ -1,17 +1,18 @@
 // Streams with both sides, those whose one side makes the other, and what else can stand for one. After
 // Node's own.
-import { coded, invalidArgType, notImplemented, AnyFn } from "node:internal/errors";
+import { nextTick } from "node:internal/next_tick";
+import { coded, invalidArgType, notImplemented, type AnyFn } from "node:internal/errors";
 import { finished } from "node:internal/stream_finished";
 import {
-  defineAccessors, defineMethods, fromIterable, makeReadableState, Readable, ReadableConstructor, readableConstructed, ReadableOptions, startStream, takeMethods,
+  defineAccessors, defineMethods, fromIterable, makeReadableState, Readable, type ReadableConstructor, readableConstructed, type ReadableOptions, startStream, takeMethods,
 } from "node:internal/stream_readable";
 import {
-  AbortError, destroyer, Done, highWaterMarkOf, invalidReturn, isDuplexNode, isIterable, isNodeStream, isReadable, isReadableNode, isReadableStream, isWritable,
-  isWritableNode, isWritableStream, nextTick, NodeStream, ReadableState,
-  WritableState,
+  AbortError, destroyer, type Done, highWaterMarkOf, invalidReturn, isDuplexNode, isIterable, isNodeStream, isReadable, isReadableNode, isReadableStream, isWritable,
+  isWritableNode, isWritableStream, type NodeStream, type ReadableState,
+  type WritableState,
 } from "node:internal/stream_state";
 import { webDuplex, webReadable, webWritable } from "node:internal/stream_web";
-import { makeWritableState, Writable, writableConstructed, WritableOptions } from "node:internal/stream_writable";
+import { makeWritableState, Writable, writableConstructed, type WritableOptions } from "node:internal/stream_writable";
 
 export interface DuplexOptions extends ReadableOptions, WritableOptions {
   allowHalfOpen?: boolean;

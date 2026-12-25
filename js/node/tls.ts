@@ -1,7 +1,7 @@
 // `node:tls`: TLS client sockets over `cloudflare:sockets` and `node:net`.
 // Certificates are always verified by egress.
-import { Socket as CfSocket } from "cloudflare:sockets";
-import { VoidFn } from "node:internal/errors";
+import { type Socket as CfSocket } from "cloudflare:sockets";
+import { type VoidFn } from "node:internal/errors";
 import { _cfConnectSym, _cfSocketSym, _detachSym, _normalizeArgs, isIP, Socket } from "node:net";
 
 interface TlsConnectOptions {

@@ -1,6 +1,6 @@
 // `node:stream`. The module itself is the old `Stream`, with everything else on it.
 import { Buffer } from "node:buffer";
-import { AnyFn } from "node:internal/errors";
+import { type AnyFn } from "node:internal/errors";
 import { Duplex, duplexFrom, duplexPair, PassThrough, Transform } from "node:internal/stream_duplex";
 import { addAbortSignal, finished, finishedPromise } from "node:internal/stream_finished";
 import { promiseOperators, streamOperators } from "node:internal/stream_operators";

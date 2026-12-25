@@ -5,7 +5,7 @@ export interface CodedError extends Error {
 }
 
 /// The symbol `util.inspect` looks for; a unique symbol keeps it out of numeric indexing.
-export const inspectCustom: unique symbol = Symbol("nodejs.util.inspect.custom");
+export const inspectCustom: unique symbol = Symbol.for("nodejs.util.inspect.custom");
 
 /// Callables the modules pass around, as named interfaces: inline function types do not survive
 /// type stripping in `as` casts or inside parentheses.
@@ -35,7 +35,7 @@ const _received = (value: unknown): string => {
     const name = (value as object).constructor?.name;
     return name && name !== "Object" ? "an instance of " + name : "an instance of Object";
   }
-  if (typeof value === "function") return "function " + ((value as Function).name || "(anonymous)");
+  if (typeof value === "function") return "function " + (value as Function).name;
   const text = _shown(value);
   return "type " + typeof value + " (" + (text.length > 28 ? text.slice(0, 25) + "..." : text) + ")";
 };
@@ -43,12 +43,9 @@ const _received = (value: unknown): string => {
 const _shown = (value: unknown): string =>
   typeof value === "string" ? "'" + value + "'" : typeof value === "bigint" ? value + "n" : value !== null && typeof value === "object" ? _received(value) : String(value);
 
-/// What an aborted wait rejects with: the reason when it is already an abort, else a fresh one.
-/// Node and workerd ignore a custom reason here and report the generic abort.
-export const abortError = (reason: unknown): unknown =>
-  reason instanceof DOMException && (reason as DOMException).name === "AbortError"
-    ? reason
-    : new DOMException("The operation was aborted.", "AbortError");
+/// What an aborted wait rejects with. The reason of the signal is its cause.
+export const abortError = (reason: unknown): Error =>
+  Object.assign(new Error("The operation was aborted", reason === undefined ? undefined : { cause: reason }), { code: "ABORT_ERR", name: "AbortError" });
 
 export const invalidArgType = (name: string, expected: string, actual: unknown): TypeError =>
   coded("ERR_INVALID_ARG_TYPE", "The \"" + name + "\" argument must be " + expected + ". Received " + _received(actual), TypeError) as TypeError;
@@ -69,12 +66,28 @@ export const validateString = (value: unknown, name: string): void => {
   if (typeof value !== "string") throw invalidArgType(name, "of type string", value);
 };
 
-export const validateNumber = (value: unknown, name: string): void => {
+const _checkRange = (value: number, name: string, min?: number, max?: number): void => {
+  if ((min !== undefined && value < min) || (max !== undefined && value > max) || ((min !== undefined || max !== undefined) && Number.isNaN(value))) {
+    throw outOfRange(name, [min !== undefined ? `>= ${min}` : "", max !== undefined ? `<= ${max}` : ""].filter(Boolean).join(" && "), value);
+  }
+};
+export const validateNumber = (value: unknown, name: string, min?: number, max?: number): void => {
   if (typeof value !== "number") throw invalidArgType(name, "of type number", value);
+  _checkRange(value, name, min, max);
 };
 
-export const validateInteger = (value: unknown, name: string): void => {
-  if (typeof value !== "number" || !Number.isInteger(value)) throw invalidArgType(name, "an integer", value);
+export const validateInteger = (value: unknown, name: string, min = Number.MIN_SAFE_INTEGER, max = Number.MAX_SAFE_INTEGER): void => {
+  if (typeof value !== "number") throw invalidArgType(name, "of type number", value);
+  if (!Number.isInteger(value)) throw outOfRange(name, "an integer", value);
+  _checkRange(value, name, min, max);
+};
+
+export const validateBoolean = (value: unknown, name: string): void => {
+  if (typeof value !== "boolean") throw invalidArgType(name, "of type boolean", value);
+};
+
+export const validateAbortSignal = (value: unknown, name: string): void => {
+  if (value !== undefined && (value === null || typeof value !== "object" || !("aborted" in value))) throw invalidArgType(name, "an instance of AbortSignal", value);
 };
 
 export const validateObject = (value: unknown, name: string): void => {
@@ -93,6 +106,6 @@ export const validateOneOf = (value: unknown, name: string, oneOf: string[]): vo
 
 export default {
   notImplemented, invalidArgType, missingArgs, invalidArgValue, outOfRange, unknownEncoding,
-  validateString, validateNumber, validateInteger, validateObject, validateFunction, validateOneOf,
+  validateString, validateNumber, validateInteger, validateBoolean, validateAbortSignal, validateObject, validateFunction, validateOneOf,
   inspectCustom,
 };

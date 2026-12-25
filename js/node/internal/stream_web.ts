@@ -1,12 +1,13 @@
 // Between the streams of Node and those of the web. After Node's adapters.
+import { nextTick } from "node:internal/next_tick";
 import { Buffer } from "node:buffer";
-import { AnyFn, invalidArgType, validateObject } from "node:internal/errors";
+import { type AnyFn, invalidArgType, validateObject } from "node:internal/errors";
 import { finished } from "node:internal/stream_finished";
-import { Readable, ReadableOptions } from "node:internal/stream_readable";
+import { Readable, type ReadableOptions } from "node:internal/stream_readable";
 import {
-  AbortError, Buffered, destroyer, Done, isDestroyed, isReadable, isReadableStream, isWritable, isWritableStream, nextTick, NodeStream, nop,
+  AbortError, type Buffered, destroyer, type Done, isDestroyed, isReadable, isReadableStream, isWritable, isWritableStream, type NodeStream, nop,
 } from "node:internal/stream_state";
-import { Writable, WritableOptions } from "node:internal/stream_writable";
+import { Writable, type WritableOptions } from "node:internal/stream_writable";
 
 /// What `start` of a stream of the web is given.
 interface WebSource {

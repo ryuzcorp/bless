@@ -10,7 +10,8 @@ interface WasmNatives {
   validate(bytes: unknown): boolean;
   moduleInfo(mod: unknown): WasmModInfo;
   moduleCustomSections(mod: unknown, sectionName: unknown): ArrayBuffer[];
-  moduleMake(idx: number, proto: object): object;
+  /// With the reason if the bytes are not a module, or if the host does not allow to make one.
+  moduleMake(source: unknown, proto: object): object | string;
   kind(v: unknown): number;
   memoryNew(initial: number, max: number | null, proto: object): object;
   memoryBuffer(mem: unknown): ArrayBuffer;
@@ -86,9 +87,16 @@ const _wasmValTypeCode = (val: unknown): number => {
   throw new TypeError("WebAssembly.Global(): A global of type '" + String(val) + "' cannot be created in JavaScript");
 };
 
-const _WasmModule = function Module(_bytes: unknown): never {
+const _wasmCompiled = (bytes: unknown, who: string, proto: object = _WasmModule.prototype): object => {
+  if (!_wasmIsBufferSource(bytes)) throw new TypeError(`${who}: Argument 0 must be a buffer source`);
+  const made = _wasmRaw.moduleMake(bytes, proto);
+  if (typeof made === "string") throw new _WasmCompileError(`${who}: ${made}`);
+  _hasWasm = true;
+  return made;
+};
+const _WasmModule = function Module(bytes: unknown): object {
   if (!new.target) throw new TypeError("WebAssembly.Module(): WebAssembly.Module must be invoked with 'new'");
-  throw new _WasmCompileError("WebAssembly.Module(): Wasm code generation disallowed by embedder");
+  return _wasmCompiled(bytes, "WebAssembly.Module()", new.target.prototype);
 } as unknown as {
   new (bytes: unknown): object;
   prototype: Record<string, unknown>;
@@ -121,7 +129,7 @@ Object.defineProperty(_WasmModule, "customSections", {
 
 const _wasmModule = (idx: number): object => {
   _hasWasm = true;
-  return _wasmRaw.moduleMake(idx, _WasmModule.prototype);
+  return _wasmRaw.moduleMake(idx, _WasmModule.prototype) as object;
 };
 
 const _WasmMemory = function Memory(descriptor: { initial?: unknown; maximum?: unknown }): object {
@@ -242,8 +250,8 @@ const _wasmValidate = function validate(bytes: unknown): boolean {
   return _wasmRaw.validate(bytes);
 };
 
-const _wasmCompile = function compile(_bytes: unknown): Promise<object> {
-  return Promise.reject(new _WasmCompileError("WebAssembly.compile(): Wasm code generation disallowed by embedder"));
+const _wasmCompile = async function compile(bytes: unknown): Promise<object> {
+  return _wasmCompiled(bytes, "WebAssembly.compile()");
 };
 
 const _wasmInstantiate = function instantiate(source: unknown, importObject?: unknown): Promise<unknown> {
@@ -255,7 +263,10 @@ const _wasmInstantiate = function instantiate(source: unknown, importObject?: un
     }
   }
   if (_wasmIsBufferSource(source)) {
-    return Promise.reject(new _WasmCompileError("WebAssembly.instantiate(): Wasm code generation disallowed by embedder"));
+    return (async () => {
+      const module = _wasmCompiled(source, "WebAssembly.instantiate()");
+      return { module, instance: new _WasmInstance(module, importObject as object | undefined) };
+    })();
   }
   return Promise.reject(new TypeError("WebAssembly.instantiate(): Argument 0 must be a buffer source or a WebAssembly.Module object"));
 };

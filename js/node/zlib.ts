@@ -1,10 +1,11 @@
 // `node:zlib`: the formats of DEFLATE as streams and as functions of a whole value, on the codecs that
 // `CompressionStream` has too (pkg/compress). Brotli and Zstandard are not there.
+import { nextTick } from "node:internal/next_tick";
 import { Buffer } from "node:buffer";
-import { coded, AnyFn, CodedError, invalidArgType, outOfRange, validateFunction } from "node:internal/errors";
-import { Transform, TransformOptions } from "node:internal/stream_duplex";
+import { coded, type AnyFn, type CodedError, invalidArgType, outOfRange, validateFunction } from "node:internal/errors";
+import { Transform, type TransformOptions } from "node:internal/stream_duplex";
 import { finished } from "node:internal/stream_finished";
-import { Done, nextTick } from "node:internal/stream_state";
+import { type Done } from "node:internal/stream_state";
 // For what it adds to every `Readable`.
 import "node:stream";
 

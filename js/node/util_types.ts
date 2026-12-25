@@ -2,7 +2,7 @@
 import { types } from "node:util";
 
 export const {
-  isDate, isMap, isSet, isRegExp, isPromise, isArrayBuffer, isSharedArrayBuffer, isArrayBufferView, isTypedArray,
+  isDate, isMap, isSet, isRegExp, isPromise, isArrayBuffer, isSharedArrayBuffer, isArrayBufferView, isTypedArray, isFloat16Array, isModuleNamespaceObject,
   isDataView, isUint8Array, isInt8Array, isUint8ClampedArray, isInt16Array, isUint16Array, isInt32Array,
   isUint32Array, isFloat32Array, isFloat64Array, isBigInt64Array, isBigUint64Array, isBoxedPrimitive,
   isAnyArrayBuffer, isArgumentsObject, isAsyncFunction, isGeneratorFunction, isGeneratorObject, isNativeError,
