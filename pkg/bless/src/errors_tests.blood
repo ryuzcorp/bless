@@ -1,0 +1,53 @@
+/// `lib/errors.blood`: the messages, and what an error of Node looks like from outside.
+namespace ps
+
+priv fn errors_of(program: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.r#test.Asserts } {
+    let rt: Runtime = rt_new()
+    let prelude = """
+const e = __ps_lib('errors', undefined, (v, o) => o.depth === -1 ? '[' + Object.prototype.toString.call(v).slice(8) : typeof v === 'string' ? "'" + v + "'" : String(v));
+const said = (run) => { try { return run() ?? 'fine'; } catch (x) { return x.message; } };
+"""
+    tbi_text(mut rt, "(() => { ${prelude} ${program} })()")
+}
+
+test "errors: an error has its code in the stack and in no other place" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        assert errors_of("""
+const x = new (e.errorClass('ERR_INVALID_URL'))('a', null);
+return [x.name, x.code, Object.keys(x), x.stack.split('\\n')[0], String(x), x.constructor === TypeError, x instanceof TypeError, 'name' in Object.getOwnPropertyDescriptors(x)].join('|');
+""") == "TypeError|ERR_INVALID_URL|code,input|TypeError [ERR_INVALID_URL]: Invalid URL|TypeError [ERR_INVALID_URL]: Invalid URL|true|true|false"
+        assert errors_of("const x = new e.AbortError(undefined, { cause: 1 }); return [x.name, x.code, x.message, x.cause, x instanceof e.AbortError, x instanceof Error].join('|')") == "AbortError|ABORT_ERR|The operation was aborted|1|true|true"
+        assert errors_of("const x = new e.ErrnoException(-2, 'open', 'why'); return [x.message, x.code, x.errno, x.syscall].join('|')") == "open ENOENT why|ENOENT|-2|open"
+    }
+}
+
+test "errors: what was given and what it should have been" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        assert errors_of("return [null, -0, 5n, 'it\\'s', 'a'.repeat(29), Symbol('q'), () => 1, [], Object.create(null)].map(e.determineSpecificType).join('|')")
+            == "null|type number (-0)|type bigint (5n)|type string (\"it's\")|type string ('aaaaaaaaaaaaaaaaaaaaaaaaa...')|type symbol (Symbol(q))|function |an instance of Array|[Object]"
+        for (expected, words) in [
+            ("'string'", "of type string"), ("['string', 'Object']", "one of type string or object"), ("['string', 'Object', 'Buffer']", "of type string or an instance of Buffer or Object"),
+            ("['Array', 'URL', 'Map']", "an instance of Array, URL, or Map"), ("'a dictionary'", "a dictionary"), ("['number', 'an Array-like Object']", "of type number or an an Array-like Object"),
+        ] { assert errors_of("return said(() => e.fail('ERR_INVALID_ARG_TYPE', 'a.b', ${expected}, 1))") == "The \"a.b\" property must be ${words}. Received type number (1)" }
+        for (given, shown) in [("4294967296", "4294967296"), ("-4294967297", "-4_294_967_297"), ("Infinity", "Infinity"), ("4294967297n", "4_294_967_297n"), ("-5n", "-5n"), ("1.5", "1.5")] {
+            assert errors_of("return said(() => e.fail('ERR_OUT_OF_RANGE', 'x', '> 1', ${given}))") == "The value of \"x\" is out of range. It must be > 1. Received ${shown}"
+        }
+        assert errors_of("return said(() => e.fail('ERR_MISSING_ARGS', 'a', ['b', 'c'], 'd'))") == "The \"a\", \"b\" or \"c\", and \"d\" arguments must be specified"
+        // A program's own text can throw, and that is what is thrown then.
+        assert errors_of("return said(() => e.fail('ERR_UNKNOWN_SIGNAL', { toString() { throw new Error('mine') } }))") == "mine"
+    }
+}
+
+test "errors: the checks" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        for (call, answer) in [
+            ("validateInteger(2 ** 53, 'x')", "The value of \"x\" is out of range. It must be >= -9007199254740991 && <= 9007199254740991. Received 9_007_199_254_740_992"),
+            ("validateInteger(NaN, 'x')", "The value of \"x\" is out of range. It must be an integer. Received NaN"),
+            ("validateNumber(NaN, 'x')", "fine"), ("validateNumber(NaN, 'x', 0)", "The value of \"x\" is out of range. It must be >= 0. Received NaN"),
+            ("validateUint32(0, 'x')", "fine"), ("validateUint32(0, 'x', true)", "The value of \"x\" is out of range. It must be >= 1 && <= 4294967295. Received 0"),
+            ("validateObject([], 'x')", "The \"x\" argument must be of type object. Received an instance of Array"), ("validateObject([], 'x', 6)", "fine"), ("validateObject(null, 'x', 1)", "fine"),
+            ("validateOneOf(3, 'x', [1, 'a'])", "The argument 'x' must be one of: 1, 'a'. Received 3"), ("validateAbortSignal({ aborted: 1 }, 'x')", "fine"),
+            ("convertToValidSignal('sigterm')", "15"), ("convertToValidSignal(99)", "Unknown signal: 99"), ("normalizeEncoding('UCS-2')", "utf16le"), ("isInt32(-2147483648)", "true"), ("isInt32(2147483648)", "false"),
+        ] { assert errors_of("return String(said(() => e.${call}))") == answer }
+    }
+}

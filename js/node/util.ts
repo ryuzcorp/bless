@@ -21,7 +21,7 @@ export interface Promisified {
   (...args: never[]): Promise<unknown>;
 }
 export const promisify = (fn: (...args: never[]) => unknown): (...args: never[]) => Promise<unknown> => {
-  validateFunction(fn, "fn");
+  validateFunction(fn, "original");
   const custom = (fn as unknown as Record<symbol, unknown>)[promisifyCustom];
   if (typeof custom === "function") return custom as unknown as Promisified;
   return function (this: unknown, ...args: never[]): Promise<unknown> {
@@ -36,7 +36,7 @@ export const promisify = (fn: (...args: never[]) => unknown): (...args: never[])
 (promisify as unknown as Record<string, unknown>).custom = promisifyCustom;
 
 export const callbackify = (fn: (...args: never[]) => unknown): (...args: never[]) => void => {
-  validateFunction(fn, "fn");
+  validateFunction(fn, "original");
   const called = function (this: unknown, ...args: unknown[]): void {
     const callback = args.pop() as unknown as AnyFn;
     if (typeof callback !== "function") throw invalidArgType("last argument", "of type function", callback);
@@ -201,10 +201,10 @@ export const _extend = (target: Record<string, unknown>, ...sources: Array<Recor
 };
 
 export const getSystemErrorName = (code: unknown): string => {
-  if (typeof code !== "number") throw invalidArgType("code", "of type number", code);
+  if (typeof code !== "number") throw invalidArgType("err", "of type number", code);
   const known = errorsByNumber().get(code) ?? errorsByNumber().get(-code);
   if (known) return known[0];
-  throw outOfRange("code", "a known error code", code);
+  throw outOfRange("err", "a known error code", code);
 };
 
 // ---------------------------------------------------------------------------

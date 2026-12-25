@@ -1,0 +1,139 @@
+/// The checks that Node's functions begin with: each lets an argument through or throws the error for it.
+namespace ps
+
+priv const SAFE_INTEGER: f64 = 9007199254740991.0
+
+priv fn is_whole(value: Slot) -> bool { val_is_num(value) && val_as_num(value).floor() == val_as_num(value) && val_as_num(value).abs() <= 1.7976931348623157e308 }
+
+/// `check(value, name, …)`, by the name it has in Node.
+priv fn error_check(mut vm: Vm, check: str, args: Vec<Slot>) -> Slot needs { Js } {
+    let value = bi_core_arg(args, 0)
+    let third = bi_core_arg(args, 2)
+    let wrong: Option<str> = match check {
+        "validateString" => if val_is_str(value) { .None } else { .Some("string") }
+        "validateBoolean" => if val_is_bool(value) { .None } else { .Some("boolean") }
+        "validateFunction" => if js_is_function(vm, value) { .None } else { .Some("Function") }
+        "validateObject" => if is_object_for_node(vm, value, if val_is_num(third) { val_as_num(third).to_i64() } else { 0 }) { .None } else { .Some("Object") }
+        "validateAbortSignal" => if is_signal(vm, value) { .None } else { .Some("AbortSignal") }
+        "validateNumber" => {
+            if val_is_num(value) { return check_range(mut vm, args, .None, false) }
+            .Some("number")
+        }
+        "validateInteger" => {
+            if val_is_num(value) { return check_range(mut vm, args, .Some((0.0 - SAFE_INTEGER, SAFE_INTEGER)), true) }
+            .Some("number")
+        }
+        "validateInt32" => {
+            if val_is_num(value) { return check_range(mut vm, args, .Some((-2147483648.0, 2147483647.0)), true) }
+            .Some("number")
+        }
+        "validateUint32" => {
+            let least = if ops_truthy(vm, third) { 1.0 } else { 0.0 }
+            if val_is_num(value) { return check_range(mut vm, [value, bi_core_arg(args, 1), val_num(least)], .Some((least, 4294967295.0)), true) }
+            .Some("number")
+        }
+        "validateArray" => {
+            if bi_arr_is_array(vm, value) { return check_length(mut vm, args) }
+            .Some("Array")
+        }
+        "validateOneOf" => return check_one_of(mut vm, args)
+        "validateBuffer" => {
+            if val_is_obj(value) && vm_obj_kind(vm, val_as_id(value)) == KIND_TYPED_VIEW { return SLOT_UNDEF }
+            let kinds: Vec<Slot> = []
+            for kind in ["Buffer", "TypedArray", "DataView"] { kinds.push(js_text(mut vm, kind)) }
+            let name = if val_is_undef(bi_core_arg(args, 1)) { js_text(mut vm, "buffer") } else { args[1] }
+            let expected = js_array(mut vm, kinds)
+            return lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [name, expected, value])
+        }
+        "convertToValidSignal" => return check_signal(mut vm, value)
+        "isInt32" => return val_bool(is_whole(value) && val_as_num(value).abs() <= 2147483648.0 && val_as_num(value) < 2147483648.0)
+        "isUint32" => return val_bool(is_whole(value) && val_as_num(value) >= 0.0 && val_as_num(value) < 4294967296.0)
+        _ => return encoding_name(mut vm, value)
+    }
+    let .Some(kind) = wrong else { return SLOT_UNDEF }
+    let expected = js_text(mut vm, kind)
+    lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [bi_core_arg(args, 1), expected, value])
+}
+
+priv fn is_object_for_node(vm: Vm, value: Slot, allowed: i64) -> bool {
+    if val_is_null(value) { return allowed & OBJECT_NULL != 0 }
+    if js_is_function(vm, value) { return allowed & OBJECT_FUNCTION != 0 }
+    val_is_obj(value) && (allowed & OBJECT_ARRAY != 0 || !bi_arr_is_array(vm, value))
+}
+
+/// Nothing, or an object that has `aborted`.
+priv fn is_signal(vm: Vm, value: Slot) -> bool {
+    if val_is_undef(value) { return true }
+    if !val_is_obj(value) || js_is_function(vm, value) { return false }
+    let key = str_lookup_intern(vm.strs, "aborted") ?? return false
+    ops_has_key(vm, val_as_id(value), key, false)
+}
+
+/// `value` between the third and the fourth argument, where `otherwise` has what they are when they are not given.
+priv fn check_range(mut vm: Vm, args: Vec<Slot>, otherwise: Option<(f64, f64)>, is_whole_only: bool) -> Slot needs { Js } {
+    let value = val_as_num(args[0])
+    let name = bi_core_arg(args, 1)
+    if is_whole_only && !is_whole(args[0]) {
+        let words = js_text(mut vm, "an integer")
+        return lib_fail(mut vm, "ERR_OUT_OF_RANGE", [name, words, args[0]])
+    }
+    let least: Option<f64> = if val_is_num(bi_core_arg(args, 2)) { .Some(val_as_num(args[2])) } else if otherwise is .Some(range) { .Some(range.0) } else { .None }
+    let most: Option<f64> = if val_is_num(bi_core_arg(args, 3)) { .Some(val_as_num(args[3])) } else if otherwise is .Some(range) { .Some(range.1) } else { .None }
+    let words = ""
+    let is_fine = true
+    if least is .Some(limit) {
+        is_fine = value >= limit
+        words = ">= ${val_f64_to_str(limit)}"
+    }
+    if most is .Some(limit) {
+        is_fine = is_fine && value <= limit
+        words.push("${if words == "" { "" } else { " && " }}<= ${val_f64_to_str(limit)}")
+    }
+    if is_fine { return SLOT_UNDEF }
+    let range = js_text(mut vm, words)
+    lib_fail(mut vm, "ERR_OUT_OF_RANGE", [name, range, args[0]])
+}
+
+/// An array that has at least as many items as the third argument says.
+priv fn check_length(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let least = bi_core_arg(args, 2)
+    if !val_is_num(least) { return SLOT_UNDEF }
+    let length = js_get(mut vm, args[0], "length") ?? return SLOT_UNDEF
+    if val_is_num(length) && val_as_num(length) >= val_as_num(least) { return SLOT_UNDEF }
+    let reason = js_text(mut vm, "must be longer than ${val_f64_to_str(val_as_num(least))}")
+    lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [bi_core_arg(args, 1), args[0], reason])
+}
+
+priv fn check_one_of(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let shown = ""
+    for allowed in js_list(mut vm, bi_core_arg(args, 2)) ?? return SLOT_UNDEF {
+        if ops_strict_eq(vm, allowed, bi_core_arg(args, 0)) { return SLOT_UNDEF }
+        let text = js_to_text(mut vm, allowed) ?? return SLOT_UNDEF
+        shown.push("${if shown == "" { "" } else { ", " }}${if val_is_str(allowed) { "'${text}'" } else { text }}")
+    }
+    let reason = js_text(mut vm, "must be one of: ${shown}")
+    lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [bi_core_arg(args, 1), bi_core_arg(args, 0), reason])
+}
+
+/// The number of a signal that is given by its number or its name.
+priv fn check_signal(mut vm: Vm, value: Slot) -> Slot needs { Js } {
+    for (name, number) in SIGNALS {
+        if val_is_num(value) && val_as_num(value) == number.to_f64() { return value }
+        if val_is_str(value) && bi_web_lower_ascii(lib_text(vm, value)) == bi_web_lower_ascii(name) { return val_int(number) }
+    }
+    lib_fail(mut vm, "ERR_UNKNOWN_SIGNAL", [value])
+}
+
+/// Node's name for an encoding, and undefined for one that it does not know.
+priv fn encoding_name(mut vm: Vm, value: Slot) -> Slot needs { Js } {
+    if !ops_truthy(vm, value) { return val_str(js_key(mut vm, "utf8")) }
+    let given = bi_web_lower_ascii(js_to_text(mut vm, value) ?? return SLOT_UNDEF)
+    let known = match given {
+        "utf8" | "utf-8" => "utf8"
+        "ucs2" | "ucs-2" | "utf16le" | "utf-16le" => "utf16le"
+        "latin1" | "binary" => "latin1"
+        "base64" | "base64url" | "hex" | "ascii" => given
+        _ => return SLOT_UNDEF
+    }
+    val_str(js_key(mut vm, known))
+}
