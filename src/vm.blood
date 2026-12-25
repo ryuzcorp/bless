@@ -239,6 +239,9 @@ priv struct Vm {
     /// its own compares its exit against this, so a global step, clock or heap limit still catches
     /// up instead of being reset by every short loop entered from a native.
     last_limit_steps: u64
+    /// The same for the collector and the heap limit. Native code that walks an iterable checks the
+    /// limits on every element, which must not put these off.
+    last_heap_steps: u64
     start_ns: u64
     slice_start_ns: u64
     rng_state: u64
@@ -558,6 +561,7 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         batch_calls: false
         steps: 0u64
         last_limit_steps: 0u64
+        last_heap_steps: 0u64
         start_ns: 0u64
         slice_start_ns: 0u64
         rng_state: seed
@@ -2145,6 +2149,7 @@ priv fn vm_call_fast_argc(mut vm: Vm, cb: VmFastCb, argc: u64, a0: Slot, a1: Slo
                 return .None
             }
         }
+        vm_heap_catch_up(mut vm)
     }
     if vm.has_exception || vm.has_fatal {
         while vm.frames.len() > stop {
@@ -4225,6 +4230,19 @@ priv fn vm_gc_if_needed(mut vm: Vm) {
     }
 }
 
+/// Collects and measures if a whole interval of steps has gone by without. For the ends of loops
+/// that native code enters again and again: everything it holds is a root there.
+@inline
+priv fn vm_heap_catch_up(mut vm: Vm) {
+    if vm.steps < vm.last_heap_steps { vm.last_heap_steps = vm.steps }
+    if vm.steps - vm.last_heap_steps < FUEL_CHECK_INTERVAL { return }
+    vm.last_heap_steps = vm.steps
+    vm_gc_if_needed(mut vm)
+    if !vm.has_fatal && vm.limits.has_max_heap_bytes && gc_meter_needs_measure(vm.meter, vm.heap.objs.len(), str_total_len(vm.strs)) {
+        let _: bool = vm_check_heap_limit(mut vm)
+    }
+}
+
 /// Bytes the microtask queue still holds. A job is `JOB_SIZE` bytes of native queue, counted as
 /// part of the heap so an unbounded queue trips `max_heap_bytes` instead of growing forever.
 @overflow(wrap)
@@ -5321,6 +5339,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 break
             }
             vm_gc_if_needed(mut vm)
+            vm.last_heap_steps = vm.steps
             if vm.has_fatal {
                 fuel = fuel_batch
                 break
@@ -8568,13 +8587,11 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
     }
     if vm.steps - vm.last_limit_steps >= FUEL_CHECK_INTERVAL {
         let _: bool = vm_check_limits(mut vm, 0u64)
-        if !vm.has_fatal {
-            vm_gc_if_needed(mut vm)
-        }
         if !vm.has_fatal && (vm.steps >> 16u64) != heap_round {
             let _: bool = vm_check_heap_limit(mut vm)
         }
     }
+    if !vm.has_fatal { vm_heap_catch_up(mut vm) }
 }
 
 // ---------------------------------------------------------------------------
