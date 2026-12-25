@@ -1,6 +1,6 @@
 // `node:worker_threads` for a program that has one thread: everything that a library asks to find out where it runs.
 const _refuse = (what: string): never => {
-  throw Object.assign(new Error(`${what} is not supported by Veia`), { code: "ERR_NOT_SUPPORTED" });
+  throw Object.assign(new Error(`${what} is not supported by Bless`), { code: "ERR_NOT_SUPPORTED" });
 };
 export const isMainThread = true;
 export const isInternalThread = false;

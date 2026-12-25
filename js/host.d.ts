@@ -83,20 +83,20 @@ declare class Headers {
 }
 
 /// `count` bytes of OS randomness, as base64.
-declare function __veia_random(count: number): string;
+declare function __bless_random(count: number): string;
 /// One log line for the cell process, of `level`.
-declare function __veia_log(level: string, message: string): void;
+declare function __bless_log(level: string, message: string): void;
 /// The VM's current async context: what `AsyncLocalStorage` runs install. `js/context.ts`
 /// closes over these two; nothing else names them.
 declare function __ps_async_ctx_get(): unknown;
 declare function __ps_async_ctx_swap(next: unknown): unknown;
 /// Runs the timer `id` after `delayMs`, or never when null.
-declare function __veia_timer(id: number, delayMs: number | null): void;
+declare function __bless_timer(id: number, delayMs: number | null): void;
 /// Whether this VM holds something a snapshot cannot keep.
-declare function __veia_hold(on: boolean): void;
+declare function __bless_hold(on: boolean): void;
 /// The arithmetic of `crypto.subtle` in `pkg/crypto`: bytes as base64, a
 /// boolean, or null when it cannot do that with these.
-declare function __veia_crypto(
+declare function __bless_crypto(
   data: Uint8Array,
   operation: string,
   ...params: unknown[]
@@ -104,7 +104,7 @@ declare function __veia_crypto(
 /// Streaming `gzip`, `deflate` and `deflate-raw` in `pkg/compress`: `open` answers a slot
 /// handle, `close` whether a closed decoder completed, `push` and `finish` a JSON
 /// `{"d": base64 output, "m": more output waits}` answer, or `{e, m}` on refusal.
-declare function __veia_compress(
+declare function __bless_compress(
   data: Uint8Array,
   operation: "open" | "push" | "finish" | "close",
   a?: string,
@@ -113,7 +113,7 @@ declare function __veia_compress(
 
 /// A line of the tables of `Intl`, js/intl/data.txt; whether there is such a table if `key` is empty.
 /// With the table `=sort` the sort key of `text` for a collator, and with `=cut` where its characters, words or sentences end.
-declare function __veia_intl(table: string, key: string, text?: string): unknown;
+declare function __bless_intl(table: string, key: string, text?: string): unknown;
 
 /// Ambient type declarations for `cloudflare:sockets`, implemented in `js/sockets.ts`.
 declare module "cloudflare:sockets" {

@@ -93,7 +93,7 @@ export class Hash {
   digest(encoding?: string): Buffer | string {
     if (this._done) _finalized();
     this._done = true;
-    const answer = __veia_crypto(_join(this._chunks), "digest", this._name);
+    const answer = __bless_crypto(_join(this._chunks), "digest", this._name);
     return _encodeDigest(_bytesOf(answer, "Digest"), encoding);
   }
   copy(): Hash {
@@ -123,7 +123,7 @@ export class Hmac {
   digest(encoding?: string): Buffer | string {
     if (this._done) _finalized();
     this._done = true;
-    const answer = __veia_crypto(_join(this._chunks), "hmac", this._name, this._key.toBase64());
+    const answer = __bless_crypto(_join(this._chunks), "hmac", this._name, this._key.toBase64());
     return _encodeDigest(_bytesOf(answer, "HMAC"), encoding);
   }
 }
@@ -150,7 +150,7 @@ const _randomBase64 = (count: number): string => {
   let left = count;
   while (left > 0) {
     const n = Math.min(left, 65536);
-    out += __veia_random(n);
+    out += __bless_random(n);
     left -= n;
   }
   return out;
@@ -268,7 +268,7 @@ export const timingSafeEqual = (a: unknown, b: unknown): boolean => {
   const first = _asBytes(a, "a");
   const second = _asBytes(b, "b");
   if (first.length !== second.length) throw new Error("Input buffers must have the same byte length.");
-  const answer = __veia_crypto(first, "equal", second.toBase64());
+  const answer = __bless_crypto(first, "equal", second.toBase64());
   return answer === true;
 };
 
@@ -284,7 +284,7 @@ const _checkDerive = (password: unknown, salt: unknown, iterations: unknown, key
 
 export const pbkdf2Sync = (password: unknown, salt: unknown, iterations: unknown, keylen: unknown, digest: unknown): Buffer => {
   const { pass, salt: saltBytes, rounds, length, name } = _checkDerive(password, salt, iterations, keylen, digest);
-  const answer = __veia_crypto(pass, "pbkdf2", name, saltBytes.toBase64(), rounds, length);
+  const answer = __bless_crypto(pass, "pbkdf2", name, saltBytes.toBase64(), rounds, length);
   return Buffer.from(_bytesOf(answer, "pbkdf2"));
 };
 
@@ -312,7 +312,7 @@ export const hkdfSync = (digest: unknown, ikm: unknown, salt: unknown, info: unk
   const name = _digestName(digest);
   const length = _asInt(keylen, "keylen");
   if (length < 0) throw outOfRange("keylen", "a non-negative integer", keylen);
-  const answer = __veia_crypto(_asKey(ikm, "ikm"), "hkdf", name, _hkdfSalt(name, _asKey(salt, "salt")).toBase64(), _asKey(info, "info").toBase64(), length);
+  const answer = __bless_crypto(_asKey(ikm, "ikm"), "hkdf", name, _hkdfSalt(name, _asKey(salt, "salt")).toBase64(), _asKey(info, "info").toBase64(), length);
   const bytes = _bytesOf(answer, "hkdf").slice();
   return bytes.buffer;
 };

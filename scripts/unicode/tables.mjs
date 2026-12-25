@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Generates the Unicode tables embedded in pkg/regex and pkg/veia from Node's own
+// Generates the Unicode tables embedded in pkg/regex and pkg/bless from Node's own
 // Unicode data (String.prototype.normalize, toUpperCase, and /\p{CWKCF}/u) plus the existing
 // UCD 16.0.0 Assigned and Default_Ignorable_Code_Point ranges in pkg/regex/ucd/unicode16_props.blood.
 //

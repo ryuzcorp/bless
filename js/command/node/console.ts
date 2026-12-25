@@ -77,7 +77,7 @@ export class Console {
           }),
         ]));
       },
-      clear: () => { if (outputs[1]().isTTY) outputs[1]().write("\x1b[H\x1b[J"); },
+      clear: () => { if (outputs[1]().isTTY && process.env.TERM !== "dumb") outputs[1]().write("\x1b[1;1H\x1b[0J"); },
       timeStamp() {}, profile() {}, profileEnd() {},
     });
   }

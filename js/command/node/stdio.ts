@@ -2,7 +2,7 @@
 import { Readable, Writable } from "node:stream";
 
 const _failed = (code: string, syscall: string): Error => Object.assign(new Error(`${code}: ${syscall}`), { code, syscall });
-const _isTerminal = (fd: number): boolean => __veia_file(null, "isTerminal", fd) === true;
+const _isTerminal = (fd: number): boolean => __bless_file(null, "isTerminal", fd) === true;
 
 declare const process: { env: Record<string, string | undefined> };
 
@@ -22,7 +22,7 @@ const _output = (fd: 1 | 2): Writable => {
   const stream = new Writable({
     decodeStrings: true,
     write(chunk: Uint8Array, _encoding: string, done: (error?: Error | null) => void) {
-      const answer = __veia_file(chunk, "writeFile", fd);
+      const answer = __bless_file(chunk, "writeFile", fd);
       done(typeof answer === "object" && answer !== null ? _failed((answer as HostRefusal).code, "write") : null);
     },
   } as never);
@@ -37,7 +37,7 @@ const _input = (): Readable => {
   const stream = new Readable({
     // Waiting for input keeps everything else waiting as well.
     read(this: Readable) {
-      const chunk = __veia_file(null, "readFile", 0, 65536);
+      const chunk = __bless_file(null, "readFile", 0, 65536);
       if (!(chunk instanceof Uint8Array)) this.destroy(_failed((chunk as HostRefusal).code, "read"));
       else this.push(chunk.length === 0 ? null : Buffer.from(chunk.buffer as ArrayBuffer));
     },

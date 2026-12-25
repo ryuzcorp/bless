@@ -8,7 +8,7 @@ cd "$(dirname "$0")/programs"
 ran() {
     local out status=0
     out=$("$@" 2>&1 </dev/null) || status=$?
-    grep -vE '^    at |^ *\^+$|^(Node.js|Veia) v|^(file://)?/.*:[0-9]+$' <<<"$out" | grep -v '^$' || true
+    grep -vE '^    at |^ *\^+$|^(Node.js|Bless) v|^(file://)?/.*:[0-9]+$' <<<"$out" | grep -v '^$' || true
     echo "status $status"
 }
 
@@ -16,10 +16,10 @@ ran() {
 failed=0
 for expected in *.out modules/*.out; do
     program=${expected%.out}
-    diff "$expected" <(ran ../../../bin/veia "$program") || { echo "^ $program"; failed=1; }
+    diff "$expected" <(ran ../../../bin/bless "$program") || { echo "^ $program"; failed=1; }
 done
-diff <(echo 'in 2') <(echo 'console.log("in", 1 + 1)' | ../../../bin/veia -) || failed=1
-diff <(echo "[ 'a', 'b' ] [eval]") <(../../../bin/veia -e 'console.log(process.argv.slice(1), __filename)' a b) || failed=1
-status=0; ../../../bin/veia --input-type=module -e 'await new Promise(() => {})' 2>/dev/null || status=$?
+diff <(echo 'in 2') <(echo 'console.log("in", 1 + 1)' | ../../../bin/bless -) || failed=1
+diff <(echo "[ 'a', 'b' ] [eval]") <(../../../bin/bless -e 'console.log(process.argv.slice(1), __filename)' a b) || failed=1
+status=0; ../../../bin/bless --input-type=module -e 'await new Promise(() => {})' 2>/dev/null || status=$?
 [[ $status == 13 ]] || { echo "an await that never ends: $status, not 13"; failed=1; }
 exit $failed

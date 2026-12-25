@@ -224,7 +224,7 @@ for (const [kind, base] of [[IdentityTransformStream, TransformStream], [FixedLe
 interface CompressAnswer { d: string; m: boolean }
 
 const _compressCall = <T>(data: Uint8Array, ...operation: ["open" | "push" | "finish" | "close", string, string?]): T => {
-  const answer = __veia_compress(data, ...operation);
+  const answer = __bless_compress(data, ...operation);
   if (typeof answer === "object" && "e" in answer) throw answer.e === "RangeError" ? new RangeError(answer.m) : new TypeError(answer.m);
   return answer as T;
 };
@@ -255,11 +255,11 @@ const _codec = (mode: "compress" | "decompress", format: string): ByteWork => {
     }
   };
   const awake = async (work: () => Promise<void>): Promise<void> => {
-    __veia_hold(true);
+    __bless_hold(true);
     try {
       await work();
     } finally {
-      __veia_hold(false);
+      __bless_hold(false);
     }
   };
   return {

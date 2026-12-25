@@ -5,10 +5,10 @@ interface Emitter { emit: (name: string, ...args: unknown[]) => boolean; listene
 type CommandProcess = Emitter & Record<string, unknown> & { exitCode: number | string | undefined };
 
 const _VERSION = "0.1.0";
-const _HELP = `Usage: veia [options] FILE [arguments]
-       veia [options] -e CODE [arguments]
+const _HELP = `Usage: bless [options] FILE [arguments]
+       bless [options] -e CODE [arguments]
 
-Runs a program with the modules of Node that Veia has.
+Runs a program with the modules of Node that Bless has.
 
   -e, --eval CODE        run CODE instead of a file
   -p, --print CODE       the same, and print what it comes to
@@ -28,9 +28,9 @@ let _wasIdle = false;
 let _main: Promise<unknown> | undefined, _isMainDone = false, _isModuleMain = false;
 
 const _write = (fd: 1 | 2, text: string): void => {
-  const answer = __veia_file(new TextEncoder().encode(text), "writeFile", fd);
+  const answer = __bless_file(new TextEncoder().encode(text), "writeFile", fd);
   // Whoever read our output has gone: there is nobody left to work for.
-  if (_isRefusal(answer) && answer.code === "EPIPE") __veia_system("exit", 0);
+  if (_isRefusal(answer) && answer.code === "EPIPE") __bless_system("exit", 0);
 };
 const _setMain = (module: CommonModule): void => { _process.mainModule = module; };
 
@@ -42,14 +42,14 @@ const _exit = (code?: unknown): never => {
     _isExiting = true;
     _process.emit("exit", _exitCode());
   }
-  __veia_system("exit", _exitCode());
+  __bless_system("exit", _exitCode());
   throw new Error("unreachable");
 };
 
 /// An error that nobody caught ends the program, unless it listens for those.
 const _uncaught = (error: unknown, origin = "uncaughtException"): void => {
-  // A fault of Veia's own.
-  if (!_process) { _write(2, `${(error as Error).stack}\n`); __veia_system("exit", 70); }
+  // A fault of Bless's own.
+  if (!_process) { _write(2, `${(error as Error).stack}\n`); __bless_system("exit", 70); }
   if (_capture) { _capture(error); return; }
   try {
     _process.emit("uncaughtExceptionMonitor", error, origin);
@@ -60,7 +60,7 @@ const _uncaught = (error: unknown, origin = "uncaughtException"): void => {
   try {
     text = error instanceof Error ? _where(error) + inspect(error) : `Uncaught:\n${inspect(error)}`;
   } catch { text = String(error); }
-  _write(2, `${text}\n\nVeia v${_VERSION}\n`);
+  _write(2, `${text}\n\nBless v${_VERSION}\n`);
   _process.exitCode = 1;
   _exit();
 };
@@ -131,7 +131,7 @@ const _wanted: Record<string, boolean> = {};
 const _optionsOf = (args: string[]) => {
   const options = { code: undefined as string | undefined, isPrinted: false, inputType: "", requires: [] as string[], imports: [] as string[], own: [] as string[] };
   const rest = [...args];
-  const refuse = (text: string): never => { _write(2, `veia: ${text}\n`); __veia_system("exit", 9); throw new Error("unreachable"); };
+  const refuse = (text: string): never => { _write(2, `bless: ${text}\n`); __bless_system("exit", 9); throw new Error("unreachable"); };
   while (rest.length > 0 && rest[0].startsWith("-") && rest[0] !== "-") {
     const [given] = rest.splice(0, 1);
     options.own.push(given);
@@ -144,8 +144,8 @@ const _optionsOf = (args: string[]) => {
       options.own.push(rest[0]);
       return rest.shift()!;
     };
-    if (name === "-v" || name === "--version") { _write(1, `v${_VERSION}\n`); __veia_system("exit", 0); }
-    else if (name === "-h" || name === "--help") { _write(1, _HELP); __veia_system("exit", 0); }
+    if (name === "-v" || name === "--version") { _write(1, `v${_VERSION}\n`); __bless_system("exit", 0); }
+    else if (name === "-h" || name === "--help") { _write(1, _HELP); __bless_system("exit", 0); }
     else if (name === "-e" || name === "--eval") options.code = value();
     else if (name === "-p" || name === "--print" || name === "-pe") { options.code = value(); options.isPrinted = true; }
     else if (name === "-r" || name === "--require") options.requires.push(value());
@@ -155,7 +155,7 @@ const _optionsOf = (args: string[]) => {
     else if (name === "--no-warnings") _wanted.noWarnings = true;
     else if (name === "--no-deprecation") _wanted.noDeprecation = true;
     else if (name === "--trace-warnings") _wanted.traceWarnings = true;
-    // They ask for what Veia does anyway, or are about warnings that it does not have.
+    // They ask for what Bless does anyway, or are about warnings that it does not have.
     else if (!/^--(?:disable-warning|enable-source-maps|experimental-[\w-]+|no-experimental-[\w-]+|trace-[\w-]+|stack-trace-limit|max-old-space-size)$/.test(name)) refuse(`bad option: ${name}`);
   }
   return { ...options, rest };
@@ -169,7 +169,7 @@ const _emitWarning = (warning: unknown, options?: unknown, code?: unknown): void
   _nextTick(() => {
     if (!_process.noWarnings) {
       const { code: about, detail } = made as { code?: unknown; detail?: string };
-      _write(2, `(veia:${_process.pid}) ${about === undefined ? "" : `[${about}] `}${_process.traceWarnings ? made.stack : `${made.name}: ${made.message}`}${detail === undefined ? "" : `\n${detail}`}\n`);
+      _write(2, `(bless:${_process.pid}) ${about === undefined ? "" : `[${about}] `}${_process.traceWarnings ? made.stack : `${made.name}: ${made.message}`}${detail === undefined ? "" : `\n${detail}`}\n`);
     }
     _process.emit("warning", made);
   });
@@ -195,35 +195,35 @@ const _prepare = ({ env, execPath, pid }: Started): void => {
   _process = _builtinExports("process") as CommandProcess;
   const stream = _builtinExports("internal/stdio") as { stdin: unknown; stdout: unknown; stderr: unknown };
   Object.assign(_process, {
-    ..._wanted, env: _environment(env), execPath, pid, title: "veia", argv0: "veia",
+    ..._wanted, env: _environment(env), execPath, pid, title: "bless", argv0: "bless",
     cwd: () => _cwd,
     chdir: (to: string) => {
-      const answer = __veia_file(null, "realpath", to.startsWith("/") ? to : `${_cwd}/${to}`);
+      const answer = __bless_file(null, "realpath", to.startsWith("/") ? to : `${_cwd}/${to}`);
       if (_isRefusal(answer)) throw Object.assign(new Error(`${answer.code}: no such file or directory, chdir ${_cwd} -> '${to}'`), { code: answer.code, syscall: "chdir", path: _cwd, dest: to });
       _cwd = answer as string;
     },
     exit: _exit, reallyExit: _exit, nextTick: _nextTick, emitWarning: _emitWarning,
-    abort: () => { __veia_system("exit", 134); },
+    abort: () => { __bless_system("exit", 134); },
     kill: (to: number, signal: string | number = "SIGTERM") => {
       const signals = (_builtinExports("os") as { constants: { signals: Record<string, number> } }).constants.signals;
       const number = typeof signal === "number" ? signal : signals[signal];
       if (number === undefined) throw Object.assign(new TypeError(`Unknown signal: ${signal}`), { code: "ERR_UNKNOWN_SIGNAL" });
-      if (__veia_system("kill", to, number) !== true) throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH", syscall: "kill" });
+      if (__bless_system("kill", to, number) !== true) throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH", syscall: "kill" });
       return true;
     },
     getBuiltinModule: (name: string) => { try { const found = _builtinOf(name); return found === null ? undefined : _builtinExports(found); } catch { return undefined; } },
     hrtime: Object.assign((since?: [number, number]): [number, number] => {
-      const [now] = __veia_system("clock") as [number];
+      const [now] = __bless_system("clock") as [number];
       const at: [number, number] = [Math.floor(now / 1e9), now % 1e9];
       if (!since) return at;
       const nanos = at[1] - since[1];
       return nanos < 0 ? [at[0] - since[0] - 1, nanos + 1e9] : [at[0] - since[0], nanos];
-    }, { bigint: () => BigInt((__veia_system("clock") as [number])[0]) }),
-    uptime: () => ((__veia_system("clock") as [number])[0] - _startedAt) / 1e9,
+    }, { bigint: () => BigInt((__bless_system("clock") as [number])[0]) }),
+    uptime: () => ((__bless_system("clock") as [number])[0] - _startedAt) / 1e9,
     setUncaughtExceptionCaptureCallback: (handler: ((e: unknown) => void) | null) => { _capture = handler; },
     hasUncaughtExceptionCaptureCallback: () => _capture !== null,
   });
-  (_process.versions as Record<string, string>).veia = _VERSION;
+  (_process.versions as Record<string, string>).bless = _VERSION;
   Object.defineProperties(_process, Object.getOwnPropertyDescriptors(stream));
   const timers = _builtinExports("timers") as Record<string, unknown>;
   const { Buffer } = _builtinExports("buffer") as Record<string, unknown>;
@@ -233,7 +233,7 @@ const _prepare = ({ env, execPath, pid }: Started): void => {
     clearTimeout: timers.clearTimeout, clearInterval: timers.clearInterval, clearImmediate: timers.clearImmediate,
   });
 };
-const _startedAt = (__veia_system("clock") as [number])[0];
+const _startedAt = (__bless_system("clock") as [number])[0];
 
 /// The name of code that was given as an option, as if it were a file where the program was started.
 const _EVAL = "[eval]";
@@ -280,13 +280,13 @@ const _start = (started: Started): void => {
     _prepare(started);
     (_builtinExports("internal/path") as { where: { cwd: () => string } }).where.cwd = () => _cwd;
     // Without a file, and for `-`, the program is what comes in.
-    if (options.code === undefined && (options.rest[0] === "-" || options.rest.length === 0 && __veia_file(null, "isTerminal", 0) !== true)) {
+    if (options.code === undefined && (options.rest[0] === "-" || options.rest.length === 0 && __bless_file(null, "isTerminal", 0) !== true)) {
       options.rest.shift();
       options.code = (_builtinExports("fs") as { readFileSync: (fd: number, encoding: string) => string }).readFileSync(0, "utf8");
     }
     const [file, ...args] = options.rest;
     _process.execArgv = options.own;
-    if (options.code === undefined && file === undefined) { _write(2, _HELP); __veia_system("exit", 9); }
+    if (options.code === undefined && file === undefined) { _write(2, _HELP); __bless_system("exit", 9); }
     _process.argv = [started.execPath, ...(options.code === undefined ? [file.startsWith("/") ? file : _normalized(`${_cwd}/${file}`), ...args] : options.rest)];
     const run = (): Promise<unknown> | undefined => options.code === undefined ? _runFile(file) : _runCode(options.code, options.isPrinted, options.inputType);
     const before = new _Module(`${_cwd}/_`);

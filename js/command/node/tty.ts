@@ -4,7 +4,7 @@ import { getColorDepth, hasColors } from "node:internal/stdio";
 
 declare const process: { env: Record<string, string | undefined> };
 
-export const isatty = (fd: unknown): boolean => Number.isInteger(fd) && (fd as number) >= 0 && (fd as number) <= 2147483647 && __veia_file(null, "isTerminal", fd) === true;
+export const isatty = (fd: unknown): boolean => Number.isInteger(fd) && (fd as number) >= 0 && (fd as number) <= 2147483647 && __bless_file(null, "isTerminal", fd) === true;
 
 export class ReadStream extends FileReadStream {
   isRaw = false;

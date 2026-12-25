@@ -25,12 +25,12 @@ export const findPackageJSON = (specifier: string | URL, base?: string | URL): s
   for (let dir = from; dir !== "/"; ) {
     dir = dir.slice(0, Math.max(dir.lastIndexOf("/"), 1));
     const file = `${dir === "/" ? "" : dir}/package.json`;
-    if (Array.isArray(__veia_file(null, "stat", file, true))) return file;
+    if (Array.isArray(__bless_file(null, "stat", file, true))) return file;
   }
   return undefined;
 };
 export const stripTypeScriptTypes = (code: string): string => {
-  const text = __veia_module("strip", code);
+  const text = __bless_module("strip", code);
   if (typeof text === "string") return text;
   throw Object.assign(new SyntaxError((text as HostRefusal).message), { code: "ERR_INVALID_TYPESCRIPT_SYNTAX" });
 };

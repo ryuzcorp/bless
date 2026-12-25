@@ -1,4 +1,4 @@
-// Finds and runs the modules of a program: those of Node that Veia has, ES modules, and CommonJS as Node's
+// Finds and runs the modules of a program: those of Node that Bless has, ES modules, and CommonJS as Node's
 // `node:module` has it, for tools reach into that.
 
 /// By the name behind `node:`. `node:internal/...` is for each other only.
@@ -27,10 +27,10 @@ const _addRecord = (key: string) => (record: ModuleRecord): void => { _records.s
 // Modules of Node
 // ---------------------------------------------------------------------------
 
-/// What takes the place of a module that Veia does not have. Packages import some for a few of their functions, so it
+/// What takes the place of a module that Bless does not have. Packages import some for a few of their functions, so it
 /// loads, and throws when it is used.
 const _absent = (name: string): ModuleRecord => {
-  const refuse = (what: string) => function (): never { throw Object.assign(new Error(`${what} is not supported by Veia`), { code: "ERR_NOT_SUPPORTED" }); };
+  const refuse = (what: string) => function (): never { throw Object.assign(new Error(`${what} is not supported by Bless`), { code: "ERR_NOT_SUPPORTED" }); };
   const made: Record<string, unknown> = {};
   const whole: unknown = new Proxy(refuse(`node:${name}`), {
     get(target, key, receiver) {
@@ -53,16 +53,16 @@ const _valuesModule = (name: string, values: Record<string, unknown>): ModuleRec
 /// The modules that are made here.
 const _made: Record<string, () => Record<string, unknown>> = {
   "async_hooks": () => _ASYNC_HOOKS_MODULE as unknown as Record<string, unknown>,
-  "internal/timers": () => ({ setTimeout, setInterval, clearTimeout, setRef: (id: number, on: boolean) => { __veia_system("ref", id, on); } }),
+  "internal/timers": () => ({ setTimeout, setInterval, clearTimeout, setRef: (id: number, on: boolean) => { __bless_system("ref", id, on); } }),
   "internal/command": () => ({ loader: { Module: _Module, exportsOf: _builtinExports, names: _builtinNames, clearUncaught: (handler: ((e: unknown) => void) | null) => { _capture = handler; } } }),
   // js/node/net.ts asks for it, and says that there are no connections when one is made.
-  "sockets": () => ({ connect: () => { throw new Error("Connections are not supported by Veia"); } }),
+  "sockets": () => ({ connect: () => { throw new Error("Connections are not supported by Bless"); } }),
 };
 const _builtin = (name: string): ModuleRecord => {
   const url = `node:${name}`, known = _records.get(url);
   if (known) return known;
   let record: ModuleRecord;
-  const text = name in _made ? null : __veia_module("source", url) as string | null;
+  const text = name in _made ? null : __bless_module("source", url) as string | null;
   if (name in _made) record = _valuesModule(url, _made[name]());
   else if (text === null) record = _absent(name);
   else {
@@ -171,7 +171,7 @@ const _fileModule = (path: string, query: string, isJson: boolean): ModuleRecord
     const url = _toUrl(path) + query;
     return _sourceModule(url, code(), path, _importMeta(path, url), _importInto(path), _importedFrom(path), _addRecord(key));
   }
-  if (format === "wasm") throw Object.assign(new Error(`Importing '${path}' is not supported by Veia`), { code: "ERR_NOT_SUPPORTED" });
+  if (format === "wasm") throw Object.assign(new Error(`Importing '${path}' is not supported by Bless`), { code: "ERR_NOT_SUPPORTED" });
   const record = format === "json" ? _madeModule(_toUrl(path), ["default"], (set) => { set("default", _parseJson(path)); }) : _commonModule(path, code());
   _records.set(key, record);
   return record;
@@ -253,7 +253,7 @@ _Module._nodeModulePaths = (from) => {
 
 // Tools that change how modules are found look at these.
 _Module._initPaths = () => {};
-_Module._stat = (path: string): number => { const found = __veia_file(null, "stat", path, true); return !Array.isArray(found) ? -2 : found[0] === "dir" ? 1 : 0; };
+_Module._stat = (path: string): number => { const found = __bless_file(null, "stat", path, true); return !Array.isArray(found) ? -2 : found[0] === "dir" ? 1 : 0; };
 _Module._resolveLookupPaths = (request: string, parent?: CommonModule | null): string[] | null =>
   _builtinOf(request) !== null ? null : /^\.\.?(?:\/|$)/.test(request) ? [parent?.filename ? _dirname(parent.filename) : "."] : [...parent?.paths ?? []];
 _Module._findPath = (request: string, paths?: string[] | null): string | false => {
@@ -350,7 +350,7 @@ _Module._extensions = Object.assign(Object.create(null), {
   ".js": _runScript,
   ".json": (module: CommonModule, file: string) => { module.exports = _parseJson(file); },
   ".node": (_module: CommonModule, file: string) => {
-    throw Object.assign(new Error(`${file}: Veia does not load native addons. Many packages have a variant in WebAssembly.`), { code: "ERR_DLOPEN_FAILED" });
+    throw Object.assign(new Error(`${file}: Bless does not load native addons. Many packages have a variant in WebAssembly.`), { code: "ERR_DLOPEN_FAILED" });
   },
   ".ts": _runScript, ".cts": _runScript, ".mts": _runScript,
 } satisfies Record<string, Extension>);

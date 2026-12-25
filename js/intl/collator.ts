@@ -130,7 +130,7 @@ const _compareAscii = (
 const _sortKey = (state: CollatorState, text: string): string => {
   const cached = state.keys.get(text);
   if (cached !== undefined) return cached;
-  const result = __veia_intl("=sort", state.spec, text) as string | { e: string };
+  const result = __bless_intl("=sort", state.spec, text) as string | { e: string };
   if (typeof result === "object") throw new RangeError(result.e);
   if (text.length <= _MAX_CACHED_TEXT) {
     if (state.keys.size >= _MAX_CACHE_ENTRIES || state.keyBytes + result.length > _MAX_CACHE_BYTES) {

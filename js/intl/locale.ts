@@ -1,7 +1,7 @@
 /// What the parts of `Intl` share: language tags, the data of a locale, and reading options.
 
 /// A line of js/intl/data.txt, as scripts/intl/build.mjs wrote it.
-export const table = <T>(name: string, key: string): T | null => __veia_intl(name, key) as T | null;
+export const table = <T>(name: string, key: string): T | null => __bless_intl(name, key) as T | null;
 
 const _cached = new Map<string, unknown>();
 /// As `table`, for the lines that nearly every use of a locale needs.

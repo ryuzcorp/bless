@@ -20,7 +20,7 @@ const REGIONS = [...PAIRS, "001", "150", "419"], SCRIPTS = ["Hans", "Hant", "Lat
 const LANGUAGES = [...PAIRS, ...TRIPLES].map((l) => l.toLowerCase()).filter(wellFormed);
 
 const { locales: found, digits, units, currencies, zones } = await ask({ what: "known", locales: LANGUAGES });
-// The calendar of Persian is not one that Veia has.
+// The calendar of Persian is not one that Bless has.
 const languages = found.filter(([, calendar]) => calendar === "gregory" || calendar === "buddhist").map(([l]) => l);
 const variants = (await ask({ what: "known", locales: languages.flatMap((l) => [
   ...SCRIPTS.map((s) => `${l}-${s}`), ...REGIONS.map((r) => `${l}-${r}`), ...SCRIPTS.flatMap((s) => REGIONS.map((r) => `${l}-${s}-${r}`)),

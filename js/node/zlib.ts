@@ -9,7 +9,7 @@ import { type Done } from "node:internal/stream_state";
 // For what it adds to every `Readable`.
 import "node:stream";
 
-declare const __veia_compress: (data: Uint8Array, op: string, a: string, b?: string) => string | number | boolean | { e: string; m: string };
+declare const __bless_compress: (data: Uint8Array, op: string, a: string, b?: string) => string | number | boolean | { e: string; m: string };
 
 export const constants = Object.freeze({
   Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4, Z_BLOCK: 5, Z_OK: 0,
@@ -98,7 +98,7 @@ interface Answer {
   o?: boolean;
 }
 const _call = (data: Uint8Array, op: string, a: string, b?: string): unknown => {
-  const answer = __veia_compress(data, op, a, b);
+  const answer = __bless_compress(data, op, a, b);
   const found = typeof answer === "string" ? JSON.parse(answer) as { e?: string; m: string } : answer as { e?: string; m: string };
   if (typeof found === "object" && found.e !== undefined) {
     const errno = codes[found.e] as number | undefined;

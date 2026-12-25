@@ -19,7 +19,7 @@ const _refuse = (name: string, message: string): never => { throw new DOMExcepti
 
 // The host's answer: bytes, a boolean, or null when it cannot do that with these.
 const _tryCrypto = (operation: string, data: Uint8Array, ...params: unknown[]): Uint8Array | boolean | null => {
-  const answer = __veia_crypto(data, operation, ...params.map((p) => p instanceof Uint8Array ? p.toBase64() : p));
+  const answer = __bless_crypto(data, operation, ...params.map((p) => p instanceof Uint8Array ? p.toBase64() : p));
   return typeof answer === "string" ? Uint8Array.fromBase64(answer) : answer;
 };
 const _crypto = (...call: [string, Uint8Array, ...unknown[]]): Uint8Array =>

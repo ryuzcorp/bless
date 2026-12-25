@@ -1,5 +1,5 @@
 const fs = require("fs"), os = require("os"), path = require("path"), { promisify } = require("util");
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), "veia-")), file = path.join(dir, "a.txt");
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bless-")), file = path.join(dir, "a.txt");
 const code = (run) => { try { return run(); } catch (e) { return [e.code, e.syscall, e.errno]; } };
 (async () => {
   fs.writeFileSync(file, "zero one two");

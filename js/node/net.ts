@@ -36,9 +36,9 @@ interface ConnectStartFn {
 
 /// Internal symbol allowing `node:tls` to upgrade an active `net.Socket` via `startTls`
 /// without exposing internal transport fields on the public surface.
-export const _cfSocketSym: unique symbol = Symbol("veia.net.cfSocket");
-export const _cfConnectSym: unique symbol = Symbol("veia.net.cfConnect");
-export const _detachSym: unique symbol = Symbol("veia.net.detach");
+export const _cfSocketSym: unique symbol = Symbol("bless.net.cfSocket");
+export const _cfConnectSym: unique symbol = Symbol("bless.net.cfConnect");
+export const _detachSym: unique symbol = Symbol("bless.net.detach");
 
 const _isStrictDec = (s: string): boolean => {
   if (s.length === 0) return false;

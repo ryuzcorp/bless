@@ -1,11 +1,11 @@
-# Veia
+# Bless
 
 A JavaScript engine and runtime in pure [Blood](https://github.com/anomalyco/blood). No V8, no JavaScriptCore, no JIT, and
-no foreign code. *Veia* is Portuguese for vein.
+no foreign code.
 
 It has two halves:
 
-- **The engine** (`pkg/veia`): parser, compiler, bytecode VM, garbage collector and WebAssembly. A running program can be
+- **The engine** (`pkg/bless`): parser, compiler, bytecode VM, garbage collector and WebAssembly. A running program can be
   saved to bytes, and go on from them in another process.
 - **The runtime** (`js/`): the web's interfaces, `Intl` and the `node:` modules, in TypeScript on top of a few functions in
   Blood.
@@ -15,8 +15,8 @@ It has two halves:
 ## Running a program
 
 ```sh
-./scripts/build.sh      # bin/veia, one file that needs nothing else
-bin/veia app.js
+./scripts/build.sh      # bin/bless, one file that needs nothing else
+bin/bless app.js
 ```
 
 It takes CommonJS, ES modules, packages from `node_modules` and TypeScript whose types can be left out, and has Node's
@@ -27,10 +27,10 @@ than in Node.
 ## Where it goes
 
 A small `node`, close enough that [Nub](https://nubjs.com) can drive it like the real one. Nub has the scripts and the
-packages. So Veia has no package manager, bundler or test runner, and no interfaces of its own that a program could come
+packages. So Bless has no package manager, bundler or test runner, and no interfaces of its own that a program could come
 to depend on.
 
-Native addons (`.node`) need foreign code, so Veia will not load them. Those that also come as WebAssembly can run in its
+Native addons (`.node`) need foreign code, so Bless will not load them. Those that also come as WebAssembly can run in its
 interpreter.
 
 ## Conformance
@@ -38,7 +38,7 @@ interpreter.
 | | |
 |---|---|
 | [test262](https://github.com/tc39/test262), the language | 36,849 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
-| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), for the modules that Veia has | 382 of 984 pass; `tests/node/passing.txt` lists them |
+| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), for the modules that Bless has | 382 of 984 pass; `tests/node/passing.txt` lists them |
 | [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |
 
 About 12,000 files of test262 are not run: `Temporal`, shared memory and a few
@@ -59,23 +59,23 @@ npm ci && npm run check     # types of js/
 
 | Path | |
 |---|---|
-| `pkg/veia` | The engine. No capabilities: a program reaches only the host functions it is given |
+| `pkg/bless` | The engine. No capabilities: a program reaches only the host functions it is given |
 | `pkg/regex` | Regular expressions, from Blood |
 | `pkg/wasm` | WebAssembly: reads, checks and runs modules |
 | `pkg/intl` | What `Intl` knows, in packed tables, with sort keys and text segmentation |
 | `pkg/crypto`, `pkg/rsa` | The arithmetic of `crypto.subtle` |
 | `pkg/compress` | gzip and deflate in pieces |
-| `pkg/command`, `pkg/embed` | `veia`: files, timers and the loop. `embed` puts `js/` into it |
-| `js/` | The runtime. `command/` is what only `veia` has, such as the module loader; `node/` has the `node:` modules, `intl/` the classes of `Intl`, `lib/` two finished libraries, and `host.d.ts` the functions that whoever embeds Veia provides |
+| `pkg/command`, `pkg/embed` | `bless`: files, timers and the loop. `embed` puts `js/` into it |
+| `js/` | The runtime. `command/` is what only `bless` has, such as the module loader; `node/` has the `node:` modules, `intl/` the classes of `Intl`, `lib/` two finished libraries, and `host.d.ts` the functions that whoever embeds Bless provides |
 | `scripts/upstream.sh` | Merges what is new in PsychoScript |
 
 ## Where it comes from
 
 The engine started as the Blood engine of [PsychoScript](https://github.com/anomalyco/psychoscript), which is made for
-small programs that call tools. Veia has its history, and merges its fixes. Packages from npm need much that PsychoScript
+small programs that call tools. Bless has its history, and merges its fixes. Packages from npm need much that PsychoScript
 leaves out on purpose, such as `Proxy`, private members and WebAssembly, and that is why this is a project of its own.
 
 ## License
 
-[Apache-2.0](LICENSE). PsychoScript (`pkg/veia`) is under the [MIT license](pkg/veia/LICENSE), and so are the two libraries in
+[Apache-2.0](LICENSE). PsychoScript (`pkg/bless`) is under the [MIT license](pkg/bless/LICENSE), and so are the two libraries in
 `js/lib` and the files of [Node](https://github.com/nodejs/node) that `js/node/internal` names as such. `pkg/regex` and `pkg/rsa` come from [Blood](pkg/regex/LICENSE).

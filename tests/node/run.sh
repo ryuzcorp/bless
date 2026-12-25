@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Node's own tests, for the modules that Veia has. Fetches them once. Runs those of passing.txt; `--update` tries all of
+# Node's own tests, for the modules that Bless has. Fetches them once. Runs those of passing.txt; `--update` tries all of
 # them and writes the list again.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -18,8 +18,8 @@ fi
 
 areas=(assert buffer console event events fs microtask module next-tick os path process promise promises querystring require
     stream string-decoder timers tty url util whatwg-encoding whatwg-events whatwg-url whatwg-webstreams zlib)
-veia=$PWD/bin/veia results=$(mktemp -d)
-export veia results suite
+bless=$PWD/bin/bless results=$(mktemp -d)
+export bless results suite
 
 # One that needs something of a machine that others change fails here, and so does one that skips itself.
 one() {
@@ -28,7 +28,7 @@ one() {
     options=$(sed -n 's/^\/\/ Flags: //p' "$suite/parallel/$name" | tr ' ' '\n' | grep -vE 'expose[-_](internals|gc)' || true)
     mkdir "$results/$name"
     # shellcheck disable=SC2086
-    if TERM=xterm NODE_SKIP_FLAG_CHECK=1 NODE_TEST_KNOWN_GLOBALS=0 NODE_TEST_DIR="$results/$name" timeout 30 "$veia" $options "$suite/parallel/$name" >"$results/$name.log" 2>&1 </dev/null \
+    if NODE_SKIP_FLAG_CHECK=1 NODE_TEST_KNOWN_GLOBALS=0 NODE_TEST_DIR="$results/$name" timeout 30 "$bless" $options "$suite/parallel/$name" >"$results/$name.log" 2>&1 </dev/null \
         && ! grep -q '^1..0 # Skipped' "$results/$name.log"; then
         echo "$name"
     fi

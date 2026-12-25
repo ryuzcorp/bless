@@ -9,7 +9,7 @@ const _show = (v: unknown): string => {
   if (v instanceof Error) return v.stack || String(v);
   try { return JSON.stringify(v) ?? String(v); } catch { return String(v); }
 };
-const _print = (level: string) => (...args: unknown[]): void => { __veia_log(level, args.map(_show).join(" ")); };
+const _print = (level: string) => (...args: unknown[]): void => { __bless_log(level, args.map(_show).join(" ")); };
 const _consoleCounts = new Map<string, number>();
 const _consoleTimers = new Map<string, number>();
 const _noop = (): void => {};
@@ -85,7 +85,7 @@ const crypto: {
   getRandomValues<T extends ArrayBufferView>(view: T): T {
     const bytes = _view(view);
     if (bytes.length > 65536) throw new DOMException("getRandomValues fills at most 65536 bytes", "QuotaExceededError");
-    if (bytes.length > 0) bytes.set(Uint8Array.fromBase64(__veia_random(bytes.length)));
+    if (bytes.length > 0) bytes.set(Uint8Array.fromBase64(__bless_random(bytes.length)));
     return view;
   },
   randomUUID(): string {
@@ -121,12 +121,12 @@ const _startTimer = (run: unknown, delay: number, every: boolean, args: unknown[
   // The range of setTimeout everywhere else; a longer delay fires at once there too.
   const ms = delay >= 0 && delay < 2 ** 31 ? Math.floor(delay) : 0;
   _timers.set(id, { run, args, every: every ? ms : null } as TimerEntry);
-  __veia_timer(id, ms);
+  __bless_timer(id, ms);
   return id;
 };
 const setTimeout = (run: TimerFn, delay?: number, ...args: unknown[]): number => _startTimer(run, delay ?? 0, false, args);
 const setInterval = (run: TimerFn, delay?: number, ...args: unknown[]): number => _startTimer(run, delay ?? 0, true, args);
-const clearTimeout = (id: number): void => { if (_timers.delete(id)) __veia_timer(id, null); };
+const clearTimeout = (id: number): void => { if (_timers.delete(id)) __bless_timer(id, null); };
 const clearInterval = clearTimeout;
 const scheduler = { wait: (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve as TimerFn, ms); }) };
 
@@ -134,6 +134,6 @@ const _fireTimer = ({ id }: Record<string, unknown>): void => {
   const timer = _timers.get(id as number);
   if (!timer) return;
   if (timer.every === null) _timers.delete(id as number);
-  else __veia_timer(id as number, timer.every);
+  else __bless_timer(id as number, timer.every);
   timer.run(...timer.args);
 };

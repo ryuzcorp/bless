@@ -33,7 +33,7 @@ const proposals = new Set([
   "error-stack-accessor", "Iterator.prototype.join", "regexp-buffer-boundaries", "legacy-regexp", "iterator-chunking",
   "iterator-includes", "joint-iteration", "canonical-tz",
 ]);
-// Veia has neither.
+// Bless has neither.
 const absent = new Set(["Temporal", "SharedArrayBuffer", "Atomics", "Atomics.waitAsync", "Atomics.pause", "tail-call-optimization"]);
 
 /** Why this test is not asked, or undefined. */

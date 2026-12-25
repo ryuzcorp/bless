@@ -210,7 +210,7 @@ const _processRequire = (name: string): unknown => (require as unknown as AnyFn)
 const _stdio = (fd: number, writable: boolean): { fd: number; write: (text: unknown) => boolean; read: () => null } => ({
   fd,
   write: (text: unknown): boolean => {
-    if (writable) __veia_log(fd === 2 ? "error" : "log", String(text));
+    if (writable) __bless_log(fd === 2 ? "error" : "log", String(text));
     return true;
   },
   read: (): null => null,

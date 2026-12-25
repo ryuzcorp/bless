@@ -21,7 +21,7 @@ const _own = states<SegmenterState>("Segmenter");
 const _segmentsMap = new WeakMap<object, SegmentsState>();
 
 const _cuts = (input: string, granularity: Granularity): { ends: number[]; words: number[] | null } => {
-  const cuts = __veia_intl("=cut", granularity, input) as number[] | { e: string };
+  const cuts = __bless_intl("=cut", granularity, input) as number[] | { e: string };
   if (!Array.isArray(cuts)) throw new RangeError(cuts.e);
   if (granularity !== "word") return { ends: cuts, words: null };
   return { ends: cuts.filter((_, i) => i % 2 === 0), words: cuts.filter((_, i) => i % 2 === 1) };

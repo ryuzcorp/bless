@@ -1,5 +1,5 @@
 // Modules: how they find each other's names, and in which order they run. `__ps_compile` makes a unit of each, whose
-// imports and exports live in cells (pkg/veia/src/compiler/unit.blood); connecting two modules is giving both the same
+// imports and exports live in cells (pkg/bless/src/compiler/unit.blood); connecting two modules is giving both the same
 // cell. Where modules come from is somebody else's business.
 
 interface UnitLinks {

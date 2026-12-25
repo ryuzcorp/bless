@@ -61,7 +61,7 @@ const _Atomics = {
   wait: (view: Whole, at: number, value: number, ms = Infinity): string => {
     if (view[_wholeOf(view, at)] !== value) return "not-equal";
     if (ms === Infinity) throw new Error("Atomics.wait would wait forever: there is no other thread");
-    __veia_system("sleep", Math.max(0, Number(ms)));
+    __bless_system("sleep", Math.max(0, Number(ms)));
     return "timed-out";
   },
   notify: (view: Whole, at: number): number => { _wholeOf(view, at); return 0; },

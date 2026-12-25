@@ -54,7 +54,7 @@ const _fd = (given: unknown): number => {
   return given;
 };
 const _ask = (operation: string, syscall: string, shown: [string?, string?], ...args: unknown[]): unknown => {
-  const answer = __veia_file(null, operation, ...args);
+  const answer = __bless_file(null, operation, ...args);
   return typeof answer === "object" && answer !== null && "code" in answer ? _fail((answer as HostRefusal).code, syscall, ...shown) : answer;
 };
 const _onPath = (operation: string, syscall: string, given: unknown, ...args: unknown[]): unknown => {
@@ -144,7 +144,7 @@ for (const name of ["isFIFO", "isSocket", "isCharacterDevice", "isBlockDevice"])
 
 interface StatOptions { bigint?: boolean; throwIfNoEntry?: boolean }
 const _stat = (syscall: string, follows: boolean) => (path: Path, options?: StatOptions): Stats | undefined => {
-  const name = _path(path), answer = __veia_file(null, "stat", _full(name), follows);
+  const name = _path(path), answer = __bless_file(null, "stat", _full(name), follows);
   if (Array.isArray(answer)) return new Stats(answer as Fields, options?.bigint);
   const { code } = answer as HostRefusal;
   return options?.throwIfNoEntry === false && (code === "ENOENT" || code === "ENOTDIR") ? undefined : _fail(code, syscall, name);
@@ -156,10 +156,10 @@ export const fstatSync = (fd: number, options?: StatOptions): Stats => {
   return new Stats(_ask("statFile", "fstat", [], fd) as Fields, options?.bigint);
 };
 export const existsSync = (path: Path): boolean => {
-  try { return Array.isArray(__veia_file(null, "stat", _full(_path(path)), true)); } catch { return false; }
+  try { return Array.isArray(__bless_file(null, "stat", _full(_path(path)), true)); } catch { return false; }
 };
 export const accessSync = (path: Path, mode = constants.F_OK): void => {
-  const name = _path(path), found = __veia_file(null, "stat", _full(name), true);
+  const name = _path(path), found = __bless_file(null, "stat", _full(name), true);
   if (!Array.isArray(found)) _fail((found as HostRefusal).code, "access", name);
   // Of the rights only that to run it can be told without trying.
   if (mode & constants.X_OK && (found as Fields)[0] === "file" && !((found as Fields)[5] & 0o111)) _fail("EACCES", "access", name);
@@ -174,7 +174,7 @@ export const openSync = (path: Path, flags?: unknown, mode?: unknown): number =>
   const name = _path(path), how = _flags(flags), full = _full(name);
   const permissions = _mode(mode, 0o666);
   if ((flags === "ax" || flags === "ax+") && existsSync(name)) _fail("EEXIST", "open", name);
-  if (how !== "r") { const found = __veia_file(null, "stat", full, true); if (Array.isArray(found) && found[0] === "dir") _fail("EISDIR", "open", name); }
+  if (how !== "r") { const found = __bless_file(null, "stat", full, true); if (Array.isArray(found) && found[0] === "dir") _fail("EISDIR", "open", name); }
   return _ask("open", "open", [name], full, how, permissions) as number;
 };
 export const closeSync = (fd: number): void => { _ask("closeFile", "close", [], _fd(fd)); };
@@ -191,7 +191,7 @@ export const readFileSync = (path: Path | number, options?: unknown): string | B
   return _decoded(typeof path === "number" ? _readAll(_fd(path)) : _onPath("read", "open", path) as Uint8Array, encoding);
 };
 const _writeBytes = (fd: number, bytes: Uint8Array, position: number | null): void => {
-  const answer = __veia_file(bytes, "writeFile", fd, null, position);
+  const answer = __bless_file(bytes, "writeFile", fd, null, position);
   if (answer !== null) _fail((answer as HostRefusal).code, "write");
 };
 export const writeFileSync = (path: Path | number, data: unknown, options?: string | WriteOptions | null): void => {
@@ -253,7 +253,7 @@ export const fsyncSync = (fd: number): void => { _ask("syncFile", "fsync", [], _
 export const fdatasyncSync = fsyncSync;
 export const copyFileSync = (from: Path, to: Path, mode = 0): void => {
   const source = _path(from, "src"), target = _path(to, "dest");
-  const found = __veia_file(null, "stat", _full(source), true);
+  const found = __bless_file(null, "stat", _full(source), true);
   if (!Array.isArray(found)) _fail((found as HostRefusal).code, "copyfile", source, target);
   if ((found as Fields)[0] === "dir") _fail("EISDIR", "copyfile", source, target);
   if (mode & constants.COPYFILE_EXCL && existsSync(target)) _fail("EEXIST", "copyfile", source, target);
@@ -293,7 +293,7 @@ export const readlinkSync = (path: Path, options?: unknown): string | Buffer => 
 export const realpathSync = Object.assign((path: Path, options?: unknown): string | Buffer => _named(_onPath("realpath", "realpath", path) as string, options), {
   native: (path: Path, options?: unknown): string | Buffer => realpathSync(path, options),
 });
-const _kindOf = (path: string): string | undefined => { const found = __veia_file(null, "stat", _full(path), false); return Array.isArray(found) ? found[0] as string : undefined; };
+const _kindOf = (path: string): string | undefined => { const found = __bless_file(null, "stat", _full(path), false); return Array.isArray(found) ? found[0] as string : undefined; };
 export const unlinkSync = (path: Path): void => {
   const name = _path(path);
   if (_kindOf(name) === "dir") _fail("EISDIR", "unlink", name);
@@ -317,13 +317,13 @@ export const mkdirSync = (path: Path, options?: number | string | { recursive?: 
   if (!given.recursive) { _onPath("mkdir", "mkdir", name, mode); return undefined; }
   const missing: string[] = [];
   for (let at = _full(name).replace(/(?<=.)\/+$/, ""); ; at = at.slice(0, Math.max(at.lastIndexOf("/"), 1))) {
-    const found = __veia_file(null, "stat", at, true);
+    const found = __bless_file(null, "stat", at, true);
     if (Array.isArray(found)) { if (found[0] !== "dir") _fail(missing.length === 0 ? "EEXIST" : "ENOTDIR", "mkdir", name); break; }
     if ((found as HostRefusal).code !== "ENOENT") _fail((found as HostRefusal).code, "mkdir", name);
     missing.push(at);
   }
   // Another process may be making the same ones.
-  for (const at of missing.reverse()) { const made = __veia_file(null, "mkdir", at, mode); if (made !== null && (made as HostRefusal).code !== "EEXIST") _fail((made as HostRefusal).code, "mkdir", name); }
+  for (const at of missing.reverse()) { const made = __bless_file(null, "mkdir", at, mode); if (made !== null && (made as HostRefusal).code !== "EEXIST") _fail((made as HostRefusal).code, "mkdir", name); }
   return missing[0];
 };
 export const mkdtempSync = (prefix: Path, options?: unknown): string | Buffer => {
@@ -573,7 +573,7 @@ export const promises = {
   writeFile: _later((path: Path | FileHandle, data: unknown, options?: string | WriteOptions) => { writeFileSync(path instanceof FileHandle ? path.fd : path, data, options); }),
 };
 
-const _unwatched = (): never => { throw Object.assign(new Error("Watching files is not supported by Veia"), { code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM" }); };
+const _unwatched = (): never => { throw Object.assign(new Error("Watching files is not supported by Bless"), { code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM" }); };
 export const watch = _unwatched, watchFile = _unwatched, unwatchFile = (): void => {};
 
 export default {

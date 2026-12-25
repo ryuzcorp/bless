@@ -120,7 +120,7 @@ const _unescapeName = (name: string): string => name.replace(/%(22|0D|0A)/gi, (_
 
 // The form as a body, and its content type.
 const _encodeForm = (form: FormData): [Uint8Array, string] => {
-  const boundary = "----veia" + crypto.randomUUID();
+  const boundary = "----bless" + crypto.randomUUID();
   const pieces: Uint8Array[] = [];
   for (const [name, value] of form) {
     let head = "--" + boundary + '\r\nContent-Disposition: form-data; name="' + _escapeName(name) + '"';
