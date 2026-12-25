@@ -1,0 +1,396 @@
+/// `ClientRequest`: what `http.request` gives. The connection comes from an agent, see `http_agent.blood`.
+namespace ps
+
+priv const HTTP_NEW_REQUEST: i64 = 80
+priv const HTTP_ON_SOCKET: i64 = 81
+priv const HTTP_ON_SOCKET_NOW: i64 = 82
+priv const HTTP_ABORT: i64 = 83
+priv const HTTP_REQUEST_DESTROY: i64 = 84
+priv const HTTP_REQUEST_OPTION: i64 = 85
+priv const HTTP_REQUEST: i64 = 86
+priv const HTTP_ANSWER_READ: i64 = 87
+priv const HTTP_REQUEST_TIMEOUT: i64 = 88
+priv const HTTP_CREATED: i64 = 89
+
+/// The methods whose requests have no body unless one is written.
+priv const BODILESS: [str; 6] = ["GET", "HEAD", "DELETE", "OPTIONS", "TRACE", "CONNECT"]
+
+priv fn http_install_client(mut vm: Vm, out: u32) {
+    let (request, proto) = js_class(mut vm, "ClientRequest", CLASS_REQUEST, http_data(HTTP_NEW_REQUEST, 0), 3u8, http_class(mut vm, CLASS_OUTGOING))
+    let _ = obj_delete_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true)
+    for (name, op, detail, length) in [
+        ("onSocket", HTTP_ON_SOCKET, 0i64, 2u8), ("abort", HTTP_ABORT, 0i64, 0u8), ("_destroy", HTTP_REQUEST_DESTROY, 0i64, 2u8), ("setNoDelay", HTTP_REQUEST_OPTION, 0i64, 1u8), ("setSocketKeepAlive", HTTP_REQUEST_OPTION, 1i64, 2u8),
+        ("setTimeout", HTTP_REQUEST_TIMEOUT, 0i64, 2u8),
+    ] { js_method(mut vm, proto, name, http_data(op, detail), length, true) }
+    lib_put(mut vm, out, "ClientRequest", request)
+    for (name, detail) in [("request", 0i64), ("get", 1), ("secureRequest", 2), ("secureGet", 3)] { lib_put_function(mut vm, out, name, http_data(HTTP_REQUEST, detail), 0u8) }
+}
+
+priv fn http_clients(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    if op == HTTP_NEW_REQUEST { return request_new(mut vm, args, false) }
+    if op == HTTP_REQUEST {
+        let made = request_new(mut vm, args, detail > 1)
+        if vm.has_exception { return SLOT_UNDEF }
+        vm_hold(mut vm, made)
+        if detail % 2 == 1 { let _ = js_call_method(mut vm, made, "end", []) ?? return SLOT_UNDEF }
+        return made
+    }
+    if op == HTTP_ON_SOCKET {
+        let now = js_closure(mut vm, "", http_data(HTTP_ON_SOCKET_NOW, 0), [this_val, first, bi_core_arg(args, 1)], 0u8)
+        let _ = js_host_call(mut vm, "nextTick", [now])
+        return SLOT_UNDEF
+    }
+    if op == HTTP_ON_SOCKET_NOW { return request_take_socket(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2)) }
+    if op == HTTP_CREATED {
+        // From `createConnection` with a callback: the error comes first.
+        if own(mut vm, first, "_hasSocket") == SLOT_TRUE { return SLOT_UNDEF }
+        put_hidden(mut vm, first, "_hasSocket", SLOT_TRUE)
+        return js_call_method(mut vm, first, "onSocket", [bi_core_arg(args, 2), bi_core_arg(args, 1)]) ?? SLOT_UNDEF
+    }
+    if op == HTTP_ANSWER_READ { return request_over(mut vm, first, bi_core_arg(args, 1)) }
+    if op == HTTP_ABORT {
+        if own(mut vm, this_val, "aborted") == SLOT_TRUE { return SLOT_UNDEF }
+        put(mut vm, this_val, "aborted", SLOT_TRUE)
+        net_emit_soon(mut vm, "nextTick", this_val, "abort", [])
+        let _ = js_call_method(mut vm, this_val, "destroy", [])
+        return SLOT_UNDEF
+    }
+    if op == HTTP_REQUEST_DESTROY { return request_destroy(mut vm, this_val, first, bi_core_arg(args, 1)) }
+    if op == HTTP_REQUEST_TIMEOUT {
+        let ms = ops_to_number(mut vm, first) ?? return SLOT_UNDEF
+        if !val_is_num(first) { return lib_wrong_type(mut vm, "msecs", "number", first) }
+        if !(ms >= 0.0) || ms > 1.0e300 { return lib_out_of_range(mut vm, "msecs", "a non-negative finite number", first) }
+        put(mut vm, this_val, "timeout", first)
+        if js_is_function(vm, bi_core_arg(args, 1)) { let _ = js_call_method(mut vm, this_val, "once", [js_name(mut vm, "timeout"), args[1]]) ?? return SLOT_UNDEF }
+        let socket = own(mut vm, this_val, "socket")
+        if val_is_obj(socket) { let _ = js_call_method(mut vm, socket, "setTimeout", [first]) ?? return SLOT_UNDEF }
+        return this_val
+    }
+    // `setNoDelay`, `setSocketKeepAlive`: for the connection, when there is one.
+    let method = if detail == 1 { "setKeepAlive" } else { "setNoDelay" }
+    let socket = own(mut vm, this_val, "socket")
+    if val_is_obj(socket) { let _ = js_call_method(mut vm, socket, method, args); return SLOT_UNDEF }
+    put_hidden(mut vm, this_val, "_${method}", js_array(mut vm, args))
+    SLOT_UNDEF
+}
+
+/// The options of a request, from an address, an object, or both.
+priv fn request_options(mut vm: Vm, args: Vec<Slot>) -> Option<(Slot, Slot)> needs { Js } {
+    let all = js_object(mut vm)
+    vm.heap.objs[all].proto = -1
+    vm_hold(mut vm, val_obj(all))
+    let callback = SLOT_UNDEF
+    let first = bi_core_arg(args, 0)
+    for i in 0..args.len() {
+        if js_is_function(vm, args[i]) { callback = args[i]; break }
+        let source = args[i]
+        if i == 0 && (val_is_str(first) || (js_is_url(mut vm, first) ?? return .None)) { source = js_host_call(mut vm, "urlOptions", [first]) ?? return .None }
+        if !val_is_obj(source) { continue }
+        for key in ops_own_keys_full(mut vm, val_as_id(source), false, true) ?? return .None {
+            let value = js_get_key(mut vm, source, key.key, key.is_sym) ?? return .None
+            obj_define_prop(mut vm.heap, all, key.key, key.is_sym, value, PROP_DEFAULT)
+        }
+    }
+    .Some((val_obj(all), callback))
+}
+
+priv fn js_is_url(mut vm: Vm, value: Slot) -> Option<bool> needs { Js } {
+    if !val_is_obj(value) { return .Some(false) }
+    let (href, parameters) = (js_get(mut vm, value, "href")?, js_get(mut vm, value, "searchParams")?)
+    .Some(val_is_str(href) && val_is_obj(parameters))
+}
+
+priv fn request_new(mut vm: Vm, args: Vec<Slot>, is_secure: bool) -> Slot needs { Js } {
+    let nt = ops_take_new_target(mut vm)
+    let (options, callback) = request_options(mut vm, args) ?? return SLOT_UNDEF
+    let host = js_kept(mut vm, "host")
+    let general = own(mut vm, host, if is_secure { "secureAgent" } else { "agent" })
+    let base = own(mut vm, options, "_defaultAgent")
+    if val_is_nullish(base) { base = js_call(mut vm, general, SLOT_UNDEF, []) ?? return SLOT_UNDEF }
+    vm_hold(mut vm, base)
+    let agent = own(mut vm, options, "agent")
+    let create = own(mut vm, options, "createConnection")
+    if agent == SLOT_FALSE { agent = vm_construct(mut vm, js_get(mut vm, base, "constructor") ?? return SLOT_UNDEF, []) ?? return SLOT_UNDEF } else if val_is_nullish(agent) { agent = if js_is_function(vm, create) { SLOT_UNDEF } else { base } } else {
+        let add = if val_is_obj(agent) { js_get(mut vm, agent, "addRequest") ?? return SLOT_UNDEF } else { SLOT_UNDEF }
+        if !js_is_function(vm, add) {
+            let (name, kinds) = (js_text(mut vm, "options.agent"), js_array(mut vm, [js_text(mut vm, "Agent-like Object"), js_text(mut vm, "undefined"), js_text(mut vm, "false")]))
+            return lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [name, kinds, agent])
+        }
+    }
+    vm_hold(mut vm, agent)
+    if !request_protocol_ok(mut vm, options, agent, base) { return SLOT_UNDEF }
+    let path = own(mut vm, options, "path")
+    if !val_is_nullish(path) && lib_text(vm, path) != "" {
+        path = js_string_of(mut vm, path) ?? return SLOT_UNDEF
+        for unit in str_to_utf16(vm.strs, val_as_id(path)) { if unit <= 32 || unit == 127 || unit > 255 { let what = js_text(mut vm, "Request path"); return lib_fail(mut vm, "ERR_UNESCAPED_CHARACTERS", [what]) } }
+    } else { path = js_text(mut vm, "/") }
+    let default_port = own(mut vm, options, "defaultPort")
+    if val_is_nullish(default_port) && val_is_obj(agent) { default_port = js_get(mut vm, agent, "defaultPort") ?? return SLOT_UNDEF }
+    let port = own(mut vm, options, "port")
+    if !ops_truthy(vm, port) { port = if ops_truthy(vm, default_port) { default_port } else { val_int(80) } }
+    put(mut vm, options, "port", port)
+    let name = SLOT_UNDEF
+    for key in ["hostname", "host"] {
+        let given = own(mut vm, options, key)
+        if !val_is_nullish(given) && !val_is_str(given) {
+            let (shown, kinds) = (js_text(mut vm, "options.${key}"), js_array(mut vm, [js_text(mut vm, "string"), js_text(mut vm, "undefined"), js_text(mut vm, "null")]))
+            return lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [shown, kinds, given])
+        }
+        if val_is_undef(name) && lib_text(vm, given) != "" { name = given }
+    }
+    if val_is_undef(name) { name = js_text(mut vm, "localhost") }
+    put(mut vm, options, "host", name)
+    let method = own(mut vm, options, "method")
+    if !val_is_nullish(method) && !val_is_str(method) { return lib_wrong_type(mut vm, "options.method", "string", method) }
+    let verb = if lib_text(vm, method) == "" { "GET" } else { std.text.upper(lib_text(vm, method)) }
+    let shown_verb = js_name(mut vm, verb)
+    if !http_check_name(mut vm, shown_verb, "Method") { return SLOT_UNDEF }
+
+    // It is not over when all of it is sent.
+    let settings = js_object(mut vm)
+    lib_put(mut vm, settings, "highWaterMark", own(mut vm, options, "highWaterMark"))
+    vm.pending_new_target = nt
+    let made = outgoing_new(mut vm, CLASS_REQUEST, val_obj(settings))
+    if vm.has_exception { return SLOT_UNDEF }
+    vm_hold(mut vm, made)
+    let state = js_get(mut vm, made, "_writableState") ?? return SLOT_UNDEF
+    if val_is_obj(state) { let _ = js_set(mut vm, state, "autoDestroy", SLOT_FALSE) }
+    let bodiless = false
+    for one in BODILESS { if one == verb { bodiless = true } }
+    let keeps = request_keeps(mut vm, agent) ?? return SLOT_UNDEF
+    for (key, value) in [
+        ("agent", agent), ("method", shown_verb), ("path", path), ("host", name), ("protocol", own(mut vm, options, "protocol")), ("aborted", SLOT_FALSE), ("reusedSocket", SLOT_FALSE), ("res", SLOT_NULL),
+        ("maxHeadersCount", SLOT_NULL), ("useChunkedEncodingByDefault", val_bool(!bodiless)), ("shouldKeepAlive", val_bool(keeps)), ("maxHeaderSize", own(mut vm, options, "maxHeaderSize")),
+    ] { put(mut vm, made, key, value) }
+    let ms = own(mut vm, options, "timeout")
+    if !val_is_undef(ms) {
+        if !val_is_num(ms) { return lib_wrong_type(mut vm, "options.timeout", "number", ms) }
+        put(mut vm, made, "timeout", ms)
+    }
+    if own(mut vm, options, "joinDuplicateHeaders") == SLOT_TRUE { put_hidden(mut vm, made, "joinDuplicateHeaders", SLOT_TRUE) }
+    if js_is_function(vm, callback) { let _ = js_call_method(mut vm, made, "once", [js_name(mut vm, "response"), callback]) ?? return SLOT_UNDEF }
+    if !request_fields(mut vm, made, options, name, port, default_port) { return SLOT_UNDEF }
+    request_start(mut vm, made, options, agent, create)
+}
+
+priv fn request_protocol_ok(mut vm: Vm, options: Slot, agent: Slot, base: Slot) -> bool needs { Js } {
+    let expected = js_get(mut vm, base, "protocol") ?? return false
+    let protocol = own(mut vm, options, "protocol")
+    if !ops_truthy(vm, protocol) { protocol = expected; put(mut vm, options, "protocol", expected) }
+    if val_is_obj(agent) { let own_one = js_get(mut vm, agent, "protocol") ?? return false; if ops_truthy(vm, own_one) { expected = own_one } }
+    if lib_text(vm, protocol) == lib_text(vm, expected) { return true }
+    let _ = lib_fail(mut vm, "ERR_INVALID_PROTOCOL", [protocol, expected])
+    false
+}
+
+/// Whether the connection is to be used again: if the agent keeps connections, or has only so many.
+priv fn request_keeps(mut vm: Vm, agent: Slot) -> Option<bool> needs { Js } {
+    if !val_is_obj(agent) { return .Some(false) }
+    let (keeps, most) = (js_get(mut vm, agent, "keepAlive")?, js_get(mut vm, agent, "maxSockets")?)
+    .Some(ops_truthy(vm, keeps) || val_is_num(most) && val_as_num(most) < 1.0e300)
+}
+
+/// The fields that a request has from its options.
+priv fn request_fields(mut vm: Vm, request: Slot, options: Slot, name: Slot, port: Slot, default_port: Slot) -> bool needs { Js } {
+    let out = js_record(vm, own(mut vm, request, "_out"), CLASS_OUT) ?? return false
+    let headers = own(mut vm, options, "headers")
+    for (key, value) in http_pairs(mut vm, headers) ?? return false {
+        if val_is_undef(value) && !bi_arr_is_array(vm, headers) { let _ = http_check_value(mut vm, lib_text(vm, key), value); return false }
+        if !http_check_name(mut vm, key, "Header name") || !http_check_value(mut vm, lib_text(vm, key), value) { return false }
+        out_put(mut vm, out, key, value, bi_arr_is_array(vm, headers))
+    }
+    let sets_host = own(mut vm, options, "setHost")
+    let sets_all = own(mut vm, options, "setDefaultHeaders")
+    if (val_is_undef(sets_host) || ops_truthy(vm, sets_host)) && sets_all != SLOT_FALSE && val_is_undef(out_get(mut vm, out, "host")) {
+        let text = lib_text(vm, name)
+        if ip_version(text) == 6 { text = "[${text}]" }
+        let shown_port = js_to_text(mut vm, port) ?? return false
+        if ops_truthy(vm, port) && shown_port != (js_to_text(mut vm, default_port) ?? return false) { text = "${text}:${shown_port}" }
+        let (key, value) = (js_text(mut vm, "Host"), js_text(mut vm, text))
+        out_put(mut vm, out, key, value, false)
+    }
+    let auth = own(mut vm, options, "auth")
+    if ops_truthy(vm, auth) && val_is_undef(out_get(mut vm, out, "authorization")) {
+        let coded = js_host_call(mut vm, "base64Of", [auth]) ?? return false
+        let (key, value) = (js_text(mut vm, "Authorization"), js_text(mut vm, "Basic ${lib_text(vm, coded)}"))
+        out_put(mut vm, out, key, value, false)
+    }
+    // Who asks whether to go on sends the head at once.
+    val_is_undef(out_get(mut vm, out, "expect")) || outgoing_make_head(mut vm, request, out)
+}
+
+priv fn request_start(mut vm: Vm, request: Slot, options: Slot, agent: Slot, create: Slot) -> Slot needs { Js } {
+    let signal = own(mut vm, options, "signal")
+    if !val_is_nullish(signal) { let _ = js_host_call(mut vm, "addAbortSignal", [signal, request]) ?? return SLOT_UNDEF }
+    put(mut vm, options, "signal", SLOT_UNDEF)
+    let socket_path = own(mut vm, options, "socketPath")
+    if val_is_str(socket_path) { put(mut vm, options, "path", socket_path) } else { put(mut vm, options, "path", SLOT_UNDEF) }
+    if val_is_obj(agent) {
+        let _ = js_call_method(mut vm, agent, "addRequest", [request, options]) ?? return SLOT_UNDEF
+        return request
+    }
+    let created = js_closure(mut vm, "", http_data(HTTP_CREATED, 0), [request], 2u8)
+    let socket = js_call(mut vm, create, SLOT_UNDEF, [options, created]) ?? return SLOT_UNDEF
+    if val_is_obj(socket) { let _ = js_call(mut vm, created, SLOT_UNDEF, [SLOT_NULL, socket]) ?? return SLOT_UNDEF }
+    request
+}
+
+/// There is a connection for the request, or an error.
+priv fn request_take_socket(mut vm: Vm, request: Slot, socket: Slot, error: Slot) -> Slot needs { Js } {
+    let gone = js_get(mut vm, request, "destroyed") ?? return SLOT_UNDEF
+    if !val_is_nullish(error) { return js_call_method(mut vm, request, "destroy", [error]) ?? SLOT_UNDEF }
+    if ops_truthy(vm, gone) {
+        // Somebody else may have it.
+        let agent = own(mut vm, request, "agent")
+        return if val_is_obj(agent) { js_call_method(mut vm, socket, "emit", [js_name(mut vm, "free")]) ?? SLOT_UNDEF } else { js_call_method(mut vm, socket, "destroy", []) ?? SLOT_UNDEF }
+    }
+    put_hidden(mut vm, socket, "_httpMessage", request)
+    let link = link_new(mut vm, socket, SLOT_UNDEF, request) ?? return SLOT_UNDEF
+    put_hidden(mut vm, request, "_link", link)
+    let ms = own(mut vm, request, "timeout")
+    if val_is_num(ms) { let _ = js_call_method(mut vm, socket, "setTimeout", [ms]) ?? return SLOT_UNDEF }
+    for method in ["setKeepAlive", "setNoDelay"] {
+        let kept = own(mut vm, request, "_${method}")
+        if !val_is_undef(kept) { let _ = js_call_method(mut vm, socket, method, js_list(mut vm, kept) ?? return SLOT_UNDEF) ?? return SLOT_UNDEF }
+    }
+    let out = js_record(vm, own(mut vm, request, "_out"), CLASS_OUT) ?? return SLOT_UNDEF
+    let _ = outgoing_assign(mut vm, request, out, socket)
+    SLOT_UNDEF
+}
+
+/// `destroy(error)`: without an answer that is an error for whoever waits for one.
+priv fn request_destroy(mut vm: Vm, request: Slot, given: Slot, done: Slot) -> Slot needs { Js } {
+    let error = given
+    let is_over = own(mut vm, request, "_isOver") == SLOT_TRUE
+    let socket = own(mut vm, request, "socket")
+    if !is_over {
+        if val_is_nullish(error) && !val_is_obj(own(mut vm, request, "res")) { error = aborted_error(mut vm, "socket hang up"); vm_hold(mut vm, error) }
+        if val_is_obj(socket) { let _ = js_call_method(mut vm, socket, "destroy", [SLOT_UNDEF]) ?? return SLOT_UNDEF }
+    }
+    js_call(mut vm, done, SLOT_UNDEF, [if val_is_undef(error) { SLOT_NULL } else { error }]) ?? SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// The answer
+// ---------------------------------------------------------------------------
+
+priv fn client_head(mut vm: Vm, link: Slot, head: HttpHead, bytes: [u8], data: Slot, at: u64) -> bool needs { Js } {
+    let (request, socket) = (link_get(vm, link, LINK_REQUEST), link_get(vm, link, LINK_SOCKET))
+    let verb = lib_text(vm, own(mut vm, request, "method"))
+    if head.status >= 100 && head.status < 200 && head.status != 101 {
+        if head.status == 100 { if !js_emit(mut vm, request, "continue", []) { return false } }
+        let told = js_object(mut vm)
+        vm_hold(mut vm, val_obj(told))
+        incoming_fill(mut vm, val_obj(told), head, bytes, false)
+        let raw = own(mut vm, val_obj(told), "rawHeaders")
+        let fields = http_headers_of(mut vm, raw, false, false)
+        lib_put(mut vm, told, "headers", fields)
+        return js_emit(mut vm, request, "information", [val_obj(told)])
+    }
+    let is_connect = verb == "CONNECT" && head.status >= 200 && head.status < 300
+    let never = verb == "HEAD" || head.status == 204 || head.status == 304 || head.status == 101 || is_connect
+    let body = try { http_body(bytes, head, false, never)? } catch { fault => return link_fault(mut vm, link, fault, data) }
+    let response = vm_construct(mut vm, http_class(mut vm, CLASS_INCOMING), [socket]) ?? return false
+    vm_hold(mut vm, response)
+    incoming_fill(mut vm, response, head, bytes, false)
+    put(mut vm, response, "req", request)
+    if own(mut vm, request, "joinDuplicateHeaders") == SLOT_TRUE { put_hidden(mut vm, response, "joinDuplicateHeaders", SLOT_TRUE) }
+    put(mut vm, request, "res", response)
+    if is_connect || head.status == 101 { return client_upgraded(mut vm, link, response, is_connect, data, at) }
+    if !head_keeps(head, bytes) || body is .UntilClose { put(mut vm, request, "shouldKeepAlive", SLOT_FALSE) }
+    link_set(mut vm, link, LINK_MESSAGE, response)
+    link_expect(mut vm, link, body)
+    let heard = listeners_of(mut vm, request, "response") ?? return false
+    if !js_emit(mut vm, request, "response", [response]) { return false }
+    if heard == 0.0 { let _ = js_call_method(mut vm, response, "_dump", []) ?? return false }
+    !(body is .Nothing) || link_phase(vm, link) == LINK_GIVEN || link_message_over(mut vm, link)
+}
+
+/// The connection is no longer one for HTTP, and belongs to who listens.
+priv fn client_upgraded(mut vm: Vm, link: Slot, response: Slot, is_connect: bool, data: Slot, at: u64) -> bool needs { Js } {
+    let (request, socket) = (link_get(vm, link, LINK_REQUEST), link_get(vm, link, LINK_SOCKET))
+    let event = if is_connect { "connect" } else { "upgrade" }
+    put(mut vm, response, "upgrade", SLOT_TRUE)
+    put(mut vm, response, "complete", SLOT_TRUE)
+    if (listeners_of(mut vm, request, event) ?? return false) == 0.0 {
+        let _ = js_call_method(mut vm, socket, "destroy", []) ?? return false
+        return true
+    }
+    let rest = link_remains(mut vm, data, at) ?? return false
+    vm_hold(mut vm, rest)
+    if !link_give_away(mut vm, link) || !js_emit(mut vm, socket, "agentRemove", []) { return false }
+    put_hidden(mut vm, request, "_isOver", SLOT_TRUE)
+    if !js_emit(mut vm, request, event, [response, socket, rest]) { return false }
+    js_call_method(mut vm, request, "destroy", []) is .Some(_)
+}
+
+/// All of the answer is here. The connection is free once it has been read, and the request is sent.
+priv fn client_answer_over(mut vm: Vm, link: Slot, response: Slot) -> bool needs { Js } {
+    let request = link_get(vm, link, LINK_REQUEST)
+    let read = js_closure(mut vm, "", http_data(HTTP_ANSWER_READ, 0), [link, response], 0u8)
+    let over = js_get(mut vm, response, "readableEnded") ?? return false
+    let gone = js_get(mut vm, response, "destroyed") ?? return false
+    if ops_truthy(vm, over) || ops_truthy(vm, gone) { return js_call(mut vm, read, SLOT_UNDEF, []) is .Some(_) }
+    let _ = request
+    js_call_method(mut vm, response, "once", [js_name(mut vm, "end"), read]) is .Some(_)
+}
+
+priv fn request_over(mut vm: Vm, link: Slot, response: Slot) -> Slot needs { Js } {
+    let (request, socket) = (link_get(vm, link, LINK_REQUEST), link_get(vm, link, LINK_SOCKET))
+    if link_phase(vm, link) == LINK_GIVEN { return SLOT_UNDEF }
+    let sent = js_get(mut vm, request, "writableFinished") ?? return SLOT_UNDEF
+    let keeps = own(mut vm, request, "shouldKeepAlive") == SLOT_TRUE
+    if keeps && !ops_truthy(vm, sent) {
+        let again = js_closure(mut vm, "", http_data(HTTP_ANSWER_READ, 0), [link, response], 0u8)
+        return js_call_method(mut vm, request, "once", [js_name(mut vm, "finish"), again]) ?? SLOT_UNDEF
+    }
+    put_hidden(mut vm, request, "_isOver", SLOT_TRUE)
+    if !link_give_away(mut vm, link) { return SLOT_UNDEF }
+    if keeps {
+        let ms = own(mut vm, request, "timeout")
+        if val_is_num(ms) { let _ = js_call_method(mut vm, socket, "setTimeout", [val_int(0)]) ?? return SLOT_UNDEF }
+        let free = js_closure(mut vm, "", net_data(NET_EMIT, 0), [socket, js_name(mut vm, "free")], 0u8)
+        let _ = js_host_call(mut vm, "nextTick", [free]) ?? return SLOT_UNDEF
+    } else { let _ = js_call_method(mut vm, socket, "destroySoon", []) ?? return SLOT_UNDEF }
+    js_call_method(mut vm, request, "destroy", []) ?? SLOT_UNDEF
+}
+
+/// The server sends no more.
+priv fn client_link_ended(mut vm: Vm, link: Slot) -> bool needs { Js } {
+    if link_phase(vm, link) == LINK_UNTIL_CLOSE { return link_message_over(mut vm, link) }
+    client_link_closed(mut vm, link)
+}
+
+priv fn client_link_closed(mut vm: Vm, link: Slot) -> bool needs { Js } {
+    let phase = link_phase(vm, link)
+    if phase == LINK_GIVEN || phase == LINK_IDLE { return true }
+    if phase == LINK_UNTIL_CLOSE { return link_message_over(mut vm, link) }
+    link_set(mut vm, link, LINK_PHASE, val_int(LINK_GIVEN))
+    let (request, response) = (link_get(vm, link, LINK_REQUEST), link_get(vm, link, LINK_MESSAGE))
+    if !val_is_undef(response) {
+        let error = aborted_error(mut vm, "aborted")
+        let _ = js_call_method(mut vm, response, "destroy", [error]) ?? return false
+        return js_call_method(mut vm, request, "destroy", []) is .Some(_)
+    }
+    let error = aborted_error(mut vm, "socket hang up")
+    js_call_method(mut vm, request, "destroy", [error]) is .Some(_)
+}
+
+priv fn client_link_failed(mut vm: Vm, link: Slot, error: Slot) -> bool needs { Js } {
+    if link_phase(vm, link) == LINK_GIVEN { return true }
+    let (request, response) = (link_get(vm, link, LINK_REQUEST), link_get(vm, link, LINK_MESSAGE))
+    link_set(mut vm, link, LINK_PHASE, val_int(LINK_GIVEN))
+    if !val_is_undef(response) { let _ = js_call_method(mut vm, response, "destroy", [error]) ?? return false }
+    js_call_method(mut vm, request, "destroy", [error]) is .Some(_)
+}
+
+/// What came is no HTTP.
+priv fn client_parse_failed(mut vm: Vm, link: Slot, error: Slot) -> bool needs { Js } {
+    let (request, response) = (link_get(vm, link, LINK_REQUEST), link_get(vm, link, LINK_MESSAGE))
+    if own(mut vm, request, "_isOver") == SLOT_TRUE || val_is_undef(response) && val_is_obj(own(mut vm, request, "res")) { return js_call_method(mut vm, link_get(vm, link, LINK_SOCKET), "destroy", []) is .Some(_) }
+    if !val_is_undef(response) { let _ = js_call_method(mut vm, response, "destroy", [error]) ?? return false }
+    js_call_method(mut vm, request, "destroy", [error]) is .Some(_)
+}
+
+priv fn client_link_timeout(mut vm: Vm, link: Slot) -> bool needs { Js } { js_emit(mut vm, link_get(vm, link, LINK_REQUEST), "timeout", []) }

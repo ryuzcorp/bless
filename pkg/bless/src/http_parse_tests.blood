@@ -1,0 +1,48 @@
+namespace ps
+
+priv fn tested_head(text: str, is_request: bool) -> str {
+    let bytes = std.bytes.of_str(text)
+    try {
+        let head = http_head(bytes, is_request)?
+        let body = match http_body(bytes, head, is_request, false)? { .Nothing => "none", .Length { of } => "length ${of.to_i64()}", .Chunked => "chunked", .UntilClose => "until close" }
+        "${text[head.first.from..head.first.to]}|${text[head.second.from..head.second.to]}|1.${head.minor}|${head.names.len()}|${body}"
+    } catch { HttpFault { code, why: _ } => code }
+}
+
+test "http_parse: a request and a response" {
+    assert tested_head("GET /a?b HTTP/1.1\r\nHost: x\r\nA:\t b c \r\n\r\n", true) == "GET|/a?b|1.1|2|none"
+    assert tested_head("POST / HTTP/1.1\r\nContent-Length: 12\r\n\r\n", true) == "POST|/|1.1|1|length 12"
+    assert tested_head("HTTP/1.1 404 Not Found\r\nTransfer-Encoding: Chunked\r\n\r\n", false) == "404|Not Found|1.1|1|chunked"
+    assert tested_head("HTTP/1.0 200\r\n\r\n", false) == "200||1.0|0|until close"
+}
+
+test "http_parse: what could be read in two ways is refused" {
+    for (text, code) in [
+        ("POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", "HPE_INVALID_CONTENT_LENGTH"),
+        ("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n", "HPE_UNEXPECTED_CONTENT_LENGTH"),
+        ("POST / HTTP/1.1\r\nContent-Length: +1\r\n\r\n", "HPE_INVALID_CONTENT_LENGTH"),
+        ("POST / HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", "HPE_INVALID_TRANSFER_ENCODING"),
+        ("POST / HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", "HPE_INVALID_TRANSFER_ENCODING"),
+        ("GET / HTTP/1.1\r\nHost : x\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"),
+        ("GET / HTTP/1.1\r\nA: b\r\n c: d\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"),
+        ("GET / HTTP/1.1\r\nA: b\nC: d\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"),
+        ("GET / HTTP/1.1\r\nA: b\rC\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"),
+        ("GET /a b HTTP/1.1\r\n\r\n", "HPE_INVALID_CONSTANT"),
+        ("GET / HTTP/2.0\r\n\r\n", "HPE_INVALID_VERSION"),
+        (" / HTTP/1.1\r\n\r\n", "HPE_INVALID_METHOD"),
+    ] { assert tested_head(text, true) == code }
+}
+
+test "http_parse: the end of a head, wherever a piece of it ended" {
+    let text = "GET / HTTP/1.1\r\nHost: x\r\n\r\nrest"
+    let bytes = std.bytes.of_str(text)
+    for cut in 0..text.len() {
+        let first = http_head_end(bytes[0..cut], 0)
+        if cut >= 27 { assert first == .Some(27) } else { assert first is .None; assert http_head_end(bytes, cut) == .Some(27) }
+    }
+}
+
+test "http_parse: sizes of chunks" {
+    for (line, wanted) in [("0", 0.0f64), ("1a", 26.0), ("FF;a=b", 255.0)] { assert (try http_chunk_size(std.bytes.of_str(line), 0, line.len())).ok() == .Some(wanted) }
+    for line in ["", "g", "-1", "1 ", "0x1", "11111111111111"] { assert (try http_chunk_size(std.bytes.of_str(line), 0, line.len())).ok() is .None }
+}

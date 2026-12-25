@@ -1,0 +1,366 @@
+/// `http.Agent` and `https.Agent`: which connection a request gets. Packages extend them, so all that they have is on the object, as in Node.
+namespace ps
+
+priv const HTTP_NEW_AGENT: i64 = 100
+priv const HTTP_AGENT_ADD: i64 = 101
+priv const HTTP_AGENT_CREATE: i64 = 102
+priv const HTTP_AGENT_CREATED: i64 = 103
+priv const HTTP_AGENT_CONNECT: i64 = 104
+priv const HTTP_AGENT_NAME: i64 = 105
+priv const HTTP_AGENT_REMOVE: i64 = 106
+priv const HTTP_AGENT_KEEP: i64 = 107
+priv const HTTP_AGENT_REUSE: i64 = 108
+priv const HTTP_AGENT_DESTROY: i64 = 109
+priv const HTTP_AGENT_FREE: i64 = 110
+priv const HTTP_AGENT_SOCKET: i64 = 111
+priv const HTTP_AGENT_READY: i64 = 112
+
+// What can happen to a socket of an agent.
+priv const SOCKET_IS_FREE: i64 = 0
+priv const SOCKET_IS_CLOSED: i64 = 1
+priv const SOCKET_IS_LATE: i64 = 2
+priv const SOCKET_IS_GIVEN: i64 = 3
+priv const SOCKET_IS_BROKEN: i64 = 4
+
+priv fn http_install_agents(mut vm: Vm, out: u32) {
+    let emitter = own(mut vm, js_kept(mut vm, "host"), "EventEmitter")
+    let (agent, proto) = js_class(mut vm, "Agent", CLASS_AGENT, http_data(HTTP_NEW_AGENT, 0), 1u8, emitter)
+    let _ = obj_delete_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true)
+    for (name, op, length) in [
+        ("addRequest", HTTP_AGENT_ADD, 2u8), ("createSocket", HTTP_AGENT_CREATE, 3u8), ("createConnection", HTTP_AGENT_CONNECT, 2u8), ("getName", HTTP_AGENT_NAME, 0u8), ("removeSocket", HTTP_AGENT_REMOVE, 2u8),
+        ("keepSocketAlive", HTTP_AGENT_KEEP, 1u8), ("reuseSocket", HTTP_AGENT_REUSE, 2u8), ("destroy", HTTP_AGENT_DESTROY, 0u8),
+    ] { js_method(mut vm, proto, name, http_data(op, 0), length, true) }
+    lib_put(mut vm, out, "Agent", agent)
+    let (secure, own_proto) = js_class(mut vm, "Agent", CLASS_SECURE_AGENT, http_data(HTTP_NEW_AGENT, 1), 1u8, agent)
+    let _ = obj_delete_prop(mut vm.heap, own_proto, SYM_TO_STRING_TAG, true)
+    js_method(mut vm, own_proto, "createConnection", http_data(HTTP_AGENT_CONNECT, 1), 2u8, true)
+    js_method(mut vm, own_proto, "getName", http_data(HTTP_AGENT_NAME, 1), 0u8, true)
+    lib_put(mut vm, out, "SecureAgent", secure)
+}
+
+priv fn http_agents(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let (first, second) = (bi_core_arg(args, 0), bi_core_arg(args, 1))
+    if op == HTTP_NEW_AGENT { return agent_new(mut vm, first, detail == 1) }
+    if op == HTTP_AGENT_ADD { return agent_add(mut vm, this_val, first, second) }
+    if op == HTTP_AGENT_CREATE { return agent_create(mut vm, this_val, second, bi_core_arg(args, 2)) }
+    if op == HTTP_AGENT_CREATED { return agent_created(mut vm, args) }
+    if op == HTTP_AGENT_READY { return agent_ready(mut vm, args) }
+    if op == HTTP_AGENT_CONNECT { return js_host_call(mut vm, if detail == 1 { "secureConnect" } else { "connect" }, args) ?? SLOT_UNDEF }
+    if op == HTTP_AGENT_NAME { return agent_name(mut vm, first, detail == 1) }
+    if op == HTTP_AGENT_REMOVE { return agent_remove(mut vm, this_val, first, second) }
+    if op == HTTP_AGENT_KEEP { return agent_keep(mut vm, this_val, first) }
+    if op == HTTP_AGENT_REUSE {
+        put(mut vm, second, "reusedSocket", SLOT_TRUE)
+        let _ = js_call_method(mut vm, first, "ref", [])
+        return SLOT_UNDEF
+    }
+    if op == HTTP_AGENT_FREE { return agent_free(mut vm, first, second, bi_core_arg(args, 2)) }
+    if op == HTTP_AGENT_SOCKET { return agent_socket(mut vm, detail, first, second, bi_core_arg(args, 2)) }
+    // `destroy`: all connections, used or not.
+    for set in ["freeSockets", "sockets"] {
+        let all = js_get(mut vm, this_val, set) ?? return SLOT_UNDEF
+        for (_, sockets) in http_pairs(mut vm, all) ?? return SLOT_UNDEF { for socket in js_list(mut vm, sockets) ?? return SLOT_UNDEF { let _ = js_call_method(mut vm, socket, "destroy", []) ?? return SLOT_UNDEF } }
+    }
+    SLOT_UNDEF
+}
+
+priv fn agent_new(mut vm: Vm, given: Slot, is_secure: bool) -> Slot needs { Js } {
+    let target = http_target(mut vm, if is_secure { CLASS_SECURE_AGENT } else { CLASS_AGENT })
+    let made = vm_construct_as(mut vm, own(mut vm, js_kept(mut vm, "host"), "EventEmitter"), [], target) ?? return SLOT_UNDEF
+    vm_hold(mut vm, made)
+    let options = js_object(mut vm)
+    vm.heap.objs[options].proto = -1
+    vm_hold(mut vm, val_obj(options))
+    if val_is_obj(given) { for (name, value) in http_pairs(mut vm, given) ?? return SLOT_UNDEF { obj_define_prop(mut vm.heap, options, val_as_id(name), false, value, PROP_DEFAULT) } }
+    // Its path is that of a request, not of a socket.
+    lib_put(mut vm, options, "path", SLOT_NULL)
+    if val_is_undef(own(mut vm, val_obj(options), "noDelay")) { lib_put(mut vm, options, "noDelay", SLOT_TRUE) }
+    put(mut vm, made, "defaultPort", val_int(if is_secure { 443 } else { 80 }))
+    let protocol = js_name(mut vm, if is_secure { "https:" } else { "http:" })
+    put(mut vm, made, "protocol", protocol)
+    put(mut vm, made, "options", val_obj(options))
+    for name in ["requests", "sockets", "freeSockets"] {
+        let set = js_object(mut vm)
+        vm.heap.objs[set].proto = -1
+        put(mut vm, made, name, val_obj(set))
+    }
+    for (name, otherwise) in [("keepAliveMsecs", val_int(1000)), ("keepAlive", SLOT_FALSE), ("maxSockets", SLOT_INF), ("maxFreeSockets", val_int(256)), ("scheduling", js_name(mut vm, "lifo")), ("maxTotalSockets", SLOT_INF)] {
+        let value = own(mut vm, val_obj(options), name)
+        if name == "maxTotalSockets" && !val_is_undef(value) {
+            if !val_is_num(value) { return lib_wrong_type(mut vm, name, "number", value) }
+            if !(val_as_num(value) >= 1.0) { return lib_out_of_range(mut vm, name, ">= 1", value) }
+        }
+        if name == "scheduling" && !val_is_undef(value) && lib_text(vm, value) != "fifo" && lib_text(vm, value) != "lifo" {
+            let (shown, words) = (js_text(mut vm, name), js_text(mut vm, "must be one of: 'fifo', 'lifo'"))
+            return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [shown, value, words])
+        }
+        put(mut vm, made, name, if ops_truthy(vm, value) { value } else { otherwise })
+    }
+    put(mut vm, made, "totalSocketCount", val_int(0))
+    let free = js_closure(mut vm, "", http_data(HTTP_AGENT_FREE, 0), [made], 2u8)
+    let _ = js_call_method(mut vm, made, "on", [js_name(mut vm, "free"), free]) ?? return SLOT_UNDEF
+    made
+}
+
+/// The options of a request with those of the agent, which count more.
+priv fn agent_options(mut vm: Vm, agent: Slot, options: Slot) -> Option<Slot> needs { Js } {
+    let all = js_object(mut vm)
+    vm_hold(mut vm, val_obj(all))
+    for source in [options, js_get(mut vm, agent, "options") ?? return .None] { for (name, value) in http_pairs(mut vm, source) ?? return .None { obj_define_prop(mut vm.heap, all, val_as_id(name), false, value, PROP_DEFAULT) } }
+    let path = own(mut vm, val_obj(all), "socketPath")
+    if val_is_str(path) { lib_put(mut vm, all, "path", path) }
+    .Some(val_obj(all))
+}
+
+/// For TLS: the name of the server is that of the `Host` that the request says.
+priv fn agent_server_name(mut vm: Vm, options: Slot, request: Slot) -> bool needs { Js } {
+    let given = own(mut vm, options, "servername")
+    if ops_truthy(vm, given) || lib_text(vm, given) == "" && val_is_str(given) { return true }
+    let host = lib_text(vm, own(mut vm, options, "host"))
+    let out = js_record(vm, own(mut vm, request, "_out"), CLASS_OUT) ?? return true
+    let said = lib_text(vm, out_get(mut vm, out, "host"))
+    if said != "" { host = if said.starts_with("[") { said[1..said.len()].clone().split("]")[0].clone() } else { said.split(":")[0].clone() } }
+    let name = js_text(mut vm, if ip_version(host) > 0 { "" } else { host })
+    put(mut vm, options, "servername", name)
+    true
+}
+
+/// The list under this name, made if it is not there and `makes` says so.
+priv fn agent_list(mut vm: Vm, agent: Slot, set: str, name: Slot, makes: bool) -> Option<Slot> needs { Js } {
+    let all = js_get(mut vm, agent, set) ?? return .None
+    let key = str_intern(mut vm.strs, lib_text(vm, name))
+    let list = js_get_key(mut vm, all, key, false) ?? return .None
+    if val_is_obj(list) || !makes { return .Some(list) }
+    let made = js_array(mut vm, [])
+    obj_define_prop(mut vm.heap, val_as_id(all), key, false, made, PROP_DEFAULT)
+    .Some(made)
+}
+
+priv fn agent_drop_list(mut vm: Vm, agent: Slot, set: str, name: Slot) -> bool needs { Js } {
+    let list = agent_list(mut vm, agent, set, name, false) ?? return false
+    if !val_is_obj(list) || array_length(vm, list) > 0 { return true }
+    let all = js_get(mut vm, agent, set) ?? return false
+    let key = str_intern(mut vm.strs, lib_text(vm, name))
+    let _ = obj_delete_prop(mut vm.heap, val_as_id(all), key, false)
+    true
+}
+
+/// A request looks for a connection: one that is free, a new one if there may be more, or it waits.
+priv fn agent_add(mut vm: Vm, agent: Slot, request: Slot, given: Slot) -> Slot needs { Js } {
+    let options = agent_options(mut vm, agent, given) ?? return SLOT_UNDEF
+    if !agent_server_name(mut vm, options, request) { return SLOT_UNDEF }
+    let name = js_call_method(mut vm, agent, "getName", [options]) ?? return SLOT_UNDEF
+    vm_hold(mut vm, name)
+    let used = agent_list(mut vm, agent, "sockets", name, true) ?? return SLOT_UNDEF
+    let free = agent_list(mut vm, agent, "freeSockets", name, false) ?? return SLOT_UNDEF
+    let socket = SLOT_UNDEF
+    let left = 0u64
+    if val_is_obj(free) {
+        let is_fifo = lib_text(vm, js_get(mut vm, agent, "scheduling") ?? return SLOT_UNDEF) == "fifo"
+        while array_length(vm, free) > 0 {
+            let i = if is_fifo { 0 } else { array_length(vm, free) - 1 }
+            let one = array_item(vm, free, i)
+            vm_hold(mut vm, one)
+            array_remove(mut vm, free, i)
+            let gone = js_get(mut vm, one, "destroyed") ?? return SLOT_UNDEF
+            if !ops_truthy(vm, gone) { socket = one; break }
+        }
+        left = array_length(vm, free)
+        if !agent_drop_list(mut vm, agent, "freeSockets", name) { return SLOT_UNDEF }
+    }
+    if !val_is_undef(socket) {
+        let _ = js_call_method(mut vm, agent, "reuseSocket", [socket, request]) ?? return SLOT_UNDEF
+        array_push(mut vm, used, socket)
+        let _ = agent_hand_over(mut vm, agent, request, socket)
+        return SLOT_UNDEF
+    }
+    let (most, most_of_all, count) = (js_get(mut vm, agent, "maxSockets") ?? return SLOT_UNDEF, js_get(mut vm, agent, "maxTotalSockets") ?? return SLOT_UNDEF, js_get(mut vm, agent, "totalSocketCount") ?? return SLOT_UNDEF)
+    if (left + array_length(vm, used)).to_f64() < val_as_num(most) && val_as_num(count) < val_as_num(most_of_all) {
+        let ready = js_closure(mut vm, "", http_data(HTTP_AGENT_READY, 0), [agent, request], 2u8)
+        let _ = js_call_method(mut vm, agent, "createSocket", [request, options, ready])
+        return SLOT_UNDEF
+    }
+    put_hidden(mut vm, request, "_agentOptions", options)
+    array_push(mut vm, agent_list(mut vm, agent, "requests", name, true) ?? return SLOT_UNDEF, request)
+    SLOT_UNDEF
+}
+
+/// `(error, socket)` for a request.
+priv fn agent_ready(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let (agent, request, error, socket) = (args[0], args[1], bi_core_arg(args, 2), bi_core_arg(args, 3))
+    if !val_is_nullish(error) { return js_call_method(mut vm, request, "onSocket", [SLOT_NULL, error]) ?? SLOT_UNDEF }
+    let _ = agent_hand_over(mut vm, agent, request, socket)
+    SLOT_UNDEF
+}
+
+priv fn agent_hand_over(mut vm: Vm, agent: Slot, request: Slot, socket: Slot) -> bool needs { Js } {
+    let _ = agent
+    js_call_method(mut vm, request, "onSocket", [socket]) is .Some(_)
+}
+
+/// `createSocket(request, options, done)`
+priv fn agent_create(mut vm: Vm, agent: Slot, given: Slot, done: Slot) -> Slot needs { Js } {
+    let options = agent_options(mut vm, agent, given) ?? return SLOT_UNDEF
+    let name = js_call_method(mut vm, agent, "getName", [options]) ?? return SLOT_UNDEF
+    put(mut vm, options, "_agentKey", name)
+    if ops_truthy(vm, js_get(mut vm, agent, "keepAlive") ?? return SLOT_UNDEF) {
+        put(mut vm, options, "keepAlive", SLOT_TRUE)
+        put(mut vm, options, "keepAliveInitialDelay", js_get(mut vm, agent, "keepAliveMsecs") ?? return SLOT_UNDEF)
+    }
+    // It may give the socket at once or to the callback, or both.
+    let state = js_array(mut vm, [SLOT_FALSE])
+    let created = js_closure(mut vm, "", http_data(HTTP_AGENT_CREATED, 0), [agent, options, done, state], 2u8)
+    let socket = js_call_method(mut vm, agent, "createConnection", [options, created]) ?? return SLOT_UNDEF
+    if val_is_obj(socket) { let _ = js_call(mut vm, created, SLOT_UNDEF, [SLOT_NULL, socket]) }
+    SLOT_UNDEF
+}
+
+priv fn agent_created(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let (agent, options, done, state, error, socket) = (args[0], args[1], args[2], args[3], bi_core_arg(args, 4), bi_core_arg(args, 5))
+    if array_item(vm, state, 0) == SLOT_TRUE { return SLOT_UNDEF }
+    array_put(mut vm, state, 0, SLOT_TRUE)
+    if !val_is_nullish(error) { return js_call(mut vm, done, SLOT_UNDEF, [error]) ?? SLOT_UNDEF }
+    let name = own(mut vm, options, "_agentKey")
+    array_push(mut vm, agent_list(mut vm, agent, "sockets", name, true) ?? return SLOT_UNDEF, socket)
+    let count = js_get(mut vm, agent, "totalSocketCount") ?? return SLOT_UNDEF
+    put(mut vm, agent, "totalSocketCount", val_num(val_as_num(count) + 1.0))
+    for (event, what) in [("free", SOCKET_IS_FREE), ("close", SOCKET_IS_CLOSED), ("timeout", SOCKET_IS_LATE), ("agentRemove", SOCKET_IS_GIVEN)] {
+        let told = js_closure(mut vm, "", http_data(HTTP_AGENT_SOCKET, what), [agent, socket, options], 0u8)
+        let _ = js_call_method(mut vm, socket, "on", [js_name(mut vm, event), told]) ?? return SLOT_UNDEF
+    }
+    js_call(mut vm, done, SLOT_UNDEF, [SLOT_NULL, socket]) ?? SLOT_UNDEF
+}
+
+priv fn agent_socket(mut vm: Vm, what: i64, agent: Slot, socket: Slot, options: Slot) -> Slot needs { Js } {
+    if what == SOCKET_IS_BROKEN { return SLOT_UNDEF }
+    if what == SOCKET_IS_FREE {
+        let _ = js_emit(mut vm, agent, "free", [socket, options])
+        return SLOT_UNDEF
+    }
+    if what == SOCKET_IS_LATE {
+        // Of those that nobody uses.
+        let name = own(mut vm, options, "_agentKey")
+        let free = agent_list(mut vm, agent, "freeSockets", name, false) ?? return SLOT_UNDEF
+        if val_is_obj(free) { for one in js_list(mut vm, free) ?? return SLOT_UNDEF { if one == socket { return js_call_method(mut vm, socket, "destroy", []) ?? SLOT_UNDEF } } }
+        return SLOT_UNDEF
+    }
+    if own(mut vm, socket, "_leftAgent") == SLOT_TRUE { return SLOT_UNDEF }
+    put_hidden(mut vm, socket, "_leftAgent", SLOT_TRUE)
+    let count = js_get(mut vm, agent, "totalSocketCount") ?? return SLOT_UNDEF
+    put(mut vm, agent, "totalSocketCount", val_num(val_as_num(count) - 1.0))
+    js_call_method(mut vm, agent, "removeSocket", [socket, options, val_bool(what == SOCKET_IS_GIVEN)]) ?? SLOT_UNDEF
+}
+
+/// A request is done with its connection: the next one that waits gets it, or it is kept, or closed.
+priv fn agent_free(mut vm: Vm, agent: Slot, socket: Slot, options: Slot) -> Slot needs { Js } {
+    let writable = js_get(mut vm, socket, "writable") ?? return SLOT_UNDEF
+    if !ops_truthy(vm, writable) { return js_call_method(mut vm, socket, "destroy", []) ?? SLOT_UNDEF }
+    let name = js_call_method(mut vm, agent, "getName", [options]) ?? return SLOT_UNDEF
+    vm_hold(mut vm, name)
+    let waiting = agent_list(mut vm, agent, "requests", name, false) ?? return SLOT_UNDEF
+    if val_is_obj(waiting) && array_length(vm, waiting) > 0 {
+        let request = array_shift(mut vm, waiting)
+        vm_hold(mut vm, request)
+        if !agent_drop_list(mut vm, agent, "requests", name) { return SLOT_UNDEF }
+        let _ = agent_hand_over(mut vm, agent, request, socket)
+        return SLOT_UNDEF
+    }
+    let last = own(mut vm, socket, "_httpMessage")
+    let keeps = ops_truthy(vm, js_get(mut vm, agent, "keepAlive") ?? return SLOT_UNDEF) && val_is_obj(last) && own(mut vm, last, "shouldKeepAlive") == SLOT_TRUE
+    if keeps {
+        let (free, used) = (agent_list(mut vm, agent, "freeSockets", name, false) ?? return SLOT_UNDEF, agent_list(mut vm, agent, "sockets", name, false) ?? return SLOT_UNDEF)
+        let (kept, all) = (if val_is_obj(free) { array_length(vm, free) } else { 0 }, if val_is_obj(used) { array_length(vm, used) } else { 0 })
+        let limits: Vec<f64> = []
+        for limit in ["maxFreeSockets", "maxSockets", "maxTotalSockets", "totalSocketCount"] { limits.push(val_as_num(js_get(mut vm, agent, limit) ?? return SLOT_UNDEF)) }
+        keeps = kept.to_f64() < limits[0] && (kept + all).to_f64() <= limits[1] && limits[3] <= limits[2]
+    }
+    if keeps { keeps = ops_truthy(vm, js_call_method(mut vm, agent, "keepSocketAlive", [socket]) ?? return SLOT_UNDEF) }
+    if !keeps { return js_call_method(mut vm, socket, "destroy", []) ?? SLOT_UNDEF }
+    put_hidden(mut vm, socket, "_httpMessage", SLOT_NULL)
+    let used = agent_list(mut vm, agent, "sockets", name, false) ?? return SLOT_UNDEF
+    if val_is_obj(used) { array_drop(mut vm, used, socket) }
+    if !agent_drop_list(mut vm, agent, "sockets", name) { return SLOT_UNDEF }
+    // While nobody uses it, an error only means that it is gone.
+    if own(mut vm, socket, "_hearsErrors") != SLOT_TRUE {
+        put_hidden(mut vm, socket, "_hearsErrors", SLOT_TRUE)
+        let broken = js_closure(mut vm, "", http_data(HTTP_AGENT_SOCKET, SOCKET_IS_BROKEN), [agent, socket, options], 0u8)
+        let _ = js_call_method(mut vm, socket, "on", [js_name(mut vm, "error"), broken]) ?? return SLOT_UNDEF
+    }
+    // So that it hears when the server closes it.
+    let _ = js_call_method(mut vm, socket, "resume", []) ?? return SLOT_UNDEF
+    array_push(mut vm, agent_list(mut vm, agent, "freeSockets", name, true) ?? return SLOT_UNDEF, socket)
+    SLOT_UNDEF
+}
+
+/// Takes one element out of a list.
+priv fn array_drop(mut vm: Vm, array: Slot, value: Slot) {
+    for i in 0..array_length(vm, array) { if array_item(vm, array, i) == value { array_remove(mut vm, array, i); return } }
+}
+
+/// A connection is gone. If a request waits, there may be a new one for it.
+priv fn agent_remove(mut vm: Vm, agent: Slot, socket: Slot, options: Slot) -> Slot needs { Js } {
+    let name = js_call_method(mut vm, agent, "getName", [options]) ?? return SLOT_UNDEF
+    vm_hold(mut vm, name)
+    for set in ["sockets", "freeSockets"] {
+        let list = agent_list(mut vm, agent, set, name, false) ?? return SLOT_UNDEF
+        if val_is_obj(list) { array_drop(mut vm, list, socket) }
+        if !agent_drop_list(mut vm, agent, set, name) { return SLOT_UNDEF }
+    }
+    let waiting = agent_list(mut vm, agent, "requests", name, false) ?? return SLOT_UNDEF
+    let key = name
+    if !val_is_obj(waiting) {
+        // Another host may have waited because there were too many in all.
+        for (other, list) in http_pairs(mut vm, js_get(mut vm, agent, "requests") ?? return SLOT_UNDEF) ?? return SLOT_UNDEF { if !val_is_obj(waiting) && array_length(vm, list) > 0 { waiting = list; key = other } }
+    }
+    if !val_is_obj(waiting) || array_length(vm, waiting) == 0 { return SLOT_UNDEF }
+    let request = array_shift(mut vm, waiting)
+    vm_hold(mut vm, request)
+    if !agent_drop_list(mut vm, agent, "requests", key) { return SLOT_UNDEF }
+    let ready = js_closure(mut vm, "", http_data(HTTP_AGENT_READY, 0), [agent, request], 2u8)
+    let _ = js_call_method(mut vm, agent, "createSocket", [request, own(mut vm, request, "_agentOptions"), ready])
+    SLOT_UNDEF
+}
+
+/// Makes a connection fit to be kept: the program does not wait for it, and it ends before the server would end it.
+priv fn agent_keep(mut vm: Vm, agent: Slot, socket: Slot) -> Slot needs { Js } {
+    let delay = js_get(mut vm, agent, "keepAliveMsecs") ?? return SLOT_UNDEF
+    let _ = js_call_method(mut vm, socket, "setKeepAlive", [SLOT_TRUE, delay]) ?? return SLOT_UNDEF
+    let _ = js_call_method(mut vm, socket, "unref", []) ?? return SLOT_UNDEF
+    let given = own(mut vm, js_get(mut vm, agent, "options") ?? return SLOT_UNDEF, "timeout")
+    let ms = if val_is_num(given) { val_as_num(given) } else { 0.0 }
+    let last = own(mut vm, socket, "_httpMessage")
+    let response = if val_is_obj(last) { own(mut vm, last, "res") } else { SLOT_UNDEF }
+    if val_is_obj(response) {
+        let fields = js_get(mut vm, response, "headers") ?? return SLOT_UNDEF
+        for part in lib_text(vm, own(mut vm, fields, "keep-alive")).split(",") {
+            let hint = std.text.trim(part)
+            if !hint.starts_with("timeout=") { continue }
+            let seconds = digits_value(hint[8..hint.len()]) ?? continue
+            if seconds == 0 { return SLOT_FALSE }
+            let own_ms = seconds.to_f64() * 1000.0
+            if ms == 0.0 || own_ms < ms { ms = own_ms }
+        }
+    }
+    let _ = js_call_method(mut vm, socket, "setTimeout", [val_num(ms)]) ?? return SLOT_UNDEF
+    SLOT_TRUE
+}
+
+/// What tells one kind of connection from another.
+priv fn agent_name(mut vm: Vm, options: Slot, is_secure: bool) -> Slot needs { Js } {
+    let parts = "localhost"
+    if val_is_obj(options) {
+        let known: Vec<str> = []
+        for name in ["host", "port", "localAddress", "family", "socketPath"] { let value = js_get(mut vm, options, name) ?? return SLOT_UNDEF; let text = if ops_truthy(vm, value) { js_to_text(mut vm, value) ?? return SLOT_UNDEF } else { "" }; known.push(move text) }
+        parts = "${if known[0] == "" { "localhost" } else { known[0] }}:${known[1]}:${known[2]}"
+        if known[3] == "4" || known[3] == "6" { parts.push(":${known[3]}") }
+        if known[4] != "" { parts.push(":${known[4]}") }
+        if is_secure {
+            for name in ["ca", "cert", "clientCertEngine", "ciphers", "key", "pfx", "rejectUnauthorized", "servername", "minVersion", "maxVersion", "secureProtocol", "crl", "honorCipherOrder", "ecdhCurve", "dhparam", "secureOptions", "sessionIdContext"] {
+                let value = js_get(mut vm, options, name) ?? return SLOT_UNDEF
+                parts.push(":")
+                if !val_is_nullish(value) { parts.push(js_to_text(mut vm, value) ?? return SLOT_UNDEF) }
+            }
+        }
+    } else { parts = if is_secure { "localhost:::::::::::::::::::" } else { "localhost::" } }
+    js_text(mut vm, parts)
+}

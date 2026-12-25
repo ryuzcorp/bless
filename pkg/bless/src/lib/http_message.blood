@@ -1,0 +1,779 @@
+/// `IncomingMessage`, a `Readable`, and `OutgoingMessage` with `ServerResponse`, which are `Writable`s. How they go over a connection is in
+/// `http_link.blood`.
+namespace ps
+
+// What an outgoing message knows, in the hidden `_out`.
+/// The fields that it will have: names as they were given, in small letters, and the values.
+priv const OUT_NAMES: u64 = 0
+priv const OUT_KEYS: u64 = 1
+priv const OUT_VALUES: u64 = 2
+/// The head as bytes, once it is made, and whether it has gone out.
+priv const OUT_HEAD: u64 = 3
+priv const OUT_IS_SENT: u64 = 4
+/// How the body is sent: `FRAME_*`.
+priv const OUT_FRAME: u64 = 5
+priv const OUT_LINK: u64 = 6
+/// What waits for a connection: bytes, and whom to tell.
+priv const OUT_LEFT: u64 = 7
+priv const OUT_DONE: u64 = 8
+priv const OUT_TRAILERS: u64 = 9
+/// How long the body is, if that was known before the head was made.
+priv const OUT_LENGTH: u64 = 10
+/// Whether the connection ends with this message.
+priv const OUT_IS_LAST: u64 = 11
+/// How much of the body has gone by, for `strictContentLength`.
+priv const OUT_WRITTEN: u64 = 12
+priv const OUT_FIELDS: u64 = 13
+
+priv const FRAME_PLAIN: i32 = 0
+priv const FRAME_CHUNKED: i32 = 1
+priv const FRAME_NOTHING: i32 = 2
+
+/// A piece of a body that is longer goes out by itself, and is not copied behind its head.
+priv const JOINED_AT_MOST: u64 = 65536
+
+priv const HTTP_NEW_INCOMING: i64 = 0
+priv const HTTP_NEW_OUTGOING: i64 = 1
+priv const HTTP_NEW_RESPONSE: i64 = 2
+priv const HTTP_IN_READ: i64 = 3
+priv const HTTP_IN_DESTROY: i64 = 4
+priv const HTTP_IN_HEADERS: i64 = 5
+priv const HTTP_IN_SET_HEADERS: i64 = 6
+priv const HTTP_SET_TIMEOUT: i64 = 7
+priv const HTTP_DUMP: i64 = 8
+priv const HTTP_OUT_WRITE: i64 = 9
+priv const HTTP_OUT_WRITEV: i64 = 10
+priv const HTTP_OUT_FINAL: i64 = 11
+priv const HTTP_OUT_DESTROY: i64 = 12
+priv const HTTP_OUT_END: i64 = 13
+priv const HTTP_SET_HEADER: i64 = 14
+priv const HTTP_GET_HEADER: i64 = 15
+priv const HTTP_FLUSH: i64 = 16
+priv const HTTP_TRAILERS: i64 = 17
+priv const HTTP_OUT_GET: i64 = 18
+priv const HTTP_WRITE_HEAD: i64 = 19
+priv const HTTP_INFORM: i64 = 20
+priv const HTTP_CONNECTION: i64 = 21
+priv const HTTP_SET_CONNECTION: i64 = 22
+priv const HTTP_ASSIGN: i64 = 23
+priv const HTTP_CHECK_NAME: i64 = 24
+priv const HTTP_CHECK_VALUE: i64 = 25
+
+priv fn http_data(op: i64, detail: i64) -> i64 { lib_data(LIB_HTTP, op, detail) }
+
+priv fn put_hidden(mut vm: Vm, object: Slot, name: str, value: Slot) {
+    let key = js_key(mut vm, name)
+    obj_define_prop(mut vm.heap, val_as_id(object), key, false, value, PROP_HIDDEN)
+}
+
+priv fn put(mut vm: Vm, object: Slot, name: str, value: Slot) { lib_put(mut vm, val_as_id(object), name, value) }
+
+/// An own property, or undefined.
+priv fn own(mut vm: Vm, object: Slot, name: str) -> Slot { js_own(mut vm, object, name) ?? SLOT_UNDEF }
+
+priv fn js_name(mut vm: Vm, text: str) -> Slot { val_str(js_key(mut vm, text)) }
+
+priv fn listeners_of(mut vm: Vm, emitter: Slot, event: str) -> Option<f64> needs { Js } {
+    let name = js_name(mut vm, event)
+    let count = js_call_method(mut vm, emitter, "listenerCount", [name])?
+    .Some(if val_is_num(count) { val_as_num(count) } else { 0.0 })
+}
+
+priv fn http_install_messages(mut vm: Vm, out: u32, host: Slot) {
+    let (incoming, own) = js_class(mut vm, "IncomingMessage", CLASS_INCOMING, http_data(HTTP_NEW_INCOMING, 0), 1u8, js_own(mut vm, host, "Readable") ?? SLOT_UNDEF)
+    let _ = obj_delete_prop(mut vm.heap, own, SYM_TO_STRING_TAG, true)
+    for (name, op, length) in [("_read", HTTP_IN_READ, 1u8), ("_destroy", HTTP_IN_DESTROY, 2u8), ("setTimeout", HTTP_SET_TIMEOUT, 2u8), ("_dump", HTTP_DUMP, 0u8)] { js_method(mut vm, own, name, http_data(op, 0), length, true) }
+    for (name, detail) in [("headers", 0i64), ("headersDistinct", 1), ("trailers", 2), ("trailersDistinct", 3)] { js_accessor(mut vm, own, name, http_data(HTTP_IN_HEADERS, detail), http_data(HTTP_IN_SET_HEADERS, detail), true) }
+    js_accessor(mut vm, own, "connection", http_data(HTTP_CONNECTION, 0), http_data(HTTP_SET_CONNECTION, 0), true)
+    lib_put(mut vm, out, "IncomingMessage", incoming)
+
+    let (outgoing, proto) = js_class(mut vm, "OutgoingMessage", CLASS_OUTGOING, http_data(HTTP_NEW_OUTGOING, 0), 1u8, js_own(mut vm, host, "Writable") ?? SLOT_UNDEF)
+    let _ = obj_delete_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true)
+    for (name, op, detail, length) in [
+        ("_write", HTTP_OUT_WRITE, 0i64, 3u8), ("_writev", HTTP_OUT_WRITEV, 0i64, 2u8), ("_final", HTTP_OUT_FINAL, 0i64, 1u8), ("_destroy", HTTP_OUT_DESTROY, 0i64, 2u8), ("end", HTTP_OUT_END, 0i64, 3u8),
+        ("setHeader", HTTP_SET_HEADER, 0i64, 2u8), ("appendHeader", HTTP_SET_HEADER, 1i64, 2u8), ("setHeaders", HTTP_SET_HEADER, 2i64, 1u8), ("getHeader", HTTP_GET_HEADER, 0i64, 1u8), ("getHeaders", HTTP_GET_HEADER, 1i64, 0u8),
+        ("getHeaderNames", HTTP_GET_HEADER, 2i64, 0u8), ("getRawHeaderNames", HTTP_GET_HEADER, 3i64, 0u8), ("hasHeader", HTTP_GET_HEADER, 4i64, 1u8), ("removeHeader", HTTP_GET_HEADER, 5i64, 1u8),
+        ("flushHeaders", HTTP_FLUSH, 0i64, 0u8), ("addTrailers", HTTP_TRAILERS, 0i64, 1u8), ("setTimeout", HTTP_SET_TIMEOUT, 0i64, 2u8),
+    ] { js_method(mut vm, proto, name, http_data(op, detail), length, true) }
+    for (name, detail) in [("headersSent", 0i64), ("finished", 1), ("_header", 2), ("_headers", 3), ("chunkedEncoding", 4)] { js_accessor(mut vm, proto, name, http_data(HTTP_OUT_GET, detail), 0, true) }
+    js_accessor(mut vm, proto, "connection", http_data(HTTP_CONNECTION, 0), http_data(HTTP_SET_CONNECTION, 0), true)
+    lib_put(mut vm, out, "OutgoingMessage", outgoing)
+
+    let (response, of) = js_class(mut vm, "ServerResponse", CLASS_RESPONSE, http_data(HTTP_NEW_RESPONSE, 0), 2u8, outgoing)
+    let _ = obj_delete_prop(mut vm.heap, of, SYM_TO_STRING_TAG, true)
+    lib_put(mut vm, of, "statusCode", val_int(200))
+    lib_put(mut vm, of, "statusMessage", SLOT_UNDEF)
+    for (name, op, detail, length) in [
+        ("writeHead", HTTP_WRITE_HEAD, 0i64, 1u8), ("writeHeader", HTTP_WRITE_HEAD, 0i64, 1u8), ("writeContinue", HTTP_INFORM, 100i64, 1u8), ("writeProcessing", HTTP_INFORM, 102i64, 1u8), ("writeEarlyHints", HTTP_INFORM, 103i64, 2u8),
+        ("assignSocket", HTTP_ASSIGN, 0i64, 1u8), ("detachSocket", HTTP_ASSIGN, 1i64, 1u8),
+    ] { js_method(mut vm, of, name, http_data(op, detail), length, true) }
+    lib_put(mut vm, out, "ServerResponse", response)
+    for (name, op, length) in [("validateHeaderName", HTTP_CHECK_NAME, 2u8), ("validateHeaderValue", HTTP_CHECK_VALUE, 2u8)] { lib_put_function(mut vm, out, name, http_data(op, 0), length) }
+}
+
+/// The class that `new` is for: `new.target`, or `class` itself.
+priv fn http_target(mut vm: Vm, class: u32) -> Slot {
+    let nt = ops_take_new_target(mut vm)
+    if val_is_obj(nt) { nt } else { http_class(mut vm, class) }
+}
+
+priv fn http_class(mut vm: Vm, class: u32) -> Slot {
+    let proto = js_kept(mut vm, "class ${class}")
+    own(mut vm, proto, "constructor")
+}
+
+priv fn http_messages(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    if op == HTTP_NEW_INCOMING { return incoming_new(mut vm, first) }
+    if op == HTTP_NEW_OUTGOING { return outgoing_new(mut vm, CLASS_OUTGOING, first) }
+    if op == HTTP_NEW_RESPONSE { return response_new(mut vm, first, bi_core_arg(args, 1)) }
+    if op == HTTP_CHECK_NAME {
+        let label = bi_core_arg(args, 1)
+        let _ = http_check_name(mut vm, first, if val_is_str(label) { lib_text(vm, label) } else { "Header name" })
+        return SLOT_UNDEF
+    }
+    if op == HTTP_CHECK_VALUE {
+        let _ = http_check_value(mut vm, lib_text(vm, first), bi_core_arg(args, 1))
+        return SLOT_UNDEF
+    }
+    if op == HTTP_CONNECTION { return own(mut vm, this_val, "socket") }
+    if op == HTTP_SET_CONNECTION { put(mut vm, this_val, "socket", first); return SLOT_UNDEF }
+    if op == HTTP_SET_TIMEOUT {
+        if js_is_function(vm, bi_core_arg(args, 1)) { let _ = js_call_method(mut vm, this_val, "on", [js_name(mut vm, "timeout"), args[1]]) ?? return SLOT_UNDEF }
+        put(mut vm, this_val, "timeout", first)
+        let socket = own(mut vm, this_val, "socket")
+        if val_is_obj(socket) { let _ = js_call_method(mut vm, socket, "setTimeout", [first]) ?? return SLOT_UNDEF }
+        return this_val
+    }
+    // Of a message that came.
+    if op == HTTP_IN_READ {
+        let socket = own(mut vm, this_val, "socket")
+        if val_is_obj(socket) && own(mut vm, this_val, "complete") != SLOT_TRUE { let _ = js_call_method(mut vm, socket, "resume", []) }
+        return SLOT_UNDEF
+    }
+    if op == HTTP_IN_DESTROY { return incoming_destroy(mut vm, this_val, first, bi_core_arg(args, 1)) }
+    if op == HTTP_IN_HEADERS {
+        let kept = ["_fields", "_fieldsDistinct", "_trailers", "_trailersDistinct"][detail.to_u64()]
+        let known = own(mut vm, this_val, kept)
+        if !val_is_undef(known) { return known }
+        let raw = own(mut vm, this_val, if detail > 1 { "rawTrailers" } else { "rawHeaders" })
+        let made = http_headers_of(mut vm, raw, detail % 2 == 1, own(mut vm, this_val, "joinDuplicateHeaders") == SLOT_TRUE)
+        put_hidden(mut vm, this_val, kept, made)
+        return made
+    }
+    if op == HTTP_IN_SET_HEADERS { put_hidden(mut vm, this_val, ["_fields", "_fieldsDistinct", "_trailers", "_trailersDistinct"][detail.to_u64()], first); return SLOT_UNDEF }
+    if op == HTTP_DUMP { return incoming_dump(mut vm, this_val) }
+    let .Some(out) = js_record(vm, own(mut vm, this_val, "_out"), CLASS_OUT) else {
+        vm_throw_type(mut vm, "Illegal invocation")
+        return SLOT_UNDEF
+    }
+    http_outgoing(mut vm, op, detail, this_val, out, args)
+}
+
+priv fn http_outgoing(mut vm: Vm, op: i64, detail: i64, this_val: Slot, out: u64, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    let second = bi_core_arg(args, 1)
+    if op == HTTP_OUT_WRITE { return outgoing_write(mut vm, this_val, out, first, bi_core_arg(args, 2)) }
+    if op == HTTP_OUT_WRITEV {
+        let whole = net_joined(mut vm, first) ?? return SLOT_UNDEF
+        vm_hold(mut vm, whole)
+        return outgoing_write(mut vm, this_val, out, whole, second)
+    }
+    if op == HTTP_OUT_FINAL { return outgoing_final(mut vm, this_val, out, first) }
+    if op == HTTP_OUT_DESTROY {
+        let socket = own(mut vm, this_val, "socket")
+        let over = js_get(mut vm, this_val, "writableFinished") ?? return SLOT_UNDEF
+        if val_is_obj(socket) && !ops_truthy(vm, over) { let _ = js_call_method(mut vm, socket, "destroy", [first]) ?? return SLOT_UNDEF }
+        // The error is one of the connection, and is heard there.
+        return js_call(mut vm, second, SLOT_UNDEF, [SLOT_NULL]) ?? SLOT_UNDEF
+    }
+    if op == HTTP_OUT_END { return outgoing_end(mut vm, this_val, out, args) }
+    if op == HTTP_SET_HEADER { return outgoing_set_header(mut vm, this_val, out, detail, args) }
+    if op == HTTP_GET_HEADER { return outgoing_get_header(mut vm, this_val, out, detail, first) }
+    if op == HTTP_FLUSH {
+        if !outgoing_make_head(mut vm, this_val, out) { return SLOT_UNDEF }
+        let _ = outgoing_send_head(mut vm, this_val, out)
+        return SLOT_UNDEF
+    }
+    if op == HTTP_TRAILERS { return outgoing_trailers(mut vm, out, first) }
+    if op == HTTP_OUT_GET {
+        let head = js_field(vm, out, OUT_HEAD)
+        if detail == 0 { return val_bool(!val_is_undef(head)) }
+        if detail == 1 { return js_get(mut vm, this_val, "writableEnded") ?? SLOT_UNDEF }
+        if detail == 2 { return if val_is_undef(head) { SLOT_NULL } else { let range = buf_range(mut vm, head) ?? return SLOT_UNDEF; let bytes = buf_view(vm, range).to_vec(); latin1_text(mut vm, bytes) } }
+        if detail == 3 { return outgoing_get_header(mut vm, this_val, out, 1, SLOT_UNDEF) }
+        return val_bool(out_frame(vm, out) == FRAME_CHUNKED)
+    }
+    if op == HTTP_WRITE_HEAD { return response_write_head(mut vm, this_val, out, args) }
+    if op == HTTP_INFORM { return response_inform(mut vm, this_val, detail, args) }
+    if op == HTTP_ASSIGN {
+        if detail == 1 { put(mut vm, this_val, "socket", SLOT_NULL); return SLOT_UNDEF }
+        let _ = outgoing_assign(mut vm, this_val, out, first)
+        return SLOT_UNDEF
+    }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// `IncomingMessage`
+// ---------------------------------------------------------------------------
+
+priv fn incoming_new(mut vm: Vm, socket: Slot) -> Slot needs { Js } {
+    let target = http_target(mut vm, CLASS_INCOMING)
+    let readable = own(mut vm, js_kept(mut vm, "host"), "Readable")
+    let options = js_object(mut vm)
+    if val_is_obj(socket) { lib_put(mut vm, options, "highWaterMark", js_get(mut vm, socket, "readableHighWaterMark") ?? return SLOT_UNDEF) }
+    let made = vm_construct_as(mut vm, readable, [val_obj(options)], target) ?? return SLOT_UNDEF
+    vm_hold(mut vm, made)
+    put(mut vm, made, "socket", if val_is_undef(socket) { SLOT_NULL } else { socket })
+    for name in ["httpVersionMajor", "httpVersionMinor", "httpVersion", "statusCode", "statusMessage", "method"] { put(mut vm, made, name, SLOT_NULL) }
+    for name in ["complete", "aborted", "upgrade"] { put(mut vm, made, name, SLOT_FALSE) }
+    for name in ["rawHeaders", "rawTrailers"] { let list = js_array(mut vm, []); put(mut vm, made, name, list) }
+    let empty = js_text(mut vm, "")
+    put(mut vm, made, "url", empty)
+    made
+}
+
+/// Fills in what the head says.
+priv fn incoming_fill(mut vm: Vm, message: Slot, head: HttpHead, bytes: [u8], is_request: bool) {
+    put(mut vm, message, "httpVersionMajor", val_int(head.major))
+    put(mut vm, message, "httpVersionMinor", val_int(head.minor))
+    let version = js_name(mut vm, "${head.major}.${head.minor}")
+    put(mut vm, message, "httpVersion", version)
+    let second = latin1_text(mut vm, bytes[head.second.from..head.second.to])
+    if is_request {
+        let method = js_name(mut vm, std.text.from_utf8_lossy(bytes[head.first.from..head.first.to]))
+        put(mut vm, message, "method", method)
+        put(mut vm, message, "url", second)
+    } else {
+        put(mut vm, message, "statusCode", val_int(head.status))
+        put(mut vm, message, "statusMessage", second)
+    }
+    let raw = http_raw_fields(mut vm, head, bytes)
+    put(mut vm, message, "rawHeaders", raw)
+}
+
+priv fn http_raw_fields(mut vm: Vm, head: HttpHead, bytes: [u8]) -> Slot {
+    let list = js_array(mut vm, [])
+    vm_hold(mut vm, list)
+    for i in 0..head.names.len() {
+        for part in [head.names[i], head.values[i]] { let text = latin1_text(mut vm, bytes[part.from..part.to]); array_push(mut vm, list, text) }
+    }
+    list
+}
+
+/// Nobody wants the rest of the body.
+priv fn incoming_dump(mut vm: Vm, message: Slot) -> Slot needs { Js } {
+    if own(mut vm, message, "_dumped") == SLOT_TRUE { return SLOT_UNDEF }
+    put_hidden(mut vm, message, "_dumped", SLOT_TRUE)
+    js_call_method(mut vm, message, "resume", []) ?? SLOT_UNDEF
+}
+
+/// A message that ends before it was whole takes its connection with it.
+priv fn incoming_destroy(mut vm: Vm, message: Slot, given: Slot, done: Slot) -> Slot needs { Js } {
+    let error = given
+    let ended = js_get(mut vm, message, "readableEnded") ?? return SLOT_UNDEF
+    let is_complete = own(mut vm, message, "complete") == SLOT_TRUE
+    if !ops_truthy(vm, ended) || !is_complete {
+        put(mut vm, message, "aborted", SLOT_TRUE)
+        if !js_emit(mut vm, message, "aborted", []) { return SLOT_UNDEF }
+        let socket = own(mut vm, message, "socket")
+        if val_is_obj(socket) && !is_complete { let _ = js_call_method(mut vm, socket, "destroy", [error]) ?? return SLOT_UNDEF }
+    }
+    if val_is_nullish(error) && !is_complete { error = aborted_error(mut vm, "aborted") }
+    let heard = listeners_of(mut vm, message, "error") ?? return SLOT_UNDEF
+    js_host_call(mut vm, "nextTick", [done, if heard > 0.0 { error } else { SLOT_NULL }]) ?? SLOT_UNDEF
+}
+
+/// `ECONNRESET` with these words.
+priv fn aborted_error(mut vm: Vm, words: str) -> Slot {
+    let id = error_make(mut vm, vm.protos.error_proto, words, "Error")
+    vm_hold(mut vm, val_obj(id))
+    let code = js_text(mut vm, "ECONNRESET")
+    lib_put(mut vm, id, "code", code)
+    val_obj(id)
+}
+
+// ---------------------------------------------------------------------------
+// `OutgoingMessage`
+// ---------------------------------------------------------------------------
+
+priv fn out_frame(vm: Vm, out: u64) -> i32 { let frame = js_field(vm, out, OUT_FRAME); if val_is_num(frame) { val_as_num(frame).to_i32() } else { -1 } }
+
+priv fn outgoing_new(mut vm: Vm, class: u32, options: Slot) -> Slot needs { Js } {
+    let target = http_target(mut vm, class)
+    let writable = own(mut vm, js_kept(mut vm, "host"), "Writable")
+    let settings = js_object(mut vm)
+    if val_is_obj(options) { lib_put(mut vm, settings, "highWaterMark", js_get(mut vm, options, "highWaterMark") ?? return SLOT_UNDEF) }
+    let made = vm_construct_as(mut vm, writable, [val_obj(settings)], target) ?? return SLOT_UNDEF
+    vm_hold(mut vm, made)
+    let fields: Vec<Slot> = std.Vec.filled<Slot>(OUT_FIELDS, SLOT_UNDEF)
+    for field in [OUT_NAMES, OUT_KEYS, OUT_VALUES] { fields[field] = js_array(mut vm, []); vm_hold(mut vm, fields[field]) }
+    fields[OUT_IS_SENT] = SLOT_FALSE
+    fields[OUT_IS_LAST] = SLOT_FALSE
+    fields[OUT_WRITTEN] = val_int(0)
+    let out = js_new(mut vm, CLASS_OUT, false, fields) ?? return SLOT_UNDEF
+    put_hidden(mut vm, made, "_out", out)
+    put(mut vm, made, "socket", SLOT_NULL)
+    for (name, value) in [("sendDate", false), ("shouldKeepAlive", true), ("useChunkedEncodingByDefault", true), ("strictContentLength", false)] { put(mut vm, made, name, val_bool(value)) }
+    put_hidden(mut vm, made, "_hasBody", SLOT_TRUE)
+    made
+}
+
+/// Where the field with this name is, in small letters.
+priv fn out_find(vm: Vm, out: u64, key: Slot) -> Option<u64> {
+    let keys = js_field(vm, out, OUT_KEYS)
+    let i = 0u64
+    while true {
+        let known = array_item(vm, keys, i)
+        if val_is_undef(known) { return .None }
+        if known == key { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn out_put(mut vm: Vm, out: u64, name: Slot, value: Slot, appends: bool) {
+    let key = js_name(mut vm, std.text.lower(lib_text(vm, name)))
+    if out_find(vm, out, key) is .Some(i) {
+        let kept = value
+        if appends {
+            let before = array_item(vm, js_field(vm, out, OUT_VALUES), i)
+            let all: Vec<Slot> = []
+            for part in [before, value] { if bi_arr_is_array(vm, part) { let j = 0u64; while !val_is_undef(array_item(vm, part, j)) { all.push(array_item(vm, part, j)); j += 1 } } else { all.push(part) } }
+            kept = js_array(mut vm, all)
+        } else { array_put(mut vm, js_field(vm, out, OUT_NAMES), i, name) }
+        array_put(mut vm, js_field(vm, out, OUT_VALUES), i, kept)
+        return
+    }
+    array_push(mut vm, js_field(vm, out, OUT_NAMES), name)
+    array_push(mut vm, js_field(vm, out, OUT_KEYS), key)
+    array_push(mut vm, js_field(vm, out, OUT_VALUES), value)
+}
+
+/// The value of a field that has been set, by its name in small letters.
+priv fn out_get(mut vm: Vm, out: u64, name: str) -> Slot {
+    let key = js_name(mut vm, name)
+    let i = out_find(vm, out, key) ?? return SLOT_UNDEF
+    array_item(vm, js_field(vm, out, OUT_VALUES), i)
+}
+
+priv fn out_is_sent(mut vm: Vm, out: u64, what: str) -> bool needs { Js } {
+    if val_is_undef(js_field(vm, out, OUT_HEAD)) { return false }
+    let words = js_text(mut vm, what)
+    let _ = lib_fail(mut vm, "ERR_HTTP_HEADERS_SENT", [words])
+    true
+}
+
+/// `setHeader(name, value)`, `appendHeader(name, value)`, `setHeaders(headers)`.
+priv fn outgoing_set_header(mut vm: Vm, message: Slot, out: u64, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    if out_is_sent(mut vm, out, if detail == 1 { "append" } else { "set" }) { return SLOT_UNDEF }
+    let first = bi_core_arg(args, 0)
+    if detail == 2 {
+        let names = js_get(mut vm, first, "entries") ?? return SLOT_UNDEF
+        if !val_is_obj(first) || bi_arr_is_array(vm, first) || !js_is_function(vm, names) {
+            let (name, kinds) = (js_text(mut vm, "headers"), js_array(mut vm, [js_text(mut vm, "Headers"), js_text(mut vm, "Map")]))
+            return lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [name, kinds, first])
+        }
+        for pair in js_list(mut vm, first) ?? return SLOT_UNDEF {
+            let (name, value) = (js_get(mut vm, pair, "0") ?? return SLOT_UNDEF, js_get(mut vm, pair, "1") ?? return SLOT_UNDEF)
+            // A `Headers` gives each cookie by itself.
+            let is_cookie = std.text.lower(lib_text(vm, name)) == "set-cookie"
+            if outgoing_set_header(mut vm, message, out, if is_cookie { 1 } else { 0 }, [name, value]) != message { return SLOT_UNDEF }
+        }
+        return message
+    }
+    let value = bi_core_arg(args, 1)
+    if !http_check_name(mut vm, first, "Header name") || !http_check_value(mut vm, lib_text(vm, first), value) { return SLOT_UNDEF }
+    out_put(mut vm, out, first, value, detail == 1)
+    message
+}
+
+/// `getHeader`, `getHeaders`, `getHeaderNames`, `getRawHeaderNames`, `hasHeader`, `removeHeader`.
+priv fn outgoing_get_header(mut vm: Vm, message: Slot, out: u64, detail: i64, name: Slot) -> Slot needs { Js } {
+    let _ = message
+    if detail == 2 || detail == 3 { return js_array(mut vm, js_list(mut vm, js_field(vm, out, if detail == 2 { OUT_KEYS } else { OUT_NAMES })) ?? return SLOT_UNDEF) }
+    if detail == 1 {
+        let made = js_object(mut vm)
+        vm.heap.objs[made].proto = -1
+        let i = 0u64
+        while true {
+            let key = array_item(vm, js_field(vm, out, OUT_KEYS), i)
+            if val_is_undef(key) { return val_obj(made) }
+            let value = array_item(vm, js_field(vm, out, OUT_VALUES), i)
+            obj_define_prop(mut vm.heap, made, val_as_id(key), false, value, PROP_DEFAULT)
+            i += 1
+        }
+    }
+    if !val_is_str(name) { return lib_wrong_type(mut vm, "name", "string", name) }
+    if detail == 5 && out_is_sent(mut vm, out, "remove") { return SLOT_UNDEF }
+    let key = js_name(mut vm, std.text.lower(lib_text(vm, name)))
+    let found = out_find(vm, out, key)
+    if detail == 4 { return val_bool(found is .Some(_)) }
+    let i = found ?? return SLOT_UNDEF
+    if detail == 0 { return array_item(vm, js_field(vm, out, OUT_VALUES), i) }
+    if lib_text(vm, key) == "date" { put(mut vm, message, "sendDate", SLOT_FALSE) }
+    for field in [OUT_NAMES, OUT_KEYS, OUT_VALUES] { array_remove(mut vm, js_field(vm, out, field), i) }
+    SLOT_UNDEF
+}
+
+priv fn array_remove(mut vm: Vm, array: Slot, i: u64) {
+    let at = vm.heap.objs[val_as_id(array)].payload.to_u64()
+    let _ = (try vm.heap.arrays[at].remove(i)).ok()
+}
+
+priv fn outgoing_trailers(mut vm: Vm, out: u64, given: Slot) -> Slot needs { Js } {
+    let kept: Vec<Slot> = []
+    for (name, value) in http_pairs(mut vm, given) ?? return SLOT_UNDEF {
+        if !http_check_name(mut vm, name, "Trailer name") || !http_check_value(mut vm, lib_text(vm, name), value) { return SLOT_UNDEF }
+        kept.push(name)
+        kept.push(value)
+    }
+    js_set_field(mut vm, out, OUT_TRAILERS, js_array(mut vm, kept))
+    SLOT_UNDEF
+}
+
+/// Fields as a program gives them: `{ name: value }`, `[name, value, ...]` or `[[name, value], ...]`.
+priv fn http_pairs(mut vm: Vm, given: Slot) -> Option<Vec<(Slot, Slot)>> needs { Js } {
+    let out: Vec<(Slot, Slot)> = []
+    if val_is_nullish(given) { return .Some(out) }
+    if bi_arr_is_array(vm, given) {
+        let all = js_list(mut vm, given) ?? return .None
+        if !all.is_empty() && bi_arr_is_array(vm, all[0]) {
+            for pair in all { out.push((js_get(mut vm, pair, "0") ?? return .None, js_get(mut vm, pair, "1") ?? return .None)) }
+            return .Some(out)
+        }
+        if all.len() % 2 != 0 {
+            let name = js_text(mut vm, "headers")
+            let _ = lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [name, given])
+            return .None
+        }
+        for i in 0..all.len() / 2 { out.push((all[i * 2], all[i * 2 + 1])) }
+        return .Some(out)
+    }
+    if !val_is_obj(given) { return .Some(out) }
+    for key in ops_own_keys_full(mut vm, val_as_id(given), false, false) ?? return .None {
+        let value = js_get_key(mut vm, given, key.key, false) ?? return .None
+        vm_hold(mut vm, value)
+        out.push((val_str(key.key), value))
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// The head
+// ---------------------------------------------------------------------------
+
+/// The first line of a message: the status of a response, or the method and the path of a request.
+priv fn outgoing_first_line(mut vm: Vm, message: Slot) -> Option<Vec<u8>> needs { Js } {
+    let path = own(mut vm, message, "path")
+    if val_is_str(path) {
+        let line = std.bytes.of_str("${lib_text(vm, own(mut vm, message, "method"))} ")
+        line.push_bytes(latin1_bytes(mut vm, path))
+        line.push_bytes(std.bytes.of_str(" HTTP/1.1\r\n"))
+        return .Some(line)
+    }
+    let status = js_get(mut vm, message, "statusCode")?
+    let words = js_get(mut vm, message, "statusMessage")?
+    let code = if val_is_num(status) { val_as_num(status).to_i32() } else { 0 }
+    if val_is_undef(words) || val_is_null(words) || lib_text(vm, words) == "" {
+        words = js_text(mut vm, http_status_words(code))
+        put(mut vm, message, "statusMessage", words)
+    }
+    let line = std.bytes.of_str("HTTP/1.1 ${code} ")
+    line.push_bytes(latin1_bytes(mut vm, words))
+    line.push_bytes(std.bytes.of_str("\r\n"))
+    .Some(line)
+}
+
+priv fn head_field(mut head: Vec<u8>, name: str, value: str) {
+    head.push_bytes(std.bytes.of_str(name))
+    head.push_bytes(std.bytes.of_str(": "))
+    head.push_bytes(std.bytes.of_str(value))
+    head.push_bytes(std.bytes.of_str("\r\n"))
+}
+
+/// The lines of one field: a list is one for each, but for cookies, which are one.
+priv fn head_lines(mut vm: Vm, mut head: Vec<u8>, name: Slot, value: Slot) -> bool needs { Js } {
+    let values: Vec<Slot> = [value]
+    if bi_arr_is_array(vm, value) { values = js_list(mut vm, value) ?? return false }
+    let label = std.bytes.of_str(lib_text(vm, name))
+    let is_cookie = std.text.lower(lib_text(vm, name)) == "cookie" && values.len() > 1
+    if is_cookie { head.push_bytes(label); head.push_bytes(std.bytes.of_str(": ")) }
+    for i in 0..values.len() {
+        let text = js_string_of(mut vm, values[i]) ?? return false
+        if is_cookie { if i > 0 { head.push_bytes(std.bytes.of_str("; ")) } } else { head.push_bytes(label); head.push_bytes(std.bytes.of_str(": ")) }
+        head.push_bytes(latin1_bytes(mut vm, text))
+        if !is_cookie { head.push_bytes(std.bytes.of_str("\r\n")) }
+    }
+    if is_cookie { head.push_bytes(std.bytes.of_str("\r\n")) }
+    true
+}
+
+/// Makes the head, if it is not made: what is set, and what follows from it and from the body, in the order of Node.
+priv fn outgoing_make_head(mut vm: Vm, message: Slot, out: u64) -> bool needs { Js } {
+    if !val_is_undef(js_field(vm, out, OUT_HEAD)) { return true }
+    let is_request = val_is_str(own(mut vm, message, "path"))
+    let head = outgoing_first_line(mut vm, message) ?? return false
+    let i = 0u64
+    while true {
+        let name = array_item(vm, js_field(vm, out, OUT_NAMES), i)
+        if val_is_undef(name) { break }
+        if !head_lines(mut vm, mut head, name, array_item(vm, js_field(vm, out, OUT_VALUES), i)) { return false }
+        i += 1
+    }
+    let status = if is_request { 0 } else { val_as_num(js_get(mut vm, message, "statusCode") ?? return false).to_i32() }
+    let has_body = own(mut vm, message, "_hasBody") == SLOT_TRUE && !(status == 204 || status == 304 || status >= 100 && status < 200)
+    if own(mut vm, message, "sendDate") == SLOT_TRUE && val_is_undef(out_get(mut vm, out, "date")) { head_field(mut head, "Date", http_date(vm_now_ms())) }
+
+    let (length, coding, connection) = (out_get(mut vm, out, "content-length"), out_get(mut vm, out, "transfer-encoding"), out_get(mut vm, out, "connection"))
+    let is_chunked = !val_is_undef(coding) && std.text.lower(js_to_text(mut vm, coding) ?? return false).contains("chunked")
+    let known = js_field(vm, out, OUT_LENGTH)
+    let chunks = own(mut vm, message, "useChunkedEncodingByDefault") == SLOT_TRUE
+    let frame = FRAME_PLAIN
+    let tells_end = true
+    let added = ""
+    if !has_body { frame = FRAME_NOTHING; if is_chunked { tells_end = true } } else if is_chunked { frame = FRAME_CHUNKED } else if !val_is_undef(length) || !val_is_undef(coding) { frame = FRAME_PLAIN } else if val_is_num(known) {
+        // A request without a body says nothing of it, unless its method is one that has them.
+        if !is_request || val_as_num(known) > 0.0 || chunks { added = "Content-Length: ${val_f64_to_str(val_as_num(known))}\r\n" }
+    } else if chunks { frame = FRAME_CHUNKED; added = "Transfer-Encoding: chunked\r\n" } else { tells_end = is_request }
+
+    let is_last = false
+    if val_is_undef(connection) {
+        let keeps = own(mut vm, message, "shouldKeepAlive") == SLOT_TRUE && tells_end
+        if keeps {
+            head_field(mut head, "Connection", "keep-alive")
+            let patience = own(mut vm, message, "_keepAliveSeconds")
+            if val_is_num(patience) && val_as_num(patience) > 0.0 && val_is_undef(out_get(mut vm, out, "keep-alive")) { head_field(mut head, "Keep-Alive", "timeout=${val_f64_to_str(val_as_num(patience))}") }
+        } else { is_last = true; head_field(mut head, "Connection", "close") }
+    } else {
+        let said = std.text.lower(js_to_text(mut vm, connection) ?? return false)
+        if said.contains("close") { is_last = true } else if !tells_end { is_last = true }
+    }
+    if is_last { put(mut vm, message, "shouldKeepAlive", SLOT_FALSE) }
+    head.push_bytes(std.bytes.of_str(added))
+    head.push_bytes(std.bytes.of_str("\r\n"))
+    let made = buf_made(mut vm, move head)
+    js_set_field(mut vm, out, OUT_HEAD, made)
+    js_set_field(mut vm, out, OUT_FRAME, val_int(frame))
+    js_set_field(mut vm, out, OUT_IS_LAST, val_bool(is_last))
+    !vm.has_exception
+}
+
+/// Sends the head by itself, before there is a body.
+priv fn outgoing_send_head(mut vm: Vm, message: Slot, out: u64) -> bool needs { Js } {
+    let socket = own(mut vm, message, "socket")
+    if !val_is_obj(socket) || js_field(vm, out, OUT_IS_SENT) == SLOT_TRUE { return true }
+    js_set_field(mut vm, out, OUT_IS_SENT, SLOT_TRUE)
+    js_call_method(mut vm, socket, "write", [js_field(vm, out, OUT_HEAD)]) is .Some(_)
+}
+
+// ---------------------------------------------------------------------------
+// The body
+// ---------------------------------------------------------------------------
+
+/// `end(chunk, encoding, done)`: one that comes at once says how long the body is.
+priv fn outgoing_end(mut vm: Vm, message: Slot, out: u64, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    let waits = js_get(mut vm, message, "writableLength") ?? return SLOT_UNDEF
+    if val_is_undef(js_field(vm, out, OUT_HEAD)) && val_as_num(waits) == 0.0 && val_as_num(js_field(vm, out, OUT_WRITTEN)) == 0.0 {
+        let length = 0.0
+        if !val_is_nullish(first) && !js_is_function(vm, first) {
+            // As bytes, so that it is not turned into them twice.
+            if val_is_str(first) {
+                first = js_host_call(mut vm, "bytesOf", [first, bi_core_arg(args, 1)]) ?? return SLOT_UNDEF
+                vm_hold(mut vm, first)
+            }
+            if val_is_obj(first) { let range = buf_range(mut vm, first) ?? return SLOT_UNDEF; length = (range.to - range.from).to_f64() }
+        }
+        js_set_field(mut vm, out, OUT_LENGTH, val_num(length))
+    }
+    let end = js_own_or_above(mut vm, own(mut vm, js_kept(mut vm, "host"), "Writable"), "end") ?? return SLOT_UNDEF
+    let given: Vec<Slot> = [first]
+    for arg in js_rest(args, 1) { given.push(arg) }
+    let _ = js_call(mut vm, end, message, given) ?? return SLOT_UNDEF
+    message
+}
+
+/// Sends a piece of the body, behind the head if that has not gone.
+priv fn outgoing_write(mut vm: Vm, message: Slot, out: u64, chunk: Slot, done: Slot) -> Slot needs { Js } {
+    let socket = own(mut vm, message, "socket")
+    if !val_is_obj(socket) {
+        js_set_field(mut vm, out, OUT_LEFT, chunk)
+        js_set_field(mut vm, out, OUT_DONE, done)
+        return SLOT_UNDEF
+    }
+    if !outgoing_make_head(mut vm, message, out) { return SLOT_UNDEF }
+    let range = buf_range(mut vm, chunk) ?? return SLOT_UNDEF
+    let size = range.to - range.from
+    js_set_field(mut vm, out, OUT_WRITTEN, val_num(val_as_num(js_field(vm, out, OUT_WRITTEN)) + size.to_f64()))
+    let frame = out_frame(vm, out)
+    let before: Vec<u8> = []
+    if js_field(vm, out, OUT_IS_SENT) != SLOT_TRUE {
+        js_set_field(mut vm, out, OUT_IS_SENT, SLOT_TRUE)
+        let head = buf_range(mut vm, js_field(vm, out, OUT_HEAD)) ?? return SLOT_UNDEF
+        before.push_bytes(buf_view(vm, head))
+    }
+    // An answer that must not have a body goes without what is written, and an empty chunk would be the end.
+    if frame == FRAME_NOTHING || size == 0 {
+        if before.is_empty() { return js_call(mut vm, done, SLOT_UNDEF, []) ?? SLOT_UNDEF }
+        let bytes = buf_made(mut vm, move before)
+        return js_call_method(mut vm, socket, "write", [bytes, done]) ?? SLOT_UNDEF
+    }
+    if frame == FRAME_CHUNKED { before.push_bytes(std.bytes.of_str("${hex_long(size)}\r\n")) }
+    if size <= JOINED_AT_MOST {
+        before.push_bytes(buf_view(vm, range))
+        if frame == FRAME_CHUNKED { before.push_bytes(std.bytes.of_str("\r\n")) }
+        let bytes = buf_made(mut vm, move before)
+        return js_call_method(mut vm, socket, "write", [bytes, done]) ?? SLOT_UNDEF
+    }
+    if !before.is_empty() { let bytes = buf_made(mut vm, move before); let _ = js_call_method(mut vm, socket, "write", [bytes]) ?? return SLOT_UNDEF }
+    if frame != FRAME_CHUNKED { return js_call_method(mut vm, socket, "write", [chunk, done]) ?? SLOT_UNDEF }
+    let _ = js_call_method(mut vm, socket, "write", [chunk]) ?? return SLOT_UNDEF
+    let line = js_text(mut vm, "\r\n")
+    js_call_method(mut vm, socket, "write", [line, done]) ?? SLOT_UNDEF
+}
+
+priv fn hex_long(value: u64) -> str {
+    let high = (value >> 16).to_u32()
+    let low = hex_of((value & 65535).to_u32())
+    if high == 0 { return low }
+    while low.len() < 4 { low = "0${low}" }
+    "${hex_of(high & 65535)}${low}"
+}
+
+/// All of the body has been written: sends the head if there was none, and how a body in chunks ends.
+priv fn outgoing_final(mut vm: Vm, message: Slot, out: u64, done: Slot) -> Slot needs { Js } {
+    let socket = own(mut vm, message, "socket")
+    if !val_is_obj(socket) {
+        js_set_field(mut vm, out, OUT_DONE, done)
+        return SLOT_UNDEF
+    }
+    if val_is_undef(js_field(vm, out, OUT_HEAD)) && val_is_undef(js_field(vm, out, OUT_LENGTH)) { js_set_field(mut vm, out, OUT_LENGTH, val_int(0)) }
+    if !outgoing_make_head(mut vm, message, out) { return SLOT_UNDEF }
+    if own(mut vm, message, "strictContentLength") == SLOT_TRUE && out_frame(vm, out) == FRAME_PLAIN {
+        let said = ops_to_number(mut vm, out_get(mut vm, out, "content-length")) ?? return SLOT_UNDEF
+        let written = val_as_num(js_field(vm, out, OUT_WRITTEN))
+        if said == said && said != written {
+            let error = node_error_called(mut vm, "ERR_HTTP_CONTENT_LENGTH_MISMATCH", [val_num(written), val_num(said)]) ?? return SLOT_UNDEF
+            return js_call(mut vm, done, SLOT_UNDEF, [error]) ?? SLOT_UNDEF
+        }
+    }
+    let last: Vec<u8> = []
+    if js_field(vm, out, OUT_IS_SENT) != SLOT_TRUE {
+        js_set_field(mut vm, out, OUT_IS_SENT, SLOT_TRUE)
+        let head = buf_range(mut vm, js_field(vm, out, OUT_HEAD)) ?? return SLOT_UNDEF
+        last.push_bytes(buf_view(vm, head))
+    }
+    if out_frame(vm, out) == FRAME_CHUNKED {
+        last.push_bytes(std.bytes.of_str("0\r\n"))
+        let trailers = js_field(vm, out, OUT_TRAILERS)
+        let i = 0u64
+        while !val_is_undef(trailers) && !val_is_undef(array_item(vm, trailers, i)) {
+            if !head_lines(mut vm, mut last, array_item(vm, trailers, i), array_item(vm, trailers, i + 1)) { return SLOT_UNDEF }
+            i += 2
+        }
+        last.push_bytes(std.bytes.of_str("\r\n"))
+    }
+    if last.is_empty() { return js_call(mut vm, done, SLOT_UNDEF, []) ?? SLOT_UNDEF }
+    let bytes = buf_made(mut vm, move last)
+    js_call_method(mut vm, socket, "write", [bytes, done]) ?? SLOT_UNDEF
+}
+
+/// Now there is a connection for it. What has waited goes out.
+priv fn outgoing_assign(mut vm: Vm, message: Slot, out: u64, socket: Slot) -> bool needs { Js } {
+    put(mut vm, message, "socket", socket)
+    if !js_emit(mut vm, message, "socket", [socket]) { return false }
+    let (left, done) = (js_field(vm, out, OUT_LEFT), js_field(vm, out, OUT_DONE))
+    vm_hold(mut vm, left)
+    vm_hold(mut vm, done)
+    js_set_field(mut vm, out, OUT_LEFT, SLOT_UNDEF)
+    js_set_field(mut vm, out, OUT_DONE, SLOT_UNDEF)
+    if !val_is_undef(left) { let _ = outgoing_write(mut vm, message, out, left, done) } else if !val_is_undef(done) { let _ = outgoing_final(mut vm, message, out, done) } else if !val_is_undef(js_field(vm, out, OUT_HEAD)) { return outgoing_send_head(mut vm, message, out) }
+    !vm.has_exception
+}
+
+// ---------------------------------------------------------------------------
+// `ServerResponse`
+// ---------------------------------------------------------------------------
+
+priv fn response_new(mut vm: Vm, request: Slot, options: Slot) -> Slot needs { Js } {
+    let made = outgoing_new(mut vm, CLASS_RESPONSE, options)
+    if vm.has_exception { return SLOT_UNDEF }
+    vm_hold(mut vm, made)
+    put(mut vm, made, "req", request)
+    put(mut vm, made, "sendDate", SLOT_TRUE)
+    let method = js_get(mut vm, request, "method") ?? return SLOT_UNDEF
+    if lib_text(vm, method) == "HEAD" { put_hidden(mut vm, made, "_hasBody", SLOT_FALSE) }
+    let minor = js_get(mut vm, request, "httpVersionMinor") ?? return SLOT_UNDEF
+    let major = js_get(mut vm, request, "httpVersionMajor") ?? return SLOT_UNDEF
+    if val_is_num(major) && val_is_num(minor) && val_as_num(major) * 10.0 + val_as_num(minor) < 11.0 {
+        // HTTP/1.0 knows no chunks, and keeps a connection only when it is asked to.
+        put(mut vm, made, "useChunkedEncodingByDefault", SLOT_FALSE)
+        put(mut vm, made, "shouldKeepAlive", SLOT_FALSE)
+    }
+    made
+}
+
+/// `writeHead(status, reason, headers)`, of which the last two may be missing.
+priv fn response_write_head(mut vm: Vm, response: Slot, out: u64, args: Vec<Slot>) -> Slot needs { Js } {
+    if out_is_sent(mut vm, out, "write") { return SLOT_UNDEF }
+    let status = ops_to_number(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
+    let code = if status == status { status.to_i32() } else { 0 }
+    if code < 100 || code > 999 { return lib_fail(mut vm, "ERR_HTTP_INVALID_STATUS_CODE", [bi_core_arg(args, 0)]) }
+    let words = bi_core_arg(args, 1)
+    if val_is_str(words) { put(mut vm, response, "statusMessage", words) } else {
+        let own_words = js_get(mut vm, response, "statusMessage") ?? return SLOT_UNDEF
+        if !ops_truthy(vm, own_words) { let text = js_text(mut vm, http_status_words(code)); put(mut vm, response, "statusMessage", text) }
+    }
+    put(mut vm, response, "statusCode", val_int(code))
+    let shown = js_get(mut vm, response, "statusMessage") ?? return SLOT_UNDEF
+    for unit in str_to_utf16(vm.strs, val_as_id(js_string_of(mut vm, shown) ?? return SLOT_UNDEF)) {
+        if unit == 9 || unit >= 32 && unit != 127 && unit < 256 { continue }
+        let of = js_text(mut vm, "statusMessage")
+        return lib_fail(mut vm, "ERR_INVALID_CHAR", [of])
+    }
+    let seen: Vec<Slot> = []
+    for (name, value) in http_pairs(mut vm, if val_is_str(words) { bi_core_arg(args, 2) } else { words }) ?? return SLOT_UNDEF {
+        if val_is_undef(value) && !val_is_undef(name) || !http_check_name(mut vm, name, "Header name") || !http_check_value(mut vm, lib_text(vm, name), value) {
+            if !vm.has_exception { let _ = http_check_value(mut vm, lib_text(vm, name), value) }
+            return SLOT_UNDEF
+        }
+        // One that is given twice here goes out twice, but takes the place of what was set before.
+        let key = js_name(mut vm, std.text.lower(lib_text(vm, name)))
+        let again = false
+        for one in seen { if one == key { again = true } }
+        seen.push(key)
+        out_put(mut vm, out, name, value, again)
+    }
+    if !outgoing_make_head(mut vm, response, out) { return SLOT_UNDEF }
+    response
+}
+
+/// What is said before the answer: 100, 102 and 103.
+priv fn response_inform(mut vm: Vm, response: Slot, status: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let socket = own(mut vm, response, "socket")
+    let done = bi_core_arg(args, if status == 103 { 1 } else { 0 })
+    let head = std.bytes.of_str("HTTP/1.1 ${status} ${http_status_words(status.to_i32())}\r\n")
+    if status == 103 {
+        let hints = bi_core_arg(args, 0)
+        if !val_is_obj(hints) { return lib_wrong_type(mut vm, "hints", "Object", hints) }
+        let link = js_get(mut vm, hints, "link") ?? return SLOT_UNDEF
+        if val_is_nullish(link) { return SLOT_UNDEF }
+        if bi_arr_is_array(vm, link) {
+            let whole = ""
+            for one in js_list(mut vm, link) ?? return SLOT_UNDEF { if whole != "" { whole.push(", ") }; whole.push(js_to_text(mut vm, one) ?? return SLOT_UNDEF) }
+            if whole == "" { return SLOT_UNDEF }
+            link = js_text(mut vm, whole)
+        }
+        for (name, value) in http_pairs(mut vm, hints) ?? return SLOT_UNDEF {
+            let sent = if std.text.lower(lib_text(vm, name)) == "link" { link } else { value }
+            if !http_check_name(mut vm, name, "Header name") || !http_check_value(mut vm, lib_text(vm, name), sent) || !head_lines(mut vm, mut head, name, sent) { return SLOT_UNDEF }
+        }
+    }
+    head.push_bytes(std.bytes.of_str("\r\n"))
+    if !val_is_obj(socket) { return SLOT_UNDEF }
+    let bytes = buf_made(mut vm, move head)
+    let _ = js_call_method(mut vm, socket, "write", if js_is_function(vm, done) { [bytes, done] } else { [bytes] })
+    SLOT_UNDEF
+}

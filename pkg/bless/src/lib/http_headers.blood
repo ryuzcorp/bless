@@ -1,0 +1,112 @@
+/// The fields of HTTP messages: how those of an answer are kept until it goes out, and how those of a message that came are given.
+namespace ps
+
+/// What Node does with a field that comes more than once and is not a list: the first one counts.
+priv const HTTP_ONCE: [str; 18] = [
+    "age", "authorization", "content-length", "content-type", "etag", "expires", "from", "host", "if-modified-since", "if-unmodified-since", "last-modified",
+    "location", "max-forwards", "proxy-authorization", "referer", "retry-after", "server", "user-agent",
+]
+
+priv const METHODS: [str; 35] = [
+    "ACL", "BIND", "CHECKOUT", "CONNECT", "COPY", "DELETE", "GET", "HEAD", "LINK", "LOCK", "M-SEARCH", "MERGE", "MKACTIVITY", "MKCALENDAR", "MKCOL",
+    "MOVE", "NOTIFY", "OPTIONS", "PATCH", "POST", "PROPFIND", "PROPPATCH", "PURGE", "PUT", "QUERY", "REBIND", "REPORT", "SEARCH", "SOURCE", "SUBSCRIBE",
+    "TRACE", "UNBIND", "UNLINK", "UNLOCK", "UNSUBSCRIBE",
+]
+
+priv const STATUS_CODES: [(i32, str); 63] = [
+    (100, "Continue"), (101, "Switching Protocols"), (102, "Processing"), (103, "Early Hints"), (200, "OK"), (201, "Created"), (202, "Accepted"),
+    (203, "Non-Authoritative Information"), (204, "No Content"), (205, "Reset Content"), (206, "Partial Content"), (207, "Multi-Status"),
+    (208, "Already Reported"), (226, "IM Used"), (300, "Multiple Choices"), (301, "Moved Permanently"), (302, "Found"), (303, "See Other"),
+    (304, "Not Modified"), (305, "Use Proxy"), (307, "Temporary Redirect"), (308, "Permanent Redirect"), (400, "Bad Request"), (401, "Unauthorized"),
+    (402, "Payment Required"), (403, "Forbidden"), (404, "Not Found"), (405, "Method Not Allowed"), (406, "Not Acceptable"),
+    (407, "Proxy Authentication Required"), (408, "Request Timeout"), (409, "Conflict"), (410, "Gone"), (411, "Length Required"),
+    (412, "Precondition Failed"), (413, "Payload Too Large"), (414, "URI Too Long"), (415, "Unsupported Media Type"), (416, "Range Not Satisfiable"),
+    (417, "Expectation Failed"), (418, "I'm a Teapot"), (421, "Misdirected Request"), (422, "Unprocessable Entity"), (423, "Locked"),
+    (424, "Failed Dependency"), (425, "Too Early"), (426, "Upgrade Required"), (428, "Precondition Required"), (429, "Too Many Requests"),
+    (431, "Request Header Fields Too Large"), (451, "Unavailable For Legal Reasons"), (500, "Internal Server Error"), (501, "Not Implemented"),
+    (502, "Bad Gateway"), (503, "Service Unavailable"), (504, "Gateway Timeout"), (505, "HTTP Version Not Supported"), (506, "Variant Also Negotiates"),
+    (507, "Insufficient Storage"), (508, "Loop Detected"), (509, "Bandwidth Limit Exceeded"), (510, "Not Extended"), (511, "Network Authentication Required"),
+]
+
+priv fn http_status_words(status: i32) -> str {
+    for (code, words) in STATUS_CODES { if code == status { return words.clone() } }
+    "unknown"
+}
+
+/// `Tue, 15 Nov 1994 08:12:31 GMT`
+priv fn http_date(ms: i64) -> str { bi_date_utc_string(ms.to_f64()) }
+
+/// Bytes as a string with one character for each, as Node gives what is in a head.
+priv fn latin1_text(mut vm: Vm, bytes: [u8]) -> Slot {
+    for byte in bytes { if byte > 127 { return val_str(str_alloc_utf16(mut vm.strs, buf_units(bytes, ENC_LATIN1))) } }
+    val_str(str_alloc_ascii_copy(mut vm.strs, bytes))
+}
+
+/// The bytes of a string of such characters.
+priv fn latin1_bytes(mut vm: Vm, text: Slot) -> Vec<u8> { buf_encoded(mut vm, val_as_id(text), ENC_LATIN1) }
+
+priv fn http_check_name(mut vm: Vm, name: Slot, label: str) -> bool needs { Js } {
+    let text = lib_text(vm, name)
+    let is_fine = val_is_str(name) && text != ""
+    if is_fine { for byte in std.bytes.of_str(text) { if !http_is_token(byte) { is_fine = false } } }
+    if is_fine { return true }
+    let shown = js_text(mut vm, label)
+    let given = js_text(mut vm, if val_is_str(name) { text } else { lib_text(vm, val_str(inspect_value_entry(mut vm, [name]) ?? return false)) })
+    let _ = lib_fail(mut vm, "ERR_INVALID_HTTP_TOKEN", [shown, given])
+    false
+}
+
+/// A value may be a list, for a field that is sent more than once.
+priv fn http_check_value(mut vm: Vm, name: str, value: Slot) -> bool needs { Js } {
+    if val_is_undef(value) {
+        let (shown, of) = (js_text(mut vm, "undefined"), js_text(mut vm, name))
+        let _ = lib_fail(mut vm, "ERR_HTTP_INVALID_HEADER_VALUE", [shown, of])
+        return false
+    }
+    if bi_arr_is_array(vm, value) {
+        for one in js_list(mut vm, value) ?? return false { if !http_check_value(mut vm, name, one) { return false } }
+        return true
+    }
+    let text = js_string_of(mut vm, value) ?? return false
+    let units = str_to_utf16(vm.strs, val_as_id(text))
+    for unit in units {
+        if unit == 9 || unit >= 32 && unit < 256 && unit != 127 { continue }
+        let (shown, of) = (js_text(mut vm, "header content"), js_text(mut vm, name))
+        let _ = lib_fail(mut vm, "ERR_INVALID_CHAR", [shown, of])
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// What came
+// ---------------------------------------------------------------------------
+
+/// `headers` from `rawHeaders`, or `headersDistinct`, which keeps every one as a list.
+priv fn http_headers_of(mut vm: Vm, raw: Slot, is_distinct: bool, joins: bool) -> Slot needs { Js } {
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    if is_distinct { vm.heap.objs[out].proto = -1 }
+    let i = 0u64
+    while !val_is_undef(array_item(vm, raw, i)) {
+        let name = std.text.lower(lib_text(vm, array_item(vm, raw, i)))
+        let value = array_item(vm, raw, i + 1)
+        i += 2
+        let key = js_key(mut vm, name)
+        let before = if obj_get_own(vm.heap, out, key, false) is .Some(own) { own.val } else { SLOT_UNDEF }
+        let is_list = is_distinct || name == "set-cookie"
+        if val_is_undef(before) {
+            obj_define_prop(mut vm.heap, out, key, false, if is_list { js_array(mut vm, [value]) } else { value }, PROP_DEFAULT)
+            continue
+        }
+        if is_list { array_push(mut vm, before, value); continue }
+        let is_once = false
+        for once in HTTP_ONCE { if once == name { is_once = true } }
+        if is_once && !joins { continue }
+        let whole = str_to_utf16(vm.strs, val_as_id(before))
+        for unit in if name == "cookie" { [59u16, 32] } else { [44u16, 32] } { whole.push(unit) }
+        for unit in str_to_utf16(vm.strs, val_as_id(value)) { whole.push(unit) }
+        obj_define_prop(mut vm.heap, out, key, false, val_str(str_alloc_utf16(mut vm.strs, move whole)), PROP_DEFAULT)
+    }
+    val_obj(out)
+}

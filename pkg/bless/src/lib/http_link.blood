@@ -1,0 +1,307 @@
+/// A connection that speaks HTTP/1.1: takes messages out of what comes. For a server these are requests, whose answers wait in line; for a client
+/// it is the answer to the request that it has.
+namespace ps
+
+priv const LINK_SOCKET: u64 = 0
+/// The server, or undefined for a client.
+priv const LINK_SERVER: u64 = 1
+/// What has come of a head or of a line, before the rest of it.
+priv const LINK_REST: u64 = 2
+priv const LINK_PHASE: u64 = 3
+/// How much of the body, or of the chunk, is still to come.
+priv const LINK_LEFT: u64 = 4
+/// The message whose body is coming.
+priv const LINK_MESSAGE: u64 = 5
+/// Of a server: the answers that are not finished, in the order of the requests.
+priv const LINK_LINE: u64 = 6
+/// Of a client.
+priv const LINK_REQUEST: u64 = 7
+/// When the message that is coming began, or undefined between two of them.
+priv const LINK_BEGAN: u64 = 8
+priv const LINK_COUNT: u64 = 9
+/// What listens to the socket, to take it away when the connection turns into something else.
+priv const LINK_LISTENERS: u64 = 10
+/// The place in the list of the server.
+priv const LINK_PLACE: u64 = 11
+priv const LINK_FIELDS: u64 = 12
+
+priv const LINK_HEAD: i32 = 0
+priv const LINK_LENGTH: i32 = 1
+priv const LINK_SIZE: i32 = 2
+priv const LINK_CHUNK: i32 = 3
+priv const LINK_CHUNK_END: i32 = 4
+priv const LINK_TRAILERS: i32 = 5
+priv const LINK_UNTIL_CLOSE: i32 = 6
+/// The answer is whole: nothing more should come.
+priv const LINK_IDLE: i32 = 7
+/// The connection is closed, or somebody else's.
+priv const LINK_GIVEN: i32 = 8
+
+/// How long the line with the size of a chunk may be.
+priv const CHUNK_LINE_AT_MOST: u64 = 4096
+priv const HEAD_AT_MOST: f64 = 16384.0
+
+priv const HTTP_LINK_DATA: i64 = 40
+priv const HTTP_LINK_END: i64 = 41
+priv const HTTP_LINK_CLOSE: i64 = 42
+priv const HTTP_LINK_ERROR: i64 = 43
+priv const HTTP_LINK_TIMEOUT: i64 = 44
+
+priv fn link_new(mut vm: Vm, socket: Slot, server: Slot, request: Slot) -> Option<Slot> needs { Js } {
+    let fields: Vec<Slot> = std.Vec.filled<Slot>(LINK_FIELDS, SLOT_UNDEF)
+    fields[LINK_SOCKET] = socket
+    fields[LINK_SERVER] = server
+    fields[LINK_PHASE] = val_int(LINK_HEAD)
+    fields[LINK_REQUEST] = request
+    fields[LINK_BEGAN] = val_num(vm_now_ms().to_f64())
+    fields[LINK_COUNT] = val_int(0)
+    fields[LINK_LINE] = js_array(mut vm, [])
+    vm_hold(mut vm, fields[LINK_LINE])
+    let link = js_new(mut vm, CLASS_LINK, false, fields)?
+    let kept: Vec<Slot> = []
+    for (event, op) in [("data", HTTP_LINK_DATA), ("end", HTTP_LINK_END), ("close", HTTP_LINK_CLOSE), ("error", HTTP_LINK_ERROR), ("timeout", HTTP_LINK_TIMEOUT)] {
+        let name = js_name(mut vm, event)
+        let listener = js_closure(mut vm, "", http_data(op, 0), [link], 1u8)
+        vm_hold(mut vm, listener)
+        kept.push(name)
+        kept.push(listener)
+        let _ = js_call_method(mut vm, socket, "on", [name, listener])?
+    }
+    js_set_field(mut vm, listener_at(vm, link), LINK_LISTENERS, js_array(mut vm, kept))
+    .Some(link)
+}
+
+priv fn link_get(vm: Vm, link: Slot, field: u64) -> Slot { js_field(vm, listener_at(vm, link), field) }
+
+priv fn link_set(mut vm: Vm, link: Slot, field: u64, value: Slot) { js_set_field(mut vm, listener_at(vm, link), field, value) }
+
+priv fn link_phase(vm: Vm, link: Slot) -> i32 { val_as_num(link_get(vm, link, LINK_PHASE)).to_i32() }
+
+/// Takes the listeners away: the socket is no longer ours.
+priv fn link_give_away(mut vm: Vm, link: Slot) -> bool needs { Js } {
+    link_set(mut vm, link, LINK_PHASE, val_int(LINK_GIVEN))
+    let (socket, kept) = (link_get(vm, link, LINK_SOCKET), link_get(vm, link, LINK_LISTENERS))
+    let i = 0u64
+    while !val_is_undef(array_item(vm, kept, i)) {
+        let _ = js_call_method(mut vm, socket, "removeListener", [array_item(vm, kept, i), array_item(vm, kept, i + 1)]) ?? return false
+        i += 2
+    }
+    true
+}
+
+priv fn http_link(mut vm: Vm, op: i64, link: Slot, given: Slot) -> Slot needs { Js } {
+    let is_server = !val_is_undef(link_get(vm, link, LINK_SERVER))
+    if op == HTTP_LINK_DATA { let _ = link_feed(mut vm, link, given) }
+    if op == HTTP_LINK_END { let _ = if is_server { server_link_ended(mut vm, link) } else { client_link_ended(mut vm, link) } }
+    if op == HTTP_LINK_CLOSE { let _ = if is_server { server_link_closed(mut vm, link) } else { client_link_closed(mut vm, link) } }
+    if op == HTTP_LINK_ERROR { let _ = if is_server { server_link_failed(mut vm, link, given) } else { client_link_failed(mut vm, link, given) } }
+    if op == HTTP_LINK_TIMEOUT { let _ = if is_server { server_link_timeout(mut vm, link) } else { client_link_timeout(mut vm, link) } }
+    SLOT_UNDEF
+}
+
+/// The error of Node for bytes that are no HTTP.
+priv fn parse_error(mut vm: Vm, fault: HttpFault, packet: Slot) -> Slot {
+    let id = error_make(mut vm, vm.protos.error_proto, "Parse Error: ${fault.why}", "Error")
+    vm_hold(mut vm, val_obj(id))
+    let (code, why) = (js_text(mut vm, fault.code), js_text(mut vm, fault.why))
+    lib_put(mut vm, id, "code", code)
+    lib_put(mut vm, id, "reason", why)
+    if !val_is_undef(packet) { lib_put(mut vm, id, "rawPacket", packet) }
+    val_obj(id)
+}
+
+priv fn link_fault(mut vm: Vm, link: Slot, fault: HttpFault, packet: Slot) -> bool needs { Js } {
+    link_set(mut vm, link, LINK_PHASE, val_int(LINK_GIVEN))
+    let error = parse_error(mut vm, fault, packet)
+    if !val_is_undef(link_get(vm, link, LINK_SERVER)) { server_client_error(mut vm, link, error) } else { client_parse_failed(mut vm, link, error) }
+}
+
+/// The most that a head may have, as the server or the request says.
+priv fn link_head_limit(mut vm: Vm, link: Slot) -> f64 needs { Js } {
+    let server = link_get(vm, link, LINK_SERVER)
+    let limit = own(mut vm, if val_is_undef(server) { link_get(vm, link, LINK_REQUEST) } else { server }, "maxHeaderSize")
+    if val_is_num(limit) && val_as_num(limit) > 0.0 { val_as_num(limit) } else { HEAD_AT_MOST }
+}
+
+/// Takes what has come. False if something threw.
+priv fn link_feed(mut vm: Vm, link: Slot, given: Slot) -> bool needs { Js } {
+    let data = given
+    let rest = link_get(vm, link, LINK_REST)
+    if !val_is_undef(rest) {
+        let (before, more) = (buf_range(mut vm, rest) ?? return false, buf_range(mut vm, given) ?? return false)
+        let whole = buf_view(vm, before).to_vec()
+        whole.push_bytes(buf_view(vm, more))
+        data = buf_made(mut vm, move whole)
+        vm_hold(mut vm, data)
+        link_set(mut vm, link, LINK_REST, SLOT_UNDEF)
+    }
+    let range = buf_range(mut vm, data) ?? return false
+    let at = 0u64
+    let length = range.to - range.from
+    while true {
+        let phase = link_phase(vm, link)
+        if phase == LINK_GIVEN { return true }
+        if at >= length { return true }
+        if phase == LINK_HEAD {
+            // An empty line before a request says nothing.
+            if buf_view(vm, range)[at] == 13u8 && at + 1 == length { return link_keep(mut vm, link, data, at) }
+            if buf_view(vm, range)[at] == 13u8 && buf_view(vm, range)[at + 1] == 10u8 { at += 2; continue }
+            if val_is_undef(link_get(vm, link, LINK_BEGAN)) { link_begin(mut vm, link) }
+            let limit = link_head_limit(mut vm, link)
+            let found = http_head_end(buf_view(vm, range)[at..length], 0)
+            let size = (found ?? (length - at)).to_f64()
+            if size > limit { return link_fault(mut vm, link, http_fault("HPE_HEADER_OVERFLOW", "Header overflow"), data) }
+            let .Some(end) = found else {
+                // What is no HTTP from the start need not come to an end.
+                if link_is_hopeless(buf_view(vm, range)[at..length], val_is_undef(link_get(vm, link, LINK_SERVER))) is .Some(fault) { return link_fault(mut vm, link, fault, data) }
+                return link_keep(mut vm, link, data, at)
+            }
+            let bytes = buf_view(vm, range)[at..at + end].to_vec()
+            at += end
+            if !link_head(mut vm, link, bytes, data, at) { return false }
+            continue
+        }
+        if phase == LINK_LENGTH || phase == LINK_CHUNK || phase == LINK_UNTIL_CLOSE {
+            let left = if phase == LINK_UNTIL_CLOSE { length - at } else { val_as_num(link_get(vm, link, LINK_LEFT)).to_u64() }
+            let taken = if left < length - at { left } else { length - at }
+            let whole = at == 0 && taken == length
+            let piece = if whole { data } else { js_call_method(mut vm, data, "subarray", [val_num(at.to_f64()), val_num((at + taken).to_f64())]) ?? return false }
+            at += taken
+            if phase != LINK_UNTIL_CLOSE {
+                link_set(mut vm, link, LINK_LEFT, val_num((left - taken).to_f64()))
+                if left == taken && phase == LINK_CHUNK { link_set(mut vm, link, LINK_PHASE, val_int(LINK_CHUNK_END)) }
+            }
+            if !link_push(mut vm, link, piece) { return false }
+            if phase == LINK_LENGTH && left == taken && !link_message_over(mut vm, link) { return false }
+            continue
+        }
+        if phase == LINK_CHUNK_END {
+            if length - at < 2 { return link_keep(mut vm, link, data, at) }
+            if buf_view(vm, range)[at] != 13u8 || buf_view(vm, range)[at + 1] != 10u8 { return link_fault(mut vm, link, http_fault("HPE_STRICT", "Expected LF after chunk data"), data) }
+            at += 2
+            link_set(mut vm, link, LINK_PHASE, val_int(LINK_SIZE))
+            continue
+        }
+        if phase == LINK_SIZE {
+            let .Some(end) = http_line_end(buf_view(vm, range)[0..length], at) else {
+                if length - at > CHUNK_LINE_AT_MOST { return link_fault(mut vm, link, http_fault("HPE_CHUNK_EXTENSIONS_OVERFLOW", "Chunk extensions overflow"), data) }
+                for i in at..length { if buf_view(vm, range)[i] == 10u8 { return link_fault(mut vm, link, http_fault("HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size"), data) } }
+                return link_keep(mut vm, link, data, at)
+            }
+            let size = try { http_chunk_size(buf_view(vm, range)[0..length], at, end)? } catch { fault => return link_fault(mut vm, link, fault, data) }
+            at = end + 2
+            link_set(mut vm, link, LINK_LEFT, val_num(size))
+            link_set(mut vm, link, LINK_PHASE, val_int(if size == 0.0 { LINK_TRAILERS } else { LINK_CHUNK }))
+            continue
+        }
+        if phase == LINK_TRAILERS {
+            let bytes = buf_view(vm, range)[at..length].to_vec()
+            if bytes.len() < 2 { return link_keep(mut vm, link, data, at) }
+            if bytes[0] == 13u8 && bytes[1] == 10u8 {
+                at += 2
+                if !link_message_over(mut vm, link) { return false }
+                continue
+            }
+            if bytes.len().to_f64() > link_head_limit(mut vm, link) { return link_fault(mut vm, link, http_fault("HPE_HEADER_OVERFLOW", "Header overflow"), data) }
+            let end = http_head_end(bytes, 0) ?? return link_keep(mut vm, link, data, at)
+            let head = try { http_trailers(bytes[0..end])? } catch { fault => return link_fault(mut vm, link, fault, data) }
+            let raw = http_raw_fields(mut vm, head, bytes)
+            put(mut vm, link_get(vm, link, LINK_MESSAGE), "rawTrailers", raw)
+            at += end
+            if !link_message_over(mut vm, link) { return false }
+            continue
+        }
+        // More than the answer: the connection is of no use any more.
+        return link_fault(mut vm, link, http_fault("HPE_INVALID_CONSTANT", "Expected HTTP/"), data)
+    }
+    true
+}
+
+/// What begins like nothing in HTTP.
+priv fn link_is_hopeless(bytes: [u8], is_client: bool) -> Option<HttpFault> {
+    if is_client {
+        let wanted = std.bytes.of_str("HTTP/")
+        for i in 0..5 { if i < bytes.len() && bytes[i] != wanted[i] { return .Some(http_fault("HPE_INVALID_CONSTANT", "Expected HTTP/")) } }
+        return .None
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] == 32u8 { return if i == 0 { .Some(http_fault("HPE_INVALID_METHOD", "Invalid method encountered")) } else { .None } }
+        if !http_is_token(bytes[i]) || i > 32 { return .Some(http_fault("HPE_INVALID_METHOD", "Invalid method encountered")) }
+    }
+    .None
+}
+
+priv fn link_keep(mut vm: Vm, link: Slot, data: Slot, at: u64) -> bool needs { Js } {
+    let rest = if at == 0 { data } else { js_call_method(mut vm, data, "subarray", [val_num(at.to_f64())]) ?? return false }
+    link_set(mut vm, link, LINK_REST, rest)
+    true
+}
+
+/// The first byte of a message has come.
+priv fn link_begin(mut vm: Vm, link: Slot) needs { std.sys.Clock } { link_set(mut vm, link, LINK_BEGAN, val_num(vm_now_ms().to_f64())) }
+
+/// `bytes` is a head, `data` all that came with it, and `at` where it ends in that.
+priv fn link_head(mut vm: Vm, link: Slot, bytes: Vec<u8>, data: Slot, at: u64) -> bool needs { Js } {
+    let is_server = !val_is_undef(link_get(vm, link, LINK_SERVER))
+    let head = try { http_head(bytes, is_server)? } catch { fault => return link_fault(mut vm, link, fault, data) }
+    if is_server { return server_head(mut vm, link, head, bytes, data, at) }
+    client_head(mut vm, link, head, bytes, data, at)
+}
+
+/// Gives a piece of the body to the message, and lets the connection wait if it has enough.
+priv fn link_push(mut vm: Vm, link: Slot, piece: Slot) -> bool needs { Js } {
+    let message = link_get(vm, link, LINK_MESSAGE)
+    let gone = js_get(mut vm, message, "destroyed") ?? return false
+    if ops_truthy(vm, gone) || own(mut vm, message, "_dumped") == SLOT_TRUE { return true }
+    let more = js_call_method(mut vm, message, "push", [piece]) ?? return false
+    if ops_truthy(vm, more) { return true }
+    js_call_method(mut vm, link_get(vm, link, LINK_SOCKET), "pause", []) is .Some(_)
+}
+
+/// Sets what is to come after a head.
+priv fn link_expect(mut vm: Vm, link: Slot, body: HttpBody) {
+    match body {
+        .Nothing => {}
+        .Length { of } => { link_set(mut vm, link, LINK_PHASE, val_int(LINK_LENGTH)); link_set(mut vm, link, LINK_LEFT, val_num(of)) }
+        .Chunked => link_set(mut vm, link, LINK_PHASE, val_int(LINK_SIZE))
+        .UntilClose => link_set(mut vm, link, LINK_PHASE, val_int(LINK_UNTIL_CLOSE))
+    }
+}
+
+/// The message is whole.
+priv fn link_message_over(mut vm: Vm, link: Slot) -> bool needs { Js } {
+    let message = link_get(vm, link, LINK_MESSAGE)
+    vm_hold(mut vm, message)
+    let is_server = !val_is_undef(link_get(vm, link, LINK_SERVER))
+    link_set(mut vm, link, LINK_MESSAGE, SLOT_UNDEF)
+    link_set(mut vm, link, LINK_BEGAN, SLOT_UNDEF)
+    link_set(mut vm, link, LINK_PHASE, val_int(if is_server { LINK_HEAD } else { LINK_IDLE }))
+    put(mut vm, message, "complete", SLOT_TRUE)
+    let gone = js_get(mut vm, message, "destroyed") ?? return false
+    if !ops_truthy(vm, gone) { let _ = js_call_method(mut vm, message, "push", [SLOT_NULL]) ?? return false }
+    is_server || client_answer_over(mut vm, link, message)
+}
+
+/// Whether a message wants its connection kept, by its version and what it says.
+priv fn head_keeps(head: HttpHead, bytes: [u8]) -> bool {
+    let keeps = head.minor == 1
+    for i in 0..head.names.len() {
+        if !http_same(bytes, head.names[i], "connection") { continue }
+        if http_lists(bytes, head.values[i], "close") { return false }
+        if http_lists(bytes, head.values[i], "keep-alive") { keeps = true }
+    }
+    keeps
+}
+
+/// Whether the connection is to become another protocol.
+priv fn head_upgrades(head: HttpHead, bytes: [u8]) -> bool {
+    let (has_upgrade, says_so) = (false, false)
+    for i in 0..head.names.len() {
+        if http_same(bytes, head.names[i], "upgrade") { has_upgrade = true }
+        if http_same(bytes, head.names[i], "connection") && http_lists(bytes, head.values[i], "upgrade") { says_so = true }
+    }
+    has_upgrade && says_so
+}
+
+/// The rest of what came, for the one who gets the connection.
+priv fn link_remains(mut vm: Vm, data: Slot, at: u64) -> Option<Slot> needs { Js } { js_call_method(mut vm, data, "subarray", [val_num(at.to_f64())]) }
