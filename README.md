@@ -117,3 +117,4 @@ leaves out on purpose, such as `Proxy`, private members and WebAssembly, and tha
 [Apache-2.0](LICENSE). PsychoScript (`pkg/bless`) is under the [MIT license](pkg/bless/LICENSE), and so are
 the files of [Node](https://github.com/nodejs/node) under `js/`, which say so. The helper functions for decorators are those of
 [TypeScript](https://github.com/microsoft/TypeScript) (Apache-2.0). `pkg/regex` and `pkg/rsa` come from [Blood](pkg/regex/LICENSE).
+[THIRD-PARTY.md](THIRD-PARTY.md) has the notices of the projects that parts of the library follow.
