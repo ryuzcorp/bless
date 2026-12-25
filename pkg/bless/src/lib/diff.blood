@@ -1,0 +1,623 @@
+/// `AssertionError` and the Myers diff behind `node:internal/assert_error`.
+namespace ps
+
+priv const DIFF_DEL: i8 = -1i8
+priv const DIFF_NOP: i8 = 0i8
+priv const DIFF_INS: i8 = 1i8
+
+priv const DIFF_NOP_COLLAPSE: u64 = 5u64
+priv const DIFF_MAX_SHORT_STR: u64 = 12u64
+priv const DIFF_MAX_LONG_STR: u64 = 512u64
+priv const DIFF_MAX_COPY_DEPTH: u32 = 64u32
+
+priv const ASSERT_NEW_ERR: i64 = 1
+priv const ASSERT_ERR_TO_STR: i64 = 2
+priv const ASSERT_ERR_INSPECT: i64 = 3
+priv const ASSERT_IS_ERR: i64 = 4
+
+priv struct DiffColors {
+    has: bool,
+    blue: str,
+    green: str,
+    white: str,
+    red: str,
+    gray: str,
+}
+
+priv fn diff_no_colors() -> DiffColors {
+    DiffColors { has: false, blue: "", green: "", white: "", red: "", gray: "" }
+}
+
+priv fn diff_refresh_colors(mut vm: Vm) -> DiffColors needs { Js } {
+    let has = false
+    let proc = vm_global_prop(mut vm, js_key(mut vm, "process")) ?? SLOT_UNDEF
+    if val_is_obj(proc) {
+        let env = js_get(mut vm, proc, "env") ?? SLOT_UNDEF
+        let force = if val_is_obj(env) { js_get(mut vm, env, "FORCE_COLOR") ?? SLOT_UNDEF } else { SLOT_UNDEF }
+        if !val_is_undef(force) {
+            let s = js_to_text(mut vm, force) ?? ""
+            has = s != "0"
+        } else {
+            let stderr = js_get(mut vm, proc, "stderr") ?? SLOT_UNDEF
+            if val_is_obj(stderr) {
+                let is_tty = js_get(mut vm, stderr, "isTTY") ?? SLOT_UNDEF
+                if is_tty == SLOT_TRUE {
+                    let cd = js_call_method(mut vm, stderr, "getColorDepth", []) ?? SLOT_UNDEF
+                    if val_is_num(cd) && val_as_num(cd) > 2.0 { has = true }
+                }
+            }
+        }
+        let _ = js_catch(mut vm)
+    }
+    if !has { return diff_no_colors() }
+    DiffColors {
+        has: true,
+        blue: "\x1b[34m",
+        green: "\x1b[32m",
+        white: "\x1b[39m",
+        red: "\x1b[31m",
+        gray: "\x1b[90m",
+    }
+}
+
+priv fn diff_term_cols(mut vm: Vm) -> u64 needs { Js } {
+    let proc = vm_global_prop(mut vm, js_key(mut vm, "process")) ?? return 80u64
+    if !val_is_obj(proc) { return 80u64 }
+    let stderr = js_get(mut vm, proc, "stderr") ?? SLOT_UNDEF
+    if val_is_obj(stderr) {
+        let is_tty = js_get(mut vm, stderr, "isTTY") ?? SLOT_UNDEF
+        if is_tty == SLOT_TRUE {
+            let cols = js_get(mut vm, stderr, "columns") ?? SLOT_UNDEF
+            if val_is_num(cols) && val_as_num(cols) > 0.0 {
+                let _ = js_catch(mut vm)
+                return val_as_num(cols).to_u64()
+            }
+        }
+    }
+    let _ = js_catch(mut vm)
+    80u64
+}
+
+// ---------------------------------------------------------------------------
+// Myers diff
+// ---------------------------------------------------------------------------
+
+priv fn diff_lines_eq(a: str, b: str, comma: bool) -> bool {
+    if a == b { return true }
+    if !comma { return false }
+    (a.len() + 1u64 == b.len() && b.ends_with(",") && b.starts_with(a)) ||
+        (b.len() + 1u64 == a.len() && a.ends_with(",") && a.starts_with(b))
+}
+
+priv fn diff_myers(mut vm: Vm, actual: Vec<str>, expected: Vec<str>, comma: bool) -> Option<Vec<(i8, str)>> needs { Js } {
+    let len_a = actual.len()
+    let len_b = expected.len()
+    let max = len_a + len_b
+    if max > 2_147_483_647u64 {
+        let _ = lib_out_of_range(mut vm, "myersDiff input size", "< 2^31", val_num(max.to_f64()))
+        return .None
+    }
+    let imax = max.to_i64()
+    let v = Vec.filled(2u64 * max + 1u64, 0i32)
+    let trace: Vec<Vec<i32>> = []
+    for d in 0..(max + 1u64) {
+        trace.push(v.clone())
+        let id = d.to_i64()
+        let k = -id
+        while k <= id {
+            let off = (k + imax).to_u64()
+            let prev = if off > 0u64 { v[off - 1u64] } else { 0i32 }
+            let next = if off + 1u64 < v.len() { v[off + 1u64] } else { 0i32 }
+            let x = (if k == -id || (k != id && prev < next) { next } else { prev + 1i32 }).to_i64()
+            let y = x - k
+            while x >= 0 && y >= 0 && x.to_u64() < len_a && y.to_u64() < len_b && diff_lines_eq(actual[x.to_u64()], expected[y.to_u64()], comma) {
+                x += 1
+                y += 1
+            }
+            v[off] = x.to_i32()
+            if x >= len_a.to_i64() && y >= len_b.to_i64() {
+                return .Some(diff_backtrack(trace, actual, expected, comma))
+            }
+            k += 2
+        }
+    }
+    .Some([])
+}
+
+priv fn diff_backtrack(trace: Vec<Vec<i32>>, actual: Vec<str>, expected: Vec<str>, comma: bool) -> Vec<(i8, str)> {
+    let imax = (actual.len() + expected.len()).to_i64()
+    let x = actual.len().to_i64()
+    let y = expected.len().to_i64()
+    let out: Vec<(i8, str)> = []
+    let level = trace.len()
+    while level > 0u64 {
+        level -= 1u64
+        let v = trace[level]
+        let id = level.to_i64()
+        let k = x - y
+        let off = (k + imax).to_u64()
+        let prev = if off > 0u64 { v[off - 1u64] } else { 0i32 }
+        let next = if off + 1u64 < v.len() { v[off + 1u64] } else { 0i32 }
+        let pk = if k == -id || (k != id && prev < next) { k + 1 } else { k - 1 }
+        let px = v[(pk + imax).to_u64()].to_i64()
+        let py = px - pk
+        while x > px && y > py {
+            let item = actual[(x - 1).to_u64()].clone()
+            let val = if comma && !item.ends_with(",") { expected[(y - 1).to_u64()].clone() } else { item }
+            out.push((DIFF_NOP, val))
+            x -= 1
+            y -= 1
+        }
+        if level > 0u64 {
+            if x > px {
+                x -= 1
+                out.push((DIFF_INS, actual[x.to_u64()].clone()))
+            } else {
+                y -= 1
+                out.push((DIFF_DEL, expected[y.to_u64()].clone()))
+            }
+        }
+    }
+    out
+}
+
+priv fn diff_print_simple(diff: Vec<(i8, str)>, c: DiffColors) -> str {
+    let out = "\n"
+    let i = diff.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (op, val) = diff[i]
+        let col = if op == DIFF_INS { c.green } else if op == DIFF_DEL { c.red } else { c.white }
+        out.push("${col}${val}${c.white}")
+    }
+    out
+}
+
+priv fn diff_print_myers(diff: Vec<(i8, str)>, op_name: str, c: DiffColors) -> (str, bool) {
+    let out = ""
+    let skipped = false
+    let nops = 0u64
+    let i = diff.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (op, val) = diff[i]
+        let has_prev = i + 1u64 < diff.len()
+        let prev_nop = has_prev && diff[i + 1u64].0 == DIFF_NOP
+        if prev_nop && op != DIFF_NOP {
+            if nops == DIFF_NOP_COLLAPSE + 1u64 {
+                out.push("${c.white}  ${diff[i + 1u64].1}\n")
+            } else if nops == DIFF_NOP_COLLAPSE + 2u64 {
+                out.push("${c.white}  ${diff[i + 2u64].1}\n")
+                out.push("${c.white}  ${diff[i + 1u64].1}\n")
+            } else if nops >= DIFF_NOP_COLLAPSE + 3u64 {
+                out.push("${c.blue}...${c.white}\n")
+                out.push("${c.white}  ${diff[i + 1u64].1}\n")
+                skipped = true
+            }
+            nops = 0u64
+        }
+        if op == DIFF_INS {
+            if op_name == "partialDeepStrictEqual" {
+                let mark = if c.has { " " } else { "+" }
+                out.push("${c.gray}${mark} ${val}${c.white}\n")
+            } else {
+                out.push("${c.green}+${c.white} ${val}\n")
+            }
+        } else if op == DIFF_DEL {
+            out.push("${c.red}-${c.white} ${val}\n")
+        } else {
+            if nops < DIFF_NOP_COLLAPSE { out.push("${c.white}  ${val}\n") }
+            nops += 1u64
+        }
+    }
+    ("\n${diff_trim_end(out)}", skipped)
+}
+
+priv fn diff_slice(s: str, from: u64, to: u64) -> str {
+    let end = if to < s.len() { to } else { s.len() }
+    let bytes: Vec<u8> = []
+    for i in from..end { bytes.push(s.byte(i)) }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn diff_trim_end(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { end -= 1u64 } else { break }
+    }
+    if end == s.len() { s.clone() } else { diff_slice(s, 0u64, end) }
+}
+
+priv fn diff_split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == 10u8 {
+            out.push(diff_slice(s, start, i))
+            start = i + 1u64
+        }
+    }
+    out.push(diff_slice(s, start, s.len()))
+    out
+}
+
+priv fn diff_split_chars(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let w = if b < 0x80u8 { 1u64 } else if (b & 0xe0u8) == 0xc0u8 { 2u64 } else if (b & 0xf0u8) == 0xe0u8 { 3u64 } else { 4u64 }
+        let end = if i + w <= s.len() { i + w } else { s.len() }
+        out.push(diff_slice(s, i, end))
+        i = end
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Formatting diffs and messages
+// ---------------------------------------------------------------------------
+
+priv fn diff_readable_op(op: str) -> str {
+    match op {
+        "deepStrictEqual" => "Expected values to be strictly deep-equal:"
+        "partialDeepStrictEqual" => "Expected values to be partially and strictly deep-equal:"
+        "strictEqual" => "Expected values to be strictly equal:"
+        "strictEqualObject" => "Expected \"actual\" to be reference-equal to \"expected\":"
+        "deepEqual" => "Expected values to be loosely deep-equal:"
+        "notDeepStrictEqual" => "Expected \"actual\" not to be strictly deep-equal to:"
+        "notStrictEqual" => "Expected \"actual\" to be strictly unequal to:"
+        "notStrictEqualObject" => "Expected \"actual\" not to be reference-equal to \"expected\":"
+        "notDeepEqual" => "Expected \"actual\" not to be loosely deep-equal to:"
+        "notIdentical" => "Values have same structure but are not reference-equal:"
+        "notDeepEqualUnequal" => "Expected values not to be loosely deep-equal:"
+        _ => ""
+    }
+}
+
+priv fn diff_has_custom_diff(op: str) -> bool {
+    op == "deepStrictEqual" || op == "strictEqual" || op == "partialDeepStrictEqual"
+}
+
+priv fn diff_inspect(mut vm: Vm, val: Slot) -> Option<str> needs { Js } {
+    let opts = js_object(mut vm)
+    let _ = js_set(mut vm, val_obj(opts), "compact", SLOT_FALSE)
+    let _ = js_set(mut vm, val_obj(opts), "customInspect", SLOT_FALSE)
+    let _ = js_set(mut vm, val_obj(opts), "depth", val_int(1000))
+    let _ = js_set(mut vm, val_obj(opts), "maxArrayLength", SLOT_INF)
+    let _ = js_set(mut vm, val_obj(opts), "showHidden", SLOT_FALSE)
+    let _ = js_set(mut vm, val_obj(opts), "showProxy", SLOT_FALSE)
+    let _ = js_set(mut vm, val_obj(opts), "sorted", SLOT_TRUE)
+    let _ = js_set(mut vm, val_obj(opts), "getters", SLOT_TRUE)
+    let r = val_str(inspect_value_entry(mut vm, [val, val_obj(opts)]) ?? return .None)
+    js_to_text(mut vm, r)
+}
+
+priv fn diff_inspect_with(mut vm: Vm, val: Slot, ctx: Slot) -> Option<Slot> needs { Js } {
+    let opts = js_object(mut vm)
+    if val_is_obj(ctx) {
+        let keys = ops_own_keys_full(mut vm, val_as_id(ctx), false, true) ?? return .None
+        for pk in keys {
+            let v = js_get_key(mut vm, ctx, pk.key, pk.is_sym) ?? return .None
+            obj_define_prop(mut vm.heap, opts, pk.key, pk.is_sym, v, PROP_DEFAULT)
+        }
+    }
+    let _ = js_set(mut vm, val_obj(opts), "customInspect", SLOT_FALSE)
+    let _ = js_set(mut vm, val_obj(opts), "depth", val_int(0))
+    .Some(val_str(inspect_value_entry(mut vm, [val, val_obj(opts)]) ?? return .None))
+}
+
+priv fn diff_check_op(vm: Vm, actual: Slot, expected: Slot, op: str) -> str {
+    if op != "strictEqual" { return op.clone() }
+    let both_obj = val_is_obj(actual) && !ops_is_callable(vm, actual) && val_is_obj(expected) && !ops_is_callable(vm, expected)
+    let both_fn = ops_is_callable(vm, actual) && ops_is_callable(vm, expected)
+    if both_obj || both_fn { "strictEqualObject" } else { op.clone() }
+}
+
+priv fn diff_stacked(actual: str, expected: str, is_str: bool, cols: u64, c: DiffColors) -> str {
+    let out = "\n${c.green}+${c.white} ${actual}\n${c.red}- ${c.white}${expected}"
+    if is_str && actual.len() + expected.len() <= cols {
+        let i = 0u64
+        let n = if actual.len() < expected.len() { actual.len() } else { expected.len() }
+        while i < n && actual.byte(i) == expected.byte(i) { i += 1u64 }
+        if i < actual.len() && i >= 3u64 {
+            let pad = ""
+            for _ in 0..(i + 2u64) { pad.push(" ") }
+            out.push("\n${pad}^")
+        }
+    }
+    out
+}
+
+priv fn diff_simple(mut vm: Vm, orig_a: Slot, actual: str, orig_b: Slot, expected: str, c: DiffColors) -> Option<(str, str)> needs { Js } {
+    let total = actual.len() + expected.len()
+    if val_is_str(orig_a) && total >= 2u64 { total -= 2u64 }
+    if val_is_str(orig_b) && total >= 2u64 { total -= 2u64 }
+    let both_zero = val_is_num(orig_a) && val_as_num(orig_a) == 0.0 && val_is_num(orig_b) && val_as_num(orig_b) == 0.0
+    if total <= DIFF_MAX_SHORT_STR && !both_zero {
+        return .Some(("${actual} !== ${expected}", ""))
+    }
+    let is_str = val_is_str(orig_a) && val_is_str(orig_b)
+    if is_str && c.has {
+        let header = "${c.green}actual${c.white} ${c.red}expected${c.white}"
+        let d = diff_myers(mut vm, diff_split_chars(actual), diff_split_chars(expected), false) ?? return .None
+        return .Some((diff_print_simple(d, c), header))
+    }
+    let cols = diff_term_cols(mut vm)
+    let header = "${c.green}+ actual${c.white} ${c.red}- expected${c.white}"
+    .Some((diff_stacked(actual, expected, is_str, cols, c), header))
+}
+
+priv fn diff_create_err(mut vm: Vm, actual: Slot, expected: Slot, raw_op: str, custom_msg: Slot, diff_type: str, c: DiffColors) -> Option<str> needs { Js } {
+    let op = diff_check_op(vm, actual, expected, raw_op)
+    let insp_a = diff_inspect(mut vm, actual) ?? return .None
+    let insp_b = diff_inspect(mut vm, expected) ?? return .None
+    let lines_a = diff_split_lines(insp_a)
+    let lines_b = diff_split_lines(insp_b)
+    let is_simple = lines_a.len() <= 1u64 && lines_b.len() <= 1u64 && (!val_is_obj(actual) || !val_is_obj(expected))
+    let header = "${c.green}+ actual${c.white} ${c.red}- expected${c.white}"
+    let skipped = false
+    let msg = ""
+    if is_simple {
+        let (m, h) = diff_simple(mut vm, actual, lines_a[0], expected, lines_b[0], c) ?? return .None
+        msg = m
+        header = h
+    } else if insp_a == insp_b {
+        op = "notIdentical"
+        header = ""
+        if lines_a.len() > 50u64 && diff_type != "full" {
+            let joined = ""
+            for i in 0..50u64 {
+                if i > 0u64 { joined.push("\n") }
+                joined.push(lines_a[i])
+            }
+            msg = "${joined}\n...}"
+            skipped = true
+        } else {
+            msg = insp_a
+        }
+    } else {
+        let comma = val_is_obj(actual)
+        let d = diff_myers(mut vm, lines_a, lines_b, comma) ?? return .None
+        let (m, sk) = diff_print_myers(d, op, c)
+        msg = m
+        skipped = sk
+        if op == "partialDeepStrictEqual" {
+            let mark = if c.has { "" } else { "+ " }
+            header = "${c.gray}${mark}actual${c.white} ${c.red}- expected${c.white}"
+        }
+    }
+    let title = if val_is_nullish(custom_msg) || (val_is_str(custom_msg) && str_len_utf16(vm.strs, val_as_id(custom_msg)) == 0) {
+        diff_readable_op(op)
+    } else {
+        js_to_text(mut vm, custom_msg) ?? return .None
+    }
+    let skip_line = if skipped { "\n... Skipped lines" } else { "" }
+    .Some("${title}\n${header}${skip_line}\n${msg}\n")
+}
+
+priv fn diff_add_ellipsis(s: str) -> str {
+    let nl = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == 10u8 {
+            nl += 1u64
+            if nl == 10u64 { return "${diff_slice(s, 0u64, i)}\n..." }
+        }
+    }
+    if s.len() > DIFF_MAX_LONG_STR { return "${diff_slice(s, DIFF_MAX_LONG_STR, s.len())}..." }
+    s.clone()
+}
+
+priv fn diff_copy_error(mut vm: Vm, source: Slot, depth: u32) -> Option<Slot> needs { Js } {
+    if depth >= DIFF_MAX_COPY_DEPTH { return .Some(source) }
+    let proto = ops_get_prototype_of(mut vm, source) ?? return .None
+    let proto_id = if val_is_obj(proto) { val_as_id(proto).to_i32() } else { -1i32 }
+    let target = bi_core_new_object(mut vm, proto_id)
+    let t_slot = val_obj(target)
+    vm_hold(mut vm, t_slot)
+    let keys = ops_own_keys_full(mut vm, val_as_id(source), false, true) ?? return .None
+    for pk in keys {
+        let v = js_get_key(mut vm, source, pk.key, pk.is_sym) ?? return .None
+        obj_define_prop(mut vm.heap, target, pk.key, pk.is_sym, v, PROP_DEFAULT)
+    }
+    let msg = js_get_key(mut vm, source, ATOM_MESSAGE, false) ?? return .None
+    obj_define_prop(mut vm.heap, target, ATOM_MESSAGE, false, msg, 0u8)
+    let cause_key = js_key(mut vm, "cause")
+    let has_cause = eq_has_own(mut vm, source, cause_key, false) ?? return .None
+    if has_cause {
+        let cause = js_get_key(mut vm, source, cause_key, false) ?? return .None
+        let is_err = eq_is_error_val(mut vm, cause) ?? return .None
+        if is_err { cause = diff_copy_error(mut vm, cause, depth + 1u32) ?? return .None }
+        obj_define_prop(mut vm.heap, target, cause_key, false, cause, 0u8)
+    }
+    .Some(t_slot)
+}
+
+priv fn diff_join_lines(lines: Vec<str>, count: u64) -> str {
+    let out = ""
+    for i in 0..count {
+        if i > 0u64 { out.push("\n") }
+        out.push(lines[i])
+    }
+    out
+}
+
+priv fn diff_truncate(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    "${diff_slice(s, 0u64, max_len - 3u64)}..."
+}
+
+priv fn diff_build_message(mut vm: Vm, actual: Slot, expected: Slot, op: str, msg_arg: Slot, diff_type: str, c: DiffColors) -> Option<str> needs { Js } {
+    if !val_is_nullish(msg_arg) {
+        if diff_has_custom_diff(op) { return diff_create_err(mut vm, actual, expected, op, msg_arg, diff_type, c) }
+        return js_to_text(mut vm, msg_arg)
+    }
+    if diff_has_custom_diff(op) {
+        return diff_create_err(mut vm, actual, expected, op, SLOT_UNDEF, diff_type, c)
+    }
+    if op == "notDeepStrictEqual" || op == "notStrictEqual" {
+        let base = diff_readable_op(op)
+        if op == "notStrictEqual" && val_is_obj(actual) { base = diff_readable_op("notStrictEqualObject") }
+        let insp = diff_inspect(mut vm, actual) ?? return .None
+        let lines = diff_split_lines(insp)
+        if lines.len() > 50u64 && diff_type != "full" {
+            let out = diff_join_lines(lines, 46u64)
+            return .Some("${base}\n\n${out}\n${c.blue}...${c.white}\n")
+        }
+        if lines.len() == 1u64 {
+            let sep = if lines[0].len() > 5u64 { "\n\n" } else { " " }
+            return .Some("${base}${sep}${lines[0]}")
+        }
+        return .Some("${base}\n\n${insp}\n")
+    }
+    let res = diff_inspect(mut vm, actual) ?? return .None
+    let other = diff_inspect(mut vm, expected) ?? return .None
+    let known = diff_readable_op(op)
+    if op == "notDeepEqual" && res == other {
+        let out = "${known}\n\n${res}"
+        return .Some(if diff_type != "full" { diff_truncate(out, 1024u64) } else { out })
+    }
+    if diff_type != "full" {
+        res = diff_truncate(res, DIFF_MAX_LONG_STR)
+        other = diff_truncate(other, DIFF_MAX_LONG_STR)
+    }
+    if op == "deepEqual" { return .Some("${known}\n\n${res}\n\nshould loosely deep-equal\n\n${other}") }
+    let unequal = diff_readable_op("${op}Unequal")
+    if unequal != "" { return .Some("${unequal}\n\n${res}\n\nshould not loosely deep-equal\n\n${other}") }
+    .Some("${res} ${op} ${other}")
+}
+
+// ---------------------------------------------------------------------------
+// `AssertionError` class
+// ---------------------------------------------------------------------------
+
+priv fn lib_assert_error_install(mut vm: Vm) -> Slot needs { Js } {
+    let existing = js_kept(mut vm, "assert_error_ctor")
+    if val_is_obj(existing) { return existing }
+    let error_ctor = eq_proto_ctor(vm, vm.protos.error_proto)
+    let (ctor, proto) = js_class(mut vm, "AssertionError", CLASS_ASSERTION_ERROR, lib_data(LIB_ASSERT, ASSERT_NEW_ERR, 0), 1u8, error_ctor)
+    let _ = obj_delete_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true)
+    js_method(mut vm, proto, "toString", lib_data(LIB_ASSERT, ASSERT_ERR_TO_STR, 0), 0u8, false)
+    let custom = val_sym(inspect_custom_symbol(mut vm))
+    if val_is_sym(custom) {
+        let fn_val = bi_core_new_native(mut vm, "[nodejs.util.inspect.custom]", BI_LIB, lib_data(LIB_ASSERT, ASSERT_ERR_INSPECT, 0), 2u8, false)
+        obj_define_prop(mut vm.heap, proto, val_as_id(custom), true, fn_val, PROP_HIDDEN)
+    }
+    js_keep(mut vm, "assert_error_ctor", ctor)
+    ctor
+}
+
+priv fn lib_assert_error_open(mut vm: Vm) -> Slot needs { Js } {
+    let ctor = lib_assert_error_install(mut vm)
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "AssertionError", ctor)
+    lib_put_function(mut vm, out, "isError", lib_data(LIB_ASSERT, ASSERT_IS_ERR, 0), 1u8)
+    val_obj(out)
+}
+
+priv fn assert_err_new(mut vm: Vm, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "AssertionError") { return SLOT_UNDEF }
+    let nt = ops_take_new_target(mut vm)
+    let opts = bi_core_arg(args, 0)
+    if !val_is_obj(opts) || bi_arr_is_array(vm, opts) || ops_is_callable(vm, opts) {
+        return lib_wrong_type(mut vm, "options", "Object", opts)
+    }
+    let msg_arg = js_get(mut vm, opts, "message") ?? return SLOT_UNDEF
+    let op_arg = js_get(mut vm, opts, "operator") ?? return SLOT_UNDEF
+    let start_fn = js_get(mut vm, opts, "stackStartFn") ?? return SLOT_UNDEF
+    if val_is_undef(start_fn) { start_fn = js_get(mut vm, opts, "stackStartFunction") ?? return SLOT_UNDEF }
+    let details = js_get(mut vm, opts, "details") ?? return SLOT_UNDEF
+    let diff_arg = js_get(mut vm, opts, "diff") ?? return SLOT_UNDEF
+    let diff_type = if val_is_undef(diff_arg) { "simple" } else { js_to_text(mut vm, diff_arg) ?? return SLOT_UNDEF }
+    let actual = js_get(mut vm, opts, "actual") ?? return SLOT_UNDEF
+    let expected = js_get(mut vm, opts, "expected") ?? return SLOT_UNDEF
+    let op = if val_is_undef(op_arg) { "" } else { js_to_text(mut vm, op_arg) ?? return SLOT_UNDEF }
+
+    let error_ctor = eq_proto_ctor(vm, vm.protos.error_proto)
+    let saved_limit = js_get(mut vm, error_ctor, "stackTraceLimit") ?? return SLOT_UNDEF
+    let _ = js_set(mut vm, error_ctor, "stackTraceLimit", val_int(0))
+    let c = if val_is_nullish(msg_arg) { diff_refresh_colors(mut vm) } else { diff_no_colors() }
+    if val_is_nullish(msg_arg) && val_is_obj(actual) && val_is_obj(expected) {
+        let ha = eq_has_key_any(mut vm, actual, "stack")
+        let hb = eq_has_key_any(mut vm, expected, "stack")
+        let ea = eq_is_error_val(mut vm, actual) ?? false
+        let eb = eq_is_error_val(mut vm, expected) ?? false
+        if ha && hb && ea && eb {
+            actual = diff_copy_error(mut vm, actual, 0u32) ?? actual
+            expected = diff_copy_error(mut vm, expected, 0u32) ?? expected
+        }
+    }
+    let msg_text = diff_build_message(mut vm, actual, expected, op, msg_arg, diff_type, c)
+    let _ = js_set(mut vm, error_ctor, "stackTraceLimit", saved_limit)
+    let text = msg_text ?? return SLOT_UNDEF
+
+    let proto_slot = js_kept(mut vm, "class ${CLASS_ASSERTION_ERROR}")
+    let proto = if val_is_obj(proto_slot) { val_as_id(proto_slot) } else { vm.protos.error_proto }
+    let kind_id = js_key(mut vm, "Error")
+    let msg_id = str_alloc(mut vm.strs, text)
+    let id = heap_alloc_error(mut vm.heap, proto.to_i32(), kind_id, msg_id)
+    let err = val_obj(id)
+    vm_hold(mut vm, err)
+    obj_define_prop(mut vm.heap, id, ATOM_MESSAGE, false, val_str(msg_id), PROP_HIDDEN)
+    let gen = val_is_undef(msg_arg) || val_is_null(msg_arg) || (val_is_str(msg_arg) && str_len_utf16(vm.strs, val_as_id(msg_arg)) == 0) || (val_is_bool(msg_arg) && !val_as_bool(msg_arg))
+    obj_define_prop(mut vm.heap, id, js_key(mut vm, "generatedMessage"), false, val_bool(gen), PROP_DEFAULT)
+    obj_define_prop(mut vm.heap, id, ATOM_NAME, false, js_text(mut vm, "AssertionError [ERR_ASSERTION]"), PROP_HIDDEN)
+    obj_define_prop(mut vm.heap, id, js_key(mut vm, "code"), false, js_text(mut vm, "ERR_ASSERTION"), PROP_DEFAULT)
+    if !val_is_nullish(details) && val_is_obj(details) {
+        obj_define_prop(mut vm.heap, id, js_key(mut vm, "actual"), false, SLOT_UNDEF, PROP_DEFAULT)
+        obj_define_prop(mut vm.heap, id, js_key(mut vm, "expected"), false, SLOT_UNDEF, PROP_DEFAULT)
+        obj_define_prop(mut vm.heap, id, js_key(mut vm, "operator"), false, SLOT_UNDEF, PROP_DEFAULT)
+        let dlen = val_as_num(js_get(mut vm, details, "length") ?? val_int(0)).to_u64()
+        for i in 0..dlen {
+            let item = js_at(mut vm, details, i) ?? return SLOT_UNDEF
+            for f in ["message", "actual", "expected", "operator", "stack"] {
+                let fv = js_get(mut vm, item, f) ?? return SLOT_UNDEF
+                let key = if f == "stack" { "stack trace ${i}" } else { "${f} ${i}" }
+                obj_define_prop(mut vm.heap, id, js_key(mut vm, key), false, fv, PROP_DEFAULT)
+            }
+        }
+    } else {
+        obj_define_prop(mut vm.heap, id, js_key(mut vm, "actual"), false, actual, PROP_DEFAULT)
+        obj_define_prop(mut vm.heap, id, js_key(mut vm, "expected"), false, expected, PROP_DEFAULT)
+        obj_define_prop(mut vm.heap, id, js_key(mut vm, "operator"), false, if val_is_undef(op_arg) { SLOT_UNDEF } else { op_arg }, PROP_DEFAULT)
+    }
+    let cap_args: Vec<Slot> = if ops_is_callable(vm, start_fn) { [err, start_fn] } else { [err] }
+    let _ = bi_core_capture_stack_trace(mut vm, cap_args)
+    let _ = js_get(mut vm, err, "stack")
+    obj_define_prop(mut vm.heap, id, ATOM_NAME, false, js_text(mut vm, "AssertionError"), PROP_HIDDEN)
+    obj_define_prop(mut vm.heap, id, js_key(mut vm, "diff"), false, js_text(mut vm, diff_type), PROP_DEFAULT)
+    ops_over_target(mut vm, nt, err)
+}
+
+priv fn eq_has_key_any(mut vm: Vm, obj: Slot, name: str) -> bool needs { Js } {
+    let key = js_key(mut vm, name)
+    let r = ops_in(mut vm, val_str(key), obj)
+    match r { .Some(b) => b, .None => { let _ = js_catch(mut vm); false } }
+}
+
+priv fn assert_err_to_string(mut vm: Vm, this_val: Slot) -> Slot needs { Js } {
+    let name = js_get(mut vm, this_val, "name") ?? return SLOT_UNDEF
+    let code = js_get(mut vm, this_val, "code") ?? return SLOT_UNDEF
+    let msg = js_get(mut vm, this_val, "message") ?? return SLOT_UNDEF
+    let ns = js_to_text(mut vm, name) ?? return SLOT_UNDEF
+    let cs = js_to_text(mut vm, code) ?? return SLOT_UNDEF
+    let ms = js_to_text(mut vm, msg) ?? return SLOT_UNDEF
+    js_text(mut vm, "${ns} [${cs}]: ${ms}")
+}
+
+priv fn assert_err_inspect(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let ctx = bi_core_arg(args, 1)
+    let tmp_a = js_get(mut vm, this_val, "actual") ?? return SLOT_UNDEF
+    let tmp_e = js_get(mut vm, this_val, "expected") ?? return SLOT_UNDEF
+    if val_is_str(tmp_a) {
+        let _ = js_set(mut vm, this_val, "actual", js_text(mut vm, diff_add_ellipsis(str_get_utf8(vm.strs, val_as_id(tmp_a)))))
+    }
+    if val_is_str(tmp_e) {
+        let _ = js_set(mut vm, this_val, "expected", js_text(mut vm, diff_add_ellipsis(str_get_utf8(vm.strs, val_as_id(tmp_e)))))
+    }
+    let res = diff_inspect_with(mut vm, this_val, ctx)
+    let _ = js_set(mut vm, this_val, "actual", tmp_a)
+    let _ = js_set(mut vm, this_val, "expected", tmp_e)
+    res ?? SLOT_UNDEF
+}

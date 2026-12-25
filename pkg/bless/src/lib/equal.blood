@@ -1,0 +1,1251 @@
+/// Deep equality (`node:internal/equal`): strict, loose and partial comparison over VM values.
+///
+/// Acyclic calls run without a cycle memo and retry with one only when depth reaches `EQ_MAX_DEPTH`.
+namespace ps
+
+priv const EQ_LOOSE: u8 = 0u8
+priv const EQ_STRICT: u8 = 1u8
+priv const EQ_PARTIAL: u8 = 2u8
+
+priv const EQ_FALSE: u8 = 0u8
+priv const EQ_TRUE: u8 = 1u8
+priv const EQ_ERR: u8 = 2u8
+priv const EQ_CYCLE: u8 = 3u8
+
+priv const EQ_ITER_NONE: u8 = 0u8
+priv const EQ_ITER_ARRAY: u8 = 1u8
+priv const EQ_ITER_SET: u8 = 2u8
+priv const EQ_ITER_MAP: u8 = 3u8
+
+priv const EQ_MAX_DEPTH: u32 = 32u32
+
+priv const EQUAL_DEEP: i64 = 0
+priv const EQUAL_PARTIAL: i64 = 1
+
+/// Cycle-tracking state, mirroring Node's lazy two-pair fast path before allocating a set.
+priv struct EqMemo {
+    active: bool,
+    has_ab: bool,
+    has_set: bool,
+    deep: bool,
+    a: Slot,
+    b: Slot,
+    c: Slot,
+    d: Slot,
+    seen: Map<u32, bool>,
+    depth: u32,
+}
+
+priv fn eq_memo_new(active: bool) -> EqMemo {
+    EqMemo {
+        active, has_ab: false, has_set: false, deep: false,
+        a: SLOT_UNDEF, b: SLOT_UNDEF, c: SLOT_UNDEF, d: SLOT_UNDEF,
+        seen: Map.new<u32, bool>(), depth: 0u32,
+    }
+}
+
+priv fn equal_data(op: i64) -> i64 { lib_data(LIB_EQUAL, op, 0) }
+
+priv fn lib_equal_open(mut vm: Vm, _extra: Slot) -> Slot {
+    let out = js_object(mut vm)
+    lib_put_function(mut vm, out, "deepEqual", equal_data(EQUAL_DEEP), 3u8)
+    lib_put_function(mut vm, out, "partialEqual", equal_data(EQUAL_PARTIAL), 2u8)
+    val_obj(out)
+}
+
+priv fn lib_equal(mut vm: Vm, op: i64, _detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let a = bi_core_arg(args, 0)
+    let b = bi_core_arg(args, 1)
+    let mode = if op == EQUAL_PARTIAL { EQ_PARTIAL } else if ops_truthy(vm, bi_core_arg(args, 2)) { EQ_LOOSE } else { EQ_STRICT }
+    let r = eq_top(mut vm, a, b, mode)
+    if r == EQ_ERR { return SLOT_UNDEF }
+    val_bool(r == EQ_TRUE)
+}
+
+priv fn eq_top(mut vm: Vm, a: Slot, b: Slot, mode: u8) -> u8 needs { Js } {
+    let always_track = js_kept(mut vm, "equal_cycles") == SLOT_TRUE
+    if always_track {
+        let tracked = eq_memo_new(true)
+        return eq_inner(mut vm, a, b, mode, mut tracked)
+    }
+    let memo = eq_memo_new(false)
+    let r = eq_inner(mut vm, a, b, mode, mut memo)
+    if r != EQ_CYCLE { return r }
+    js_keep(mut vm, "equal_cycles", SLOT_TRUE)
+    let tracked = eq_memo_new(true)
+    eq_inner(mut vm, a, b, mode, mut tracked)
+}
+
+priv fn eq_live(vm: Vm, id: u32) -> bool {
+    let at = id.to_u64()
+    at < vm.heap.objs.len() && vm.heap.objs[at].alive
+}
+
+priv fn eq_kind(vm: Vm, id: u32) -> u8 {
+    if !eq_live(vm, id) { return KIND_ORDINARY }
+    vm.heap.objs[id.to_u64()].kind
+}
+
+priv fn eq_bool(b: bool) -> u8 { if b { EQ_TRUE } else { EQ_FALSE } }
+
+priv fn eq_unwrap(vm: Vm, s: Slot) -> Slot {
+    if val_is_lbl(s) { lbl_see_through(vm, s) } else { s }
+}
+
+priv fn eq_is_obj(s: Slot) -> bool { val_is_obj(s) }
+
+priv fn eq_same_num(a: f64, b: f64, mode: u8) -> bool {
+    if a == b {
+        return a != 0.0 || val_is_neg_zero(a) == val_is_neg_zero(b) || mode == EQ_LOOSE
+    }
+    std.f64.is_nan(a) && std.f64.is_nan(b)
+}
+
+priv fn eq_inner(mut vm: Vm, raw1: Slot, raw2: Slot, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let v1 = eq_unwrap(vm, raw1)
+    let v2 = eq_unwrap(vm, raw2)
+    if val_is_num(v1) && val_is_num(v2) {
+        return eq_bool(eq_same_num(val_as_num(v1), val_as_num(v2), mode))
+    }
+    if val_is_str(v1) && val_is_str(v2) {
+        return eq_bool(str_eq(vm.strs, val_as_id(v1), val_as_id(v2)))
+    }
+    if val_is_big(v1) && val_is_big(v2) {
+        return eq_bool(big_eq(ops_big_val(vm, v1), ops_big_val(vm, v2)))
+    }
+    if v1.raw == v2.raw { return EQ_TRUE }
+
+    if mode != EQ_LOOSE {
+        if !eq_is_obj(v1) || !eq_is_obj(v2) { return EQ_FALSE }
+    } else if !eq_is_obj(v1) || !eq_is_obj(v2) {
+        if eq_is_obj(v1) || eq_is_obj(v2) { return EQ_FALSE }
+        let ok = ops_loose_eq(mut vm, v1, v2) ?? return EQ_ERR
+        return eq_bool(ok)
+    }
+    if memo.depth >= EQ_MAX_DEPTH && !memo.active { return EQ_CYCLE }
+    if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return EQ_ERR
+    }
+    memo.depth += 1u32
+    let r = eq_obj_start(mut vm, v1, v2, mode, mut memo)
+    memo.depth -= 1u32
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Object dispatch, constructors and tags
+// ---------------------------------------------------------------------------
+
+priv fn eq_proto_ctor(vm: Vm, proto_id: u32) -> Slot {
+    match obj_get_own(vm.heap, proto_id, ATOM_CONSTRUCTOR, false) {
+        .Some(p) => if (p.flags & PROP_ACCESSOR) == 0u8 { p.val } else { SLOT_UNDEF }
+        .None => SLOT_UNDEF
+    }
+}
+
+priv fn eq_is_well_known_ctor(vm: Vm, s: Slot) -> bool {
+    if !val_is_obj(s) { return false }
+    let p = vm.protos
+    let protos: [u32; 31] = [
+        p.array_proto, p.array_buffer_proto, p.bigint_proto, p.bigint64_proto, p.biguint64_proto,
+        p.boolean_proto, p.buffer_proto, p.data_view_proto, p.date_proto, p.error_proto,
+        p.float16_proto, p.float32_proto, p.float64_proto, p.function_proto, p.int16_proto,
+        p.int32_proto, p.int8_proto, p.map_proto, p.number_proto, p.object_proto, p.promise_proto,
+        p.regexp_proto, p.set_proto, p.string_proto, p.symbol_proto, p.uint16_proto, p.uint32_proto,
+        p.uint8_proto, p.uint8c_proto, p.weakmap_proto, p.weakset_proto,
+    ]
+    for proto_id in protos {
+        if eq_proto_ctor(vm, proto_id).raw == s.raw { return true }
+    }
+    false
+}
+
+priv fn eq_has_own(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bool> needs { Js } {
+    let id = val_as_id(obj)
+    if eq_kind(vm, id) == KIND_PROXY {
+        let desc = ops_get_own_desc(mut vm, obj, key, is_sym) ?? return .None
+        return .Some(desc is .Some(_))
+    }
+    if obj_get_own(vm.heap, id, key, is_sym) is .Some(_) { return .Some(true) }
+    .Some(eq_virtual_own(vm, id, key, is_sym))
+}
+
+priv fn eq_virtual_own(vm: Vm, id: u32, key: u32, is_sym: bool) -> bool {
+    if eq_virtual_enum(vm, id, key, is_sym) { return true }
+    if is_sym { return false }
+    let kind = eq_kind(vm, id)
+    if kind == KIND_ARRAY && key == ATOM_LENGTH { return true }
+    if kind == KIND_TYPED_VIEW {
+        let view = ops_typed_view(vm, id) ?? return false
+        if view.elem_kind == ELEM_ARRAY_BUFFER { return key == ATOM_BYTE_LENGTH }
+        if key == ATOM_BYTE_LENGTH || key == ATOM_BYTE_OFFSET || key == ATOM_BUFFER || key == ATOM_BYTES_PER_ELEMENT { return true }
+        return view.elem_kind != ELEM_DATA_VIEW && key == ATOM_LENGTH
+    }
+    if kind == KIND_BOXED_PRIM && val_is_str(ops_boxed_inner(vm, id)) { return key == ATOM_LENGTH }
+    if kind == KIND_CLOSURE && key == ATOM_PROTOTYPE { return ops_closure_constructible(vm, id) }
+    false
+}
+
+priv fn eq_has_enum(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bool> needs { Js } {
+    let id = val_as_id(obj)
+    if eq_kind(vm, id) == KIND_PROXY {
+        let desc = ops_get_own_desc(mut vm, obj, key, is_sym) ?? return .None
+        return .Some(match desc { .Some(d) => d.enumerable, .None => false })
+    }
+    if obj_get_own(vm.heap, id, key, is_sym) is .Some(p) {
+        return .Some((p.flags & PROP_ENUM) != 0u8)
+    }
+    .Some(eq_virtual_enum(vm, id, key, is_sym))
+}
+
+priv fn eq_virtual_enum(vm: Vm, id: u32, key: u32, is_sym: bool) -> bool {
+    if is_sym { return false }
+    let kind = eq_kind(vm, id)
+    if kind == KIND_ARRAY {
+        let at = str_parse_array_index(vm.strs, key) ?? return false
+        return !ops_arr_sparse(vm, id) && ops_dense_has(vm, id, at.to_u64())
+    }
+    if kind == KIND_ARGUMENTS {
+        let at = str_parse_array_index(vm.strs, key) ?? return false
+        return ops_dense_has(vm, id, at.to_u64())
+    }
+    if kind == KIND_TYPED_VIEW {
+        let view = ops_typed_view(vm, id) ?? return false
+        if view.elem_kind == ELEM_DATA_VIEW || view.elem_kind == ELEM_ARRAY_BUFFER { return false }
+        let at = str_parse_array_index(vm.strs, key) ?? return false
+        return at.to_u64() < view.elem_len
+    }
+    if kind == KIND_BOXED_PRIM {
+        let inner = ops_boxed_inner(vm, id)
+        if val_is_str(inner) {
+            let at = str_parse_array_index(vm.strs, key) ?? return false
+            return at.to_u64() < str_len_utf16(vm.strs, val_as_id(inner))
+        }
+    }
+    false
+}
+
+/// Checks constructors or prototypes in strict mode, mirroring Node's `objectComparisonStart`.
+priv fn eq_check_ctor(mut vm: Vm, v1: Slot, v2: Slot) -> u8 needs { Js } {
+    let id1 = val_as_id(v1)
+    let id2 = val_as_id(v2)
+    let k1 = eq_kind(vm, id1)
+    let k2 = eq_kind(vm, id2)
+    if k1 != KIND_PROXY && k2 != KIND_PROXY && vm.heap.objs[id1.to_u64()].proto == vm.heap.objs[id2.to_u64()].proto {
+        let has1 = obj_get_own(vm.heap, id1, ATOM_CONSTRUCTOR, false) is .Some(_)
+        let has2 = obj_get_own(vm.heap, id2, ATOM_CONSTRUCTOR, false) is .Some(_)
+        if !has1 && !has2 { return EQ_TRUE }
+    }
+    let c1 = js_get_key(mut vm, v1, ATOM_CONSTRUCTOR, false) ?? return EQ_ERR
+    let has_own_c1 = eq_has_own(mut vm, v1, ATOM_CONSTRUCTOR, false) ?? return EQ_ERR
+    if eq_is_well_known_ctor(vm, c1) || (!val_is_undef(c1) && !has_own_c1) {
+        let c2 = js_get_key(mut vm, v2, ATOM_CONSTRUCTOR, false) ?? return EQ_ERR
+        return eq_bool(ops_strict_eq(vm, c1, c2))
+    }
+    let p1 = ops_get_prototype_of(mut vm, v1) ?? return EQ_ERR
+    let p2 = ops_get_prototype_of(mut vm, v2) ?? return EQ_ERR
+    eq_bool(ops_strict_eq(vm, p1, p2))
+}
+
+/// `Array.isArray` semantics: unwraps proxies and throws TypeError on revoked ones.
+priv fn eq_is_array(mut vm: Vm, s: Slot) -> Option<bool> needs { Js } {
+    let cur = s
+    let depth = 0u32
+    while val_is_obj(cur) {
+        let id = val_as_id(cur)
+        if !eq_live(vm, id) { return .Some(false) }
+        let kind = vm.heap.objs[id.to_u64()].kind
+        if kind == KIND_PROXY {
+            let p = vm.heap.objs[id.to_u64()].payload.to_u64()
+            if p >= vm.heap.proxies.len() { return .Some(false) }
+            if vm.heap.proxies[p].revoked {
+                vm_throw_type(mut vm, "Cannot perform 'IsArray' on a proxy that has been revoked")
+                return .None
+            }
+            if depth >= OPS_PROXY_MAX_DEPTH { return .Some(false) }
+            depth += 1u32
+            cur = vm.heap.proxies[p].target
+            continue
+        }
+        return .Some(kind == KIND_ARRAY)
+    }
+    .Some(false)
+}
+
+/// ECMA-262 `Object.prototype.toString` tag: does NOT unwrap proxies except via `IsArray` and
+/// property lookup of `Symbol.toStringTag`, matching Node 24.
+priv fn eq_tag(mut vm: Vm, v: Slot) -> Option<str> needs { Js } {
+    let is_arr = eq_is_array(mut vm, v) ?? return .None
+    let id = val_as_id(v)
+    let kind = eq_kind(vm, id)
+    let base = if is_arr { "Array" } else if kind == KIND_ARGUMENTS { "Arguments" }
+        else if kind == KIND_CLOSURE || kind == KIND_NATIVE || kind == KIND_BOUND { "Function" }
+        else if kind == KIND_ERROR { "Error" }
+        else if kind == KIND_DATE { "Date" }
+        else if kind == KIND_REGEXP { "RegExp" }
+        else if kind == KIND_BOXED_PRIM {
+            let inner = ops_boxed_inner(vm, id)
+            if val_is_bool(inner) { "Boolean" } else if val_is_num(inner) { "Number" }
+            else if val_is_str(inner) { "String" } else if val_is_big(inner) { "BigInt" }
+            else if val_is_sym(inner) { "Symbol" } else { "Object" }
+        } else { "Object" }
+    let tag_val = js_get_key(mut vm, v, SYM_TO_STRING_TAG, true) ?? return .None
+    if val_is_str(tag_val) { return .Some(str_get_utf8(vm.strs, val_as_id(tag_val))) }
+    .Some(base)
+}
+
+priv fn eq_is_error_val(mut vm: Vm, v: Slot) -> Option<bool> needs { Js } {
+    if !val_is_obj(v) { return .Some(false) }
+    if eq_kind(vm, val_as_id(v)) == KIND_ERROR { return .Some(true) }
+    let err_ctor = eq_proto_ctor(vm, vm.protos.error_proto)
+    if !val_is_obj(err_ctor) { return .Some(false) }
+    ops_instanceof(mut vm, v, err_ctor)
+}
+
+priv fn eq_is_typed_view(vm: Vm, id: u32) -> bool {
+    if eq_kind(vm, id) != KIND_TYPED_VIEW { return false }
+    match ops_typed_view(vm, id) { .Some(v) => v.elem_kind != ELEM_ARRAY_BUFFER, .None => false }
+}
+
+priv fn eq_is_array_buffer(vm: Vm, id: u32) -> bool {
+    eq_kind(vm, id) == KIND_STORAGE
+}
+
+priv fn eq_global_ctor(mut vm: Vm, name: str) -> Option<Slot> needs { Js } {
+    let key = js_key(mut vm, name)
+    match vm_global_prop(mut vm, key) {
+        .Some(v) => if val_is_obj(v) { .Some(v) } else { .None }
+        .None => match vm.globals.lookup(key) {
+            .Some(v) => if val_is_obj(v) { .Some(v) } else { .None }
+            .None => .None
+        }
+    }
+}
+
+priv fn eq_is_crypto_key(mut vm: Vm, v: Slot) -> Option<bool> needs { Js } {
+    let ctor = eq_global_ctor(mut vm, "CryptoKey") ?? return .Some(false)
+    ops_instanceof(mut vm, v, ctor)
+}
+
+priv fn eq_is_special_other(mut vm: Vm, v: Slot) -> Option<bool> needs { Js } {
+    let is_arr = eq_is_array(mut vm, v) ?? return .None
+    if is_arr { return .Some(true) }
+    let k = eq_kind(vm, val_as_id(v))
+    if k == KIND_TYPED_VIEW || k == KIND_STORAGE || k == KIND_SET || k == KIND_MAP || k == KIND_DATE || k == KIND_REGEXP || k == KIND_BOXED_PRIM {
+        return .Some(true)
+    }
+    eq_is_error_val(mut vm, v)
+}
+
+// ---------------------------------------------------------------------------
+// Object comparison dispatch
+// ---------------------------------------------------------------------------
+
+priv fn eq_obj_start(mut vm: Vm, v1: Slot, v2: Slot, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    vm_hold(mut vm, v1)
+    vm_hold(mut vm, v2)
+    if mode == EQ_STRICT {
+        let cr = eq_check_ctor(mut vm, v1, v2)
+        if cr != EQ_TRUE { return cr }
+    }
+    let t1 = eq_tag(mut vm, v1) ?? return EQ_ERR
+    let t2 = eq_tag(mut vm, v2) ?? return EQ_ERR
+    if t1 != t2 { return EQ_FALSE }
+
+    let arr1 = eq_is_array(mut vm, v1) ?? return EQ_ERR
+    if arr1 { return eq_start_array(mut vm, v1, v2, mode, mut memo) }
+    if t1 == "Object" {
+        return eq_key_check(mut vm, v1, v2, mode, mut memo, EQ_ITER_NONE, .None)
+    }
+    let k1 = eq_kind(vm, val_as_id(v1))
+    let k2 = eq_kind(vm, val_as_id(v2))
+    if k1 == KIND_DATE {
+        if k2 != KIND_DATE { return EQ_FALSE }
+        let d1 = vm.heap.dates[vm.heap.objs[val_as_id(v1).to_u64()].payload.to_u64()]
+        let d2 = vm.heap.dates[vm.heap.objs[val_as_id(v2).to_u64()].payload.to_u64()]
+        if !(d1 == d2 || (std.f64.is_nan(d1) && std.f64.is_nan(d2))) { return EQ_FALSE }
+    } else if k1 == KIND_REGEXP {
+        let rr = eq_check_regexp(mut vm, v1, v2, k2)
+        if rr != EQ_TRUE { return rr }
+    } else if eq_is_typed_view(vm, val_as_id(v1)) {
+        return eq_start_typed(mut vm, v1, v2, mode, mut memo)
+    } else if k1 == KIND_SET {
+        if k2 != KIND_SET { return EQ_FALSE }
+        let s1 = omap_heap_size(vm.heap, vm.heap.objs[val_as_id(v1).to_u64()].payload)
+        let s2 = omap_heap_size(vm.heap, vm.heap.objs[val_as_id(v2).to_u64()].payload)
+        if s1 != s2 && (mode != EQ_PARTIAL || s1 < s2) { return EQ_FALSE }
+        return eq_key_check(mut vm, v1, v2, mode, mut memo, EQ_ITER_SET, .None)
+    } else if k1 == KIND_MAP {
+        if k2 != KIND_MAP { return EQ_FALSE }
+        let s1 = omap_heap_size(vm.heap, vm.heap.objs[val_as_id(v1).to_u64()].payload)
+        let s2 = omap_heap_size(vm.heap, vm.heap.objs[val_as_id(v2).to_u64()].payload)
+        if s1 != s2 && (mode != EQ_PARTIAL || s1 < s2) { return EQ_FALSE }
+        return eq_key_check(mut vm, v1, v2, mode, mut memo, EQ_ITER_MAP, .None)
+    } else if eq_is_array_buffer(vm, val_as_id(v1)) {
+        if !eq_is_array_buffer(vm, val_as_id(v2)) { return EQ_FALSE }
+        if !eq_bytes_ab(vm, val_as_id(v1), val_as_id(v2), mode) { return EQ_FALSE }
+    } else {
+        let e1 = eq_is_error_val(mut vm, v1) ?? return EQ_ERR
+        if e1 {
+            let er = eq_check_error(mut vm, v1, v2, mode, mut memo)
+            if er != EQ_TRUE { return er }
+        } else if k1 == KIND_BOXED_PRIM {
+            if k2 != KIND_BOXED_PRIM || !eq_boxed_eq(vm, val_as_id(v1), val_as_id(v2)) { return EQ_FALSE }
+        } else {
+            let other = eq_is_special_other(mut vm, v2) ?? return EQ_ERR
+            if other { return EQ_FALSE }
+            let wr = eq_check_web_or_weak(mut vm, v1, v2, k1, k2, mode, mut memo)
+            if wr != EQ_TRUE { return wr }
+        }
+    }
+    eq_key_check(mut vm, v1, v2, mode, mut memo, EQ_ITER_NONE, .None)
+}
+
+priv fn eq_check_regexp(mut vm: Vm, v1: Slot, v2: Slot, k2: u8) -> u8 needs { Js } {
+    if k2 != KIND_REGEXP { return EQ_FALSE }
+    let r1 = vm.heap.regexps[vm.heap.objs[val_as_id(v1).to_u64()].payload.to_u64()]
+    let r2 = vm.heap.regexps[vm.heap.objs[val_as_id(v2).to_u64()].payload.to_u64()]
+    if !str_eq(vm.strs, r1.pattern, r2.pattern) || r1.flags != r2.flags { return EQ_FALSE }
+    let li_key = js_key(mut vm, "lastIndex")
+    let li1 = match obj_get_own(vm.heap, val_as_id(v1), li_key, false) {
+        .Some(p) => if (p.flags & PROP_ACCESSOR) == 0u8 { p.val } else { js_get_key(mut vm, v1, li_key, false) ?? return EQ_ERR }
+        .None => js_get_key(mut vm, v1, li_key, false) ?? return EQ_ERR
+    }
+    let li2 = match obj_get_own(vm.heap, val_as_id(v2), li_key, false) {
+        .Some(p) => if (p.flags & PROP_ACCESSOR) == 0u8 { p.val } else { js_get_key(mut vm, v2, li_key, false) ?? return EQ_ERR }
+        .None => js_get_key(mut vm, v2, li_key, false) ?? return EQ_ERR
+    }
+    eq_bool(ops_strict_eq(vm, li1, li2))
+}
+
+priv fn eq_boxed_eq(vm: Vm, id1: u32, id2: u32) -> bool {
+    let a = ops_boxed_inner(vm, id1)
+    let b = ops_boxed_inner(vm, id2)
+    if val_is_num(a) { return val_is_num(b) && bi_core_same_value(vm, a, b) }
+    if val_is_str(a) { return val_is_str(b) && str_eq(vm.strs, val_as_id(a), val_as_id(b)) }
+    if val_is_bool(a) { return val_is_bool(b) && a.raw == b.raw }
+    if val_is_big(a) { return val_is_big(b) && big_eq(ops_big_val(vm, a), ops_big_val(vm, b)) }
+    if val_is_sym(a) { return val_is_sym(b) && a.raw == b.raw }
+    false
+}
+
+priv fn eq_enum_or_ident(mut vm: Vm, v1: Slot, v2: Slot, name: str, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let key = js_key(mut vm, name)
+    let e2 = eq_has_enum(mut vm, v2, key, false) ?? return EQ_ERR
+    if e2 { return EQ_TRUE }
+    let p2 = js_get_key(mut vm, v2, key, false) ?? return EQ_ERR
+    if mode == EQ_PARTIAL && (val_is_undef(p2) || (name == "message" && val_is_str(p2) && str_len_utf16(vm.strs, val_as_id(p2)) == 0)) {
+        return EQ_TRUE
+    }
+    let p1 = js_get_key(mut vm, v1, key, false) ?? return EQ_ERR
+    eq_inner(mut vm, p1, p2, mode, mut memo)
+}
+
+priv fn eq_check_error(mut vm: Vm, v1: Slot, v2: Slot, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let e2 = eq_is_error_val(mut vm, v2) ?? return EQ_ERR
+    if !e2 { return EQ_FALSE }
+    for prop in ["message", "name", "cause", "errors"] {
+        let r = eq_enum_or_ident(mut vm, v1, v2, prop, mode, mut memo)
+        if r != EQ_TRUE { return r }
+    }
+    let cause_key = js_key(mut vm, "cause")
+    let h2 = eq_has_own(mut vm, v2, cause_key, false) ?? return EQ_ERR
+    let h1 = eq_has_own(mut vm, v1, cause_key, false) ?? return EQ_ERR
+    if h2 != h1 && (mode != EQ_PARTIAL || h2) { return EQ_FALSE }
+    EQ_TRUE
+}
+
+priv fn eq_is_url(mut vm: Vm, v: Slot) -> Option<bool> needs { Js } {
+    if eq_kind(vm, val_as_id(v)) == KIND_URL { return .Some(true) }
+    let ctor = eq_global_ctor(mut vm, "URL") ?? return .Some(false)
+    ops_instanceof(mut vm, v, ctor)
+}
+
+priv fn eq_url_href(mut vm: Vm, v: Slot) -> Option<str> needs { Js } {
+    if eq_kind(vm, val_as_id(v)) == KIND_URL {
+        return .Some(vm.heap.urls[vm.heap.objs[val_as_id(v).to_u64()].payload.to_u64()].href.clone())
+    }
+    let href = js_get(mut vm, v, "href") ?? return .None
+    js_to_text(mut vm, href)
+}
+
+priv fn eq_check_web_or_weak(mut vm: Vm, v1: Slot, v2: Slot, k1: u8, _k2: u8, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let is_u1 = eq_is_url(mut vm, v1) ?? return EQ_ERR
+    if is_u1 {
+        let is_u2 = eq_is_url(mut vm, v2) ?? return EQ_ERR
+        if !is_u2 { return EQ_FALSE }
+        let u1 = eq_url_href(mut vm, v1) ?? return EQ_ERR
+        let u2 = eq_url_href(mut vm, v2) ?? return EQ_ERR
+        return eq_bool(u1 == u2)
+    }
+    let c1 = eq_is_crypto_key(mut vm, v1) ?? return EQ_ERR
+    if c1 {
+        let c2 = eq_is_crypto_key(mut vm, v2) ?? return EQ_ERR
+        if !c2 { return EQ_FALSE }
+        let ex1 = js_get(mut vm, v1, "extractable") ?? return EQ_ERR
+        let ex2 = js_get(mut vm, v2, "extractable") ?? return EQ_ERR
+        if !ops_strict_eq(vm, ex1, ex2) { return EQ_FALSE }
+        let a1 = js_get(mut vm, v1, "algorithm") ?? return EQ_ERR
+        let a2 = js_get(mut vm, v2, "algorithm") ?? return EQ_ERR
+        let ar = eq_inner(mut vm, a1, a2, mode, mut memo)
+        if ar != EQ_TRUE { return ar }
+        let u1 = js_get(mut vm, v1, "usages") ?? return EQ_ERR
+        let u2 = js_get(mut vm, v2, "usages") ?? return EQ_ERR
+        return eq_inner(mut vm, u1, u2, mode, mut memo)
+    }
+    if k1 == KIND_WEAKMAP || k1 == KIND_WEAKSET { return EQ_FALSE }
+    EQ_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Bytes: ArrayBuffer, TypedArray, Buffer, DataView
+// ---------------------------------------------------------------------------
+
+priv fn eq_bytes_equal(vm: Vm, s1: u32, o1: u64, s2: u32, o2: u64, len: u64) -> bool {
+    let a = s1.to_u64()
+    let b = s2.to_u64()
+    if a >= vm.heap.storages.len() || b >= vm.heap.storages.len() { return false }
+    if o1 + len > vm.heap.storages[a].data.len() || o2 + len > vm.heap.storages[b].data.len() { return false }
+    for i in 0..len {
+        if vm.heap.storages[a].data[o1 + i] != vm.heap.storages[b].data[o2 + i] { return false }
+    }
+    true
+}
+
+priv fn eq_bytes_partial(vm: Vm, s1: u32, o1: u64, l1: u64, s2: u32, o2: u64, l2: u64) -> bool {
+    if l1 < l2 { return false }
+    let a = s1.to_u64()
+    let b = s2.to_u64()
+    if a >= vm.heap.storages.len() || b >= vm.heap.storages.len() { return false }
+    if o1 + l1 > vm.heap.storages[a].data.len() || o2 + l2 > vm.heap.storages[b].data.len() { return false }
+    let off_a = 0u64
+    for off_b in 0..l2 {
+        let want = vm.heap.storages[b].data[o2 + off_b]
+        while vm.heap.storages[a].data[o1 + off_a] != want {
+            off_a += 1u64
+            if off_a > l1 - l2 + off_b { return false }
+        }
+        off_a += 1u64
+    }
+    true
+}
+
+priv fn eq_bytes_ab(vm: Vm, id1: u32, id2: u32, mode: u8) -> bool {
+    if !eq_is_array_buffer(vm, id1) || !eq_is_array_buffer(vm, id2) { return false }
+    let s1 = vm.heap.objs[id1.to_u64()].payload
+    let s2 = vm.heap.objs[id2.to_u64()].payload
+    if s1.to_u64() >= vm.heap.storages.len() || s2.to_u64() >= vm.heap.storages.len() { return false }
+    let l1 = vm.heap.storages[s1.to_u64()].data.len()
+    let l2 = vm.heap.storages[s2.to_u64()].data.len()
+    if mode != EQ_PARTIAL || l1 == l2 {
+        return l1 == l2 && eq_bytes_equal(vm, s1, 0u64, s2, 0u64, l1)
+    }
+    eq_bytes_partial(vm, s1, 0u64, l1, s2, 0u64, l2)
+}
+
+priv fn eq_float_array_loose(vm: Vm, v1: TypedViewObj, v2: TypedViewObj) -> bool {
+    if v1.elem_len != v2.elem_len { return false }
+    let width = obj_elem_size(v1.elem_kind)
+    for i in 0..v1.elem_len {
+        let b1 = bi_typed_elem_bits(vm, v1.store_id.to_u64(), v1.byte_offset + i * width, v1.elem_kind)
+        let b2 = bi_typed_elem_bits(vm, v2.store_id.to_u64(), v2.byte_offset + i * width, v2.elem_kind)
+        let x = if v1.elem_kind == ELEM_F16 { bi_typed_f16_to_f64(b1.to_u16()) }
+            else if v1.elem_kind == ELEM_F32 { f32.from_bits(b1.to_u32()).to_f64() } else { f64.from_bits(b1) }
+        let y = if v2.elem_kind == ELEM_F16 { bi_typed_f16_to_f64(b2.to_u16()) }
+            else if v2.elem_kind == ELEM_F32 { f32.from_bits(b2.to_u32()).to_f64() } else { f64.from_bits(b2) }
+        if x != y { return false }
+    }
+    true
+}
+
+priv fn eq_start_typed(mut vm: Vm, v1: Slot, v2: Slot, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let id1 = val_as_id(v1)
+    let id2 = val_as_id(v2)
+    if !eq_is_typed_view(vm, id2) { return EQ_FALSE }
+    let tv1 = ops_typed_view(vm, id1) ?? return EQ_FALSE
+    let tv2 = ops_typed_view(vm, id2) ?? return EQ_FALSE
+    if tv1.elem_kind != tv2.elem_kind { return EQ_FALSE }
+    if mode == EQ_PARTIAL && tv1.byte_len != tv2.byte_len {
+        if !eq_bytes_partial(vm, tv1.store_id, tv1.byte_offset, tv1.byte_len, tv2.store_id, tv2.byte_offset, tv2.byte_len) { return EQ_FALSE }
+    } else if mode == EQ_LOOSE && (tv1.elem_kind == ELEM_F16 || tv1.elem_kind == ELEM_F32 || tv1.elem_kind == ELEM_F64) {
+        if !eq_float_array_loose(vm, tv1, tv2) { return EQ_FALSE }
+    } else {
+        if tv1.byte_len != tv2.byte_len { return EQ_FALSE }
+        if !eq_bytes_equal(vm, tv1.store_id, tv1.byte_offset, tv2.store_id, tv2.byte_offset, tv1.byte_len) { return EQ_FALSE }
+    }
+    let with_syms = mode != EQ_LOOSE
+    let k2 = eq_non_index_keys(mut vm, v2, with_syms) ?? return EQ_ERR
+    if mode != EQ_PARTIAL {
+        let k1 = eq_non_index_keys(mut vm, v1, with_syms) ?? return EQ_ERR
+        if k2.len() != k1.len() { return EQ_FALSE }
+    }
+    eq_key_check(mut vm, v1, v2, mode, mut memo, EQ_ITER_NONE, .Some(k2))
+}
+
+// ---------------------------------------------------------------------------
+// Own keys and non-index keys
+// ---------------------------------------------------------------------------
+
+priv fn eq_non_index_keys(mut vm: Vm, obj: Slot, with_syms: bool) -> Option<Vec<PropKey>> needs { Js } {
+    let id = val_as_id(obj)
+    let out: Vec<PropKey> = []
+    if eq_kind(vm, id) == KIND_PROXY {
+        let all = ops_own_keys_full(mut vm, id, false, with_syms) ?? return .None
+        for pk in all {
+            if pk.is_sym || str_parse_array_index(vm.strs, pk.key) is .None { out.push(pk) }
+        }
+        return .Some(out)
+    }
+    let props = obj_own_keys(vm.heap, id, false, with_syms)
+    for pk in props {
+        if pk.is_sym || str_parse_array_index(vm.strs, pk.key) is .None { out.push(pk) }
+    }
+    .Some(out)
+}
+
+priv fn eq_enum_keys(mut vm: Vm, obj: Slot) -> Option<Vec<PropKey>> needs { Js } {
+    let id = val_as_id(obj)
+    if eq_kind(vm, id) == KIND_PROXY {
+        return ops_own_keys_full(mut vm, id, false, false)
+    }
+    ops_own_keys_full(mut vm, id, false, false)
+}
+
+priv fn eq_enum_sym_keys(mut vm: Vm, obj: Slot) -> Option<Vec<PropKey>> needs { Js } {
+    let id = val_as_id(obj)
+    let out: Vec<PropKey> = []
+    if eq_kind(vm, id) == KIND_PROXY {
+        let all = ops_own_keys_full(mut vm, id, true, true) ?? return .None
+        for pk in all { if pk.is_sym { out.push(pk) } }
+        return .Some(out)
+    }
+    let n = vm.heap.objs[id.to_u64()].props.len()
+    for i in 0..n {
+        let p = vm.heap.objs[id.to_u64()].props[i]
+        if p.is_sym && !heap_is_private(vm.heap, p.key) {
+            out.push(PropKey { key: p.key, is_sym: true })
+        }
+    }
+    .Some(out)
+}
+
+priv fn eq_count_enum_syms(mut vm: Vm, obj: Slot, syms: Vec<PropKey>) -> Option<u64> needs { Js } {
+    let count = 0u64
+    for pk in syms {
+        let e = eq_has_enum(mut vm, obj, pk.key, true) ?? return .None
+        if e { count += 1u64 }
+    }
+    .Some(count)
+}
+
+priv fn eq_prop_eq(k1: PropKey, k2: PropKey) -> bool { k1.is_sym == k2.is_sym && k1.key == k2.key }
+
+priv fn eq_start_array(mut vm: Vm, v1: Slot, v2: Slot, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let arr2 = eq_is_array(mut vm, v2) ?? return EQ_ERR
+    if !arr2 { return EQ_FALSE }
+    let id1 = val_as_id(v1)
+    let id2 = val_as_id(v2)
+    let l1 = if eq_kind(vm, id1) == KIND_ARRAY { ops_arr_len(vm, id1) } else {
+        let s = js_get_key(mut vm, v1, ATOM_LENGTH, false) ?? return EQ_ERR
+        val_as_num(s).to_u64()
+    }
+    let l2 = if eq_kind(vm, id2) == KIND_ARRAY { ops_arr_len(vm, id2) } else {
+        let s = js_get_key(mut vm, v2, ATOM_LENGTH, false) ?? return EQ_ERR
+        val_as_num(s).to_u64()
+    }
+    if l1 != l2 && (mode != EQ_PARTIAL || l1 < l2) { return EQ_FALSE }
+
+    let with_syms = mode != EQ_LOOSE
+    let k2 = eq_non_index_keys(mut vm, v2, with_syms) ?? return EQ_ERR
+    if mode != EQ_PARTIAL {
+        let k1 = eq_non_index_keys(mut vm, v1, with_syms) ?? return EQ_ERR
+        if k2.len() != k1.len() { return EQ_FALSE }
+    }
+    eq_key_check(mut vm, v1, v2, mode, mut memo, EQ_ITER_ARRAY, .Some(k2))
+}
+
+priv fn eq_key_check(mut vm: Vm, v1: Slot, v2: Slot, mode: u8, mut memo: EqMemo, iter_kind: u8, pre_keys2: Option<Vec<PropKey>>) -> u8 needs { Js } {
+    let has_pre = pre_keys2 is .Some(_)
+    let keys2: Vec<PropKey> = match pre_keys2 { .Some(k) => k, .None => eq_enum_keys(mut vm, v2) ?? return EQ_ERR }
+    let keys1: Option<Vec<PropKey>> = .None
+
+    if !has_pre {
+        if mode == EQ_PARTIAL {
+            let syms = eq_enum_sym_keys(mut vm, v2) ?? return EQ_ERR
+            for pk in syms {
+                let e2 = eq_has_enum(mut vm, v2, pk.key, true) ?? return EQ_ERR
+                if e2 {
+                    let e1 = eq_has_enum(mut vm, v1, pk.key, true) ?? return EQ_ERR
+                    if !e1 { return EQ_FALSE }
+                    keys2.push(pk)
+                }
+            }
+        } else {
+            let k1 = eq_enum_keys(mut vm, v1) ?? return EQ_ERR
+            if keys2.len() != k1.len() { return EQ_FALSE }
+            keys1 = .Some(k1)
+            if mode == EQ_STRICT {
+                let syms1 = eq_enum_sym_keys(mut vm, v1) ?? return EQ_ERR
+                if !syms1.is_empty() {
+                    let count = 0u64
+                    for pk in syms1 {
+                        let e1 = eq_has_enum(mut vm, v1, pk.key, true) ?? return EQ_ERR
+                        let e2 = eq_has_enum(mut vm, v2, pk.key, true) ?? return EQ_ERR
+                        if e1 {
+                            if !e2 { return EQ_FALSE }
+                            keys2.push(pk)
+                            count += 1u64
+                        } else if e2 {
+                            return EQ_FALSE
+                        }
+                    }
+                    let syms2 = eq_enum_sym_keys(mut vm, v2) ?? return EQ_ERR
+                    let c2 = eq_count_enum_syms(mut vm, v2, syms2) ?? return EQ_ERR
+                    if c2 != count { return EQ_FALSE }
+                } else {
+                    let syms2 = eq_enum_sym_keys(mut vm, v2) ?? return EQ_ERR
+                    if !syms2.is_empty() {
+                        let c2 = eq_count_enum_syms(mut vm, v2, syms2) ?? return EQ_ERR
+                        if c2 != 0u64 { return EQ_FALSE }
+                    }
+                }
+            }
+        }
+    }
+
+    if keys2.is_empty() && (iter_kind == EQ_ITER_NONE || eq_container_empty(vm, val_as_id(v2), iter_kind)) {
+        return EQ_TRUE
+    }
+    if !memo.active {
+        return eq_obj_equiv(mut vm, v1, v2, mode, keys1, keys2, mut memo, iter_kind)
+    }
+    eq_handle_cycles(mut vm, v1, v2, mode, keys1, keys2, mut memo, iter_kind)
+}
+
+priv fn eq_container_empty(vm: Vm, id: u32, iter_kind: u8) -> bool {
+    if iter_kind == EQ_ITER_ARRAY {
+        return eq_kind(vm, id) == KIND_ARRAY && ops_arr_len(vm, id) == 0u64
+    }
+    if iter_kind == EQ_ITER_SET || iter_kind == EQ_ITER_MAP {
+        return (eq_kind(vm, id) == KIND_SET || eq_kind(vm, id) == KIND_MAP) && omap_heap_size(vm.heap, vm.heap.objs[id.to_u64()].payload) == 0u64
+    }
+    false
+}
+
+priv fn eq_handle_cycles(mut vm: Vm, v1: Slot, v2: Slot, mode: u8, keys1: Option<Vec<PropKey>>, keys2: Vec<PropKey>, mut memo: EqMemo, iter_kind: u8) -> u8 needs { Js } {
+    if !memo.has_ab {
+        memo.has_ab = true
+        memo.a = v1
+        memo.b = v2
+        return eq_obj_equiv(mut vm, v1, v2, mode, keys1, keys2, mut memo, iter_kind)
+    }
+    if !memo.has_set {
+        if !memo.deep {
+            if memo.a.raw == v1.raw && memo.b.raw == v2.raw { return EQ_TRUE }
+            memo.c = v1
+            memo.d = v2
+            memo.deep = true
+            let r = eq_obj_equiv(mut vm, v1, v2, mode, keys1, keys2, mut memo, iter_kind)
+            memo.deep = false
+            return r
+        }
+        memo.has_set = true
+        if val_is_obj(memo.a) { memo.seen.insert(val_as_id(memo.a), true) }
+        if val_is_obj(memo.b) { memo.seen.insert(val_as_id(memo.b), true) }
+        if val_is_obj(memo.c) { memo.seen.insert(val_as_id(memo.c), true) }
+        if val_is_obj(memo.d) { memo.seen.insert(val_as_id(memo.d), true) }
+    }
+    let id1 = val_as_id(v1)
+    let id2 = val_as_id(v2)
+    let had1 = memo.seen.contains(id1)
+    let had2 = memo.seen.contains(id2)
+    if had1 && had2 { return EQ_TRUE }
+    memo.seen.insert(id1, true)
+    memo.seen.insert(id2, true)
+    let r = eq_obj_equiv(mut vm, v1, v2, mode, keys1, keys2, mut memo, iter_kind)
+    let _ = memo.seen.remove(id1)
+    let _ = memo.seen.remove(id2)
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Property and container equivalence
+// ---------------------------------------------------------------------------
+
+priv fn eq_obj_equiv(mut vm: Vm, v1: Slot, v2: Slot, mode: u8, keys1: Option<Vec<PropKey>>, keys2: Vec<PropKey>, mut memo: EqMemo, iter_kind: u8) -> u8 needs { Js } {
+    if !keys2.is_empty() {
+        let i = 0u64
+        if keys1 is .Some(k1) {
+            while i < keys2.len() {
+                let pk = keys2[i]
+                if i >= k1.len() || !eq_prop_eq(k1[i], pk) { break }
+                let mark = vm_held(vm)
+                let a = js_get_key(mut vm, v1, pk.key, pk.is_sym) ?? return EQ_ERR
+                let b = js_get_key(mut vm, v2, pk.key, pk.is_sym) ?? return EQ_ERR
+                let r = eq_inner(mut vm, a, b, mode, mut memo)
+                vm_release(mut vm, mark)
+                if r != EQ_TRUE { return r }
+                i += 1u64
+            }
+        }
+        while i < keys2.len() {
+            let pk = keys2[i]
+            let mark = vm_held(vm)
+            let is_enum = eq_has_enum(mut vm, v1, pk.key, pk.is_sym) ?? return EQ_ERR
+            if !is_enum { vm_release(mut vm, mark); return EQ_FALSE }
+            let a = js_get_key(mut vm, v1, pk.key, pk.is_sym) ?? return EQ_ERR
+            let b = js_get_key(mut vm, v2, pk.key, pk.is_sym) ?? return EQ_ERR
+            let r = eq_inner(mut vm, a, b, mode, mut memo)
+            vm_release(mut vm, mark)
+            if r != EQ_TRUE { return r }
+            i += 1u64
+        }
+    }
+    if iter_kind == EQ_ITER_ARRAY {
+        return if mode == EQ_PARTIAL { eq_partial_array(mut vm, v1, v2, mode, mut memo) } else { eq_array(mut vm, v1, v2, mode, mut memo) }
+    }
+    if iter_kind == EQ_ITER_SET { return eq_set(mut vm, v1, v2, mode, mut memo) }
+    if iter_kind == EQ_ITER_MAP { return eq_map(mut vm, v1, v2, mode, mut memo) }
+    EQ_TRUE
+}
+
+priv fn eq_elem_at(mut vm: Vm, arr: Slot, i: u64) -> Option<(bool, Slot)> needs { Js } {
+    let id = val_as_id(arr)
+    if eq_kind(vm, id) == KIND_ARRAY && !ops_arr_sparse(vm, id) {
+        return match ops_dense_read(vm, id, i) { .Some(v) => .Some((true, v)), .None => .Some((false, SLOT_UNDEF)) }
+    }
+    let key = js_key(mut vm, "${i}")
+    let has = eq_has_own(mut vm, arr, key, false) ?? return .None
+    if !has { return .Some((false, SLOT_UNDEF)) }
+    let v = js_get_key(mut vm, arr, key, false) ?? return .None
+    .Some((true, v))
+}
+
+priv fn eq_array(mut vm: Vm, a: Slot, b: Slot, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let id1 = val_as_id(a)
+    let id2 = val_as_id(b)
+    let len = if eq_kind(vm, id1) == KIND_ARRAY { ops_arr_len(vm, id1) } else {
+        let s = js_get_key(mut vm, a, ATOM_LENGTH, false) ?? return EQ_ERR
+        val_as_num(s).to_u64()
+    }
+    for i in 0..len {
+        let mark = vm_held(vm)
+        let (hb, vb) = eq_elem_at(mut vm, b, i) ?? return EQ_ERR
+        if !hb {
+            vm_release(mut vm, mark)
+            return eq_sparse_array(mut vm, a, b, mode, mut memo, i)
+        }
+        let (ha, va) = eq_elem_at(mut vm, a, i) ?? return EQ_ERR
+        if !ha { vm_release(mut vm, mark); return EQ_FALSE }
+        let r = eq_inner(mut vm, va, vb, mode, mut memo)
+        vm_release(mut vm, mark)
+        if r != EQ_TRUE { return r }
+    }
+    EQ_TRUE
+}
+
+priv fn eq_sparse_array(mut vm: Vm, a: Slot, b: Slot, mode: u8, mut memo: EqMemo, start: u64) -> u8 needs { Js } {
+    let ka = eq_enum_keys(mut vm, a) ?? return EQ_ERR
+    let kb = eq_enum_keys(mut vm, b) ?? return EQ_ERR
+    if ka.len() != kb.len() { return EQ_FALSE }
+    for i in start..kb.len() {
+        let pk = kb[i]
+        let mark = vm_held(vm)
+        let ha = eq_has_own(mut vm, a, pk.key, pk.is_sym) ?? return EQ_ERR
+        if !ha { vm_release(mut vm, mark); return EQ_FALSE }
+        let va = js_get_key(mut vm, a, pk.key, pk.is_sym) ?? return EQ_ERR
+        let vb = js_get_key(mut vm, b, pk.key, pk.is_sym) ?? return EQ_ERR
+        let r = eq_inner(mut vm, va, vb, mode, mut memo)
+        vm_release(mut vm, mark)
+        if r != EQ_TRUE { return r }
+    }
+    EQ_TRUE
+}
+
+priv fn eq_partial_array(mut vm: Vm, a: Slot, b: Slot, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let len_a = if eq_kind(vm, val_as_id(a)) == KIND_ARRAY { ops_arr_len(vm, val_as_id(a)) } else {
+        let s = js_get_key(mut vm, a, ATOM_LENGTH, false) ?? return EQ_ERR
+        val_as_num(s).to_u64()
+    }
+    let len_b = if eq_kind(vm, val_as_id(b)) == KIND_ARRAY { ops_arr_len(vm, val_as_id(b)) } else {
+        let s = js_get_key(mut vm, b, ATOM_LENGTH, false) ?? return EQ_ERR
+        val_as_num(s).to_u64()
+    }
+    let a_pos = 0u64
+    for i in 0..len_b {
+        let mark = vm_held(vm)
+        let (hb, vb) = eq_elem_at(mut vm, b, i) ?? return EQ_ERR
+        if !hb { vm_release(mut vm, mark); return eq_partial_sparse(mut vm, a, b, mode, mut memo, a_pos, i) }
+        while true {
+            let (ha, va) = eq_elem_at(mut vm, a, a_pos) ?? return EQ_ERR
+            if !ha { vm_release(mut vm, mark); return eq_partial_sparse(mut vm, a, b, mode, mut memo, a_pos, i) }
+            let r = eq_inner(mut vm, va, vb, mode, mut memo)
+            if r == EQ_ERR || r == EQ_CYCLE { vm_release(mut vm, mark); return r }
+            if r == EQ_TRUE { break }
+            a_pos += 1u64
+            if len_a < len_b || a_pos > len_a - len_b + i { vm_release(mut vm, mark); return EQ_FALSE }
+        }
+        vm_release(mut vm, mark)
+        a_pos += 1u64
+    }
+    EQ_TRUE
+}
+
+priv fn eq_partial_sparse(mut vm: Vm, a: Slot, b: Slot, mode: u8, mut memo: EqMemo, start_a: u64, start_b: u64) -> u8 needs { Js } {
+    let ka = eq_enum_keys(mut vm, a) ?? return EQ_ERR
+    let kb = eq_enum_keys(mut vm, b) ?? return EQ_ERR
+    if ka.len() < start_a || kb.len() < start_b { return EQ_FALSE }
+    let na = ka.len() - start_a
+    let nb = kb.len() - start_b
+    if na < nb { return EQ_FALSE }
+    let a_pos = 0u64
+    for i in 0..nb {
+        let pb = kb[start_b + i]
+        let mark = vm_held(vm)
+        let vb = js_get_key(mut vm, b, pb.key, pb.is_sym) ?? return EQ_ERR
+        while true {
+            let pa = ka[start_a + a_pos]
+            let va = js_get_key(mut vm, a, pa.key, pa.is_sym) ?? return EQ_ERR
+            let r = eq_inner(mut vm, va, vb, mode, mut memo)
+            if r == EQ_ERR || r == EQ_CYCLE { vm_release(mut vm, mark); return r }
+            if r == EQ_TRUE { break }
+            a_pos += 1u64
+            if a_pos > na - nb + i { vm_release(mut vm, mark); return EQ_FALSE }
+        }
+        vm_release(mut vm, mark)
+        a_pos += 1u64
+    }
+    EQ_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Set and Map equivalence (hash fast path + Node's object-key slow path)
+// ---------------------------------------------------------------------------
+
+priv fn eq_alt_loose_prim(mut vm: Vm, prim: Slot) -> (bool, bool, Slot) needs { Js } {
+    // Returns (always_possible, always_false, alt_slot)
+    if val_is_undef(prim) { return (false, false, SLOT_NULL) }
+    if val_is_null(prim) { return (false, false, SLOT_UNDEF) }
+    if val_is_sym(prim) { return (false, true, SLOT_UNDEF) }
+    if val_is_str(prim) {
+        let n = ops_to_number(mut vm, prim) ?? return (false, true, SLOT_UNDEF)
+        return if std.f64.is_nan(n) { (false, true, SLOT_UNDEF) } else { (true, false, SLOT_UNDEF) }
+    }
+    if val_is_num(prim) {
+        return if std.f64.is_nan(val_as_num(prim)) { (false, true, SLOT_UNDEF) } else { (true, false, SLOT_UNDEF) }
+    }
+    (true, false, SLOT_UNDEF)
+}
+
+priv fn eq_live_entries(vm: Vm, id: u32) -> Vec<(Slot, Slot)> {
+    let at = vm.heap.objs[id.to_u64()].payload.to_u64()
+    let out: Vec<(Slot, Slot)> = []
+    if at >= vm.heap.maps.len() { return out }
+    for e in vm.heap.maps[at].entries {
+        if e.alive { out.push((e.key, e.val)) }
+    }
+    out
+}
+
+priv fn eq_set_might_loose(mut vm: Vm, id_a: u32, id_b: u32, prim: Slot) -> bool needs { Js } {
+    let (possible, impossible, alt) = eq_alt_loose_prim(mut vm, prim)
+    if impossible { return false }
+    if possible { return true }
+    let pa = vm.heap.objs[id_a.to_u64()].payload
+    let pb = vm.heap.objs[id_b.to_u64()].payload
+    !omap_heap_has(vm.heap, pb, vm.strs, alt) && omap_heap_has(vm.heap, pa, vm.strs, alt)
+}
+
+priv fn eq_set(mut vm: Vm, a: Slot, b: Slot, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let id_a = val_as_id(a)
+    let id_b = val_as_id(b)
+    let eb = eq_live_entries(vm, id_b)
+    let ea = eq_live_entries(vm, id_a)
+    for (k, _) in ea { vm_hold(mut vm, k) }
+    for (k, _) in eb { vm_hold(mut vm, k) }
+    let unmatched: Vec<Slot> = []
+    let pa = vm.heap.objs[id_a.to_u64()].payload
+    for i in 0..eb.len() {
+        let val = eb[i].0
+        if !omap_heap_has(vm.heap, pa, vm.strs, val) {
+            if !val_is_obj(val) && (mode != EQ_LOOSE || !eq_set_might_loose(mut vm, id_a, id_b, val)) {
+                return EQ_FALSE
+            }
+            if unmatched.is_empty() && ea.len() < 3 {
+                return eq_small_sets(mut vm, ea, eb, i, id_b, mode, mut memo)
+            }
+            unmatched.push(val)
+        }
+    }
+    if unmatched.is_empty() { return EQ_TRUE }
+    if mode == EQ_PARTIAL { return eq_set_partial(mut vm, mut unmatched, ea, id_b, mode, mut memo) }
+    eq_set_objects(mut vm, mut unmatched, ea, id_b, mode, mut memo)
+}
+
+priv fn eq_small_sets(mut vm: Vm, ea: Vec<(Slot, Slot)>, eb: Vec<(Slot, Slot)>, idx_b: u64, id_b: u32, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    if ea.is_empty() { return EQ_FALSE }
+    let val = eb[idx_b].0
+    let first_a = ea[0].0
+    let r = eq_inner(mut vm, first_a, val, mode, mut memo)
+    if r == EQ_ERR || r == EQ_CYCLE { return r }
+    if r == EQ_TRUE {
+        if eb.len() == 1 { return EQ_TRUE }
+        if ea.len() < 2 { return EQ_FALSE }
+        let second_a = ea[1].0
+        let pb = vm.heap.objs[id_b.to_u64()].payload
+        if omap_heap_has(vm.heap, pb, vm.strs, second_a) { return EQ_TRUE }
+        if idx_b + 1 >= eb.len() { return EQ_FALSE }
+        return eq_inner(mut vm, second_a, eb[idx_b + 1].0, mode, mut memo)
+    }
+    if ea.len() == 1 { return EQ_FALSE }
+    let r2 = eq_inner(mut vm, ea[1].0, val, mode, mut memo)
+    if r2 != EQ_TRUE { return r2 }
+    if eb.len() == 1 { return EQ_TRUE }
+    let pb = vm.heap.objs[id_b.to_u64()].payload
+    if omap_heap_has(vm.heap, pb, vm.strs, first_a) { return EQ_TRUE }
+    if idx_b + 1 >= eb.len() { return EQ_FALSE }
+    eq_inner(mut vm, first_a, eb[idx_b + 1].0, mode, mut memo)
+}
+
+priv fn eq_set_splice_match(mut vm: Vm, mut unmatched: Vec<Slot>, val1: Slot, mode: u8, mut memo: EqMemo, start: u64, end: u64) -> u8 needs { Js } {
+    let i = end
+    while i > start {
+        i -= 1u64
+        let r = eq_inner(mut vm, val1, unmatched[i], mode, mut memo)
+        if r == EQ_ERR || r == EQ_CYCLE { return r }
+        if r == EQ_TRUE {
+            let _ = (try unmatched.remove(i)).ok()
+            return EQ_TRUE
+        }
+    }
+    EQ_FALSE
+}
+
+priv fn eq_set_partial(mut vm: Vm, mut unmatched: Vec<Slot>, ea: Vec<(Slot, Slot)>, id_b: u32, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let start = 0u64
+    let end = unmatched.len() - 1u64
+    let dir = 1i32
+    let pb = vm.heap.objs[id_b.to_u64()].payload
+    for a_pos in 0..ea.len() {
+        let val1 = ea[a_pos].0
+        if !omap_heap_has(vm.heap, pb, vm.strs, val1) {
+            let inner_start = start
+            let matched = false
+            if dir == 1i32 {
+                let r = eq_inner(mut vm, val1, unmatched[start], mode, mut memo)
+                if r == EQ_ERR || r == EQ_CYCLE { return r }
+                if r == EQ_TRUE {
+                    if start == end { return EQ_TRUE }
+                    start += 1u64
+                    continue
+                }
+                if start == end { continue }
+                dir = -1i32
+                inner_start += 1u64
+            }
+            let re = eq_inner(mut vm, val1, unmatched[end], mode, mut memo)
+            if re == EQ_ERR || re == EQ_CYCLE { return re }
+            if re == EQ_TRUE { matched = true } else {
+                dir = 1i32
+                let rm = eq_set_splice_match(mut vm, mut unmatched, val1, mode, mut memo, inner_start, end)
+                if rm == EQ_ERR || rm == EQ_CYCLE { return rm }
+                matched = rm == EQ_TRUE
+            }
+            if matched {
+                if start == end { return EQ_TRUE }
+                end -= 1u64
+            }
+        }
+        if ea.len() - (a_pos + 1u64) <= end - start { return EQ_FALSE }
+    }
+    EQ_FALSE
+}
+
+priv fn eq_set_objects(mut vm: Vm, mut unmatched: Vec<Slot>, ea: Vec<(Slot, Slot)>, id_b: u32, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let start = 0u64
+    let end = unmatched.len() - 1u64
+    let dir = 1i32
+    let extra = mode == EQ_LOOSE || unmatched.len() != ea.len()
+    let pb = vm.heap.objs[id_b.to_u64()].payload
+    for i in 0..ea.len() {
+        let val1 = ea[i].0
+        if extra {
+            if omap_heap_has(vm.heap, pb, vm.strs, val1) { continue }
+            if !val_is_obj(val1) && mode != EQ_LOOSE { return EQ_FALSE }
+        }
+        let inner_start = start
+        if dir == 1i32 {
+            let r = eq_inner(mut vm, val1, unmatched[start], mode, mut memo)
+            if r == EQ_ERR || r == EQ_CYCLE { return r }
+            if r == EQ_TRUE { start += 1u64; continue }
+            if start == end { return EQ_FALSE }
+            dir = -1i32
+            inner_start += 1u64
+        }
+        let re = eq_inner(mut vm, val1, unmatched[end], mode, mut memo)
+        if re == EQ_ERR || re == EQ_CYCLE { return re }
+        if re != EQ_TRUE {
+            dir = 1i32
+            let rm = eq_set_splice_match(mut vm, mut unmatched, val1, mode, mut memo, inner_start, end)
+            if rm != EQ_TRUE { return rm }
+        }
+        if start == end { return EQ_TRUE }
+        end -= 1u64
+    }
+    EQ_TRUE
+}
+
+priv fn eq_map_might_loose(mut vm: Vm, id_a: u32, id_b: u32, key: Slot, item2: Slot, mut memo: EqMemo) -> u8 needs { Js } {
+    let (possible, impossible, alt) = eq_alt_loose_prim(mut vm, key)
+    if impossible { return EQ_FALSE }
+    if possible { return EQ_TRUE }
+    let pa = vm.heap.objs[id_a.to_u64()].payload
+    let pb = vm.heap.objs[id_b.to_u64()].payload
+    let item1 = omap_heap_get(vm.heap, pa, vm.strs, alt) ?? return EQ_FALSE
+    if omap_heap_has(vm.heap, pb, vm.strs, alt) { return EQ_FALSE }
+    eq_inner(mut vm, item1, item2, EQ_LOOSE, mut memo)
+}
+
+priv fn eq_map(mut vm: Vm, a: Slot, b: Slot, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let id_a = val_as_id(a)
+    let id_b = val_as_id(b)
+    let ea = eq_live_entries(vm, id_a)
+    let eb = eq_live_entries(vm, id_b)
+    for (k, v) in ea { vm_hold(mut vm, k); vm_hold(mut vm, v) }
+    for (k, v) in eb { vm_hold(mut vm, k); vm_hold(mut vm, v) }
+    let unmatched: Vec<Slot> = []
+    let pa = vm.heap.objs[id_a.to_u64()].payload
+    for i in 0..eb.len() {
+        let key2 = eb[i].0
+        let item2 = eb[i].1
+        if val_is_obj(key2) {
+            if unmatched.is_empty() && ea.len() == 1 {
+                let kr = eq_inner(mut vm, ea[0].0, key2, mode, mut memo)
+                if kr != EQ_TRUE { return kr }
+                return eq_inner(mut vm, ea[0].1, item2, mode, mut memo)
+            }
+            unmatched.push(key2)
+        } else {
+            let found = omap_heap_get(vm.heap, pa, vm.strs, key2)
+            let ok = match found {
+                .Some(item1) => eq_inner(mut vm, item1, item2, mode, mut memo)
+                .None => EQ_FALSE
+            }
+            if ok == EQ_ERR || ok == EQ_CYCLE { return ok }
+            if ok != EQ_TRUE {
+                if mode != EQ_LOOSE { return EQ_FALSE }
+                let ml = eq_map_might_loose(mut vm, id_a, id_b, key2, item2, mut memo)
+                if ml != EQ_TRUE { return ml }
+                unmatched.push(key2)
+            }
+        }
+    }
+    if unmatched.is_empty() { return EQ_TRUE }
+    if mode == EQ_PARTIAL { return eq_map_partial(mut vm, mut unmatched, ea, id_b, mode, mut memo) }
+    eq_map_objects(mut vm, mut unmatched, ea, id_b, mode, mut memo)
+}
+
+priv fn eq_map_pair(mut vm: Vm, key1: Slot, item1: Slot, key2: Slot, id_b: u32, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let kr = eq_inner(mut vm, key1, key2, mode, mut memo)
+    if kr != EQ_TRUE { return kr }
+    let pb = vm.heap.objs[id_b.to_u64()].payload
+    let item2 = omap_heap_get(vm.heap, pb, vm.strs, key2) ?? SLOT_UNDEF
+    eq_inner(mut vm, item1, item2, mode, mut memo)
+}
+
+priv fn eq_map_splice_match(mut vm: Vm, mut unmatched: Vec<Slot>, key1: Slot, item1: Slot, id_b: u32, mode: u8, mut memo: EqMemo, start: u64, end: u64) -> u8 needs { Js } {
+    let i = end
+    while i > start {
+        i -= 1u64
+        let r = eq_map_pair(mut vm, key1, item1, unmatched[i], id_b, mode, mut memo)
+        if r == EQ_ERR || r == EQ_CYCLE { return r }
+        if r == EQ_TRUE {
+            let _ = (try unmatched.remove(i)).ok()
+            return EQ_TRUE
+        }
+    }
+    EQ_FALSE
+}
+
+priv fn eq_map_partial(mut vm: Vm, mut unmatched: Vec<Slot>, ea: Vec<(Slot, Slot)>, id_b: u32, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let start = 0u64
+    let end = unmatched.len() - 1u64
+    let dir = 1i32
+    for a_pos in 0..ea.len() {
+        let key1 = ea[a_pos].0
+        let item1 = ea[a_pos].1
+        if val_is_obj(key1) {
+            let inner_start = start
+            let matched = false
+            if dir == 1i32 {
+                let r = eq_map_pair(mut vm, key1, item1, unmatched[start], id_b, mode, mut memo)
+                if r == EQ_ERR || r == EQ_CYCLE { return r }
+                if r == EQ_TRUE {
+                    if start == end { return EQ_TRUE }
+                    start += 1u64
+                    continue
+                }
+                if start == end { continue }
+                dir = -1i32
+                inner_start += 1u64
+            }
+            let re = eq_map_pair(mut vm, key1, item1, unmatched[end], id_b, mode, mut memo)
+            if re == EQ_ERR || re == EQ_CYCLE { return re }
+            if re == EQ_TRUE { matched = true } else {
+                dir = 1i32
+                let rm = eq_map_splice_match(mut vm, mut unmatched, key1, item1, id_b, mode, mut memo, inner_start, end)
+                if rm == EQ_ERR || rm == EQ_CYCLE { return rm }
+                matched = rm == EQ_TRUE
+            }
+            if matched {
+                if start == end { return EQ_TRUE }
+                end -= 1u64
+            }
+        }
+        if ea.len() - (a_pos + 1u64) <= end - start { return EQ_FALSE }
+    }
+    EQ_FALSE
+}
+
+priv fn eq_map_objects(mut vm: Vm, mut unmatched: Vec<Slot>, ea: Vec<(Slot, Slot)>, id_b: u32, mode: u8, mut memo: EqMemo) -> u8 needs { Js } {
+    let start = 0u64
+    let end = unmatched.len() - 1u64
+    let dir = 1i32
+    let extra = mode == EQ_LOOSE || unmatched.len() != ea.len()
+    let pb = vm.heap.objs[id_b.to_u64()].payload
+    for i in 0..ea.len() {
+        let key1 = ea[i].0
+        let item1 = ea[i].1
+        if extra && !val_is_obj(key1) {
+            match omap_heap_get(vm.heap, pb, vm.strs, key1) {
+                .Some(item2) => {
+                    if mode != EQ_LOOSE { continue }
+                    let r = eq_inner(mut vm, item1, item2, mode, mut memo)
+                    if r == EQ_ERR || r == EQ_CYCLE { return r }
+                    if r == EQ_TRUE { continue }
+                }
+                .None => if mode != EQ_LOOSE { return EQ_FALSE }
+            }
+        }
+        let inner_start = start
+        if dir == 1i32 {
+            let r = eq_map_pair(mut vm, key1, item1, unmatched[start], id_b, mode, mut memo)
+            if r == EQ_ERR || r == EQ_CYCLE { return r }
+            if r == EQ_TRUE { start += 1u64; continue }
+            if start == end { return EQ_FALSE }
+            dir = -1i32
+            inner_start += 1u64
+        }
+        let re = eq_map_pair(mut vm, key1, item1, unmatched[end], id_b, mode, mut memo)
+        if re == EQ_ERR || re == EQ_CYCLE { return re }
+        if re != EQ_TRUE {
+            dir = 1i32
+            let rm = eq_map_splice_match(mut vm, mut unmatched, key1, item1, id_b, mode, mut memo, inner_start, end)
+            if rm != EQ_TRUE { return rm }
+        }
+        if start == end { return EQ_TRUE }
+        end -= 1u64
+    }
+    EQ_TRUE
+}
