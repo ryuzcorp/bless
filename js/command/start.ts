@@ -1,6 +1,6 @@
 // Starts the program, runs its timers, and says what becomes of an error that nobody catches.
 
-interface Started { args: string[]; env: Record<string, string>; cwd: string; execPath: string; argv0: string; arch: string; pid: number }
+interface Started { args: string[]; env: Record<string, string>; cwd: string; execPath: string; argv0: string; isNode: boolean; arch: string; pid: number }
 interface Emitter { emit: (name: string, ...args: unknown[]) => boolean; listenerCount: (name: string) => number }
 type CommandProcess = Emitter & Record<string, unknown> & { exitCode: number | string | undefined };
 
@@ -15,7 +15,7 @@ Runs a program with the modules of Node that Bless has.
   -r, --require MODULE   load a module first
   --import MODULE        the same with import
   -C, --conditions NAME  also use this condition of a package's "exports"
-  --input-type TYPE      what CODE is: "module" or "commonjs"
+  --input-type TYPE      what CODE is: "module", which it is anyway, or "commonjs"
   -v, --version          print the version
   -h, --help             print this
 `;
@@ -204,10 +204,9 @@ const _environment = (env: Record<string, string>): Record<string, string> => ne
   },
 });
 
-/// A tool that takes this for its Node, through a link of that name, is told of a Node, and starts it again by that name.
-const _isNode = (argv0: string): boolean => /(?:^|\/)node$/.test(argv0);
+/// A tool that takes this for its Node, through a link of that name, starts it again by that name.
 const _execPath = ({ argv0, execPath, env }: Started): string => {
-  if (!_isNode(argv0)) return execPath;
+  if (!/(?:^|\/)node$/.test(argv0)) return execPath;
   if (argv0.includes("/")) return _normalized(argv0.startsWith("/") ? argv0 : `${_cwd}/${argv0}`);
   const dir = (env.PATH ?? "").split(":").find((dir) => dir.startsWith("/") && _isFile(`${dir}/node`));
   return dir === undefined ? execPath : `${dir}/node`;
@@ -278,6 +277,7 @@ const _startedAt = (__bless_system("clock") as [number])[0];
 const _EVAL = "[eval]";
 /// Whether the VM takes it, with the names of a file around it.
 const _compiles = (code: string): boolean => { try { __ps_compile(code, _EVAL, _wrapped); return true; } catch { return false; } };
+/// `inputType` is empty if the code itself has to say what it is.
 const _runCode = (given: string, isPrinted: boolean, inputType: string): Promise<unknown> | undefined => {
   const from = `${_cwd}/${_EVAL}`;
   let code = _evalText = given;
@@ -288,6 +288,11 @@ const _runCode = (given: string, isPrinted: boolean, inputType: string): Promise
   }
   let isModule = inputType === "module";
   if (inputType === "" && _looksLikeModule(code)) isModule = !_compiles(code);
+  for (const name of _builtinNames) {
+    if (/^\w+$/.test(name) && !(name in globalThis)) {
+      Object.defineProperty(globalThis, name, { get: () => _builtinExports(name), set(value: unknown) { Object.defineProperty(globalThis, name, { value, writable: true }); }, configurable: true, enumerable: false });
+    }
+  }
   if (isModule) {
     const record = _sourceModule(`file://${from}`, code, from, _importMeta(from, `file://${from}`), _importInto(from), _importedFrom(from), _addRecord(from));
     _link(record);
@@ -297,11 +302,6 @@ const _runCode = (given: string, isPrinted: boolean, inputType: string): Promise
   Object.assign(module, { filename: from, paths: _Module._nodeModulePaths(_cwd) });
   // The names of a file, although this is a script: so it may declare them anew.
   Object.assign(globalThis, { require: _requireFor(module), module, exports: module.exports, __filename: _EVAL, __dirname: "." });
-  for (const name of _builtinNames) {
-    if (/^\w+$/.test(name) && !(name in globalThis)) {
-      Object.defineProperty(globalThis, name, { get: () => _builtinExports(name), set(value: unknown) { Object.defineProperty(globalThis, name, { value, writable: true }); }, configurable: true, enumerable: false });
-    }
-  }
   const [unit] = __ps_compile(code, _EVAL, 0) as [Unit];
   __ps_cell_set(unit, 0, _importInto(from));
   const value = unit.call(globalThis);
@@ -343,13 +343,15 @@ const _runHooked = (specifier: string): Promise<unknown> | undefined => {
 const _start = (started: Started): void => {
   _cwd = started.cwd;
   started.execPath = _execPath(started);
-  const options = _optionsOf(started.args, _isNode(started.argv0)), { NODE_OPTIONS: more } = started.env;
+  const options = _optionsOf(started.args, started.isNode), { NODE_OPTIONS: more } = started.env;
   if (more) {
     const { requires, imports, inputType } = _optionsOf(_wordsOf(more), false, true);
     options.requires.unshift(...requires);
     options.imports.unshift(...imports);
     options.inputType ||= inputType;
   }
+  // A program is an ES module, unless it is one for Node. What is printed is the value of a script.
+  if (!started.isNode && !options.isPrinted && started.env.BLESS_WORKER === undefined) options.inputType ||= "module";
   _guarded(() => {
     _prepare(started);
     (_builtinExports("internal/path") as { where: { cwd: () => string } }).where.cwd = () => _cwd;

@@ -21,13 +21,14 @@ It has two halves:
 bin/bless app.js
 ```
 
-It takes CommonJS, ES modules, packages from `node_modules` and TypeScript whose types can be left out, and has Node's
-timers, streams, events, files, child processes, exit codes and messages. It starts in about 10 ms. A worker thread is a
-process of its own, so messages go between them, and no shared memory. What it does not have yet: sockets, watching files,
-`node:vm` and `node:test`. It compiles nothing to machine code, so work that keeps the processor busy is many times slower
-than in Node.
+A program is made of ES modules, in JavaScript or in TypeScript whose types can be left out, and needs no `"type": "module"`
+to say so. CommonJS is for the packages in `node_modules`, for files that end with `.cjs`, and for a package.json that asks
+for it. There are Node's timers, streams, events, files, child processes, exit codes and messages. It starts in about 10 ms.
+A worker thread is a process of its own, so messages go between them, and no shared memory. What it does not have yet:
+sockets, watching files, `node:vm` and `node:test`. It compiles nothing to machine code, so work that keeps the processor
+busy is many times slower than in Node.
 
-Under the name `node` it answers as Node 22, for tools that look for one:
+Under the name `node` it answers as Node 22, whose rules for CommonJS it follows then, for tools that look for one:
 
 ```sh
 mkdir -p ~/bin && ln -s "$PWD/bin/bless" ~/bin/node
@@ -49,7 +50,7 @@ interpreter.
 | | |
 |---|---|
 | [test262](https://github.com/tc39/test262), the language | 37,048 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
-| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), for the modules that Bless has | 633 of 1,230 pass; `tests/node/passing.txt` lists them |
+| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), for the modules that Bless has | 632 of 1,230 pass; `tests/node/passing.txt` lists them |
 | [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |
 
 About 12,000 files of test262 are not run: `Temporal`, shared memory and a few

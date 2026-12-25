@@ -18,7 +18,10 @@ fi
 
 areas=(assert broadcastchannel buffer child-process console event events fs messaging microtask module next-tick os path process promise promises querystring require
     stream string-decoder timers tty url util whatwg-encoding whatwg-events whatwg-url whatwg-webstreams worker zlib)
-bless=$PWD/bin/bless results=$(mktemp -d)
+results=$(mktemp -d)
+# Its name decides whether a file may be CommonJS without saying so.
+cp bin/bless "$results/node"
+bless=$results/node
 export bless results suite
 
 # One that needs something of a machine that others change fails here, and so does one that skips itself.

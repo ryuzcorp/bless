@@ -14,12 +14,21 @@ ran() {
 
 [[ ${1-} == --update ]] && for program in *.* modules/*.cjs modules/*.mjs unmarked/*.js; do [[ $program == *.out ]] || NODE_NO_WARNINGS=1 ran node "$program" >"$program.out" ; done
 failed=0
+# Under this name it takes a file for CommonJS that does not say what it is.
+as=$(mktemp -d)
+trap 'rm -rf "$as"' EXIT
+ln -s "$PWD/../../../bin/bless" "$as/node"
 for expected in *.out */*.out; do
     program=${expected%.out}
-    diff "$expected" <(ran ../../../bin/bless "$program") || { echo "^ $program"; failed=1; }
+    diff "$expected" <(ran "$as/node" "$program") || { echo "^ $program"; failed=1; }
 done
+# And under its own it does not.
+diff <(echo 'module.js undefined') <(../../../bin/bless unmarked/module.js) || failed=1
+[[ $(ran ../../../bin/bless unmarked/common.js) == *"module is not defined"* ]] || { echo "a file that says nothing is not a module"; failed=1; }
 diff <(echo 'in 2') <(echo 'console.log("in", 1 + 1)' | ../../../bin/bless -) || failed=1
-diff <(echo "[ 'a', 'b' ] [eval]") <(../../../bin/bless -e 'console.log(process.argv.slice(1), __filename)' a b) || failed=1
-status=0; ../../../bin/bless --input-type=module -e 'await new Promise(() => {})' 2>/dev/null || status=$?
+diff <(echo "[ 'a', 'b' ] undefined") <(../../../bin/bless -e 'console.log(process.argv.slice(1), typeof require)' a b) || failed=1
+diff <(echo "[eval]") <(../../../bin/bless --input-type=commonjs -e 'console.log(__filename)') || failed=1
+diff <(echo "function") <(../../../bin/bless -p 'typeof require') || failed=1
+status=0; ../../../bin/bless -e 'await new Promise(() => {})' 2>/dev/null || status=$?
 [[ $status == 13 ]] || { echo "an await that never ends: $status, not 13"; failed=1; }
 exit $failed
