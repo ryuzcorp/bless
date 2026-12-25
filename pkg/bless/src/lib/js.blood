@@ -1,0 +1,308 @@
+/// What the library in Blood uses to work with the values of a program: short names over `vm.blood`, `ops.blood` and
+/// `builtin/core.blood`, and classes whose private fields are in the heap.
+///
+/// Three rules. Whatever a program may answer with (a getter, a method, `toString`) can throw: these answer `None` then,
+/// the exception is on the VM, and the native function has only to return. What a call hands back is held here, so it stays
+/// alive until the native function ends. And whatever ran code of the program may have changed every object it can reach:
+/// look at lengths and bytes again after it.
+namespace ps
+
+/// Everything a function needs that may run code of the program.
+priv bundle Js = { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock }
+
+// ---------------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------------
+
+priv fn js_key(mut vm: Vm, name: str) -> u32 { str_intern(mut vm.strs, name) }
+
+/// `object.name`, as a program reads it.
+priv fn js_get(mut vm: Vm, object: Slot, name: str) -> Option<Slot> needs { Js } {
+    let key = js_key(mut vm, name)
+    js_get_key(mut vm, object, key, false)
+}
+
+priv fn js_get_key(mut vm: Vm, object: Slot, key: u32, is_symbol: bool) -> Option<Slot> needs { Js } {
+    let value = ops_get_prop(mut vm, object, key, is_symbol) ?? return .None
+    if vm.has_exception || vm.has_fatal { return .None }
+    vm_hold(mut vm, value)
+    .Some(value)
+}
+
+/// `object[i]`.
+priv fn js_at(mut vm: Vm, object: Slot, i: u64) -> Option<Slot> needs { Js } {
+    let value = ops_get_elem(mut vm, object, val_num(i.to_f64())) ?? return .None
+    if vm.has_exception || vm.has_fatal { return .None }
+    vm_hold(mut vm, value)
+    .Some(value)
+}
+
+/// `object.name = value`; false if that threw.
+priv fn js_set(mut vm: Vm, object: Slot, name: str, value: Slot) -> bool needs { Js } {
+    let key = js_key(mut vm, name)
+    ops_set_prop(mut vm, object, key, false, value) && !vm.has_exception && !vm.has_fatal
+}
+
+/// An own property without running anything of the program: none for an accessor, and for a proxy.
+priv fn js_own(mut vm: Vm, object: Slot, name: str) -> Option<Slot> {
+    if !val_is_obj(object) { return .None }
+    let key = js_key(mut vm, name)
+    let own = obj_get_own(vm.heap, val_as_id(object), key, false)?
+    if (own.flags & (PROP_ACCESSOR | PROP_PENDING_STACK)) != 0u8 { return .None }
+    .Some(own.val)
+}
+
+/// The field `name` of an object of options; undefined when there are none.
+priv fn js_option(mut vm: Vm, options: Slot, name: str) -> Option<Slot> needs { Js } {
+    if val_is_nullish(options) { return .Some(SLOT_UNDEF) }
+    js_get(mut vm, options, name)
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+priv fn js_object(mut vm: Vm) -> u32 { bi_core_new_object(mut vm, vm.protos.object_proto.to_i32()) }
+
+priv fn js_array(mut vm: Vm, items: Vec<Slot>) -> Slot {
+    let id = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let at = vm.heap.objs[id].payload
+    for item in items { vm.heap.arrays[at].push(item) }
+    val_obj(id)
+}
+
+priv fn js_text(mut vm: Vm, text: str) -> Slot { val_str(str_alloc(mut vm.strs, text)) }
+
+/// What an iterable gives, all of it.
+priv fn js_list(mut vm: Vm, value: Slot) -> Option<Vec<Slot>> needs { Js } {
+    let iterator = iter_get(mut vm, value) ?? return .None
+    vm_hold(mut vm, iterator)
+    let out: Vec<Slot> = []
+    while true {
+        let (item, done) = iter_next(mut vm, iterator, SLOT_UNDEF) ?? return .None
+        if done { break }
+        vm_hold(mut vm, item)
+        out.push(item)
+    }
+    .Some(out)
+}
+
+priv fn js_is_function(vm: Vm, value: Slot) -> bool { ops_is_callable(vm, value) }
+
+/// The text of any value, as `String(value)` but for symbols, which throw.
+priv fn js_to_text(mut vm: Vm, value: Slot) -> Option<str> needs { Js } {
+    let id = ops_to_string(mut vm, value) ?? return .None
+    if vm.has_exception || vm.has_fatal { return .None }
+    .Some(str_get_utf8(vm.strs, id))
+}
+
+/// The same, as a string of the program, whose units need not be text.
+priv fn js_string_of(mut vm: Vm, value: Slot) -> Option<Slot> needs { Js } {
+    let id = ops_to_string(mut vm, value) ?? return .None
+    if vm.has_exception || vm.has_fatal { return .None }
+    vm_hold(mut vm, val_str(id))
+    .Some(val_str(id))
+}
+
+/// What the library keeps for the whole program under `name`: hidden from programs by the space in its name,
+/// and in a snapshot with the rest.
+priv fn js_kept(mut vm: Vm, name: str) -> Slot {
+    let key = js_key(mut vm, "ps ${name}")
+    vm.globals.lookup(key) ?? SLOT_UNDEF
+}
+
+priv fn js_keep(mut vm: Vm, name: str, value: Slot) {
+    let key = js_key(mut vm, "ps ${name}")
+    vm.globals.insert(key, value)
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+// ---------------------------------------------------------------------------
+
+priv fn js_call(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let answer = vm_call(mut vm, callee, this_val, args) ?? return .None
+    if vm.has_exception || vm.has_fatal { return .None }
+    vm_hold(mut vm, answer)
+    .Some(answer)
+}
+
+/// `object.name(...args)`.
+priv fn js_call_method(mut vm: Vm, object: Slot, name: str, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let method = js_get(mut vm, object, name) ?? return .None
+    if !js_is_function(vm, method) {
+        vm_throw_type(mut vm, "${name} is not a function")
+        return .None
+    }
+    js_call(mut vm, method, object, args)
+}
+
+/// What was thrown, which is then no longer on its way. None if nothing was, or if the program has to end.
+priv fn js_catch(mut vm: Vm) -> Option<Slot> {
+    if !vm.has_exception || vm.has_fatal { return .None }
+    let thrown = vm.exception
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    vm_hold(mut vm, thrown)
+    .Some(thrown)
+}
+
+/// A function of the library that knows `captured`: it gets them before its own arguments. `data` is made by `lib_data`.
+priv fn js_closure(mut vm: Vm, name: str, data: i64, captured: Vec<Slot>, length: u8) -> Slot {
+    let target = bi_core_new_native(mut vm, name, BI_LIB, data, length, false)
+    let id = heap_alloc_bound(mut vm.heap, vm.protos.function_proto.to_i32(), target, SLOT_UNDEF, captured.clone())
+    obj_define_prop(mut vm.heap, id, ATOM_LENGTH, false, val_int(length.to_i32()), 0u8)
+    let text = js_key(mut vm, name)
+    obj_define_prop(mut vm.heap, id, ATOM_NAME, false, val_str(text), 0u8)
+    val_obj(id)
+}
+
+// ---------------------------------------------------------------------------
+// Promises
+// ---------------------------------------------------------------------------
+
+/// A pending promise, for `prom_resolve` and `prom_reject`.
+priv fn js_promise(mut vm: Vm) -> u32 { prom_new(mut vm) }
+
+/// Goes on with `then` once `value` is settled, as `await` does, or with `or_else` if it is rejected: what a function in
+/// Blood does instead of waiting. Both are made by `js_closure` and get what is settled as the last argument. Answers the
+/// promise of what they return.
+priv fn js_then(mut vm: Vm, value: Slot, then: Slot, or_else: Slot) -> Slot needs { Js } {
+    let waits_for = if prom_is_promise(vm, value) { val_as_id(value) } else {
+        let made = prom_new(mut vm)
+        prom_resolve(mut vm, made, value)
+        made
+    }
+    val_obj(prom_then(mut vm, waits_for, then, or_else))
+}
+
+/// A promise that is rejected with what was just thrown: how an asynchronous function in Blood ends when it fails.
+priv fn js_rejected(mut vm: Vm) -> Slot needs { Js } {
+    let reason = js_catch(mut vm) ?? return SLOT_UNDEF
+    let id = prom_new(mut vm)
+    prom_reject(mut vm, id, reason)
+    val_obj(id)
+}
+
+priv fn js_resolved(mut vm: Vm, value: Slot) -> Slot needs { Js } {
+    let id = prom_new(mut vm)
+    prom_resolve(mut vm, id, value)
+    val_obj(id)
+}
+
+// ---------------------------------------------------------------------------
+// Classes
+// ---------------------------------------------------------------------------
+
+// The classes. A snapshot has these numbers: never give one to another class.
+priv const CLASS_EVENT: u32 = 1
+priv const CLASS_CUSTOM_EVENT: u32 = 2
+priv const CLASS_MESSAGE_EVENT: u32 = 3
+priv const CLASS_CLOSE_EVENT: u32 = 4
+priv const CLASS_ERROR_EVENT: u32 = 5
+priv const CLASS_EVENT_TARGET: u32 = 6
+priv const CLASS_LISTENER: u32 = 7
+priv const CLASS_ABORT_SIGNAL: u32 = 8
+priv const CLASS_ABORT_CONTROLLER: u32 = 9
+priv const CLASS_DOM_EXCEPTION: u32 = 10
+
+/// The name of a class, the class it extends (0 for none), and how many private fields an object of it has.
+priv fn lib_class(class: u32) -> (str, u32, u64) {
+    match class {
+        CLASS_EVENT => ("Event", 0u32, 12)
+        CLASS_CUSTOM_EVENT => ("CustomEvent", CLASS_EVENT, 13)
+        CLASS_MESSAGE_EVENT => ("MessageEvent", CLASS_EVENT, 17)
+        CLASS_CLOSE_EVENT => ("CloseEvent", CLASS_EVENT, 15)
+        CLASS_ERROR_EVENT => ("ErrorEvent", CLASS_EVENT, 17)
+        CLASS_EVENT_TARGET => ("EventTarget", 0u32, 1)
+        CLASS_LISTENER => ("", 0u32, 6)
+        CLASS_ABORT_SIGNAL => ("AbortSignal", CLASS_EVENT_TARGET, 3)
+        CLASS_ABORT_CONTROLLER => ("AbortController", 0u32, 1)
+        _ => ("", 0u32, 0)
+    }
+}
+
+/// Whether a record that a snapshot had is one that the library could have made, as far as its size tells.
+priv fn lib_record_ok(vm: Vm, at: u64) -> bool {
+    let fields = lib_class(vm.heap.records[at].class).2
+    fields > 0 && vm.heap.records[at].fields.len() == fields
+}
+
+/// Makes the class `name`: `class` is one of `CLASS_*`, `data` the function that `new` runs (it gets `is_new`, see
+/// `lib_dispatch`), `parent` the constructor that it extends, if any. Answers the constructor and the prototype.
+priv fn js_class(mut vm: Vm, name: str, class: u32, data: i64, length: u8, parent: Slot) -> (Slot, u32) {
+    let ctor = bi_core_new_native(mut vm, name, BI_LIB, data, length, true)
+    let above = vm.protos.object_proto.to_i32()
+    if js_own(mut vm, parent, "prototype") is .Some(proto) {
+        if val_is_obj(proto) { above = val_as_id(proto).to_i32() }
+        vm.heap.objs[val_as_id(ctor)].proto = val_as_id(parent).to_i32()
+    }
+    let proto = bi_core_new_object(mut vm, above)
+    obj_define_prop(mut vm.heap, val_as_id(ctor), ATOM_PROTOTYPE, false, val_obj(proto), 0u8)
+    obj_define_prop(mut vm.heap, proto, ATOM_CONSTRUCTOR, false, ctor, PROP_HIDDEN)
+    let tag = js_key(mut vm, name)
+    obj_define_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true, val_str(tag), 0u8)
+    js_keep(mut vm, "class ${class}", val_obj(proto))
+    (ctor, proto)
+}
+
+/// A method, or a static one if `on` is the constructor. `is_seen` is for the classes of the web, whose methods are
+/// enumerable.
+priv fn js_method(mut vm: Vm, on: u32, name: str, data: i64, length: u8, is_seen: bool) {
+    let key = js_key(mut vm, name)
+    let function = bi_core_new_native(mut vm, name, BI_LIB, data, length, false)
+    obj_define_prop(mut vm.heap, on, key, false, function, if is_seen { PROP_DEFAULT } else { PROP_HIDDEN })
+}
+
+/// An accessor; `set_data` is 0 for one that is only read.
+priv fn js_accessor(mut vm: Vm, on: u32, name: str, get_data: i64, set_data: i64, is_seen: bool) {
+    let key = js_key(mut vm, name)
+    let getter = bi_core_new_native(mut vm, "get ${name}", BI_LIB, get_data, 0u8, false)
+    let setter = if set_data == 0 { SLOT_UNDEF } else { bi_core_new_native(mut vm, "set ${name}", BI_LIB, set_data, 1u8, false) }
+    let pair = heap_alloc_accessor(mut vm.heap, getter, setter)
+    obj_define_prop(mut vm.heap, on, key, false, Slot { raw: pair.to_u64() }, if is_seen { PROP_ACCESSOR | PROP_ENUM } else { PROP_ACCESSOR })
+}
+
+priv fn js_constant(mut vm: Vm, on: u32, name: str, value: Slot) {
+    let key = js_key(mut vm, name)
+    obj_define_prop(mut vm.heap, on, key, false, value, PROP_ENUM | PROP_FIXED)
+}
+
+/// Whether a constructor was called with `new`, as it has to be.
+priv fn js_is_new(mut vm: Vm, is_new: bool, name: str) -> bool {
+    if !is_new { vm_throw_type(mut vm, "Class constructor ${name} cannot be invoked without 'new'") }
+    is_new
+}
+
+/// A new object of a class. `is_new` when a program makes it, whose own class may extend this one.
+priv fn js_new(mut vm: Vm, class: u32, is_new: bool, fields: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let kept = js_kept(mut vm, "class ${class}")
+    let proto = if val_is_obj(kept) { val_as_id(kept) } else { vm.protos.object_proto }
+    if is_new { proto = ops_take_new_target_proto(mut vm, proto) ?? return .None }
+    let made = val_obj(heap_alloc_record(mut vm.heap, proto.to_i32(), class, fields.clone()))
+    vm_hold(mut vm, made)
+    .Some(made)
+}
+
+/// Where the fields of an object of this class, or of one that extends it, are, or none if it is something else.
+priv fn js_record(vm: Vm, value: Slot, class: u32) -> Option<u64> {
+    if !val_is_obj(value) || vm_obj_kind(vm, val_as_id(value)) != KIND_RECORD { return .None }
+    let at = vm.heap.objs[val_as_id(value)].payload.to_u64()
+    let own = vm.heap.records[at].class
+    while own != class {
+        if own == 0u32 { return .None }
+        own = lib_class(own).1
+    }
+    .Some(at)
+}
+
+/// `this` of a method, and the error of the web if it is called on something else.
+priv fn js_this(mut vm: Vm, this_val: Slot, class: u32) -> Option<u64> {
+    let at = js_record(vm, this_val, class)
+    if at is .None { vm_throw_type(mut vm, "Illegal invocation") }
+    at
+}
+
+priv fn js_field(vm: Vm, at: u64, field: u64) -> Slot { vm.heap.records[at].fields[field] }
+
+priv fn js_set_field(mut vm: Vm, at: u64, field: u64, value: Slot) { vm.heap.records[at].fields[field] = value }

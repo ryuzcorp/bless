@@ -1,0 +1,54 @@
+/// The classes of `lib/events.blood`, and through them what `lib/js.blood` offers to every class in Blood.
+namespace ps
+
+test "events: listeners, signals and classes that extend them" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, """
+(() => {
+  const out = [];
+  class Mine extends EventTarget { #p = 7; get p() { return this.#p; } }
+  const target = new Mine(), stop = new AbortController(), event = new Event('x', { cancelable: true });
+  const once = function (ev) { out.push(this === target, ev.target === target, ev.eventPhase); ev.preventDefault(); };
+  target.addEventListener('x', once, { once: true });
+  target.addEventListener('x', () => out.push('second'), { signal: stop.signal });
+  target.addEventListener('x', () => out.push('never'));
+  target.addEventListener('x', { handleEvent(ev) { ev.stopImmediatePropagation(); out.push('object'); } }, true);
+  const late = () => out.push('late');
+  target.addEventListener('x', late);
+  out.push(target.dispatchEvent(event), event.defaultPrevented, event.currentTarget, target.p);
+  stop.abort();
+  target.removeEventListener('x', late);
+  target.dispatchEvent(event);
+  out.push(stop.signal.reason.name, stop.signal.reason.code, event instanceof Event, String(event));
+  return out.join();
+})()
+""") == "true,true,2,second,never,object,false,true,,7,never,object,AbortError,20,true,[object Event]"
+        assert tbi_text(mut rt, "[() => Event('x'), () => new Event(), () => Event.prototype.type, () => new EventTarget().dispatchEvent({}), () => AbortSignal.any([1])].map((f) => { try { return f(); } catch (e) { return e.message; } }).join()")
+            == "Class constructor Event cannot be invoked without 'new',Event requires a type,Illegal invocation,dispatchEvent requires an Event,Incorrect type for array element 0: the provided value is not of type 'AbortSignal'."
+        // A listener that is taken away while the event is on its way is not called, and one that is added is not either.
+        assert tbi_text(mut rt, "(() => { const t = new EventTarget(), out = []; const b = () => out.push('b'); t.addEventListener('x', () => { out.push('a'); t.removeEventListener('x', b); t.addEventListener('x', () => out.push('c')); }); t.addEventListener('x', b); t.dispatchEvent(new Event('x')); return out.join(); })()") == "a"
+    }
+}
+
+test "events: a snapshot has the private fields of a class in Blood" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("""
+const stop = new AbortController(), either = AbortSignal.any([stop.signal]), out = [];
+either.addEventListener('abort', (event) => out.push(event.type, event.target === either, either.reason));
+({ abort: function (why) { stop.abort(why); return out.join(); } })
+""")
+        let bytes: Vec<u8> = trt_snapshot(rt)
+        let restored: Runtime = rt_new()
+        trt_restore(mut restored, bytes)
+        assert rt_session_call(mut restored, "abort", "[\"why\"]").value_json == "\"abort,true,why\""
+        assert rt_session_call(mut restored, "abort", "[\"again\"]").value_json == "\"abort,true,why\""
+
+        // One that says it has fewer fields than the class reads is refused.
+        let text = std.text.from_utf8_lossy(bytes)
+        let forged = text.replace(",\"rec\":[${CLASS_ABORT_CONTROLLER},[", ",\"rec\":[${CLASS_ABORT_SIGNAL},[")
+        assert forged != text
+        let other: Runtime = rt_new()
+        assert rt_snapshot_from_bytes(mut other, std.bytes.of_str(forged)) is .Some(_)
+    }
+}

@@ -39,9 +39,7 @@ const _deliver = (state: PortState): void => {
     if (!state.started || state.port === null) return;
     const next = state.waiting.shift();
     if (next === undefined) return;
-    const event = new MessageEvent("message", next);
-    event._data = next.data; // A program cannot make an event with `undefined`, but it can send that.
-    state.port.dispatchEvent(event);
+    state.port.dispatchEvent(_newMessage(next.data, next.ports));
   });
 };
 const _pass = (to: PortState, message: Message): void => {

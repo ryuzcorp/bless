@@ -92,7 +92,7 @@ declare function __bless_log(level: string, message: string): void;
 declare function __ps_async_ctx_get(): unknown;
 declare function __ps_async_ctx_swap(next: unknown): unknown;
 /// The functions of one part of the library that is written in Blood (pkg/bless/src/lib). `fail` throws Node's errors for all of them.
-declare function __ps_lib(name: string, fail: (code: string, ...args: unknown[]) => never, given?: unknown): unknown;
+declare function __ps_lib(name: string, fail?: (code: string, ...args: unknown[]) => never, given?: unknown): unknown;
 /// Runs the timer `id` after `delayMs`, or never when null.
 declare function __bless_timer(id: number, delayMs: number | null): void;
 /// Whether this VM holds something a snapshot cannot keep.
