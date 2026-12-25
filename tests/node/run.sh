@@ -26,13 +26,14 @@ export bless results suite
 
 # One that needs something of a machine that others change fails here, and so does one that skips itself.
 one() {
-    local name=$1 options status=0
+    local name=$1 options status=0 own
     # What these ask for is not there, or there anyway.
     options=$(sed -n 's/^\/\/ Flags: //p' "$suite/parallel/$name" | tr ' ' '\n' | grep -vE 'expose[-_](internals|gc)' || true)
-    mkdir "$results/$name"
+    # Short, for the sockets in it: their paths may have 107 bytes.
+    own=$(mktemp -d "$results/XXX")
     # Not with `&`: that would make it deaf to SIGINT.
     # shellcheck disable=SC2086
-    NODE_SKIP_FLAG_CHECK=1 NODE_TEST_KNOWN_GLOBALS=0 NODE_TEST_DIR="$results/$name" sh -c 'echo $$ >"$0"; exec "$@"' "$results/$name.pid" \
+    NODE_SKIP_FLAG_CHECK=1 NODE_TEST_KNOWN_GLOBALS=0 NODE_TEST_DIR="$own" sh -c 'echo $$ >"$0"; exec "$@"' "$results/$name.pid" \
         timeout 30 "$bless" -r "$PWD/tests/node/preload.cjs" $options "$suite/parallel/$name" >"$results/$name.log" 2>&1 </dev/null || status=$?
     # One that fails does not get to end the processes that it started. `timeout` made a group of them all.
     kill -KILL -- "-$(<"$results/$name.pid")" 2>/dev/null || true

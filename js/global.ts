@@ -116,5 +116,5 @@ const _btoa = function btoa(data: unknown): string {
 const _navigator = { userAgent: "Cloudflare-Workers", language: "en", languages: ["en"], hardwareConcurrency: 1, platform: "" };
 
 _defineGlobals({
-  TextEncoder, TextDecoder: _TextDecoder, URL, URLSearchParams, Headers, SubtleCrypto, WebAssembly, reportError, structuredClone: _structuredClone, atob: _atob, btoa: _btoa,
+  TextEncoder, TextDecoder, URL, URLSearchParams, Headers, SubtleCrypto, WebAssembly, reportError, structuredClone: _structuredClone, atob: _atob, btoa: _btoa,
 });
