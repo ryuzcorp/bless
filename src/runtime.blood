@@ -349,29 +349,48 @@ pub fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs
 }
 
 /// Like `rt_snapshot_from_bytes` for a fork, with the bytes of another fork of the same runtime. The
-/// two share a program, which `rt` has now, so it is not compiled again.
+/// two share a program and frozen strings, which `rt` has now, so nothing is compiled or copied again.
 pub fn rt_snapshot_into_fork(mut rt: Runtime, bytes: [u8]) -> Option<str> needs { std.sys.Clock } {
     if snap_check_header(bytes) is .Some(why) {
         return .Some(why)
     }
     let program: ProgramData = std.mem.replace(mut rt.active_vm.program, ProgramData {})
     let wasms: Vec<wasm.Module> = std.mem.replace(mut rt.active_vm.wasm_modules, [])
-    let err = rt_restore_with_wasms(mut rt, bytes, .Some(program), move wasms)
+    let str_base_len: u32 = rt.active_vm.strs.base_len
+    rt.active_vm.strs.base_len = 0u32
+    let str_base: StrBase = std.mem.replace(mut rt.active_vm.strs.base, str_base_empty())
+    let host_out: std.bytes.Bytes = std.mem.replace(mut rt.active_vm.host_out, std.bytes.Bytes.zeroed(0u64))
+    let builtin_prints: Vec<u64> = std.mem.replace(mut rt.active_vm.heap.builtin_prints, [])
+    let err = rt_restore_shared(mut rt, bytes, .Some(program), move wasms, move str_base, str_base_len)
+    rt.active_vm.host_out = move host_out
+    if err is .Some(_) {
+        rt.active_vm.heap.builtin_prints = move builtin_prints
+    }
     err
 }
 
 priv fn rt_restore(mut rt: Runtime, bytes: [u8], move program: Option<ProgramData>) -> Option<str> needs { std.sys.Clock } {
-    rt_restore_with_wasms(mut rt, bytes, move program, [])
+    rt_restore_shared(mut rt, bytes, move program, [], str_base_empty(), 0u32)
 }
 
-priv fn rt_restore_with_wasms(mut rt: Runtime, bytes: [u8], move program: Option<ProgramData>, move wasms: Vec<wasm.Module>) -> Option<str> needs { std.sys.Clock } {
+priv fn rt_restore_shared(
+    mut rt: Runtime,
+    bytes: [u8],
+    move program: Option<ProgramData>,
+    move wasms: Vec<wasm.Module>,
+    move str_base: StrBase,
+    str_base_len: u32,
+) -> Option<str> needs { std.sys.Clock } {
     let lim: VmLimits = vm_limits_copy(rt.limits)
-    let restored: Result<Vm, str> = snap_from_bytes(bytes, lim, rt.translate, move program)
+    let restored: SnapRestore = snap_from_bytes_shared(bytes, lim, rt.translate, move program, move str_base, str_base_len)
     let vm: Vm = match restored {
         .Ok(v) => v,
-        .Err(e) => {
+        .Err { msg, program: ret_prog, str_base: ret_sb, str_base_len: ret_sbl } => {
+            if move ret_prog is .Some(p) { rt.active_vm.program = move p }
             rt.active_vm.wasm_modules = move wasms
-            return .Some(e.clone())
+            rt.active_vm.strs.base = move ret_sb
+            rt.active_vm.strs.base_len = ret_sbl
+            return .Some(msg.clone())
         },
     }
     if vm.labels.live && !rt.label_cfg.enabled {
@@ -379,6 +398,9 @@ priv fn rt_restore_with_wasms(mut rt: Runtime, bytes: [u8], move program: Option
         rt.active_vm.code_flat = std.mem.replace(mut vm.code_flat, [])
         rt.active_vm.proto_code_off = std.mem.replace(mut vm.proto_code_off, [])
         rt.active_vm.wasm_modules = move wasms
+        rt.active_vm.strs.base_len = vm.strs.base_len
+        vm.strs.base_len = 0u32
+        rt.active_vm.strs.base = std.mem.replace(mut vm.strs.base, str_base_empty())
         return .Some("This state was saved by a run with labels on; resume it with a runtime that has them.")
     }
     vm.wasm_modules = move wasms
@@ -387,6 +409,9 @@ priv fn rt_restore_with_wasms(mut rt: Runtime, bytes: [u8], move program: Option
         rt.active_vm.code_flat = std.mem.replace(mut vm.code_flat, [])
         rt.active_vm.proto_code_off = std.mem.replace(mut vm.proto_code_off, [])
         rt.active_vm.wasm_modules = std.mem.replace(mut vm.wasm_modules, [])
+        rt.active_vm.strs.base_len = vm.strs.base_len
+        vm.strs.base_len = 0u32
+        rt.active_vm.strs.base = std.mem.replace(mut vm.strs.base, str_base_empty())
         return .Some(why)
     }
     vm.labels.cfg = lbl_config_clone(rt.label_cfg)
@@ -441,33 +466,73 @@ pub fn rt_session_start(mut rt: Runtime, source: str) -> OutcomeData needs { ps.
     rt_finish_session_null(mut rt)
 }
 
-/// The compiled program of a runtime. Nothing that runs changes it, so forks can have one between
-/// them: whichever runs has it. That a fork costs no copy of it is the point.
+/// The compiled program, frozen strings, and read-only/scratch tables of a runtime. Nothing keeps
+/// per-VM state here, so forks share one between them: whichever runs has it.
 pub struct Program {
     priv data: ProgramData
     priv code: Vec<Inst>
     priv offsets: Vec<u64>
     priv wasms: Vec<wasm.Module>
+    priv strs: StrBase
+    priv str_base_len: u32
+    priv builtin_prints: Vec<u64>
+    priv host_out: std.bytes.Bytes
 }
 
-/// Takes the program out. Until it is back, `rt` may only be forked: even a collection needs the
-/// constants of the program.
+/// Freezes all strings currently in the active VM into its shared immutable base so later forks
+/// share them through `Program`, and drops transient GC mark buffers before forking.
+pub fn rt_freeze_strings(mut rt: Runtime) {
+    if !rt.has_active_vm { return }
+    str_freeze_base(mut rt.active_vm.strs)
+    rt.active_vm.gc.colors = []
+    rt.active_vm.gc.str_marked = []
+    rt.active_vm.gc.cell_marked = []
+}
+
+/// Snapshots the active VM with `rng_state` zeroed (so every process computes the same baseline),
+/// without cloning `rt`.
+pub fn rt_snapshot_base_bytes(mut rt: Runtime) -> Result<Vec<u8>, str> {
+    if rt.session_failed {
+        return .Err("This session was stopped by a fatal limit and can no longer be snapshotted.")
+    }
+    if !rt.has_active_vm {
+        return .Err("This runtime has no active run to snapshot.")
+    }
+    let old_rng: u64 = rt.active_vm.rng_state
+    rt.active_vm.rng_state = 0u64
+    let res: Result<Vec<u8>, str> = snap_to_bytes(rt.active_vm)
+    rt.active_vm.rng_state = old_rng
+    res
+}
+
+/// Takes the program and frozen strings out. Until they are back, `rt` may only be forked: even a
+/// collection needs the constants of the program.
 pub fn rt_take_program(mut rt: Runtime) -> Program {
+    let base_len: u32 = rt.active_vm.strs.base_len
+    rt.active_vm.strs.base_len = 0u32
     Program {
         data: std.mem.replace(mut rt.active_vm.program, ProgramData {})
         code: std.mem.replace(mut rt.active_vm.code_flat, [])
         offsets: std.mem.replace(mut rt.active_vm.proto_code_off, [])
         wasms: std.mem.replace(mut rt.active_vm.wasm_modules, [])
+        strs: std.mem.replace(mut rt.active_vm.strs.base, str_base_empty())
+        str_base_len: base_len
+        builtin_prints: std.mem.replace(mut rt.active_vm.heap.builtin_prints, [])
+        host_out: std.mem.replace(mut rt.active_vm.host_out, std.bytes.Bytes.zeroed(0u64))
     }
 }
 
-/// Puts the program into a runtime it was taken from, or into a fork of that.
+/// Puts the program and frozen strings into a runtime they were taken from, or into a fork of that.
 pub fn rt_give_program(mut rt: Runtime, move program: Program) {
-    let Program { data, code, offsets, wasms } = move program
+    let Program { data, code, offsets, wasms, strs, str_base_len, builtin_prints, host_out } = move program
     rt.active_vm.program = move data
     rt.active_vm.code_flat = move code
     rt.active_vm.proto_code_off = move offsets
     rt.active_vm.wasm_modules = move wasms
+    rt.active_vm.strs.base = move strs
+    rt.active_vm.strs.base_len = str_base_len
+    rt.active_vm.heap.builtin_prints = move builtin_prints
+    rt.active_vm.host_out = move host_out
 }
 
 /// A copy of a runtime and its session. From here on neither notices the other. `seed` is for its
@@ -1083,7 +1148,7 @@ priv fn rt_fail_not_callable(mut rt: Runtime, name: str) -> OutcomeData {
 /// Fast O(1) heap size estimate for a finished one-shot VM when no `max_heap_bytes` budget is active.
 priv fn rt_estimate_heap_bytes(vm: Vm) -> u64 {
     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
-    let est: u64 = vm.heap.objs.len() * 64u64 + vm.strs.entries.len() * 32u64 + vm.log_bytes + lbytes
+    let est: u64 = vm.heap.objs.len() * 64u64 + str_total_len(vm.strs) * 32u64 + vm.log_bytes + lbytes
     if est > 0u64 { est } else { 64u64 }
 }
 

@@ -520,7 +520,7 @@ test "runtime: a session snapshot round-trips into a fresh runtime and continues
         assert bytes[2u64] == 0x42u8
         assert bytes[3u64] == 0x31u8
         let version: u32 = bytes[4u64].to_u32() | (bytes[5u64].to_u32() << 8u32) | (bytes[6u64].to_u32() << 16u32) | (bytes[7u64].to_u32() << 24u32)
-        assert version == 3u32
+        assert version == 4u32
         let fresh: Runtime = rt_new()
         trt_restore(mut fresh, bytes)
         assert trt_result(mut fresh, "step", "[]") == "3"
@@ -816,6 +816,193 @@ return JSON.stringify({ pre, snaps, finalLen: out.length });
         assert val_is_str(a_slot)
         let a_out: str = str_get_utf8(vm.strs, val_as_id(a_slot))
         assert a_out == "{\"pre\":\"pre-\",\"snaps\":[\"104:pre-ab:uv\",\"204:pre-ab:vw\",\"304:pre-ab:wx\"],\"finalLen\":304}"
+    }
+}
+
+/// Rebuilds a PSB1 v4 snapshot with the given JSON payload and a valid FNV-1a checksum.
+priv fn test_pack_snap(payload: str, version: u32 = SNAP_VERSION) -> Vec<u8> {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_str(payload)
+    let csum: u64 = snap_fnv_bytes(body)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + SNAP_HEADER_BYTES)
+    out.push_byte(SNAP_MAGIC_0)
+    out.push_byte(SNAP_MAGIC_1)
+    out.push_byte(SNAP_MAGIC_2)
+    out.push_byte(SNAP_MAGIC_3)
+    out.push_u32_le(version)
+    out.push_u64_le(csum)
+    out.push_str(payload)
+    out.into_vec()
+}
+
+test "shared strings: lookup, append, twin forks, GC, hibernate/wake, and untrusted snapshot ids" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let src: str = """
+const BASE_WORD = "shared-base-token";
+const BASE_OBJ = { "base-key": "base-val" };
+const BASE_WIDE = "café-";
+let own = "";
+({
+  baseLookup() {
+    const dyn = "shared-" + "base-" + "token";
+    return dyn === BASE_WORD && BASE_OBJ[("base-" + "key")] === "base-val";
+  },
+  appendBase(suffix) {
+    let s = BASE_WORD;
+    for (let i = 0; i < 80; i++) s += suffix;
+    return BASE_WORD + "|" + s.length + "|" + s.slice(0, 20) + "|" + (BASE_WIDE + suffix);
+  },
+  readBase() {
+    return BASE_WORD + "|" + BASE_WORD.length + "|" + BASE_WIDE;
+  },
+  makeTwin(tag) {
+    own = "twin-" + tag;
+    return own;
+  },
+  readOwn() {
+    return own;
+  },
+  churn() {
+    let last = "";
+    for (let i = 0; i < 500; i++) {
+      last = "garbage-" + i + "-" + BASE_WORD;
+    }
+    return last + "|" + BASE_WORD;
+  },
+  makeRegexAndErr() {
+    own = "after-wake";
+    this.re = new RegExp("twin-[a-z]+");
+    this.err = new Error("boom");
+    this.wm = new WeakMap();
+    this.wmKey = {};
+    this.wm.set(this.wmKey, "WM-" + "VAL-" + "123");
+    return this.re.test("twin-ok") && this.err.message === "boom";
+  },
+  checkAfterWake() {
+    return own + "|" + BASE_WORD + "|" + this.re.test("twin-yes") + "|" + this.err.message + "|" + this.wm.get(this.wmKey);
+  }
+})
+"""
+        let rt: Runtime = rt_new()
+        let start_out: OutcomeData = rt_session_start(mut rt, src)
+        assert start_out.ok
+        let _ = rt_gc_collect(mut rt)
+        rt_freeze_strings(mut rt)
+        let base_len: u32 = rt.active_vm.strs.base_len
+        assert base_len > ATOM_BASE_COUNT
+        assert rt.active_vm.strs.entries.len() == 0u64
+
+        // Snapshot taken on the base runtime carries empty user_strs and str_base == base_len.
+        let base_snap: Vec<u8> = match rt_snapshot_base_bytes(mut rt) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; [] },
+        }
+        let base_json: str = std.text.from_utf8_lossy(base_snap[SNAP_HEADER_BYTES..base_snap.len()])
+        assert base_json.contains("\"str_base\":${base_len}")
+        assert base_json.contains("\"user_strs\":[]")
+
+        let prog: Program = rt_take_program(mut rt)
+        assert rt.active_vm.strs.base_len == 0u32
+
+        let f1: Runtime = rt_fork(rt, 1u64)
+        let f2: Runtime = rt_fork(rt, 2u64)
+        let f3: Runtime = rt_fork(rt, 3u64)
+
+        // 1. A string of the base looked up by dynamically built text in a fork reuses its base id.
+        rt_give_program(mut f1, move prog)
+        let r1: OutcomeData = rt_session_call(mut f1, "baseLookup", "[]")
+        assert r1.ok && r1.value_json == "true"
+        let base_hit: Option<u32> = str_lookup_intern(f1.active_vm.strs, "shared-base-token")
+        assert base_hit is .Some(bid) && bid < base_len
+        assert str_intern(mut f1.active_vm.strs, "shared-base-token") == (base_hit ?? 999999u32)
+
+        // 2. Same text made in two forks stays isolated and equals in both.
+        let t1: OutcomeData = rt_session_call(mut f1, "makeTwin", "[\"same\"]")
+        assert t1.ok && t1.value_json == "\"twin-same\""
+        prog = rt_take_program(mut f1)
+        rt_give_program(mut f2, move prog)
+        let t2: OutcomeData = rt_session_call(mut f2, "makeTwin", "[\"same\"]")
+        assert t2.ok && t2.value_json == "\"twin-same\""
+        let base_hit2: Option<u32> = str_lookup_intern(f2.active_vm.strs, "shared-base-token")
+        assert base_hit2 == base_hit
+
+        // 3. Appending to a string of the base leaves it unchanged in the other forks.
+        prog = rt_take_program(mut f2)
+        rt_give_program(mut f1, move prog)
+        let app: OutcomeData = rt_session_call(mut f1, "appendBase", "[\"x\"]")
+        assert app.ok && app.value_json == "\"shared-base-token|97|shared-base-tokenxxx|café-x\""
+        prog = rt_take_program(mut f1)
+        rt_give_program(mut f2, move prog)
+        let rb2: OutcomeData = rt_session_call(mut f2, "readBase", "[]")
+        assert rb2.ok && rb2.value_json == "\"shared-base-token|17|café-\""
+
+        // 4. Collection in a fork while other forks exist keeps base and other fork intact.
+        let ch: OutcomeData = rt_session_call(mut f2, "churn", "[]")
+        assert ch.ok && ch.value_json == "\"garbage-499-shared-base-token|shared-base-token\""
+        let _ = rt_gc_collect(mut f2)
+        let ro2: OutcomeData = rt_session_call(mut f2, "readOwn", "[]")
+        assert ro2.ok && ro2.value_json == "\"twin-same\""
+        prog = rt_take_program(mut f2)
+        rt_give_program(mut f1, move prog)
+        let ro1: OutcomeData = rt_session_call(mut f1, "readOwn", "[]")
+        assert ro1.ok && ro1.value_json == "\"twin-same\""
+        let rb1: OutcomeData = rt_session_call(mut f1, "readBase", "[]")
+        assert rb1.ok && rb1.value_json == "\"shared-base-token|17|café-\""
+
+        // 5. A fork hibernated and woken preserves own strings, base strings, regexes, and errors.
+        let mk: OutcomeData = rt_session_call(mut f1, "makeRegexAndErr", "[]")
+        assert mk.ok && mk.value_json == "true"
+        let _ = rt_gc_collect(mut f1)
+        let saved_pr: u64 = f1.active_vm.program_result.raw
+        let snap1: Vec<u8> = match rt_snapshot_to_bytes(f1) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; [] },
+        }
+        prog = rt_take_program(mut f1)
+        rt_give_program(mut f3, move prog)
+        assert rt_snapshot_into_fork(mut f3, snap1.view_of()) is .None
+        assert f3.active_vm.strs.base_len == base_len
+        let woke: OutcomeData = rt_session_call(mut f3, "checkAfterWake", "[]")
+        assert woke.ok && woke.value_json == "\"after-wake|shared-base-token|true|boom|WM-VAL-123\""
+
+        // 6. Untrusted snapshots are refused without losing the shared Program or string base.
+        let snap_json: str = std.text.from_utf8_lossy(snap1[SNAP_HEADER_BYTES..snap1.len()])
+
+        // 6a. Wrong version (v3) refused.
+        let old_ver: Vec<u8> = test_pack_snap(snap_json, 3u32)
+        assert rt_snapshot_into_fork(mut f3, old_ver.view_of()) is .Some(_)
+        assert f3.active_vm.strs.base_len == base_len
+
+        // 6b. Snapshot with str_base mismatch (standalone 53 into fork) refused.
+        let bad_base: str = snap_json.replace("\"str_base\":${base_len}", "\"str_base\":53")
+        assert rt_snapshot_into_fork(mut f3, test_pack_snap(bad_base).view_of()) is .Some(_)
+        assert f3.active_vm.strs.base_len == base_len
+
+        // 6c. Snapshot with a user_strs entry id below base_len refused.
+        let low_id: str = snap_json.replace("\"user_strs\":[", "\"user_strs\":[{\"id\":1,\"alive\":true,\"ascii\":true,\"s\":\"x\"},")
+        assert rt_snapshot_into_fork(mut f3, test_pack_snap(low_id).view_of()) is .Some(_)
+        assert f3.active_vm.strs.base_len == base_len
+
+        // 6d. Snapshot referencing a string id beyond base + own refused.
+        let huge_sid: u64 = (base_len.to_u64() + f3.active_vm.strs.entries.len() + 1000u64)
+        let bad_slot: u64 = val_str(huge_sid.to_u32()).raw
+        let oob_ref: str = snap_json.replace("\"program_result\":${saved_pr}", "\"program_result\":${bad_slot}")
+        assert oob_ref != snap_json
+        assert rt_snapshot_into_fork(mut f3, test_pack_snap(oob_ref).view_of()) is .Some(_)
+        assert f3.active_vm.strs.base_len == base_len
+
+        // 6e. Snapshot with a regexp pattern id beyond base + own refused.
+        let bad_re_id: str = snap_json.replace("\"pattern\":", "\"pattern\":${huge_sid},\"_unused\":")
+        if bad_re_id != snap_json {
+            assert rt_snapshot_into_fork(mut f3, test_pack_snap(bad_re_id).view_of()) is .Some(_)
+            assert f3.active_vm.strs.base_len == base_len
+        }
+
+        // After all refused restores, f3 still has its intact program and shared string base.
+        let still_ok: OutcomeData = rt_session_call(mut f3, "checkAfterWake", "[]")
+        assert still_ok.ok && still_ok.value_json == "\"after-wake|shared-base-token|true|boom|WM-VAL-123\""
+        prog = rt_take_program(mut f3)
+        assert prog.str_base_len == base_len
     }
 }
 

@@ -91,6 +91,7 @@ priv const GC_METER_SLACK_DIV: u64 = 8u64
 priv struct GcState {
     colors: Vec<u8>
     str_marked: Vec<u8>
+    str_base_len: u32
     cell_marked: Vec<u8>
     live_objs: u64
     peak_objs: u64
@@ -128,6 +129,7 @@ priv fn gc_new() -> GcState {
     GcState {
         colors
         str_marked
+        str_base_len: 0u32
         cell_marked
         live_objs: 0u64
         peak_objs: 0u64
@@ -148,7 +150,7 @@ priv fn gc_new() -> GcState {
 ///
 /// Returns how many objects this collection freed.
 priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: Vec<Slot>, cell_roots: Vec<u32>, roots: Vec<Slot>) -> u64 {
-    strs.sole_grow_id = STR_NO_GROW
+    str_clear_sole(mut strs)
     gc_reset_marks(mut gc, heap, strs, cells)
     let big_marks: Vec<u8> = []
     let grey: Vec<u32> = []
@@ -220,22 +222,24 @@ priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, cell_root
     // says nothing about the bytes it holds down: a live two-byte slice of a 4 MB builder must
     // charge 4 MB. The entry pays only its header here and `buf_counted` records the buffer, which
     // is charged once at its real length below, so 100 slices of one 4 KB arena block cost 4 KB.
-    let buf_counted: std.bytes.Bytes = std.bytes.Bytes.zeroed(strs.grow_bufs.len())
-    for i in strs.base_count.to_u64()..strs.entries.len() {
-        if !strs.entries[i].alive { continue }
+    let buf_counted: std.bytes.Bytes = std.bytes.Bytes.zeroed(str_grow_buf_count(strs))
+    let own_n: u64 = str_own_len(strs)
+    for i in str_own_floor(strs)..own_n {
+        if !str_own_alive(strs, i) { continue }
         if marks.str_marked[i] != GC_BLACK { continue }
-        let b: u32 = str_measured_grow_buf(strs, i.to_u32())
+        let sid: u32 = str_own_id(strs, i)
+        let b: u32 = str_measured_grow_buf(strs, sid)
         if b != STR_NO_GROW {
             total = gc_add_saturating(total, HEAP_STRING_BYTES)
-            if b.to_u64() < strs.grow_bufs.len() { buf_counted.set(b.to_u64(), 1u8) }
+            if b.to_u64() < str_grow_buf_count(strs) { buf_counted.set(b.to_u64(), 1u8) }
         } else {
-            let text_bytes: u64 = str_measured_text_bytes(strs, i.to_u32())
+            let text_bytes: u64 = str_measured_text_bytes(strs, sid)
             total = gc_add_saturating(total, HEAP_STRING_BYTES + text_bytes)
         }
     }
-    for g in 0..strs.grow_bufs.len() {
+    for g in 0..str_grow_buf_count(strs) {
         if buf_counted.byte(g) != 0u8 {
-            total = gc_add_saturating(total, strs.grow_bufs[g].len())
+            total = gc_add_saturating(total, str_grow_buf_len(strs, g))
         }
     }
     for i in 0..big_count {
@@ -302,13 +306,14 @@ priv fn gc_meter_record(mut m: HeapMeter, measured: u64, heap_len: u64, str_len:
 /// its own and always starts `GC_WHITE`.
 priv fn gc_reset_marks(mut gc: GcState, heap: Heap, strs: StrTable, cells: Vec<Slot>) {
     gc_fit(mut gc.colors, heap.objs.len(), GC_WHITE)
-    gc_fit(mut gc.str_marked, strs.entries.len(), GC_WHITE)
+    gc_fit(mut gc.str_marked, str_own_len(strs), GC_WHITE)
+    gc.str_base_len = strs.base_len
     gc_fit(mut gc.cell_marked, cells.len(), GC_WHITE)
     for i in 0..heap.objs.len() {
         if heap.objs[i].alive { gc.colors[i] = GC_WHITE } else { gc.colors[i] = GC_FREE }
     }
-    for i in 0..strs.entries.len() {
-        if strs.entries[i].alive { gc.str_marked[i] = GC_WHITE } else { gc.str_marked[i] = GC_FREE }
+    for i in 0..str_own_len(strs) {
+        if str_own_alive(strs, i) { gc.str_marked[i] = GC_WHITE } else { gc.str_marked[i] = GC_FREE }
     }
     for i in 0..cells.len() {
         gc.cell_marked[i] = GC_WHITE
@@ -326,6 +331,7 @@ priv fn gc_marks_for(heap: Heap, strs: StrTable, cells: Vec<Slot>) -> GcState {
     GcState {
         colors: gc_obj_marks(heap)
         str_marked: gc_str_marks(strs)
+        str_base_len: strs.base_len
         // `GC_WHITE` is zero, so a zeroed vector is an unmarked cell arena.
         cell_marked: gc_zeroes(cells.len())
         live_objs: 0u64
@@ -351,9 +357,9 @@ priv fn gc_obj_marks(heap: Heap) -> Vec<u8> {
 /// The string mark vector a measurement starts from, by the same rule as `gc_obj_marks`.
 priv fn gc_str_marks(strs: StrTable) -> Vec<u8> {
     let out: Vec<u8> = []
-    let n: u64 = strs.entries.len()
+    let n: u64 = str_own_len(strs)
     for i in 0..n {
-        let c: u8 = if strs.entries[i].alive { GC_WHITE } else { GC_FREE }
+        let c: u8 = if str_own_alive(strs, i) { GC_WHITE } else { GC_FREE }
         out.push(c)
     }
     out
@@ -390,7 +396,7 @@ priv fn gc_mark_builtins(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, strs: 
             gc_mark_obj(mut gc, mut grey, i.to_u32())
         }
     }
-    let base: u64 = strs.base_count.to_u64()
+    let base: u64 = str_base_atoms_len(strs)
     for i in 0..base {
         if i < gc.str_marked.len() { gc.str_marked[i] = GC_BLACK }
     }
@@ -407,10 +413,12 @@ priv fn gc_mark_obj(mut gc: GcState, mut grey: Vec<u32>, id: u32) {
     grey.push(id)
 }
 
-/// Mark one `StrId`. Strings are leaves, so they go straight to black.
+/// Mark one `StrId`. Strings are leaves, so they go straight to black. Base strings are immutable
+/// and never marked or swept.
 @inline
 priv fn gc_mark_str(mut gc: GcState, id: u32) {
-    let at: u64 = id.to_u64()
+    if id < gc.str_base_len { return }
+    let at: u64 = (id - gc.str_base_len).to_u64()
     if at < gc.str_marked.len() { gc.str_marked[at] = GC_BLACK }
 }
 
@@ -448,7 +456,9 @@ priv fn gc_mark_slot_changed(mut gc: GcState, mut grey: Vec<u32>, mut big_marks:
         return true
     }
     if val_is_str(s) {
-        let at: u64 = val_as_id(s).to_u64()
+        let id: u32 = val_as_id(s)
+        if id < gc.str_base_len { return false }
+        let at: u64 = (id - gc.str_base_len).to_u64()
         if at >= gc.str_marked.len() { return false }
         if gc.str_marked[at] == GC_BLACK { return false }
         gc.str_marked[at] = GC_BLACK
@@ -992,7 +1002,9 @@ priv fn gc_slot_live(gc: GcState, big_marks: Vec<u8>, big_count: u64, s: Slot) -
         let color: u8 = gc.colors[at]
         color == GC_GREY || color == GC_BLACK
     } else if val_is_str(s) {
-        let at: u64 = val_as_id(s).to_u64()
+        let id: u32 = val_as_id(s)
+        if id < gc.str_base_len { return true }
+        let at: u64 = (id - gc.str_base_len).to_u64()
         if at >= gc.str_marked.len() { return true }
         gc.str_marked[at] == GC_BLACK
     } else if val_is_big(s) {
@@ -1268,15 +1280,15 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
 priv fn gc_sweep_strs(mut gc: GcState, mut strs: StrTable) {
     gc_mark_interned(mut gc, strs)
     let freed_grow: bool = false
-    let n: u64 = strs.entries.len()
-    for i in strs.base_count.to_u64()..n {
-        if !strs.entries[i].alive { continue }
+    let n: u64 = str_own_len(strs)
+    for i in str_own_floor(strs)..n {
+        if !str_own_alive(strs, i) { continue }
         if gc.str_marked[i] != GC_WHITE { continue }
         // A lone surrogate is never a key, so the intern table cannot speak for a wide literal or a
         // slice of one; it stays alive through the roots instead, because `vm_collect_roots` packs
         // every `vm.program.consts` slot. An unreachable lone-surrogate string built at runtime
         // owns nothing but its own buffers, so it is swept like any other dead string.
-        if str_gc_sweep_release(mut strs, i.to_u32()) { freed_grow = true }
+        if str_gc_sweep_release(mut strs, str_own_id(strs, i)) { freed_grow = true }
     }
     if freed_grow { str_gc_after_sweep(mut strs) }
 }
@@ -1287,7 +1299,7 @@ priv fn gc_sweep_strs(mut gc: GcState, mut strs: StrTable) {
 /// compiler interns them, and that intern entry is what keeps them alive. Marking the ids is one
 /// bounds-checked write each, and it keeps exactly the protection the old per-string probe gave.
 priv fn gc_mark_interned(mut gc: GcState, strs: StrTable) {
-    let ids: [u32] = strs.intern.values_view()
+    let ids: [u32] = str_intern_values_view(strs)
     let n: u64 = ids.len()
     for i in 0..n {
         gc_mark_str(mut gc, ids[i])

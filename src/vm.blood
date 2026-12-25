@@ -946,7 +946,7 @@ priv fn vm_hold(mut vm: Vm, v: Slot) {
         vm_hold_sym(mut vm, val_as_id(v))
         return
     }
-    if val_is_obj(v) || val_is_lbl(v) { vm.heap.held.push(val_as_id(v)) } else if val_is_str(v) { vm.strs.held.push(val_as_id(v)) }
+    if val_is_obj(v) || val_is_lbl(v) { vm.heap.held.push(val_as_id(v)) } else if val_is_str(v) { str_hold(mut vm.strs, val_as_id(v)) }
 }
 
 /// Holds a user symbol by its backing object; a well-known id names no object. Outlined so
@@ -957,12 +957,12 @@ priv fn vm_hold_sym(mut vm: Vm, id: u32) {
 
 /// How much is held now: what `vm_release` goes back to.
 @inline
-priv fn vm_held(vm: Vm) -> (u64, u64) { (vm.heap.held.len(), vm.strs.held.len()) }
+priv fn vm_held(vm: Vm) -> (u64, u64) { (vm.heap.held.len(), str_held_len(vm.strs)) }
 
 @inline
 priv fn vm_release(mut vm: Vm, mark: (u64, u64)) {
     vm.heap.held.truncate(mark.0)
-    vm.strs.held.truncate(mark.1)
+    str_held_truncate(mut vm.strs, mark.1)
     if vm.held_roots.0 > mark.0 { vm.held_roots.0 = mark.0 }
     if vm.held_roots.1 > mark.1 { vm.held_roots.1 = mark.1 }
 }
@@ -2892,7 +2892,7 @@ priv fn vm_unwind(mut vm: Vm) {
 /// running: an exception that escapes a native-driven inner loop leaves the outer loop to unwind
 /// its own frames, so a handler in an outer frame still receives the reason on its stack.
 priv fn vm_unwind_to(mut vm: Vm, floor: u64) {
-    vm.strs.sole_grow_id = STR_NO_GROW
+    str_clear_sole(mut vm.strs)
     while vm.has_exception {
         let n: u64 = vm.frames.len()
         if n == 0u64 {
@@ -3797,7 +3797,7 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(val_sym(id))
     }
     for i in 0..vm.held_roots.0 { roots.push(val_obj(vm.heap.held[i])) }
-    for i in 0..vm.held_roots.1 { roots.push(val_str(vm.strs.held[i])) }
+    for i in 0..vm.held_roots.1 { roots.push(val_str(str_held_at(vm.strs, i))) }
     if vm.std_state.blob_proto != 0u32 { roots.push(val_obj(vm.std_state.blob_proto)) }
     if vm.std_state.file_proto != 0u32 { roots.push(val_obj(vm.std_state.file_proto)) }
     if vm.std_state.form_data_proto != 0u32 { roots.push(val_obj(vm.std_state.form_data_proto)) }
@@ -3982,9 +3982,7 @@ priv fn vm_live_objs(vm: Vm) -> u64 {
 /// Live string count in `vm.strs`.
 @inline
 priv fn vm_live_strs(vm: Vm) -> u64 {
-    let total: u64 = vm.strs.entries.len()
-    let free: u64 = vm.strs.free_ids.len()
-    if total > free { total - free } else { 0u64 }
+    str_live_count(vm.strs)
 }
 
 /// Forces one full mark-sweep collection, recalibrating pending promises and namespace cache.
@@ -4083,11 +4081,8 @@ priv fn vm_check_str_limit_slow(mut vm: Vm) -> bool {
 /// `max_strings`, and checking `max_strings` + `max_heap_bytes` when a brand-new key is interned.
 priv fn vm_intern_key(mut vm: Vm, text: str) -> Option<u32> {
     if text.len() == 0u64 { return .Some(ATOM_EMPTY) }
-    let existing_opt: Option<u32> = try { .Some(vm.strs.intern.get(text)?) } catch { std.NotFound { .. } => .None }
-    if existing_opt is .Some(existing) {
-        if existing.to_u64() < vm.strs.entries.len() && vm.strs.entries[existing.to_u64()].alive {
-            return .Some(existing)
-        }
+    if str_lookup_intern(vm.strs, text) is .Some(existing) {
+        return .Some(existing)
     }
     if !vm_check_str_limit(mut vm) { return .None }
     if vm.limits.has_max_heap_bytes {
@@ -4185,14 +4180,14 @@ priv fn vm_gc_if_needed(mut vm: Vm) {
     // the collection is recorded with no measured size and the walk the collector just did is the
     // last one. With a budget the full measurement stays exactly as it was.
     if !vm.limits.has_max_heap_bytes {
-        let _: bool = gc_meter_record(mut vm.meter, 0u64, vm.heap.objs.len(), vm.strs.entries.len())
+        let _: bool = gc_meter_record(mut vm.meter, 0u64, vm.heap.objs.len(), str_total_len(vm.strs))
         return
     }
     let again: Vec<Slot> = vm_collect_roots(vm)
     let queued: u64 = vm_job_queue_bytes(vm)
     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
     let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, vm_collect_cell_roots(vm), again, vm.log_bytes + queued + lbytes)
-    let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
+    let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), str_total_len(vm.strs))
     if over {
         vm_set_heap_fatal(mut vm)
     }
@@ -4230,7 +4225,7 @@ priv fn vm_budget_point_slow(mut vm: Vm) -> bool needs { std.sys.Clock } {
 priv fn vm_heap_point_slot(mut vm: Vm, val: Slot) -> bool {
     if !vm.limits.has_max_heap_bytes { return true }
     if vm.has_fatal { return false }
-    if !gc_meter_needs_measure(vm.meter, vm.heap.objs.len(), vm.strs.entries.len()) { return true }
+    if !gc_meter_needs_measure(vm.meter, vm.heap.objs.len(), str_total_len(vm.strs)) { return true }
     let mark: u64 = vm.stack.len()
     vm.stack.push(val)
     let ok: bool = vm_check_heap_limit(mut vm)
@@ -4248,7 +4243,7 @@ priv fn vm_check_heap_limit(mut vm: Vm) -> bool {
     let log_bytes: u64 = vm.log_bytes + queued + lbytes
     let roots: Vec<Slot> = vm_collect_roots(vm)
     let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, vm_collect_cell_roots(vm), roots, log_bytes)
-    let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
+    let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), str_total_len(vm.strs))
     if over || measured > vm.limits.max_heap_bytes {
         vm_set_heap_fatal(mut vm)
         return false
@@ -6177,7 +6172,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                     if nv < vm_val_as_num(vl) {
                         pc = b.to_u64()
                     } else {
-                        vm.strs.sole_grow_id = STR_NO_GROW
+                        str_clear_sole(mut vm.strs)
                     }
                     continue
                 }
@@ -6206,7 +6201,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                     if nv <= vm_val_as_num(vl) {
                         pc = b.to_u64()
                     } else {
-                        vm.strs.sole_grow_id = STR_NO_GROW
+                        str_clear_sole(mut vm.strs)
                     }
                     continue
                 }
@@ -6235,7 +6230,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                     if nv < limit {
                         pc = body_pc
                     } else {
-                        vm.strs.sole_grow_id = STR_NO_GROW
+                        str_clear_sole(mut vm.strs)
                     }
                     continue
                 }
@@ -6264,7 +6259,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                     if nv <= limit {
                         pc = body_pc
                     } else {
-                        vm.strs.sole_grow_id = STR_NO_GROW
+                        str_clear_sole(mut vm.strs)
                     }
                     continue
                 }
@@ -7316,7 +7311,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                         let fx: f64 = vm_val_as_num(a0)
                                         if fx >= 0.0f64 && fx < 128.0f64 && fx.trunc() == fx {
                                             let cu: u64 = fx.to_u64()
-                                            let cached: u32 = if cu < vm.strs.ascii_chars.len() { vm.strs.ascii_chars[cu] } else { STR_NO_GROW }
+                                            let cached: u32 = str_cached_ascii_byte(vm.strs, cu)
                                             let sid: u32 = if cached != STR_NO_GROW { cached } else { str_from_ascii_byte(mut vm.strs, cu.to_u8()) }
                                             res = val_str(sid)
                                             answered = true
