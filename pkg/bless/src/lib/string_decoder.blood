@@ -1,0 +1,551 @@
+/// `node:string_decoder`: stateful streaming decoder matching Node's `src/string_decoder.cc`.
+///
+/// Each instance keeps its state in one 7-byte Buffer under `Symbol("kNativeDecoder")`:
+/// bytes 0..4 hold the incomplete sequence, byte 4 is `lastNeed`, byte 5 is `lastTotal`,
+/// and byte 6 is the encoding id (`ENC_*` from `lib/buffer.blood`).
+namespace ps
+
+priv const SD_CTOR: i64 = 0
+priv const SD_WRITE: i64 = 1
+priv const SD_END: i64 = 2
+priv const SD_TEXT: i64 = 3
+priv const SD_LAST_CHAR: i64 = 4
+priv const SD_LAST_NEED: i64 = 5
+priv const SD_LAST_TOTAL: i64 = 6
+
+priv const SD_NEED: u64 = 4
+priv const SD_TOTAL: u64 = 5
+priv const SD_ENC: u64 = 6
+priv const SD_SIZE: u64 = 7
+
+priv fn sd_data(op: i64) -> i64 { lib_data(LIB_DECODER, op, 0) }
+
+priv fn sd_symbol(mut vm: Vm) -> u32 {
+    let kept = js_kept(mut vm, "sd sym")
+    if val_is_sym(kept) { return val_as_id(kept) }
+    let sym = val_as_id(bi_core_symbol_alloc(mut vm, true, str_intern(mut vm.strs, "kNativeDecoder")))
+    js_keep(mut vm, "sd sym", val_sym(sym))
+    sym
+}
+
+priv fn lib_decoder_open(mut vm: Vm, buf_proto: Slot) -> Slot {
+    if val_is_obj(buf_proto) && !val_is_obj(js_kept(mut vm, "buffer proto")) {
+        js_keep(mut vm, "buffer proto", buf_proto)
+    }
+    let sym = sd_symbol(mut vm)
+    let _ = sym
+    let proto = js_object(mut vm)
+    let ctor = bi_core_new_native(mut vm, "StringDecoder", BI_LIB, sd_data(SD_CTOR), 1u8, true)
+    obj_define_prop(mut vm.heap, val_as_id(ctor), ATOM_PROTOTYPE, false, val_obj(proto), 0u8)
+    obj_define_prop(mut vm.heap, proto, ATOM_CONSTRUCTOR, false, ctor, PROP_HIDDEN)
+    js_method(mut vm, proto, "write", sd_data(SD_WRITE), 1u8, false)
+    js_method(mut vm, proto, "end", sd_data(SD_END), 1u8, false)
+    js_method(mut vm, proto, "text", sd_data(SD_TEXT), 2u8, false)
+    js_accessor(mut vm, proto, "lastChar", sd_data(SD_LAST_CHAR), 0, false)
+    js_accessor(mut vm, proto, "lastNeed", sd_data(SD_LAST_NEED), 0, false)
+    js_accessor(mut vm, proto, "lastTotal", sd_data(SD_LAST_TOTAL), 0, false)
+    js_keep(mut vm, "sd proto", val_obj(proto))
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "StringDecoder", ctor)
+    val_obj(out)
+}
+
+priv fn lib_decoder(mut vm: Vm, op: i64, _detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if op == SD_CTOR { return sd_ctor(mut vm, this_val, bi_core_arg(args, 0), is_new) }
+    let state = sd_state(mut vm, this_val) ?? return SLOT_UNDEF
+    if op == SD_LAST_NEED { return val_num(vm.heap.storages[state.store].data[state.from + SD_NEED].to_f64()) }
+    if op == SD_LAST_TOTAL { return val_num(vm.heap.storages[state.store].data[state.from + SD_TOTAL].to_f64()) }
+    if op == SD_LAST_CHAR { return sd_last_char_view(mut vm, this_val) }
+    let enc = vm.heap.storages[state.store].data[state.from + SD_ENC].to_i64()
+    if op == SD_WRITE {
+        let buf = sd_input_bytes(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
+        if buf.to - buf.from == 0 { return val_str(ATOM_EMPTY) }
+        return sd_decode(mut vm, state, enc, buf, 0)
+    }
+    if op == SD_TEXT {
+        let buf = sd_input_bytes(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
+        let blen = buf.to - buf.from
+        let offset = 0u64
+        let off_slot = bi_core_arg(args, 1)
+        if !val_is_undef(off_slot) {
+            let n = ops_to_number(mut vm, off_slot) ?? return SLOT_UNDEF
+            if n > 0.0 { offset = if n >= blen.to_f64() { blen } else { n.to_u64() } }
+        }
+        if !buf_is_there(vm, buf) { return buf_gone(mut vm) }
+        if offset >= blen { return val_str(ATOM_EMPTY) }
+        return sd_decode(mut vm, state, enc, buf, offset)
+    }
+    if op == SD_END {
+        let out = val_str(ATOM_EMPTY)
+        let first = bi_core_arg(args, 0)
+        if !val_is_undef(first) {
+            let buf = sd_input_bytes(mut vm, first) ?? return SLOT_UNDEF
+            if buf.to - buf.from > 0 {
+                out = sd_decode(mut vm, state, enc, buf, 0)
+                if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            }
+        }
+        let tail = sd_flush(mut vm, state, enc)
+        if str_len_utf16(vm.strs, val_as_id(out)) == 0 { return tail }
+        if str_len_utf16(vm.strs, val_as_id(tail)) == 0 { return out }
+        return val_str(str_concat(mut vm.strs, val_as_id(out), val_as_id(tail)))
+    }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// Construction & state
+// ---------------------------------------------------------------------------
+
+priv fn sd_normalize_encoding(mut vm: Vm, value: Slot) -> Option<(str, i64)> needs { Js } {
+    if val_is_nullish(value) { return .Some(("utf8", ENC_UTF8)) }
+    if val_is_str(value) {
+        let raw = lib_text(vm, value)
+        if raw == "utf8" || raw == "utf-8" { return .Some(("utf8", ENC_UTF8)) }
+        let low = std.text.lower(raw)
+        if low == "utf8" || low == "utf-8" { return .Some(("utf8", ENC_UTF8)) }
+        if low == "ucs2" || low == "ucs-2" || low == "utf16le" || low == "utf-16le" { return .Some(("utf16le", ENC_UTF16)) }
+        if low == "latin1" || low == "binary" { return .Some(("latin1", ENC_LATIN1)) }
+        if low == "ascii" { return .Some(("ascii", ENC_ASCII)) }
+        if low == "base64" { return .Some(("base64", ENC_BASE64)) }
+        if low == "base64url" { return .Some(("base64url", ENC_BASE64URL)) }
+        if low == "hex" { return .Some(("hex", ENC_HEX)) }
+    }
+    let _ = lib_fail(mut vm, "ERR_UNKNOWN_ENCODING", [value])
+    .None
+}
+
+priv fn sd_ctor(mut vm: Vm, this_val: Slot, encoding: Slot, is_new: bool) -> Slot needs { Js } {
+    let nt = if is_new { ops_take_new_target(mut vm) } else { SLOT_UNDEF }
+    let (name, enc) = sd_normalize_encoding(mut vm, encoding) ?? return SLOT_UNDEF
+    let target = if is_new {
+        let kept = js_kept(mut vm, "sd proto")
+        let proto = if val_is_obj(kept) { val_as_id(kept) } else { vm.protos.object_proto }
+        let id = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto.to_i32(), 0u32)
+        vm_hold(mut vm, val_obj(id))
+        ops_over_target(mut vm, nt, val_obj(id))
+    } else {
+        if !val_is_obj(this_val) { return SLOT_UNDEF }
+        this_val
+    }
+    let state_bytes: Vec<u8> = [0, 0, 0, 0, 0, 0, enc.to_u8()]
+    let state_buf = qs_make_buffer(mut vm, move state_bytes)
+    let sym = sd_symbol(mut vm)
+    if !ops_set_prop(mut vm, target, sym, true, state_buf) { return SLOT_UNDEF }
+    if !js_set(mut vm, target, "encoding", lib_string(mut vm, name)) { return SLOT_UNDEF }
+    if is_new { target } else { SLOT_UNDEF }
+}
+
+priv fn sd_state_slot(mut vm: Vm, this_val: Slot) -> Option<Slot> needs { Js } {
+    if !val_is_obj(this_val) {
+        let _ = lib_fail(mut vm, "ERR_INVALID_THIS", [lib_string(mut vm, "StringDecoder")])
+        return .None
+    }
+    let sym = sd_symbol(mut vm)
+    let found = obj_get_own(vm.heap, val_as_id(this_val), sym, true)
+    let .Some(prop) = found else {
+        let _ = lib_fail(mut vm, "ERR_INVALID_THIS", [lib_string(mut vm, "StringDecoder")])
+        return .None
+    }
+    if !val_is_obj(prop.val) || bi_typed_view_of(vm, val_as_id(prop.val)) is .None {
+        let _ = lib_fail(mut vm, "ERR_INVALID_THIS", [lib_string(mut vm, "StringDecoder")])
+        return .None
+    }
+    .Some(prop.val)
+}
+
+priv fn sd_state(mut vm: Vm, this_val: Slot) -> Option<Bytes> needs { Js } {
+    let slot = sd_state_slot(mut vm, this_val) ?? return .None
+    let view = bi_typed_view_of(vm, val_as_id(slot)) ?? return .None
+    if view.byte_len < SD_SIZE || !bi_typed_view_fits(vm, view) {
+        let _ = lib_fail(mut vm, "ERR_INVALID_THIS", [lib_string(mut vm, "StringDecoder")])
+        return .None
+    }
+    .Some(Bytes { store: view.store_id.to_u64(), from: view.byte_offset, to: view.byte_offset + SD_SIZE })
+}
+
+priv fn sd_last_char_view(mut vm: Vm, this_val: Slot) -> Slot needs { Js } {
+    let slot = sd_state_slot(mut vm, this_val) ?? return SLOT_UNDEF
+    let view = bi_typed_view_of(vm, val_as_id(slot)) ?? return SLOT_UNDEF
+    let proto = qs_buffer_proto(mut vm)
+    val_obj(heap_alloc_typed(mut vm.heap, proto.to_i32(), view.store_id, ELEM_U8, 4, view.byte_offset, 4, view.buffer_obj))
+}
+
+priv fn sd_input_bytes(mut vm: Vm, value: Slot) -> Option<Bytes> needs { Js } {
+    if val_is_obj(value) && bi_typed_view_of(vm, val_as_id(value)) is .Some(view) {
+        if !bi_typed_view_fits(vm, view) {
+            let _ = buf_gone(mut vm)
+            return .None
+        }
+        return .Some(Bytes { store: view.store_id.to_u64(), from: view.byte_offset, to: view.byte_offset + view.byte_len })
+    }
+    let _ = lib_wrong_type(mut vm, "buf", "an instance of Buffer, TypedArray, or DataView", value)
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch per encoding
+// ---------------------------------------------------------------------------
+
+priv fn sd_decode(mut vm: Vm, state: Bytes, enc: i64, buf: Bytes, offset: u64) -> Slot {
+    let part = Bytes { store: buf.store, from: buf.from + offset, to: buf.to }
+    if enc == ENC_UTF8 { return sd_utf8_text(mut vm, state, part) }
+    if enc == ENC_UTF16 { return sd_utf16_text(mut vm, state, part) }
+    if enc == ENC_BASE64 || enc == ENC_BASE64URL { return sd_base64_text(mut vm, state, part, enc == ENC_BASE64URL) }
+    buf_decoded(mut vm, part, enc)
+}
+
+priv fn sd_flush(mut vm: Vm, state: Bytes, enc: i64) -> Slot {
+    let need = vm.heap.storages[state.store].data[state.from + SD_NEED].to_u64()
+    let total = vm.heap.storages[state.store].data[state.from + SD_TOTAL].to_u64()
+    if total == 0 || need >= total { return val_str(ATOM_EMPTY) }
+    let filled = total - need
+    vm.heap.storages[state.store].data[state.from + SD_NEED] = 0
+    vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 0
+    if enc == ENC_UTF8 {
+        let pending = vm.heap.storages[state.store].data.view_range(state.from, state.from + filled)
+        return sd_utf8_lossy_slot(mut vm, pending)
+    }
+    if enc == ENC_UTF16 {
+        if filled >= 2 {
+            let b0 = vm.heap.storages[state.store].data[state.from]
+            let b1 = vm.heap.storages[state.store].data[state.from + 1]
+            let units: Vec<u16> = [b0.to_u16() | b1.to_u16() << 8]
+            return val_str(str_alloc_utf16(mut vm.strs, move units))
+        }
+        return val_str(ATOM_EMPTY)
+    }
+    if enc == ENC_BASE64 || enc == ENC_BASE64URL {
+        let bytes = vm.heap.storages[state.store].data.view_range(state.from, state.from + filled).to_vec()
+        let is_url = enc == ENC_BASE64URL
+        return lib_string(mut vm, bi_typed_b64_encode(bytes, is_url, !is_url))
+    }
+    val_str(ATOM_EMPTY)
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 (matches Node's src/string_decoder.cc)
+// ---------------------------------------------------------------------------
+
+/// Sequence length implied by lead byte (2/3/4), or 0 for ASCII / invalid lead / continuation.
+priv fn sd_utf8_lead_len(b: u8) -> u64 {
+    if b <= 0x7F { return 0 }
+    if b >> 5 == 0x06 { return 2 }
+    if b >> 4 == 0x0E { return 3 }
+    if b >> 3 == 0x1E { return 4 }
+    0
+}
+
+priv fn sd_is_cont(b: u8) -> bool { (b & 0xC0) == 0x80 }
+
+/// Decode bytes with one U+FFFD per maximal ill-formed subsequence (WHATWG UTF-8).
+priv fn sd_utf8_lossy_slot(mut vm: Vm, bytes: [u8]) -> Slot {
+    if bytes.len() == 0 { return val_str(ATOM_EMPTY) }
+    if std.bytes.is_ascii(bytes) {
+        return val_str(str_alloc_ascii_copy(mut vm.strs, bytes))
+    }
+    let out = sd_utf8_lossy_vec(bytes)
+    lib_string(mut vm, std.text.from_utf8_lossy(out))
+}
+
+/// Returns valid sequence length (2, 3, or 4) at `i`, or 1 for a broken lead.
+/// For a valid 2- or 3-byte prefix of a longer sequence cut off by end-of-buffer
+/// or a non-continuation byte, returns 0? No: callers advance past the valid prefix
+/// with `sd_utf8_maximal_len`.
+priv fn sd_utf8_maximal_step(bytes: [u8], i: u64) -> u64 {
+    let n = bytes.len()
+    let b0 = bytes[i]
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if i + 1 < n && sd_is_cont(bytes[i + 1]) { return 2 }
+        return 1
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if i + 2 < n && sd_is_cont(bytes[i + 1]) && sd_is_cont(bytes[i + 2]) {
+            let b1 = bytes[i + 1]
+            let ok = if b0 == 0xE0 { b1 >= 0xA0 } else if b0 == 0xED { b1 <= 0x9F } else { true }
+            if ok { return 3 }
+        }
+        return 1
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if i + 3 < n && sd_is_cont(bytes[i + 1]) && sd_is_cont(bytes[i + 2]) && sd_is_cont(bytes[i + 3]) {
+            let b1 = bytes[i + 1]
+            let ok = if b0 == 0xF0 { b1 >= 0x90 } else if b0 == 0xF4 { b1 <= 0x8F } else { true }
+            if ok { return 4 }
+        }
+        return 1
+    }
+    1
+}
+
+/// Advance by one maximal ill-formed subsequence when a 3- or 4-byte sequence is broken.
+priv fn sd_utf8_broken_len(bytes: [u8], i: u64) -> u64 {
+    let n = bytes.len()
+    let b0 = bytes[i]
+    if b0 >= 0xE0 && b0 <= 0xEF && i + 1 < n {
+        let b1 = bytes[i + 1]
+        let ok1 = if b0 == 0xE0 { b1 >= 0xA0 && b1 <= 0xBF } else if b0 == 0xED { b1 >= 0x80 && b1 <= 0x9F } else { sd_is_cont(b1) }
+        if ok1 { return 2 }
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 && i + 1 < n {
+        let b1 = bytes[i + 1]
+        let ok1 = if b0 == 0xF0 { b1 >= 0x90 && b1 <= 0xBF } else if b0 == 0xF4 { b1 >= 0x80 && b1 <= 0x8F } else { sd_is_cont(b1) }
+        if ok1 {
+            if i + 2 < n && sd_is_cont(bytes[i + 2]) { return 3 }
+            return 2
+        }
+    }
+    1
+}
+
+priv fn sd_utf8_lossy_vec(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len() + 8)
+    let i = 0u64
+    let n = bytes.len()
+    while i < n {
+        if i + 8 <= n && std.bytes.load_u64_le(bytes, i) & 0x8080_8080_8080_8080 == 0 {
+            for k in 0..8u64 { out.push(bytes[i + k]) }
+            i += 8
+            continue
+        }
+        let b0 = bytes[i]
+        if b0 < 0x80 {
+            out.push(b0)
+            i += 1
+            continue
+        }
+        let step = sd_utf8_maximal_step(bytes, i)
+        if step > 1 {
+            for k in 0..step { out.push(bytes[i + k]) }
+            i += step
+        } else {
+            out.push(0xEF); out.push(0xBF); out.push(0xBD)
+            i += sd_utf8_broken_len(bytes, i)
+        }
+    }
+    out
+}
+
+priv fn sd_utf8_text(mut vm: Vm, state: Bytes, buf: Bytes) -> Slot {
+    let prefix: Vec<u8> = []
+    let start = 0u64
+    let blen = buf.to - buf.from
+    let need = vm.heap.storages[state.store].data[state.from + SD_NEED].to_u64()
+    let total = vm.heap.storages[state.store].data[state.from + SD_TOTAL].to_u64()
+    if need > 0 {
+        let filled = total - need
+        let take = std.num.min(need, blen)
+        let bad = false
+        let j = 0u64
+        while j < take {
+            let b = vm.heap.storages[buf.store].data[buf.from + j]
+            if !sd_is_cont(b) {
+                bad = true
+                break
+            }
+            vm.heap.storages[state.store].data[state.from + filled + j] = b
+            j += 1
+        }
+        if bad {
+            for k in 0..(filled + j) { prefix.push(vm.heap.storages[state.store].data[state.from + k]) }
+            vm.heap.storages[state.store].data[state.from + SD_NEED] = 0
+            vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 0
+            start = j
+        } else if j < need {
+            vm.heap.storages[state.store].data[state.from + SD_NEED] = (need - j).to_u8()
+            return val_str(ATOM_EMPTY)
+        } else {
+            for k in 0..total { prefix.push(vm.heap.storages[state.store].data[state.from + k]) }
+            vm.heap.storages[state.store].data[state.from + SD_NEED] = 0
+            vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 0
+            start = j
+        }
+    }
+    let rem = blen - start
+    let cut = blen
+    if rem > 0 {
+        let last = blen - 1
+        let tail_start = blen
+        let b_last = vm.heap.storages[buf.store].data[buf.from + last]
+        if !sd_is_cont(b_last) {
+            let lead = sd_utf8_lead_len(b_last)
+            if lead > 0 {
+                tail_start = last
+                vm.heap.storages[state.store].data[state.from + SD_TOTAL] = lead.to_u8()
+                vm.heap.storages[state.store].data[state.from + SD_NEED] = (lead - 1).to_u8()
+            }
+        } else if rem >= 2 {
+            let b_prev = vm.heap.storages[buf.store].data[buf.from + last - 1]
+            if !sd_is_cont(b_prev) {
+                let lead = sd_utf8_lead_len(b_prev)
+                if lead >= 3 {
+                    tail_start = last - 1
+                    vm.heap.storages[state.store].data[state.from + SD_TOTAL] = lead.to_u8()
+                    vm.heap.storages[state.store].data[state.from + SD_NEED] = (lead - 2).to_u8()
+                }
+            } else if rem >= 3 {
+                let b_prev2 = vm.heap.storages[buf.store].data[buf.from + last - 2]
+                if !sd_is_cont(b_prev2) && sd_utf8_lead_len(b_prev2) == 4 {
+                    tail_start = last - 2
+                    vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 4
+                    vm.heap.storages[state.store].data[state.from + SD_NEED] = 1
+                }
+            }
+        }
+        if tail_start < blen {
+            let hold = blen - tail_start
+            for k in 0..hold {
+                let b = vm.heap.storages[buf.store].data[buf.from + tail_start + k]
+                vm.heap.storages[state.store].data[state.from + k] = b
+            }
+            cut = tail_start
+        }
+    }
+    let body = vm.heap.storages[buf.store].data.view_range(buf.from + start, buf.from + cut)
+    if prefix.is_empty() {
+        if body.len() == 0 { return val_str(ATOM_EMPTY) }
+        if std.bytes.is_ascii(body) { return val_str(str_alloc_ascii_copy(mut vm.strs, body)) }
+        let out = sd_utf8_lossy_vec(body)
+        return lib_string(mut vm, std.text.from_utf8_lossy(out))
+    }
+    let p_out = sd_utf8_lossy_vec(prefix)
+    if body.len() > 0 {
+        let b_out = sd_utf8_lossy_vec(body)
+        for b in b_out { p_out.push(b) }
+    }
+    lib_string(mut vm, std.text.from_utf8_lossy(p_out))
+}
+
+// ---------------------------------------------------------------------------
+// UTF-16LE (matches Node's src/string_decoder.cc)
+// ---------------------------------------------------------------------------
+
+priv fn sd_utf16_text(mut vm: Vm, state: Bytes, buf: Bytes) -> Slot {
+    let units: Vec<u16> = []
+    let start = 0u64
+    let blen = buf.to - buf.from
+    let need = vm.heap.storages[state.store].data[state.from + SD_NEED].to_u64()
+    let total = vm.heap.storages[state.store].data[state.from + SD_TOTAL].to_u64()
+    if need > 0 {
+        let filled = total - need
+        let take = std.num.min(need, blen)
+        for k in 0..take {
+            let b = vm.heap.storages[buf.store].data[buf.from + k]
+            vm.heap.storages[state.store].data[state.from + filled + k] = b
+        }
+        if take < need {
+            vm.heap.storages[state.store].data[state.from + SD_NEED] = (need - take).to_u8()
+            return val_str(ATOM_EMPTY)
+        }
+        let j = 0u64
+        while j + 2 <= total {
+            let b0 = vm.heap.storages[state.store].data[state.from + j]
+            let b1 = vm.heap.storages[state.store].data[state.from + j + 1]
+            units.push(b0.to_u16() | b1.to_u16() << 8)
+            j += 2
+        }
+        vm.heap.storages[state.store].data[state.from + SD_NEED] = 0
+        vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 0
+        start = take
+        let rem = blen - start
+        if rem == 0 { return val_str(str_alloc_utf16(mut vm.strs, move units)) }
+        let even = rem - (rem % 2)
+        for k in 0..even {
+            if k % 2 == 0 {
+                let b0 = vm.heap.storages[buf.store].data[buf.from + start + k]
+                let b1 = vm.heap.storages[buf.store].data[buf.from + start + k + 1]
+                units.push(b0.to_u16() | b1.to_u16() << 8)
+            }
+        }
+        if rem % 2 == 1 {
+            let b = vm.heap.storages[buf.store].data[buf.from + blen - 1]
+            vm.heap.storages[state.store].data[state.from] = b
+            vm.heap.storages[state.store].data[state.from + SD_NEED] = 1
+            vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 2
+        }
+        return val_str(str_alloc_utf16(mut vm.strs, move units))
+    }
+    let len = blen
+    if len % 2 == 1 {
+        let even = len - 1
+        let k = 0u64
+        while k < even {
+            let b0 = vm.heap.storages[buf.store].data[buf.from + k]
+            let b1 = vm.heap.storages[buf.store].data[buf.from + k + 1]
+            units.push(b0.to_u16() | b1.to_u16() << 8)
+            k += 2
+        }
+        let b = vm.heap.storages[buf.store].data[buf.from + even]
+        vm.heap.storages[state.store].data[state.from] = b
+        vm.heap.storages[state.store].data[state.from + SD_NEED] = 1
+        vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 2
+        return if units.is_empty() { val_str(ATOM_EMPTY) } else { val_str(str_alloc_utf16(mut vm.strs, move units)) }
+    }
+    let end = len
+    if len >= 2 {
+        let lo = vm.heap.storages[buf.store].data[buf.from + len - 2]
+        let hi = vm.heap.storages[buf.store].data[buf.from + len - 1]
+        let last_unit = lo.to_u16() | hi.to_u16() << 8
+        if last_unit >= 0xD800 && last_unit <= 0xDBFF {
+            end = len - 2
+            vm.heap.storages[state.store].data[state.from] = lo
+            vm.heap.storages[state.store].data[state.from + 1] = hi
+            vm.heap.storages[state.store].data[state.from + SD_NEED] = 2
+            vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 4
+        }
+    }
+    let k = 0u64
+    while k < end {
+        let b0 = vm.heap.storages[buf.store].data[buf.from + k]
+        let b1 = vm.heap.storages[buf.store].data[buf.from + k + 1]
+        units.push(b0.to_u16() | b1.to_u16() << 8)
+        k += 2
+    }
+    if units.is_empty() { val_str(ATOM_EMPTY) } else { val_str(str_alloc_utf16(mut vm.strs, move units)) }
+}
+
+// ---------------------------------------------------------------------------
+// Base64 / Base64URL
+// ---------------------------------------------------------------------------
+
+priv fn sd_base64_text(mut vm: Vm, state: Bytes, buf: Bytes, is_url: bool) -> Slot {
+    let prefix: Vec<u8> = []
+    let start = 0u64
+    let blen = buf.to - buf.from
+    let need = vm.heap.storages[state.store].data[state.from + SD_NEED].to_u64()
+    let total = vm.heap.storages[state.store].data[state.from + SD_TOTAL].to_u64()
+    if need > 0 {
+        let filled = total - need
+        let take = std.num.min(need, blen)
+        for k in 0..take {
+            let b = vm.heap.storages[buf.store].data[buf.from + k]
+            vm.heap.storages[state.store].data[state.from + filled + k] = b
+        }
+        if take < need {
+            vm.heap.storages[state.store].data[state.from + SD_NEED] = (need - take).to_u8()
+            return val_str(ATOM_EMPTY)
+        }
+        for k in 0..3u64 { prefix.push(vm.heap.storages[state.store].data[state.from + k]) }
+        vm.heap.storages[state.store].data[state.from + SD_NEED] = 0
+        vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 0
+        start = take
+    }
+    let rem = blen - start
+    let extra = rem % 3
+    let complete = rem - extra
+    if extra > 0 {
+        for k in 0..extra {
+            let b = vm.heap.storages[buf.store].data[buf.from + start + complete + k]
+            vm.heap.storages[state.store].data[state.from + k] = b
+        }
+        vm.heap.storages[state.store].data[state.from + SD_NEED] = (3 - extra).to_u8()
+        vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 3
+    }
+    let head = if prefix.is_empty() { "" } else { bi_typed_b64_encode(prefix, is_url, !is_url) }
+    if complete == 0 {
+        return if head.len() == 0 { val_str(ATOM_EMPTY) } else { lib_string(mut vm, head) }
+    }
+    let body = vm.heap.storages[buf.store].data.view_range(buf.from + start, buf.from + start + complete).to_vec()
+    let encoded = bi_typed_b64_encode(body, is_url, !is_url)
+    if head.len() == 0 { lib_string(mut vm, encoded) } else { lib_string(mut vm, "${head}${encoded}") }
+}

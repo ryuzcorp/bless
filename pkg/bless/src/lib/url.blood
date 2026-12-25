@@ -1,0 +1,1471 @@
+/// `node:url`, `node:internal/url`, and Node's inspection/iterator hooks for the VM's native `URL` and `URLSearchParams`.
+namespace ps
+
+priv const URL_OP_DOMAIN_ASCII: i64 = 0
+priv const URL_OP_DOMAIN_UNICODE: i64 = 1
+priv const URL_OP_FILE_TO_PATH: i64 = 2
+priv const URL_OP_FILE_TO_BUF: i64 = 3
+priv const URL_OP_PATH_TO_FILE: i64 = 4
+priv const URL_OP_TO_PATH_IF: i64 = 5
+priv const URL_OP_IS_URL: i64 = 6
+priv const URL_OP_TO_HTTP_OPTS: i64 = 7
+priv const URL_OP_OLD_CTOR: i64 = 8
+priv const URL_OP_OLD_PARSE: i64 = 9
+priv const URL_OP_OLD_FORMAT: i64 = 10
+priv const URL_OP_OLD_RESOLVE: i64 = 11
+priv const URL_OP_OLD_RESOLVE_OBJ: i64 = 12
+priv const URL_OP_OLD_PARSE_HOST: i64 = 13
+priv const URL_OP_PARSE: i64 = 14
+priv const URL_OP_FORMAT: i64 = 15
+priv const URL_OP_RESOLVE: i64 = 16
+priv const URL_OP_RESOLVE_OBJ: i64 = 17
+priv const URL_OP_PUB_PATH_TO_FILE: i64 = 18
+priv const URL_OP_INSPECT_URL: i64 = 19
+priv const URL_OP_INSPECT_SP: i64 = 20
+priv const URL_OP_INSPECT_SP_ITER: i64 = 21
+priv const URL_OP_SP_ITER_NEXT: i64 = 22
+priv const URL_OP_CTX_GET: i64 = 23
+
+priv const URL_OMITTED: u32 = 4294967295u32
+
+priv fn url_data(op: i64, detail: i64) -> i64 { lib_data(LIB_URL, op, detail) }
+
+priv fn url_sym_for(mut vm: Vm, name: str) -> u32 {
+    if vm.heap.sym_registry.lookup_str(name) is .Some(id) { return id }
+    let sid = val_as_id(bi_core_symbol_alloc(mut vm, true, str_intern(mut vm.strs, name)))
+    vm.heap.sym_registry.insert(name.clone(), sid)
+    sid
+}
+
+priv fn url_make_set(mut vm: Vm, names: Vec<str>) -> Slot {
+    let id = heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32())
+    let mp = vm.heap.objs[id].payload
+    for name in names { omap_heap_set(mut vm.heap, mp, vm.strs, lib_string(mut vm, name), SLOT_UNDEF) }
+    val_obj(id)
+}
+
+/// Installs Node's `[util.inspect.custom]` and `URLSearchParamsIterator` prototype on the VM's native URL classes.
+priv fn lib_url_globals_open(mut vm: Vm, inspect_getter: Slot) -> Slot {
+    if val_is_obj(inspect_getter) { js_keep(mut vm, "url inspect", inspect_getter) }
+    let inspect_sym = url_sym_for(mut vm, "nodejs.util.inspect.custom")
+    if !val_is_sym(js_kept(mut vm, "url ctx sym")) {
+        let ctx_sym = val_as_id(bi_core_symbol_alloc(mut vm, true, str_intern(mut vm.strs, "context")))
+        js_keep(mut vm, "url ctx sym", val_sym(ctx_sym))
+    }
+    if !val_is_obj(js_kept(mut vm, "url ctx proto")) {
+        let ctx_proto = js_object(mut vm)
+        let ctx_ctor = bi_core_new_native(mut vm, "URLContext", BI_LIB, url_data(URL_OP_CTX_GET, 99), 0u8, true)
+        obj_define_prop(mut vm.heap, val_as_id(ctx_ctor), ATOM_PROTOTYPE, false, val_obj(ctx_proto), 0u8)
+        obj_define_prop(mut vm.heap, ctx_proto, ATOM_CONSTRUCTOR, false, ctx_ctor, PROP_HIDDEN)
+        js_accessor(mut vm, ctx_proto, "hasPort", url_data(URL_OP_CTX_GET, 0), 0, false)
+        js_accessor(mut vm, ctx_proto, "hasSearch", url_data(URL_OP_CTX_GET, 1), 0, false)
+        js_accessor(mut vm, ctx_proto, "hasHash", url_data(URL_OP_CTX_GET, 2), 0, false)
+        js_keep(mut vm, "url ctx proto", val_obj(ctx_proto))
+    }
+    if !val_is_obj(js_kept(mut vm, "sp iter proto")) {
+        let sp_iter_proto = bi_core_new_object(mut vm, vm.protos.iter_proto.to_i32())
+        js_method(mut vm, sp_iter_proto, "next", url_data(URL_OP_SP_ITER_NEXT, 0), 0u8, true)
+        obj_define_prop(mut vm.heap, sp_iter_proto, SYM_TO_STRING_TAG, true, lib_string(mut vm, "URLSearchParams Iterator"), 0u8)
+        let iter_insp = bi_core_new_native(mut vm, "[nodejs.util.inspect.custom]", BI_LIB, url_data(URL_OP_INSPECT_SP_ITER, 0), 2u8, false)
+        obj_define_prop(mut vm.heap, sp_iter_proto, inspect_sym, true, iter_insp, PROP_HIDDEN)
+        js_keep(mut vm, "sp iter proto", val_obj(sp_iter_proto))
+    }
+    let url_insp = bi_core_new_native(mut vm, "[nodejs.util.inspect.custom]", BI_LIB, url_data(URL_OP_INSPECT_URL, 0), 2u8, false)
+    obj_define_prop(mut vm.heap, vm.protos.url_proto, inspect_sym, true, url_insp, PROP_HIDDEN)
+    let sp_insp = bi_core_new_native(mut vm, "[nodejs.util.inspect.custom]", BI_LIB, url_data(URL_OP_INSPECT_SP, 0), 2u8, false)
+    obj_define_prop(mut vm.heap, vm.protos.search_params_proto, inspect_sym, true, sp_insp, PROP_HIDDEN)
+    SLOT_UNDEF
+}
+
+priv fn lib_url_internal_open(mut vm: Vm) -> Slot {
+    let out = js_object(mut vm)
+    for (name, op, length) in [
+        ("domainToASCII", URL_OP_DOMAIN_ASCII, 1u8),
+        ("domainToUnicode", URL_OP_DOMAIN_UNICODE, 1u8),
+        ("fileURLToPath", URL_OP_FILE_TO_PATH, 1u8),
+        ("fileURLToPathBuffer", URL_OP_FILE_TO_BUF, 1u8),
+        ("pathToFileURL", URL_OP_PATH_TO_FILE, 1u8),
+        ("toPathIfFileURL", URL_OP_TO_PATH_IF, 1u8),
+        ("isURL", URL_OP_IS_URL, 1u8),
+        ("urlToHttpOptions", URL_OP_TO_HTTP_OPTS, 1u8),
+    ] {
+        lib_put_function(mut vm, out, name, url_data(op, 0), length)
+    }
+    lib_put(mut vm, out, "unsafeProtocol", url_make_set(mut vm, ["javascript", "javascript:"]))
+    lib_put(mut vm, out, "hostlessProtocol", url_make_set(mut vm, ["javascript", "javascript:"]))
+    lib_put(mut vm, out, "slashedProtocol", url_make_set(mut vm, [
+        "http", "http:", "https", "https:", "ftp", "ftp:", "gopher", "gopher:", "file", "file:", "ws", "ws:", "wss", "wss:",
+    ]))
+    val_obj(out)
+}
+
+priv fn lib_url_open(mut vm: Vm, buf_proto: Slot) -> Slot {
+    if val_is_obj(buf_proto) && !val_is_obj(js_kept(mut vm, "buffer proto")) {
+        js_keep(mut vm, "buffer proto", buf_proto)
+    }
+    let old_proto = js_object(mut vm)
+    let old_ctor = bi_core_new_native(mut vm, "Url", BI_LIB, url_data(URL_OP_OLD_CTOR, 0), 0u8, true)
+    obj_define_prop(mut vm.heap, val_as_id(old_ctor), ATOM_PROTOTYPE, false, val_obj(old_proto), 0u8)
+    obj_define_prop(mut vm.heap, old_proto, ATOM_CONSTRUCTOR, false, old_ctor, PROP_HIDDEN)
+    js_method(mut vm, old_proto, "parse", url_data(URL_OP_OLD_PARSE, 0), 3u8, false)
+    js_method(mut vm, old_proto, "format", url_data(URL_OP_OLD_FORMAT, 0), 0u8, false)
+    js_method(mut vm, old_proto, "resolve", url_data(URL_OP_OLD_RESOLVE, 0), 1u8, false)
+    js_method(mut vm, old_proto, "resolveObject", url_data(URL_OP_OLD_RESOLVE_OBJ, 0), 1u8, false)
+    js_method(mut vm, old_proto, "parseHost", url_data(URL_OP_OLD_PARSE_HOST, 0), 0u8, false)
+    js_keep(mut vm, "url old ctor", old_ctor)
+    js_keep(mut vm, "url old proto", val_obj(old_proto))
+
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "Url", old_ctor)
+    lib_put_function(mut vm, out, "parse", url_data(URL_OP_PARSE, 0), 3u8)
+    lib_put_function(mut vm, out, "resolve", url_data(URL_OP_RESOLVE, 0), 2u8)
+    lib_put_function(mut vm, out, "resolveObject", url_data(URL_OP_RESOLVE_OBJ, 0), 2u8)
+    lib_put_function(mut vm, out, "format", url_data(URL_OP_FORMAT, 0), 2u8)
+    lib_put_function(mut vm, out, "pathToFileURL", url_data(URL_OP_PUB_PATH_TO_FILE, 0), 2u8)
+    lib_put_function(mut vm, out, "domainToASCII", url_data(URL_OP_DOMAIN_ASCII, 0), 1u8)
+    lib_put_function(mut vm, out, "domainToUnicode", url_data(URL_OP_DOMAIN_UNICODE, 0), 1u8)
+    lib_put_function(mut vm, out, "fileURLToPath", url_data(URL_OP_FILE_TO_PATH, 0), 1u8)
+    lib_put_function(mut vm, out, "fileURLToPathBuffer", url_data(URL_OP_FILE_TO_BUF, 0), 1u8)
+    lib_put_function(mut vm, out, "urlToHttpOptions", url_data(URL_OP_TO_HTTP_OPTS, 0), 1u8)
+    let url_ctor = vm.globals.lookup(str_intern(mut vm.strs, "URL")) ?? SLOT_UNDEF
+    let sp_ctor = vm.globals.lookup(str_intern(mut vm.strs, "URLSearchParams")) ?? SLOT_UNDEF
+    lib_put(mut vm, out, "URL", url_ctor)
+    lib_put(mut vm, out, "URLSearchParams", sp_ctor)
+    val_obj(out)
+}
+
+priv fn lib_url(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    if op == URL_OP_DOMAIN_ASCII { return url_domain_ascii(mut vm, args) }
+    if op == URL_OP_DOMAIN_UNICODE { return url_domain_unicode(mut vm, args) }
+    if op == URL_OP_FILE_TO_PATH { return url_file_to_path(mut vm, first, bi_core_arg(args, 1), false) }
+    if op == URL_OP_FILE_TO_BUF { return url_file_to_path(mut vm, first, bi_core_arg(args, 1), true) }
+    if op == URL_OP_PATH_TO_FILE { return url_path_to_file_url(mut vm, first, bi_core_arg(args, 1)) }
+    if op == URL_OP_PUB_PATH_TO_FILE {
+        if !val_is_str(first) { return lib_wrong_type(mut vm, "path", "string", first) }
+        return url_path_to_file_url(mut vm, first, bi_core_arg(args, 1))
+    }
+    if op == URL_OP_TO_PATH_IF {
+        if !url_is_url_like(mut vm, first) { return first }
+        return url_file_to_path(mut vm, first, SLOT_UNDEF, false)
+    }
+    if op == URL_OP_IS_URL { return val_bool(url_is_url_like(mut vm, first)) }
+    if op == URL_OP_TO_HTTP_OPTS { return url_to_http_options(mut vm, first) }
+    if op == URL_OP_OLD_CTOR { return url_old_ctor(mut vm, this_val, is_new) }
+    if op == URL_OP_OLD_PARSE { return url_old_parse_method(mut vm, this_val, args) }
+    if op == URL_OP_OLD_FORMAT { return url_old_format_method(mut vm, this_val) }
+    if op == URL_OP_OLD_RESOLVE {
+        let rel = url_old_resolve_obj_method(mut vm, this_val, first)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return js_call_method(mut vm, rel, "format", []) ?? SLOT_UNDEF
+    }
+    if op == URL_OP_OLD_RESOLVE_OBJ { return url_old_resolve_obj_method(mut vm, this_val, first) }
+    if op == URL_OP_OLD_PARSE_HOST { return url_old_parse_host(mut vm, this_val) }
+    if op == URL_OP_PARSE { return url_old_parse(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2)) }
+    if op == URL_OP_FORMAT { return url_format_entry(mut vm, first, bi_core_arg(args, 1)) }
+    if op == URL_OP_RESOLVE {
+        let parsed = url_old_parse(mut vm, first, SLOT_FALSE, SLOT_TRUE)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return js_call_method(mut vm, parsed, "resolve", [bi_core_arg(args, 1)]) ?? SLOT_UNDEF
+    }
+    if op == URL_OP_RESOLVE_OBJ {
+        if !ops_truthy(vm, first) { return bi_core_arg(args, 1) }
+        let parsed = url_old_parse(mut vm, first, SLOT_FALSE, SLOT_TRUE)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return js_call_method(mut vm, parsed, "resolveObject", [bi_core_arg(args, 1)]) ?? SLOT_UNDEF
+    }
+    if op == URL_OP_INSPECT_URL { return url_inspect(mut vm, this_val, first, bi_core_arg(args, 1)) }
+    if op == URL_OP_INSPECT_SP { return url_sp_inspect(mut vm, this_val, first, bi_core_arg(args, 1)) }
+    if op == URL_OP_INSPECT_SP_ITER { return url_sp_iter_inspect(mut vm, this_val, first, bi_core_arg(args, 1)) }
+    if op == URL_OP_SP_ITER_NEXT { return url_sp_iter_next(mut vm, this_val) }
+    if op == URL_OP_CTX_GET { return url_ctx_getter(mut vm, this_val, detail) }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// Internal URL helpers
+// ---------------------------------------------------------------------------
+
+priv fn url_is_url_like(mut vm: Vm, target: Slot) -> bool needs { Js } {
+    if !val_is_obj(target) { return false }
+    if bi_web_url_of(vm, target) is .Some(_) { return true }
+    let href = js_get(mut vm, target, "href") ?? return false
+    if !ops_truthy(vm, href) { return false }
+    let proto = js_get(mut vm, target, "protocol") ?? return false
+    if !ops_truthy(vm, proto) { return false }
+    let auth = js_get(mut vm, target, "auth") ?? return false
+    if !val_is_undef(auth) { return false }
+    let path = js_get(mut vm, target, "path") ?? return false
+    val_is_undef(path)
+}
+
+priv fn url_host_of(mut vm: Vm, domain: str) -> str needs { Js } {
+    match url_parse(mut vm, "ws://${domain}", .None) {
+        .Some(u) => u.host ?? "",
+        .None => ""
+    }
+}
+
+priv fn url_domain_ascii(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    if args.is_empty() { return lib_fail(mut vm, "ERR_MISSING_ARGS", [lib_string(mut vm, "domain")]) }
+    let domain = js_to_text(mut vm, args[0]) ?? return SLOT_UNDEF
+    lib_string(mut vm, url_host_of(mut vm, domain))
+}
+
+priv fn url_domain_unicode(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    if args.is_empty() { return lib_fail(mut vm, "ERR_MISSING_ARGS", [lib_string(mut vm, "domain")]) }
+    let domain = js_to_text(mut vm, args[0]) ?? return SLOT_UNDEF
+    let host = url_host_of(mut vm, domain)
+    if host.len() == 0 { return val_str(ATOM_EMPTY) }
+    let id = str_alloc(mut vm.strs, host)
+    let units = path_units(mut vm, id)
+    let mapped = pc_map_domain(mut vm, units, false) ?? return val_str(ATOM_EMPTY)
+    val_str(str_alloc_utf16(mut vm.strs, mapped))
+}
+
+priv fn url_percent_decode_bytes(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 37 && i + 2 < bytes.len() {
+            let hi = qs_unhex(bytes[i + 1].to_u16())
+            let lo = qs_unhex(bytes[i + 2].to_u16())
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi << 4) | lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    out
+}
+
+priv fn url_has_encoded_sep(path: str, check_backslash: bool) -> bool {
+    let i = 0u64
+    while i + 2 < path.len() {
+        if path.byte(i) == 37 {
+            let c1 = path.byte(i + 1)
+            let c2 = path.byte(i + 2) | 0x20
+            if (c1 == 50 && c2 == 102) || (check_backslash && c1 == 53 && c2 == 99) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn url_file_to_path(mut vm: Vm, path_arg: Slot, options: Slot, as_buf: bool) -> Slot needs { Js } {
+    let windows = false
+    if val_is_obj(options) {
+        let w = js_get(mut vm, options, "windows") ?? return SLOT_UNDEF
+        windows = ops_truthy(vm, w)
+    }
+    let url_slot = path_arg
+    if val_is_str(path_arg) {
+        let text = lib_text(vm, path_arg)
+        let .Some(u) = url_parse(mut vm, text, .None) else {
+            return lib_fail(mut vm, "ERR_INVALID_URL", [path_arg])
+        }
+        url_slot = bi_web_url_object(mut vm, u)
+        vm_hold(mut vm, url_slot)
+    } else if !url_is_url_like(mut vm, path_arg) {
+        return lib_wrong_type(mut vm, "path", "one of type string or an instance of URL", path_arg)
+    }
+    let proto = js_to_text(mut vm, js_get(mut vm, url_slot, "protocol") ?? return SLOT_UNDEF) ?? return SLOT_UNDEF
+    if proto != "file:" { return lib_fail(mut vm, "ERR_INVALID_URL_SCHEME", [lib_string(mut vm, "file")]) }
+    let hostname = js_to_text(mut vm, js_get(mut vm, url_slot, "hostname") ?? return SLOT_UNDEF) ?? return SLOT_UNDEF
+    let pathname = js_to_text(mut vm, js_get(mut vm, url_slot, "pathname") ?? return SLOT_UNDEF) ?? return SLOT_UNDEF
+    if windows {
+        return url_path_from_win32(mut vm, url_slot, hostname, pathname, as_buf)
+    }
+    if hostname != "" { return lib_fail(mut vm, "ERR_INVALID_FILE_URL_HOST", [lib_string(mut vm, "linux")]) }
+    if as_buf {
+        let decoded = url_percent_decode_bytes(std.bytes.of_str(pathname))
+        return qs_make_buffer(mut vm, move decoded)
+    }
+    if url_has_encoded_sep(pathname, false) {
+        return lib_fail(mut vm, "ERR_INVALID_FILE_URL_PATH", [lib_string(mut vm, "must not include encoded / characters"), url_slot])
+    }
+    if pathname.contains("%") {
+        let p_slot = lib_string(mut vm, pathname)
+        return bi_web_uri_fn(mut vm, 3u64, [p_slot])
+    }
+    lib_string(mut vm, pathname)
+}
+
+priv fn url_path_from_win32(mut vm: Vm, url_slot: Slot, hostname: str, pathname: str, as_buf: bool) -> Slot needs { Js } {
+    if !as_buf && url_has_encoded_sep(pathname, true) {
+        return lib_fail(mut vm, "ERR_INVALID_FILE_URL_PATH", [lib_string(mut vm, "must not include encoded \\ or / characters"), url_slot])
+    }
+    let slashed = pathname.replace("/", "\\")
+    if as_buf {
+        let decoded = url_percent_decode_bytes(std.bytes.of_str(slashed))
+        if hostname != "" {
+            let uni = url_host_to_unicode(mut vm, hostname)
+            let out: Vec<u8> = [92, 92]
+            for b in std.bytes.of_str(uni) { out.push(b) }
+            for b in decoded { out.push(b) }
+            return qs_make_buffer(mut vm, move out)
+        }
+        if decoded.len() < 3 || (decoded[1] | 0x20) < 97 || (decoded[1] | 0x20) > 122 || decoded[2] != 58 {
+            return lib_fail(mut vm, "ERR_INVALID_FILE_URL_PATH", [lib_string(mut vm, "must be absolute"), url_slot])
+        }
+        let rest: Vec<u8> = decoded.view_range(1, decoded.len()).to_vec()
+        return qs_make_buffer(mut vm, move rest)
+    }
+    if slashed.contains("%") {
+        let s_slot = lib_string(mut vm, slashed)
+        let dec = bi_web_uri_fn(mut vm, 3u64, [s_slot])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        slashed = lib_text(vm, dec)
+    }
+    if hostname != "" {
+        let uni = url_host_to_unicode(mut vm, hostname)
+        return lib_string(mut vm, "\\\\${uni}${slashed}")
+    }
+    if slashed.len() < 3 || (slashed.byte(1) | 0x20) < 97 || (slashed.byte(1) | 0x20) > 122 || slashed.byte(2) != 58 {
+        return lib_fail(mut vm, "ERR_INVALID_FILE_URL_PATH", [lib_string(mut vm, "must be absolute"), url_slot])
+    }
+    lib_string(mut vm, slashed[1..slashed.len()].clone())
+}
+
+priv fn url_host_to_unicode(mut vm: Vm, hostname: str) -> str needs { Js } {
+    let host = url_host_of(mut vm, hostname)
+    if host.len() == 0 { return "" }
+    let id = str_alloc(mut vm.strs, host)
+    match pc_map_domain(mut vm, path_units(mut vm, id), false) {
+        .Some(mapped) => str_get_utf8(vm.strs, str_alloc_utf16(mut vm.strs, mapped)),
+        .None => host
+    }
+}
+
+priv fn url_escape_file_path(mut vm: Vm, sid: u32, windows: bool) -> Slot {
+    let units = path_units(mut vm, sid)
+    let out: Vec<u16> = Vec.with_capacity<u16>(units.len() + 16)
+    for c in units {
+        let esc = c == 37 || c == 10 || c == 13 || c == 9 || c == 34 || c == 35 || c == 60 || c == 62
+            || c == 63 || c == 91 || c == 93 || c == 94 || c == 96 || c == 123 || c == 124 || c == 125 || c == 126
+            || (!windows && c == 92)
+        if esc {
+            out.push(37)
+            out.push(QS_HEX_DIGITS[((c >> 4) & 15).to_u64()].to_u16())
+            out.push(QS_HEX_DIGITS[(c & 15).to_u64()].to_u16())
+        } else {
+            out.push(c)
+        }
+    }
+    val_str(str_alloc_utf16(mut vm.strs, move out))
+}
+
+priv fn url_path_to_file_url(mut vm: Vm, filepath_slot: Slot, options: Slot) -> Slot needs { Js } {
+    let windows = false
+    if val_is_obj(options) {
+        let w = js_get(mut vm, options, "windows") ?? return SLOT_UNDEF
+        windows = ops_truthy(vm, w)
+    }
+    let fp = js_string_of(mut vm, filepath_slot) ?? return SLOT_UNDEF
+    let fp_text = lib_text(vm, fp)
+    let is_unc = windows && fp_text.starts_with("\\\\")
+    let resolved_text = if is_unc {
+        fp_text
+    } else {
+        let cwd = path_cwd(mut vm) ?? return SLOT_UNDEF
+        let res = path_resolve([path_units(mut vm, val_as_id(fp))], cwd, windows)
+        str_get_utf8(vm.strs, str_alloc_utf16(mut vm.strs, res))
+    }
+    let hostname = ""
+    let has_host = false
+    if is_unc || (windows && resolved_text.starts_with("\\\\")) {
+        let prefix = if resolved_text.starts_with("\\\\?\\UNC\\") { 8u64 } else { 2u64 }
+        let idx = bi_web_find_byte(resolved_text, 92u8, prefix)
+        if idx < 0 {
+            return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [lib_string(mut vm, "path"), lib_string(mut vm, resolved_text), lib_string(mut vm, "Missing UNC resource path")])
+        }
+        if idx == 2 {
+            return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [lib_string(mut vm, "path"), lib_string(mut vm, resolved_text), lib_string(mut vm, "Empty UNC servername")])
+        }
+        hostname = resolved_text[prefix..idx.to_u64()].clone()
+        resolved_text = resolved_text[idx.to_u64()..resolved_text.len()].clone()
+        has_host = true
+    }
+    let last = if fp_text.len() > 0 { fp_text.byte(fp_text.len() - 1) } else { 0u8 }
+    let sep = if windows { 92u8 } else { 47u8 }
+    if (last == 47 || (windows && last == 92)) && (resolved_text.len() == 0 || resolved_text.byte(resolved_text.len() - 1) != sep) {
+        resolved_text.push("/")
+    }
+    let .Some(u) = url_parse(mut vm, "file://", .None) else { return SLOT_UNDEF }
+    if has_host {
+        if !url_assign(mut vm, mut u, BI_WEB_U_HOSTNAME, hostname) {
+            return lib_fail(mut vm, "ERR_INVALID_URL", [lib_string(mut vm, hostname)])
+        }
+        let h = u.host ?? ""
+        if h == "" { return lib_fail(mut vm, "ERR_INVALID_URL", [lib_string(mut vm, hostname)]) }
+    }
+    let escaped = url_escape_file_path(mut vm, str_alloc(mut vm.strs, resolved_text), windows)
+    let _ = url_assign(mut vm, mut u, BI_WEB_U_PATHNAME, lib_text(vm, escaped))
+    bi_web_url_object(mut vm, u)
+}
+
+priv fn url_to_http_options(mut vm: Vm, url: Slot) -> Slot needs { Js } {
+    if !val_is_obj(url) { return lib_wrong_type(mut vm, "url", "Object", url) }
+    let out = bi_core_new_object(mut vm, -1i32)
+    vm_hold(mut vm, val_obj(out))
+    let keys = ops_own_keys_full(mut vm, val_as_id(url), false, false) ?? return SLOT_UNDEF
+    for k in keys {
+        let v = js_get_key(mut vm, url, k.key, k.is_sym) ?? return SLOT_UNDEF
+        if !ops_set_prop(mut vm, val_obj(out), k.key, k.is_sym, v) { return SLOT_UNDEF }
+    }
+    let hostname = js_get(mut vm, url, "hostname") ?? return SLOT_UNDEF
+    let pathname = js_get(mut vm, url, "pathname") ?? return SLOT_UNDEF
+    let port = js_get(mut vm, url, "port") ?? return SLOT_UNDEF
+    let username = js_get(mut vm, url, "username") ?? return SLOT_UNDEF
+    let password = js_get(mut vm, url, "password") ?? return SLOT_UNDEF
+    let search = js_get(mut vm, url, "search") ?? return SLOT_UNDEF
+    let protocol = js_get(mut vm, url, "protocol") ?? return SLOT_UNDEF
+    let hash = js_get(mut vm, url, "hash") ?? return SLOT_UNDEF
+    let href = js_get(mut vm, url, "href") ?? return SLOT_UNDEF
+    if val_is_str(hostname) {
+        let ht = lib_text(vm, hostname)
+        if ht.starts_with("[") && ht.len() >= 2 { hostname = lib_string(mut vm, ht[1..(ht.len() - 1)].clone()) }
+    }
+    let p_str = if ops_truthy(vm, pathname) { js_to_text(mut vm, pathname) ?? return SLOT_UNDEF } else { "" }
+    let s_str = if ops_truthy(vm, search) { js_to_text(mut vm, search) ?? return SLOT_UNDEF } else { "" }
+    let _ = js_set(mut vm, val_obj(out), "protocol", protocol)
+    let _ = js_set(mut vm, val_obj(out), "hostname", hostname)
+    let _ = js_set(mut vm, val_obj(out), "hash", hash)
+    let _ = js_set(mut vm, val_obj(out), "search", search)
+    let _ = js_set(mut vm, val_obj(out), "pathname", pathname)
+    let _ = js_set(mut vm, val_obj(out), "path", lib_string(mut vm, "${p_str}${s_str}"))
+    let _ = js_set(mut vm, val_obj(out), "href", href)
+    if !val_is_str(port) || lib_text(vm, port) != "" {
+        let pn = ops_to_number(mut vm, port) ?? return SLOT_UNDEF
+        let _ = js_set(mut vm, val_obj(out), "port", val_num(pn))
+    }
+    if ops_truthy(vm, username) || ops_truthy(vm, password) {
+        let u_dec = bi_web_uri_fn(mut vm, 3u64, [username])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let p_dec = bi_web_uri_fn(mut vm, 3u64, [password])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let _ = js_set(mut vm, val_obj(out), "auth", lib_string(mut vm, "${lib_text(vm, u_dec)}:${lib_text(vm, p_dec)}"))
+    }
+    val_obj(out)
+}
+
+// ---------------------------------------------------------------------------
+// Inspection & URLSearchParamsIterator for native URL / URLSearchParams
+// ---------------------------------------------------------------------------
+
+priv fn url_call_inspect(mut vm: Vm, value: Slot, opts: Slot) -> Option<str> needs { Js } {
+    let getter = js_kept(mut vm, "url inspect")
+    if !js_is_function(vm, getter) { return .Some("[Object]") }
+    let inspect_fn = js_call(mut vm, getter, SLOT_UNDEF, []) ?? return .None
+    if !js_is_function(vm, inspect_fn) { return .Some("[Object]") }
+    let text = js_call(mut vm, inspect_fn, SLOT_UNDEF, [value, opts]) ?? return .None
+    js_to_text(mut vm, text)
+}
+
+priv fn url_strip_colors(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0x1B && i + 1 < s.len() && s.byte(i + 1) == 91 {
+            let j = i + 2
+            while j < s.len() && s.byte(j) >= 48 && s.byte(j) <= 57 { j += 1 }
+            if j > i + 2 && j <= i + 4 && j < s.len() && s.byte(j) == 109 {
+                i = j + 1
+                continue
+            }
+        }
+        out.push(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn url_ctor_name(mut vm: Vm, obj: Slot, fallback: str) -> str needs { Js } {
+    if !val_is_obj(obj) { return fallback.clone() }
+    let at = val_as_id(obj).to_i32()
+    let depth = 0u64
+    while at >= 0 && depth < 64 {
+        if obj_get_own(vm.heap, at.to_u32(), ATOM_CONSTRUCTOR, false) is .Some(desc) {
+            if js_is_function(vm, desc.val) {
+                let name = js_get(mut vm, desc.val, "name") ?? return fallback.clone()
+                if val_is_str(name) {
+                    let s = lib_text(vm, name)
+                    if s != "" { return s }
+                }
+            }
+        }
+        at = vm.heap.objs[at.to_u32()].proto
+        depth += 1
+    }
+    fallback.clone()
+}
+
+priv fn url_build_context(mut vm: Vm, oid: u32) -> Slot {
+    let p = vm.heap.objs[oid].payload.to_u64()
+    let o = vm.heap.urls[p]
+    let href = o.href.clone()
+    let proto_end = o.protocol.len().to_u32()
+    let start = proto_end + (if href.len() >= (proto_end + 2).to_u64() && href.byte(proto_end.to_u64()) == 47 && href.byte(proto_end.to_u64() + 1) == 47 { 2u32 } else { 0u32 })
+    let has_secret = o.username.len() > 0 || o.password.len() > 0
+    let username_end = start + o.username.len().to_u32()
+    let host_start = if has_secret {
+        let found = bi_web_find_byte(href, 64u8, start.to_u64())
+        if found >= 0 { found.to_u32() } else { start }
+    } else { start }
+    let host_end = host_start + (if has_secret { 1u32 } else { 0u32 }) + o.hostname.len().to_u32()
+    let port_len = if o.port.len() > 0 { 1u32 + o.port.len().to_u32() } else { 0u32 }
+    let after_host = host_end + port_len
+    let hash_start = if o.hash.len() > 0 { (href.len() - o.hash.len()).to_u32() } else { URL_OMITTED }
+    let before_hash = if hash_start == URL_OMITTED { href.len().to_u32() } else { hash_start }
+    let path_start = if after_host + 4 <= href.len().to_u32() && href.byte(after_host.to_u64()) == 47 && href.byte(after_host.to_u64() + 1) == 46 && href.byte(after_host.to_u64() + 2) == 47 && href.byte(after_host.to_u64() + 3) == 47 && o.pathname.starts_with("//") { after_host + 2 } else { after_host }
+    let search_start = if path_start + o.pathname.len().to_u32() < before_hash { path_start + o.pathname.len().to_u32() } else { URL_OMITTED }
+    let port = if o.port.len() == 0 { URL_OMITTED } else {
+        let pv = 0u32
+        for i in 0..o.port.len() { pv = pv * 10 + (o.port.byte(i) - 48).to_u32() }
+        pv
+    }
+    let scheme = match o.protocol { "http:" => 0u32, "https:" => 2, "ws:" => 3, "ftp:" => 4, "wss:" => 5, "file:" => 6, _ => 1 }
+    let proto = js_kept(mut vm, "url ctx proto")
+    let ctx = bi_core_new_object(mut vm, if val_is_obj(proto) { val_as_id(proto).to_i32() } else { vm.protos.object_proto.to_i32() })
+    lib_put(mut vm, ctx, "href", lib_string(mut vm, href))
+    lib_put(mut vm, ctx, "protocol_end", val_num(proto_end.to_f64()))
+    lib_put(mut vm, ctx, "username_end", val_num(username_end.to_f64()))
+    lib_put(mut vm, ctx, "host_start", val_num(host_start.to_f64()))
+    lib_put(mut vm, ctx, "host_end", val_num(host_end.to_f64()))
+    lib_put(mut vm, ctx, "pathname_start", val_num(path_start.to_f64()))
+    lib_put(mut vm, ctx, "search_start", val_num(search_start.to_f64()))
+    lib_put(mut vm, ctx, "hash_start", val_num(hash_start.to_f64()))
+    lib_put(mut vm, ctx, "port", val_num(port.to_f64()))
+    lib_put(mut vm, ctx, "scheme_type", val_num(scheme.to_f64()))
+    val_obj(ctx)
+}
+
+priv fn url_ctx_getter(mut vm: Vm, this_val: Slot, which: i64) -> Slot needs { Js } {
+    if which == 99 { return SLOT_UNDEF }
+    let key = if which == 0 { "port" } else if which == 1 { "search_start" } else { "hash_start" }
+    let v = js_get(mut vm, this_val, key) ?? return SLOT_UNDEF
+    val_bool(val_as_num(v) != URL_OMITTED.to_f64())
+}
+
+priv fn url_inspect(mut vm: Vm, this_val: Slot, depth: Slot, opts: Slot) -> Slot needs { Js } {
+    let .Some(oid) = bi_web_url_of(vm, this_val) else {
+        return lib_fail(mut vm, "ERR_INVALID_THIS", [lib_string(mut vm, "URL")])
+    }
+    if val_is_num(depth) && val_as_num(depth) < 0.0 { return this_val }
+    let ctor_name = url_ctor_name(mut vm, this_val, "URL")
+    let obj_proto = bi_core_new_object(mut vm, vm.protos.object_proto.to_i32())
+    let ctor = js_get(mut vm, this_val, "constructor") ?? SLOT_UNDEF
+    if js_is_function(vm, ctor) { let _ = js_set(mut vm, val_obj(obj_proto), "constructor", ctor) }
+    let obj = bi_core_new_object(mut vm, obj_proto.to_i32())
+    vm_hold(mut vm, val_obj(obj))
+    for name in ["href", "origin", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "searchParams", "hash"] {
+        let v = js_get(mut vm, this_val, name) ?? return SLOT_UNDEF
+        if !js_set(mut vm, val_obj(obj), name, v) { return SLOT_UNDEF }
+    }
+    let show_hidden = if val_is_obj(opts) { ops_truthy(vm, js_get(mut vm, opts, "showHidden") ?? SLOT_FALSE) } else { false }
+    if show_hidden {
+        let sym = js_kept(mut vm, "url ctx sym")
+        if val_is_sym(sym) {
+            let ctx = url_build_context(mut vm, oid)
+            let _ = ops_set_prop(mut vm, val_obj(obj), val_as_id(sym), true, ctx)
+        }
+    }
+    let body = url_call_inspect(mut vm, val_obj(obj), opts) ?? return SLOT_UNDEF
+    lib_string(mut vm, "${ctor_name} ${body}")
+}
+
+priv fn url_inner_opts(mut vm: Vm, depth: Slot, opts: Slot) -> Slot needs { Js } {
+    let inner = js_object(mut vm)
+    if val_is_obj(opts) {
+        let keys = ops_own_keys_full(mut vm, val_as_id(opts), false, false) ?? return SLOT_UNDEF
+        for k in keys {
+            let v = js_get_key(mut vm, opts, k.key, k.is_sym) ?? return SLOT_UNDEF
+            let _ = ops_set_prop(mut vm, val_obj(inner), k.key, k.is_sym, v)
+        }
+    }
+    if !val_is_null(depth) && val_is_num(depth) {
+        let _ = js_set(mut vm, val_obj(inner), "depth", val_num(val_as_num(depth) - 1.0))
+    }
+    val_obj(inner)
+}
+
+priv fn url_sp_inspect(mut vm: Vm, this_val: Slot, depth: Slot, opts: Slot) -> Slot needs { Js } {
+    let .Some(pid) = bi_web_params_of(vm, this_val) else {
+        return lib_fail(mut vm, "ERR_INVALID_THIS", [lib_string(mut vm, "URLSearchParams")])
+    }
+    if val_is_num(depth) && val_as_num(depth) < 0.0 {
+        let stylize = if val_is_obj(opts) { js_get(mut vm, opts, "stylize") ?? SLOT_UNDEF } else { SLOT_UNDEF }
+        if js_is_function(vm, stylize) {
+            return js_call(mut vm, stylize, opts, [lib_string(mut vm, "[Object]"), lib_string(mut vm, "special")]) ?? SLOT_UNDEF
+        }
+        return lib_string(mut vm, "[Object]")
+    }
+    let inner = url_inner_opts(mut vm, depth, opts)
+    let ctor_name = url_ctor_name(mut vm, this_val, "URLSearchParams")
+    let p = vm.heap.objs[pid].payload.to_u64()
+    let count = vm.heap.search_params[p].entries.len()
+    if count == 0 { return lib_string(mut vm, "${ctor_name} {}") }
+    let parts: Vec<str> = []
+    for i in 0..count {
+        let p2 = vm.heap.objs[pid].payload.to_u64()
+        let k = lib_string(mut vm, vm.heap.search_params[p2].entries[i].key.clone())
+        let v = lib_string(mut vm, vm.heap.search_params[p2].entries[i].val.clone())
+        let ks = url_call_inspect(mut vm, k, inner) ?? return SLOT_UNDEF
+        let vs = url_call_inspect(mut vm, v, inner) ?? return SLOT_UNDEF
+        parts.push("${ks} => ${vs}")
+    }
+    let total = 0u64
+    for i in 0..parts.len() {
+        if i > 0 { total += 2 }
+        total += url_strip_colors(parts[i]).len()
+    }
+    let break_len = if val_is_obj(opts) {
+        let bl = js_get(mut vm, opts, "breakLength") ?? val_num(80.0)
+        if val_is_num(bl) { val_as_num(bl) } else { 80.0 }
+    } else { 80.0 }
+    let joined = if total.to_f64() > break_len { "\n  ${bi_web_join(parts, ",\n  ")}" } else { " ${bi_web_join(parts, ", ")}" }
+    lib_string(mut vm, "${ctor_name} {${joined} }")
+}
+
+priv fn url_is_sp_iter(vm: Vm, this_val: Slot) -> Option<u64> {
+    if !val_is_obj(this_val) || vm_obj_kind(vm, val_as_id(this_val)) != KIND_ITER { return .None }
+    let p = vm.heap.objs[val_as_id(this_val)].payload.to_u64()
+    if p >= vm.heap.iters.len() || vm.heap.iters[p].kind != ITER_PAIRS { return .None }
+    if bi_web_params_of(vm, vm.heap.iters[p].target) is .None { return .None }
+    .Some(p)
+}
+
+priv fn url_sp_iter_next(mut vm: Vm, this_val: Slot) -> Slot needs { Js } {
+    if url_is_sp_iter(vm, this_val) is .None {
+        return lib_fail(mut vm, "ERR_INVALID_THIS", [lib_string(mut vm, "URLSearchParamsIterator")])
+    }
+    iter_cursor_next(mut vm, this_val, ITER_PAIRS)
+}
+
+priv fn url_sp_iter_inspect(mut vm: Vm, this_val: Slot, depth: Slot, opts: Slot) -> Slot needs { Js } {
+    let .Some(p) = url_is_sp_iter(vm, this_val) else {
+        return lib_fail(mut vm, "ERR_INVALID_THIS", [lib_string(mut vm, "URLSearchParamsIterator")])
+    }
+    if val_is_num(depth) && val_as_num(depth) < 0.0 {
+        let stylize = if val_is_obj(opts) { js_get(mut vm, opts, "stylize") ?? SLOT_UNDEF } else { SLOT_UNDEF }
+        if js_is_function(vm, stylize) {
+            return js_call(mut vm, stylize, opts, [lib_string(mut vm, "[Object]"), lib_string(mut vm, "special")]) ?? SLOT_UNDEF
+        }
+        return lib_string(mut vm, "[Object]")
+    }
+    let inner = url_inner_opts(mut vm, depth, opts)
+    let sub = vm.heap.iters[p].sub_kind
+    let idx = vm.heap.iters[p].index
+    let target = vm.heap.iters[p].target
+    let pid = bi_web_params_of(vm, target) ?? return SLOT_UNDEF
+    let pp = vm.heap.objs[pid].payload.to_u64()
+    let items: Vec<Slot> = []
+    let len = vm.heap.search_params[pp].entries.len()
+    for i in idx..len {
+        let k = lib_string(mut vm, vm.heap.search_params[pp].entries[i].key.clone())
+        let v = lib_string(mut vm, vm.heap.search_params[pp].entries[i].val.clone())
+        items.push(if sub == 1 { k } else if sub == 0 { v } else { js_array(mut vm, [k, v]) })
+    }
+    let arr = js_array(mut vm, items)
+    let arr_text = url_call_inspect(mut vm, arr, inner) ?? return SLOT_UNDEF
+    let has_break = arr_text.contains("\n")
+    let parts: Vec<str> = []
+    for item in items {
+        let s = url_call_inspect(mut vm, item, inner) ?? return SLOT_UNDEF
+        parts.push(s)
+    }
+    let body = if has_break { "\n  ${bi_web_join(parts, ",\n  ")}" } else { " ${bi_web_join(parts, ", ")}" }
+    lib_string(mut vm, "URLSearchParams Iterator {${body} }")
+}
+
+// ---------------------------------------------------------------------------
+// Legacy node:url (Url, parse, format, resolve, resolveObject)
+// ---------------------------------------------------------------------------
+
+priv const URL_OLD_FIELDS: [str; 12] = [
+    "protocol", "slashes", "auth", "host", "port", "hostname", "hash", "search", "query", "pathname", "path", "href",
+]
+
+priv fn url_old_ctor(mut vm: Vm, this_val: Slot, is_new: bool) -> Slot needs { Js } {
+    let target = if is_new {
+        let nt = ops_take_new_target(mut vm)
+        let kept = js_kept(mut vm, "url old proto")
+        let proto = if val_is_obj(kept) { val_as_id(kept) } else { vm.protos.object_proto }
+        let made = val_obj(bi_core_new_object(mut vm, proto.to_i32()))
+        ops_over_target(mut vm, nt, made)
+    } else {
+        if !val_is_obj(this_val) { return SLOT_UNDEF }
+        this_val
+    }
+    vm_hold(mut vm, target)
+    for field in URL_OLD_FIELDS {
+        if !js_set(mut vm, target, field, SLOT_NULL) { return SLOT_UNDEF }
+    }
+    if is_new { target } else { SLOT_UNDEF }
+}
+
+priv fn url_old_new(mut vm: Vm) -> Slot needs { Js } {
+    url_old_ctor(mut vm, SLOT_UNDEF, true)
+}
+
+priv fn url_is_old(mut vm: Vm, value: Slot) -> bool {
+    if !val_is_obj(value) { return false }
+    let proto = js_kept(mut vm, "url old proto")
+    if !val_is_obj(proto) { return false }
+    let target = val_as_id(proto).to_i32()
+    let at = vm.heap.objs[val_as_id(value)].proto
+    let depth = 0u64
+    while at >= 0 && depth < 64 {
+        if at == target { return true }
+        at = vm.heap.objs[at.to_u32()].proto
+        depth += 1
+    }
+    false
+}
+
+priv fn url_old_parse(mut vm: Vm, url_slot: Slot, parse_qs: Slot, slashes_host: Slot) -> Slot needs { Js } {
+    if url_is_old(mut vm, url_slot) { return url_slot }
+    let made = url_old_new(mut vm)
+    vm_hold(mut vm, made)
+    let _ = url_old_parse_method(mut vm, made, [url_slot, parse_qs, slashes_host])
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    made
+}
+
+priv fn url_is_ws(c: u16) -> bool { c < 33 || c == 160 || c == 65279 }
+
+priv fn url_is_proto_char(c: u16) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 46 || c == 43 || c == 45
+}
+
+priv fn url_old_match_proto(units: [u16]) -> u64 {
+    let i = 0u64
+    while i < units.len() && url_is_proto_char(units[i]) { i += 1 }
+    if i > 0 && i < units.len() && units[i] == 58 { i + 1 } else { 0 }
+}
+
+priv fn url_old_is_simple_path(units: [u16]) -> (bool, u64) {
+    if units.len() == 0 || units[0] != 47 { return (false, 0) }
+    let i = if units.len() >= 2 && units[1] == 47 { 2u64 } else { 1u64 }
+    if i < units.len() && units[i] == 47 { return (false, 0) }
+    let q = 0u64
+    while i < units.len() {
+        let c = units[i]
+        if url_is_ws(c) || c == 35 { return (false, 0) }
+        if c == 63 && q == 0 { q = i }
+        i += 1
+    }
+    (true, q)
+}
+
+priv fn url_old_has_host_pattern(units: [u16]) -> bool {
+    if units.len() < 4 || units[0] != 47 || units[1] != 47 { return false }
+    let i = 2u64
+    while i < units.len() && units[i] != 64 && units[i] != 47 { i += 1 }
+    if i == 2 || i >= units.len() || units[i] != 64 { return false }
+    let j = i + 1
+    while j < units.len() && units[j] != 64 && units[j] != 47 { j += 1 }
+    j > i + 1
+}
+
+priv fn url_old_is_hostless(p: str) -> bool { p == "javascript" || p == "javascript:" }
+
+priv fn url_old_is_slashed(p: str) -> bool {
+    p == "http" || p == "http:" || p == "https" || p == "https:" || p == "ftp" || p == "ftp:"
+        || p == "gopher" || p == "gopher:" || p == "file" || p == "file:" || p == "ws" || p == "ws:"
+        || p == "wss" || p == "wss:"
+}
+
+priv fn url_old_forbidden_host(s: str, ipv6: bool) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0 || b == 9 || b == 10 || b == 13 || b == 32 || b == 35 || b == 37 || b == 47
+            || b == 60 || b == 62 || b == 63 || b == 64 || b == 92 || b == 94 || b == 124 { return true }
+        if !ipv6 && (b == 58 || b == 91 || b == 93) { return true }
+    }
+    false
+}
+
+priv fn url_old_is_host_delim(c: u16) -> bool {
+    c == 32 || c == 34 || c == 37 || c == 39 || c == 59 || c == 60 || c == 62
+        || c == 92 || c == 94 || c == 96 || c == 123 || c == 124 || c == 125
+}
+
+priv fn url_old_auto_escape(s: str) -> str {
+    let out: Vec<u8> = []
+    let changed = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let esc = match b {
+            9 | 10 | 13 | 32 | 34 | 39 | 60 | 62 | 92 | 94 | 96 | 123 | 124 | 125 => true,
+            _ => false
+        }
+        if esc {
+            if !changed {
+                changed = true
+                out = Vec.with_capacity<u8>(s.len() + 16)
+                for j in 0..i { out.push(s.byte(j)) }
+            }
+            qs_push_pct(mut out, b)
+        } else if changed {
+            out.push(b)
+        }
+    }
+    if !changed { s } else { std.text.from_utf8_lossy(out) }
+}
+
+priv fn url_old_encode_auth(mut vm: Vm, auth: str) -> Slot needs { Js } {
+    let id = str_alloc(mut vm.strs, auth)
+    qs_encode_units(mut vm, id, true)
+}
+
+priv fn url_old_qs_parse(mut vm: Vm, query: str) -> Slot needs { Js } {
+    let qs = js_kept(mut vm, "qs module")
+    if val_is_obj(qs) {
+        return js_call_method(mut vm, qs, "parse", [lib_string(mut vm, query)]) ?? SLOT_UNDEF
+    }
+    qs_parse(mut vm, lib_string(mut vm, query), SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF)
+}
+
+priv fn url_old_qs_stringify(mut vm: Vm, obj: Slot) -> Slot needs { Js } {
+    let qs = js_kept(mut vm, "qs module")
+    if val_is_obj(qs) {
+        return js_call_method(mut vm, qs, "stringify", [obj]) ?? SLOT_UNDEF
+    }
+    qs_stringify(mut vm, obj, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF)
+}
+
+priv fn url_old_parse_method(mut vm: Vm, target: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let url_slot = bi_core_arg(args, 0)
+    if !val_is_str(url_slot) { return lib_wrong_type(mut vm, "url", "string", url_slot) }
+    let parse_qs = ops_truthy(vm, bi_core_arg(args, 1))
+    let slashes_host = ops_truthy(vm, bi_core_arg(args, 2))
+    let raw_units = path_units(mut vm, val_as_id(url_slot))
+
+    let has_hash = false
+    let has_at = false
+    let start = -1i64
+    let end = -1i64
+    let in_ws = false
+    let split = false
+    let trimmed: Vec<u16> = Vec.with_capacity<u16>(raw_units.len())
+    for i in 0..raw_units.len() {
+        let code = raw_units[i]
+        let ws = url_is_ws(code)
+        if start == -1 {
+            if ws { continue }
+            start = i.to_i64()
+        } else if in_ws {
+            if !ws { end = -1; in_ws = false }
+        } else if ws {
+            end = i.to_i64()
+            in_ws = true
+        }
+        if !split {
+            if code == 64 { has_at = true }
+            else if code == 35 { has_hash = true; split = true }
+            else if code == 63 { split = true }
+        } else if !has_hash && code == 35 { has_hash = true }
+    }
+    if start >= 0 {
+        let stop = if end >= 0 { end.to_u64() } else { raw_units.len() }
+        let sp = false
+        for i in start.to_u64()..stop {
+            let code = raw_units[i]
+            if !sp {
+                if code == 35 || code == 63 { sp = true; trimmed.push(code) }
+                else if code == 92 { trimmed.push(47) }
+                else { trimmed.push(code) }
+            } else { trimmed.push(code) }
+        }
+    }
+    let rest_str = str_get_utf8(vm.strs, str_alloc_utf16(mut vm.strs, trimmed.clone()))
+
+    if !slashes_host && !has_hash && !has_at {
+        let (ok, q_idx) = url_old_is_simple_path(trimmed)
+        if ok {
+            let _ = js_set(mut vm, target, "path", lib_string(mut vm, rest_str))
+            let _ = js_set(mut vm, target, "href", lib_string(mut vm, rest_str))
+            let p_end = if q_idx > 0 { q_idx } else { rest_str.len() }
+            let _ = js_set(mut vm, target, "pathname", lib_string(mut vm, rest_str[0..p_end].clone()))
+            if q_idx > 0 {
+                let s = rest_str[q_idx..rest_str.len()].clone()
+                let _ = js_set(mut vm, target, "search", lib_string(mut vm, s))
+                let q = s[1..s.len()].clone()
+                let qv = if parse_qs { url_old_qs_parse(mut vm, q) } else { lib_string(mut vm, q) }
+                if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+                let _ = js_set(mut vm, target, "query", qv)
+            } else if parse_qs {
+                let _ = js_set(mut vm, target, "search", SLOT_NULL)
+                let _ = js_set(mut vm, target, "query", val_obj(bi_core_new_object(mut vm, -1i32)))
+            }
+            return target
+        }
+    }
+
+    let proto_len = url_old_match_proto(trimmed)
+    let proto = ""
+    let lower_proto = ""
+    let rest = rest_str.clone()
+    if proto_len > 0 {
+        proto = rest_str[0..proto_len].clone()
+        lower_proto = bi_web_lower_ascii(proto)
+        let _ = js_set(mut vm, target, "protocol", lib_string(mut vm, lower_proto))
+        rest = rest_str[proto_len..rest_str.len()].clone()
+    }
+    let rest_u = path_units(mut vm, str_alloc(mut vm.strs, rest))
+    let slashes = false
+    if slashes_host || proto_len > 0 || url_old_has_host_pattern(rest_u) {
+        slashes = rest_u.len() >= 2 && rest_u[0] == 47 && rest_u[1] == 47
+        if slashes && !(proto_len > 0 && url_old_is_hostless(lower_proto)) {
+            rest = rest[2..rest.len()].clone()
+            let _ = js_set(mut vm, target, "slashes", SLOT_TRUE)
+        }
+    }
+    if !url_old_is_hostless(lower_proto) && (slashes || (proto_len > 0 && !url_old_is_slashed(proto))) {
+        rest = url_old_parse_authority(mut vm, target, rest, url_slot)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    }
+    if lower_proto != "javascript" && lower_proto != "javascript:" {
+        rest = url_old_auto_escape(rest)
+    }
+    let q_idx = -1i64
+    let h_idx = -1i64
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 35 {
+            let _ = js_set(mut vm, target, "hash", lib_string(mut vm, rest[i..rest.len()].clone()))
+            h_idx = i.to_i64()
+            break
+        } else if b == 63 && q_idx == -1 { q_idx = i.to_i64() }
+    }
+    if q_idx >= 0 {
+        let s_end = if h_idx >= 0 { h_idx.to_u64() } else { rest.len() }
+        let search = rest[q_idx.to_u64()..s_end].clone()
+        let query = rest[(q_idx.to_u64() + 1)..s_end].clone()
+        let _ = js_set(mut vm, target, "search", lib_string(mut vm, search))
+        let qv = if parse_qs { url_old_qs_parse(mut vm, query) } else { lib_string(mut vm, query) }
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let _ = js_set(mut vm, target, "query", qv)
+    } else if parse_qs {
+        let _ = js_set(mut vm, target, "search", SLOT_NULL)
+        let _ = js_set(mut vm, target, "query", val_obj(bi_core_new_object(mut vm, -1i32)))
+    }
+    let first_idx = if q_idx >= 0 && (h_idx < 0 || q_idx < h_idx) { q_idx } else { h_idx }
+    if first_idx < 0 {
+        if rest.len() > 0 { let _ = js_set(mut vm, target, "pathname", lib_string(mut vm, rest)) }
+    } else if first_idx > 0 {
+        let _ = js_set(mut vm, target, "pathname", lib_string(mut vm, rest[0..first_idx.to_u64()].clone()))
+    }
+    let cur_host = js_get(mut vm, target, "hostname") ?? SLOT_NULL
+    let cur_path = js_get(mut vm, target, "pathname") ?? SLOT_NULL
+    if url_old_is_slashed(lower_proto) && ops_truthy(vm, cur_host) && !ops_truthy(vm, cur_path) {
+        let _ = js_set(mut vm, target, "pathname", lib_string(mut vm, "/"))
+        cur_path = lib_string(mut vm, "/")
+    }
+    let cur_search = js_get(mut vm, target, "search") ?? SLOT_NULL
+    if ops_truthy(vm, cur_path) || ops_truthy(vm, cur_search) {
+        let ps = if ops_truthy(vm, cur_path) { lib_text(vm, cur_path) } else { "" }
+        let ss = if ops_truthy(vm, cur_search) { lib_text(vm, cur_search) } else { "" }
+        let _ = js_set(mut vm, target, "path", lib_string(mut vm, "${ps}${ss}"))
+    }
+    let href = js_call_method(mut vm, target, "format", []) ?? return SLOT_UNDEF
+    let _ = js_set(mut vm, target, "href", href)
+    target
+}
+
+priv fn url_old_parse_authority(mut vm: Vm, target: Slot, input: str, url_slot: Slot) -> str needs { Js } {
+    // Strip tabs, LF, CR from authority.
+    let cleaned: Vec<u8> = Vec.with_capacity<u8>(input.len())
+    let host_end = -1i64
+    let at_sign = -1i64
+    let non_host = -1i64
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if b == 9 || b == 10 || b == 13 { continue }
+        let idx = cleaned.len().to_i64()
+        if b == 35 || b == 47 || b == 63 {
+            if non_host == -1 { non_host = idx }
+            host_end = i.to_i64()
+            break
+        }
+        cleaned.push(b)
+        if b == 64 {
+            at_sign = idx
+            non_host = -1
+        } else if url_old_is_host_delim(b.to_u16()) {
+            if non_host == -1 { non_host = idx }
+        }
+    }
+    let rest_after = if host_end >= 0 { input[host_end.to_u64()..input.len()].clone() } else { "" }
+    let full = std.text.from_utf8_lossy(cleaned)
+    let start = 0u64
+    if at_sign >= 0 {
+        let auth_raw = lib_string(mut vm, full[0..at_sign.to_u64()].clone())
+        let dec = bi_web_uri_fn(mut vm, 3u64, [auth_raw])
+        if vm.has_exception || vm.has_fatal { return "" }
+        let _ = js_set(mut vm, target, "auth", dec)
+        start = at_sign.to_u64() + 1
+    }
+    let host = ""
+    let rest = ""
+    if non_host < 0 {
+        host = full[start..full.len()].clone()
+        rest = rest_after
+    } else {
+        host = full[start..non_host.to_u64()].clone()
+        rest = "${full[non_host.to_u64()..full.len()]}${rest_after}"
+    }
+    let _ = js_set(mut vm, target, "host", lib_string(mut vm, host))
+    let _ = url_old_parse_host(mut vm, target)
+    let hn_slot = js_get(mut vm, target, "hostname") ?? SLOT_NULL
+    let hostname = if val_is_str(hn_slot) { lib_text(vm, hn_slot) } else { let _ = js_set(mut vm, target, "hostname", val_str(ATOM_EMPTY)); "" }
+    let ipv6 = hostname.len() >= 2 && hostname.byte(0) == 91 && hostname.byte(hostname.len() - 1) == 93
+    if !ipv6 {
+        let cut = -1i64
+        for i in 0..hostname.len() {
+            let b = hostname.byte(i)
+            if b == 47 || b == 92 || b == 35 || b == 63 || b == 58 {
+                if b == 58 && js_kept(mut vm, "url warn port") != SLOT_TRUE {
+                    js_keep(mut vm, "url warn port", SLOT_TRUE)
+                    let proc = js_get(mut vm, val_obj(vm.global_obj), "process") ?? SLOT_UNDEF
+                    if val_is_obj(proc) {
+                        let emit = js_get(mut vm, proc, "emitWarning") ?? SLOT_UNDEF
+                        if js_is_function(vm, emit) {
+                            let msg = "The URL ${lib_text(vm, url_slot)} is invalid. Future versions of Node.js will throw an error."
+                            let _ = js_call(mut vm, emit, proc, [lib_string(mut vm, msg), lib_string(mut vm, "DeprecationWarning"), lib_string(mut vm, "DEP0170")])
+                        }
+                    }
+                }
+                cut = i.to_i64()
+                break
+            }
+        }
+        if cut >= 0 {
+            rest = "/${hostname[cut.to_u64()..hostname.len()]}${rest}"
+            hostname = hostname[0..cut.to_u64()].clone()
+        }
+    }
+    if hostname.len() > 255 { hostname = "" } else { hostname = bi_web_lower_ascii(hostname) }
+    if hostname != "" {
+        if ipv6 {
+            if url_old_forbidden_host(hostname, true) {
+                let _ = lib_fail(mut vm, "ERR_INVALID_URL", [url_slot])
+                return ""
+            }
+        } else {
+            let has_non_ascii = false
+            for i in 0..hostname.len() { if hostname.byte(i) > 127 { has_non_ascii = true; break } }
+            if has_non_ascii { hostname = url_host_of(mut vm, hostname) } else { hostname = bi_web_lower_ascii(hostname) }
+            if hostname == "" || url_old_forbidden_host(hostname, false) {
+                let _ = lib_fail(mut vm, "ERR_INVALID_URL", [url_slot])
+                return ""
+            }
+        }
+    }
+    let port_slot = js_get(mut vm, target, "port") ?? SLOT_NULL
+    let port_s = if ops_truthy(vm, port_slot) { ":${lib_text(vm, port_slot)}" } else { "" }
+    let _ = js_set(mut vm, target, "host", lib_string(mut vm, "${hostname}${port_s}"))
+    if ipv6 {
+        let _ = js_set(mut vm, target, "hostname", lib_string(mut vm, hostname[1..(hostname.len() - 1)].clone()))
+        if rest.len() == 0 || rest.byte(0) != 47 { rest = "/${rest}" }
+    } else {
+        let _ = js_set(mut vm, target, "hostname", lib_string(mut vm, hostname))
+    }
+    rest
+}
+
+priv fn url_old_parse_host(mut vm: Vm, target: Slot) -> Slot needs { Js } {
+    let host_slot = js_get(mut vm, target, "host") ?? return SLOT_UNDEF
+    let host = if val_is_str(host_slot) { lib_text(vm, host_slot) } else { "" }
+    let colon = -1i64
+    let i = host.len()
+    while i > 0 {
+        i -= 1
+        let b = host.byte(i)
+        if b == 58 { colon = i.to_i64(); break }
+        if !bi_web_is_digit(b) { break }
+    }
+    if colon >= 0 {
+        let port = host[(colon.to_u64() + 1)..host.len()].clone()
+        if port.len() > 0 { let _ = js_set(mut vm, target, "port", lib_string(mut vm, port)) }
+        host = host[0..colon.to_u64()].clone()
+    }
+    if host.len() > 0 { let _ = js_set(mut vm, target, "hostname", lib_string(mut vm, host)) }
+    SLOT_UNDEF
+}
+
+priv fn url_format_entry(mut vm: Vm, obj: Slot, options: Slot) -> Slot needs { Js } {
+    if val_is_str(obj) {
+        let parsed = url_old_parse(mut vm, obj, SLOT_FALSE, SLOT_FALSE)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return url_old_format_method(mut vm, parsed)
+    }
+    if !val_is_obj(obj) || js_is_function(vm, obj) {
+        return lib_wrong_type(mut vm, "urlObject", "one of type Object or string", obj)
+    }
+    if bi_web_url_of(vm, obj) is .Some(_) {
+        return url_format_whatwg(mut vm, obj, options)
+    }
+    url_old_format_method(mut vm, obj)
+}
+
+priv fn url_format_whatwg(mut vm: Vm, url: Slot, options: Slot) -> Slot needs { Js } {
+    let fragment = true
+    let unicode = false
+    let search = true
+    let auth = true
+    if ops_truthy(vm, options) {
+        if !val_is_obj(options) { return lib_wrong_type(mut vm, "options", "Object", options) }
+        for (name, target) in [("fragment", 0i32), ("unicode", 1), ("search", 2), ("auth", 3)] {
+            let v = js_get(mut vm, options, name) ?? return SLOT_UNDEF
+            if !val_is_nullish(v) {
+                let b = ops_truthy(vm, v)
+                if target == 0 { fragment = b }
+                else if target == 1 { unicode = b }
+                else if target == 2 { search = b }
+                else { auth = b }
+            }
+        }
+    }
+    let proto = lib_text(vm, js_get(mut vm, url, "protocol") ?? return SLOT_UNDEF)
+    let user = lib_text(vm, js_get(mut vm, url, "username") ?? return SLOT_UNDEF)
+    let pass = lib_text(vm, js_get(mut vm, url, "password") ?? return SLOT_UNDEF)
+    let hostname = lib_text(vm, js_get(mut vm, url, "hostname") ?? return SLOT_UNDEF)
+    let host = lib_text(vm, js_get(mut vm, url, "host") ?? return SLOT_UNDEF)
+    let pathname = lib_text(vm, js_get(mut vm, url, "pathname") ?? return SLOT_UNDEF)
+    let query = lib_text(vm, js_get(mut vm, url, "search") ?? return SLOT_UNDEF)
+    let hash = lib_text(vm, js_get(mut vm, url, "hash") ?? return SLOT_UNDEF)
+    let secret = if auth && (user.len() > 0 || pass.len() > 0) {
+        "${user}${if pass.len() > 0 { ":${pass}" } else { "" }}@"
+    } else { "" }
+    let place = if unicode {
+        let uni = match pc_map_domain(mut vm, path_units(mut vm, str_alloc(mut vm.strs, hostname)), false) {
+            .Some(m) => str_get_utf8(vm.strs, str_alloc_utf16(mut vm.strs, m)),
+            .None => hostname
+        }
+        let suffix = if host.len() > hostname.len() { host[hostname.len()..host.len()].clone() } else { "" }
+        "${uni}${suffix}"
+    } else { host }
+    let slashes = if host.len() > 0 || proto == "file:" { "//" } else { "" }
+    lib_string(mut vm, "${proto}${slashes}${secret}${place}${pathname}${if search { query } else { "" }}${if fragment { hash } else { "" }}")
+}
+
+priv fn url_old_format_method(mut vm: Vm, target: Slot) -> Slot needs { Js } {
+    let auth_slot = js_get(mut vm, target, "auth") ?? return SLOT_UNDEF
+    let auth = if ops_truthy(vm, auth_slot) {
+        let raw = lib_text(vm, auth_slot)
+        let enc = url_old_encode_auth(mut vm, raw)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        "${lib_text(vm, enc)}@"
+    } else { "" }
+    let proto_slot = js_get(mut vm, target, "protocol") ?? return SLOT_UNDEF
+    let protocol = if ops_truthy(vm, proto_slot) { lib_text(vm, proto_slot) } else { "" }
+    if protocol.len() > 0 && protocol.byte(protocol.len() - 1) != 58 { protocol = "${protocol}:" }
+    let pathname_slot = js_get(mut vm, target, "pathname") ?? return SLOT_UNDEF
+    let pathname = if ops_truthy(vm, pathname_slot) { lib_text(vm, pathname_slot) } else { "" }
+    let hash_slot = js_get(mut vm, target, "hash") ?? return SLOT_UNDEF
+    let hash = if ops_truthy(vm, hash_slot) { lib_text(vm, hash_slot) } else { "" }
+    let host_slot = js_get(mut vm, target, "host") ?? return SLOT_UNDEF
+    let hn_slot = js_get(mut vm, target, "hostname") ?? return SLOT_UNDEF
+    let port_slot = js_get(mut vm, target, "port") ?? return SLOT_UNDEF
+    let host = ""
+    if ops_truthy(vm, host_slot) {
+        host = "${auth}${lib_text(vm, host_slot)}"
+    } else if ops_truthy(vm, hn_slot) {
+        let hn = lib_text(vm, hn_slot)
+        let is_v6 = hn.len() >= 2 && hn.byte(0) == 91 && hn.byte(hn.len() - 1) == 93
+        host = "${auth}${if hn.contains(":") && !is_v6 { "[${hn}]" } else { hn }}"
+        if ops_truthy(vm, port_slot) { host = "${host}:${lib_text(vm, port_slot)}" }
+    }
+    let query_slot = js_get(mut vm, target, "query") ?? return SLOT_UNDEF
+    let query = if val_is_obj(query_slot) {
+        let q = url_old_qs_stringify(mut vm, query_slot)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        lib_text(vm, q)
+    } else { "" }
+    let search_slot = js_get(mut vm, target, "search") ?? return SLOT_UNDEF
+    let search = if ops_truthy(vm, search_slot) { lib_text(vm, search_slot) } else if query.len() > 0 { "?${query}" } else { "" }
+    if pathname.contains("#") || pathname.contains("?") {
+        pathname = pathname.replace("#", "%23").replace("?", "%3F")
+    }
+    let slashes = ops_truthy(vm, js_get(mut vm, target, "slashes") ?? SLOT_FALSE)
+    if slashes || url_old_is_slashed(protocol) {
+        if slashes || host.len() > 0 {
+            if pathname.len() > 0 && pathname.byte(0) != 47 { pathname = "/${pathname}" }
+            host = "//${host}"
+        } else if protocol.starts_with("file") { host = "//" }
+    }
+    if search.contains("#") { search = search.replace("#", "%23") }
+    if hash.len() > 0 && hash.byte(0) != 35 { hash = "#${hash}" }
+    if search.len() > 0 && search.byte(0) != 63 { search = "?${search}" }
+    lib_string(mut vm, "${protocol}${host}${pathname}${search}${hash}")
+}
+
+priv fn url_old_copy(mut vm: Vm, from: Slot, to: Slot, skip_proto: bool) -> bool needs { Js } {
+    if !val_is_obj(from) { return true }
+    let keys = ops_own_keys_full(mut vm, val_as_id(from), false, false) ?? return false
+    for k in keys {
+        if skip_proto && str_get_utf8(vm.strs, k.key) == "protocol" { continue }
+        let v = js_get_key(mut vm, from, k.key, k.is_sym) ?? return false
+        if !ops_set_prop(mut vm, to, k.key, k.is_sym, v) { return false }
+    }
+    true
+}
+
+priv fn url_old_split_path(s: str) -> Vec<str> {
+    if s.len() == 0 { return [] }
+    bi_web_split(s, 47u8)
+}
+
+priv fn url_old_resolve_obj_method(mut vm: Vm, target: Slot, relative_in: Slot) -> Slot needs { Js } {
+    let relative = relative_in
+    if val_is_str(relative) {
+        let rel = url_old_new(mut vm)
+        vm_hold(mut vm, rel)
+        let _ = url_old_parse_method(mut vm, rel, [relative, SLOT_FALSE, SLOT_TRUE])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        relative = rel
+    }
+    let result = url_old_new(mut vm)
+    vm_hold(mut vm, result)
+    if !url_old_copy(mut vm, target, result, false) { return SLOT_UNDEF }
+    let rel_hash = js_get(mut vm, relative, "hash") ?? return SLOT_UNDEF
+    let _ = js_set(mut vm, result, "hash", rel_hash)
+    let rel_href = js_get(mut vm, relative, "href") ?? return SLOT_UNDEF
+    if lib_text(vm, rel_href) == "" {
+        let h = js_call_method(mut vm, result, "format", []) ?? return SLOT_UNDEF
+        let _ = js_set(mut vm, result, "href", h)
+        return result
+    }
+    let rel_slashes = ops_truthy(vm, js_get(mut vm, relative, "slashes") ?? SLOT_FALSE)
+    let rel_proto_slot = js_get(mut vm, relative, "protocol") ?? return SLOT_UNDEF
+    let rel_proto = if ops_truthy(vm, rel_proto_slot) { lib_text(vm, rel_proto_slot) } else { "" }
+    let res_proto_slot = js_get(mut vm, result, "protocol") ?? return SLOT_UNDEF
+    let res_proto = if ops_truthy(vm, res_proto_slot) { lib_text(vm, res_proto_slot) } else { "" }
+    if rel_slashes && rel_proto == "" {
+        if !url_old_copy(mut vm, relative, result, true) { return SLOT_UNDEF }
+        let res_hn = js_get(mut vm, result, "hostname") ?? SLOT_NULL
+        let res_pn = js_get(mut vm, result, "pathname") ?? SLOT_NULL
+        if url_old_is_slashed(res_proto) && ops_truthy(vm, res_hn) && !ops_truthy(vm, res_pn) {
+            let _ = js_set(mut vm, result, "pathname", lib_string(mut vm, "/"))
+            let _ = js_set(mut vm, result, "path", lib_string(mut vm, "/"))
+        }
+        let h = js_call_method(mut vm, result, "format", []) ?? return SLOT_UNDEF
+        let _ = js_set(mut vm, result, "href", h)
+        return result
+    }
+    if rel_proto != "" && rel_proto != res_proto {
+        return url_old_resolve_diff_proto(mut vm, result, relative, rel_proto)
+    }
+    url_old_resolve_same_proto(mut vm, result, relative, res_proto, rel_proto != "")
+}
+
+priv fn url_old_resolve_diff_proto(mut vm: Vm, result: Slot, relative: Slot, rel_proto: str) -> Slot needs { Js } {
+    if !url_old_is_slashed(rel_proto) {
+        if !url_old_copy(mut vm, relative, result, false) { return SLOT_UNDEF }
+        let h = js_call_method(mut vm, result, "format", []) ?? return SLOT_UNDEF
+        let _ = js_set(mut vm, result, "href", h)
+        return result
+    }
+    let _ = js_set(mut vm, result, "protocol", lib_string(mut vm, rel_proto))
+    let rel_host = js_get(mut vm, relative, "host") ?? SLOT_NULL
+    let rel_hn = js_get(mut vm, relative, "hostname") ?? SLOT_NULL
+    let rel_pn = js_get(mut vm, relative, "pathname") ?? SLOT_NULL
+    let rel_pn_s = if ops_truthy(vm, rel_pn) { lib_text(vm, rel_pn) } else { "" }
+    if !ops_truthy(vm, rel_host) && rel_proto != "file:" && rel_proto != "file" && !url_old_is_hostless(rel_proto) {
+        let parts = url_old_split_path(rel_pn_s)
+        let host = ""
+        while !parts.is_empty() && host == "" {
+            host = parts[0].clone()
+            let _ = (try parts.remove(0)).ok()
+        }
+        if !parts.is_empty() && parts[0] != "" {
+            let shifted: Vec<str> = [""]
+            for p in parts { shifted.push(p.clone()) }
+            parts = shifted
+        } else if parts.is_empty() {
+            parts = ["", ""]
+        }
+        if parts.len() < 2 {
+            let shifted: Vec<str> = [""]
+            for p in parts { shifted.push(p.clone()) }
+            parts = shifted
+        }
+        rel_host = lib_string(mut vm, host)
+        if !ops_truthy(vm, rel_hn) { rel_hn = lib_string(mut vm, host) }
+        let _ = js_set(mut vm, result, "pathname", lib_string(mut vm, bi_web_join(parts, "/")))
+    } else {
+        let _ = js_set(mut vm, result, "pathname", rel_pn)
+    }
+    let rel_search = js_get(mut vm, relative, "search") ?? SLOT_NULL
+    let _ = js_set(mut vm, result, "search", rel_search)
+    let _ = js_set(mut vm, result, "query", js_get(mut vm, relative, "query") ?? SLOT_NULL)
+    let _ = js_set(mut vm, result, "host", if ops_truthy(vm, rel_host) { rel_host } else { val_str(ATOM_EMPTY) })
+    let _ = js_set(mut vm, result, "auth", js_get(mut vm, relative, "auth") ?? SLOT_NULL)
+    let _ = js_set(mut vm, result, "hostname", if ops_truthy(vm, rel_hn) { rel_hn } else { rel_host })
+    let _ = js_set(mut vm, result, "port", js_get(mut vm, relative, "port") ?? SLOT_NULL)
+    let res_pn = js_get(mut vm, result, "pathname") ?? SLOT_NULL
+    if ops_truthy(vm, res_pn) || ops_truthy(vm, rel_search) {
+        let ps = if ops_truthy(vm, res_pn) { lib_text(vm, res_pn) } else { "" }
+        let ss = if ops_truthy(vm, rel_search) { lib_text(vm, rel_search) } else { "" }
+        let _ = js_set(mut vm, result, "path", lib_string(mut vm, "${ps}${ss}"))
+    }
+    let res_sl = ops_truthy(vm, js_get(mut vm, result, "slashes") ?? SLOT_FALSE)
+    let rel_sl = ops_truthy(vm, js_get(mut vm, relative, "slashes") ?? SLOT_FALSE)
+    if res_sl || rel_sl { let _ = js_set(mut vm, result, "slashes", SLOT_TRUE) }
+    let h = js_call_method(mut vm, result, "format", []) ?? return SLOT_UNDEF
+    let _ = js_set(mut vm, result, "href", h)
+    result
+}
+
+priv fn url_old_resolve_same_proto(mut vm: Vm, result: Slot, relative: Slot, res_proto: str, has_rel_proto: bool) -> Slot needs { Js } {
+    let res_pn_s = if ops_truthy(vm, js_get(mut vm, result, "pathname") ?? SLOT_NULL) { lib_text(vm, js_get(mut vm, result, "pathname") ?? SLOT_NULL) } else { "" }
+    let rel_pn_s = if ops_truthy(vm, js_get(mut vm, relative, "pathname") ?? SLOT_NULL) { lib_text(vm, js_get(mut vm, relative, "pathname") ?? SLOT_NULL) } else { "" }
+    let rel_host_slot = js_get(mut vm, relative, "host") ?? SLOT_NULL
+    let rel_hn_slot = js_get(mut vm, relative, "hostname") ?? SLOT_NULL
+    let res_host_slot = js_get(mut vm, result, "host") ?? SLOT_NULL
+    let is_src_abs = res_pn_s.len() > 0 && res_pn_s.byte(0) == 47
+    let is_rel_abs = ops_truthy(vm, rel_host_slot) || (rel_pn_s.len() > 0 && rel_pn_s.byte(0) == 47)
+    let must_end_abs = is_rel_abs || is_src_abs || (ops_truthy(vm, res_host_slot) && rel_pn_s.len() > 0)
+    let remove_all_dots = must_end_abs
+    let src_path = url_old_split_path(res_pn_s)
+    let rel_path = url_old_split_path(rel_pn_s)
+    let no_slashes = res_proto != "" && !url_old_is_slashed(res_proto)
+    if no_slashes {
+        let _ = js_set(mut vm, result, "hostname", val_str(ATOM_EMPTY))
+        let _ = js_set(mut vm, result, "port", SLOT_NULL)
+        if ops_truthy(vm, res_host_slot) {
+            let hs = lib_text(vm, res_host_slot)
+            if !src_path.is_empty() && src_path[0] == "" { src_path[0] = hs } else { let n: Vec<str> = [hs]; for p in src_path { n.push(p.clone()) }; src_path = n }
+        }
+        let _ = js_set(mut vm, result, "host", val_str(ATOM_EMPTY))
+        if has_rel_proto {
+            let _ = js_set(mut vm, result, "auth", SLOT_NULL)
+            if ops_truthy(vm, rel_host_slot) {
+                let rhs = lib_text(vm, rel_host_slot)
+                if !rel_path.is_empty() && rel_path[0] == "" { rel_path[0] = rhs } else { let n: Vec<str> = [rhs]; for p in rel_path { n.push(p.clone()) }; rel_path = n }
+            }
+            rel_host_slot = SLOT_NULL
+            rel_hn_slot = SLOT_NULL
+        }
+        must_end_abs = must_end_abs && ((!rel_path.is_empty() && rel_path[0] == "") || (!src_path.is_empty() && src_path[0] == ""))
+    }
+    let rel_search = js_get(mut vm, relative, "search") ?? SLOT_NULL
+    let rel_query = js_get(mut vm, relative, "query") ?? SLOT_NULL
+    if is_rel_abs {
+        if ops_truthy(vm, rel_host_slot) || (val_is_str(rel_host_slot) && lib_text(vm, rel_host_slot) == "") {
+            if !ops_strict_eq(vm, js_get(mut vm, result, "host") ?? SLOT_NULL, rel_host_slot) { let _ = js_set(mut vm, result, "auth", SLOT_NULL) }
+            let _ = js_set(mut vm, result, "host", rel_host_slot)
+            let _ = js_set(mut vm, result, "port", js_get(mut vm, relative, "port") ?? SLOT_NULL)
+        }
+        if ops_truthy(vm, rel_hn_slot) || (val_is_str(rel_hn_slot) && lib_text(vm, rel_hn_slot) == "") {
+            if !ops_strict_eq(vm, js_get(mut vm, result, "hostname") ?? SLOT_NULL, rel_hn_slot) { let _ = js_set(mut vm, result, "auth", SLOT_NULL) }
+            let _ = js_set(mut vm, result, "hostname", rel_hn_slot)
+        }
+        let _ = js_set(mut vm, result, "search", rel_search)
+        let _ = js_set(mut vm, result, "query", rel_query)
+        src_path = rel_path
+    } else if !rel_path.is_empty() {
+        if !src_path.is_empty() { let _ = (try src_path.pop()).ok() }
+        for p in rel_path { src_path.push(p.clone()) }
+        let _ = js_set(mut vm, result, "search", rel_search)
+        let _ = js_set(mut vm, result, "query", rel_query)
+    } else if !val_is_nullish(rel_search) {
+        if no_slashes { url_old_restore_host(mut vm, result, mut src_path) }
+        let _ = js_set(mut vm, result, "search", rel_search)
+        let _ = js_set(mut vm, result, "query", rel_query)
+        let p_slot = js_get(mut vm, result, "pathname") ?? SLOT_NULL
+        if !val_is_null(p_slot) || !val_is_null(rel_search) {
+            let ps = if ops_truthy(vm, p_slot) { lib_text(vm, p_slot) } else { "" }
+            let ss = if ops_truthy(vm, rel_search) { lib_text(vm, rel_search) } else { "" }
+            let _ = js_set(mut vm, result, "path", lib_string(mut vm, "${ps}${ss}"))
+        }
+        let h = js_call_method(mut vm, result, "format", []) ?? return SLOT_UNDEF
+        let _ = js_set(mut vm, result, "href", h)
+        return result
+    }
+    url_old_finish_resolve(mut vm, result, relative, mut src_path, must_end_abs, remove_all_dots, no_slashes, ops_truthy(vm, rel_host_slot))
+}
+
+priv fn url_old_restore_host(mut vm: Vm, result: Slot, mut src_path: Vec<str>) needs { Js } {
+    if src_path.is_empty() { return }
+    let host = src_path[0].clone()
+    let _ = (try src_path.remove(0)).ok()
+    let at = bi_web_find_byte(host, 64u8, 0u64)
+    if at > 0 {
+        let auth = host[0..at.to_u64()].clone()
+        host = host[(at.to_u64() + 1)..host.len()].clone()
+        let _ = js_set(mut vm, result, "auth", lib_string(mut vm, auth))
+    }
+    let _ = js_set(mut vm, result, "host", lib_string(mut vm, host))
+    let _ = js_set(mut vm, result, "hostname", lib_string(mut vm, host))
+}
+
+priv fn url_old_finish_resolve(mut vm: Vm, result: Slot, relative: Slot, mut src_path: Vec<str>, must_end_abs: bool, remove_all_dots: bool, no_slashes: bool, has_rel_host: bool) -> Slot needs { Js } {
+    if src_path.is_empty() {
+        let _ = js_set(mut vm, result, "pathname", SLOT_NULL)
+        let s = js_get(mut vm, result, "search") ?? SLOT_NULL
+        let _ = js_set(mut vm, result, "path", if ops_truthy(vm, s) { lib_string(mut vm, "/${lib_text(vm, s)}") } else { SLOT_NULL })
+        let h = js_call_method(mut vm, result, "format", []) ?? return SLOT_UNDEF
+        let _ = js_set(mut vm, result, "href", h)
+        return result
+    }
+    let last = src_path[src_path.len() - 1].clone()
+    let res_host = ops_truthy(vm, js_get(mut vm, result, "host") ?? SLOT_NULL)
+    let trailing = ((res_host || has_rel_host || src_path.len() > 1) && (last == "." || last == "..")) || last == ""
+    let up = 0u64
+    let i = src_path.len()
+    while i > 0 {
+        i -= 1
+        let seg = src_path[i].clone()
+        if seg == "." { let _ = (try src_path.remove(i)).ok() }
+        else if seg == ".." { let _ = (try src_path.remove(i)).ok(); up += 1 }
+        else if up > 0 { let _ = (try src_path.remove(i)).ok(); up -= 1 }
+    }
+    if !must_end_abs && !remove_all_dots {
+        let dots: Vec<str> = []
+        for _ in 0..up { dots.push("..") }
+        for p in src_path { dots.push(p.clone()) }
+        src_path = dots
+    }
+    if must_end_abs && (src_path.is_empty() || (src_path[0] != "" && (src_path[0].len() == 0 || src_path[0].byte(0) != 47))) {
+        let n: Vec<str> = [""]
+        for p in src_path { n.push(p.clone()) }
+        src_path = n
+    }
+    if trailing {
+        let joined = bi_web_join(src_path, "/")
+        if joined.len() == 0 || joined.byte(joined.len() - 1) != 47 { src_path.push("") }
+    }
+    let is_abs = !src_path.is_empty() && (src_path[0] == "" || src_path[0].byte(0) == 47)
+    if no_slashes && !is_abs { url_old_restore_host(mut vm, result, mut src_path) }
+    let must_abs = must_end_abs || (ops_truthy(vm, js_get(mut vm, result, "host") ?? SLOT_NULL) && !src_path.is_empty())
+    if must_abs && !is_abs {
+        let n: Vec<str> = [""]
+        for p in src_path { n.push(p.clone()) }
+        src_path = n
+    }
+    if src_path.is_empty() {
+        let _ = js_set(mut vm, result, "pathname", SLOT_NULL)
+        let _ = js_set(mut vm, result, "path", SLOT_NULL)
+    } else {
+        let _ = js_set(mut vm, result, "pathname", lib_string(mut vm, bi_web_join(src_path, "/")))
+    }
+    let p_slot = js_get(mut vm, result, "pathname") ?? SLOT_NULL
+    let s_slot = js_get(mut vm, result, "search") ?? SLOT_NULL
+    if !val_is_null(p_slot) || !val_is_null(s_slot) {
+        let ps = if ops_truthy(vm, p_slot) { lib_text(vm, p_slot) } else { "" }
+        let ss = if ops_truthy(vm, s_slot) { lib_text(vm, s_slot) } else { "" }
+        let _ = js_set(mut vm, result, "path", lib_string(mut vm, "${ps}${ss}"))
+    }
+    let rel_auth = js_get(mut vm, relative, "auth") ?? SLOT_NULL
+    if ops_truthy(vm, rel_auth) { let _ = js_set(mut vm, result, "auth", rel_auth) }
+    if ops_truthy(vm, js_get(mut vm, relative, "slashes") ?? SLOT_FALSE) { let _ = js_set(mut vm, result, "slashes", SLOT_TRUE) }
+    let h = js_call_method(mut vm, result, "format", []) ?? return SLOT_UNDEF
+    let _ = js_set(mut vm, result, "href", h)
+    result
+}

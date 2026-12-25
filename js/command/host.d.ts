@@ -27,7 +27,6 @@ declare module "node:internal/command" {
   export const loader: {
     /// `performance` as the runtime has it.
     clock: { now: () => number; timeOrigin: number };
-    VmURL: typeof URL;
     Module: unknown;
     exportsOf: (name: string) => unknown;
     names: string[];

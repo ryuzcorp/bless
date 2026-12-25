@@ -1,0 +1,623 @@
+/// `node:querystring` and `node:internal/querystring`: percent-encoding, parsing and formatting of query strings.
+///
+/// The module object is kept so that replacing `escape`, `unescape` or `unescapeBuffer` on it changes what `parse`,
+/// `stringify` and `unescape` call, as in Node.
+namespace ps
+
+priv const QS_ENCODE_STR: i64 = 0
+priv const QS_UNESCAPE_BUF: i64 = 1
+priv const QS_UNESCAPE: i64 = 2
+priv const QS_ESCAPE: i64 = 3
+priv const QS_STRINGIFY: i64 = 4
+priv const QS_PARSE: i64 = 5
+
+priv const QS_HEX_DIGITS: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70]
+
+/// Characters left unescaped by `querystring.escape`: ! ' ( ) * - . _ ~ digits letters.
+priv fn qs_no_escape(b: u16) -> bool {
+    if b >= 128 { return false }
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || b == 33 || b == 39 || b == 40 || b == 41 || b == 42 || b == 45 || b == 46 || b == 95 || b == 126
+}
+
+priv fn qs_is_hex(c: u16) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+priv fn qs_unhex(c: u16) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i32() }
+    if c >= 65 && c <= 70 { return (c - 55).to_i32() }
+    if c >= 97 && c <= 102 { return (c - 87).to_i32() }
+    -1
+}
+
+priv fn qs_data(op: i64) -> i64 { lib_data(LIB_QUERYSTRING, op, 0) }
+
+priv fn qs_buffer_proto(mut vm: Vm) -> u32 {
+    let kept = js_kept(mut vm, "buffer proto")
+    if val_is_obj(kept) { val_as_id(kept) } else { bi_typed_proto_of(vm, ELEM_U8) }
+}
+
+priv fn qs_make_buffer(mut vm: Vm, move bytes: Vec<u8>) -> Slot {
+    let proto = qs_buffer_proto(mut vm)
+    val_obj(bi_typed_ta_of_bytes(mut vm, ELEM_U8, proto, move bytes))
+}
+
+priv fn qs_hex_table(mut vm: Vm) -> Slot {
+    let cached = js_kept(mut vm, "qs hexTable")
+    if val_is_obj(cached) { return cached }
+    let items: Vec<Slot> = Vec.with_capacity<Slot>(256)
+    for i in 0..256u64 {
+        let entry: Vec<u8> = [37, QS_HEX_DIGITS[i >> 4], QS_HEX_DIGITS[i & 15]]
+        items.push(val_str(str_alloc_ascii_copy(mut vm.strs, entry)))
+    }
+    let arr = js_array(mut vm, items)
+    js_keep(mut vm, "qs hexTable", arr)
+    arr
+}
+
+priv fn qs_is_hex_table(mut vm: Vm) -> Slot {
+    let cached = js_kept(mut vm, "qs isHexTable")
+    if val_is_obj(cached) { return cached }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(256)
+    for i in 0..256u64 { bytes.push(if qs_is_hex(i.to_u16()) { 1 } else { 0 }) }
+    let arr = val_obj(bi_typed_ta_of_bytes(mut vm, ELEM_I8, bi_typed_proto_of(vm, ELEM_I8), move bytes))
+    js_keep(mut vm, "qs isHexTable", arr)
+    arr
+}
+
+priv fn lib_querystring_internal_open(mut vm: Vm) -> Slot {
+    let out = js_object(mut vm)
+    lib_put_function(mut vm, out, "encodeStr", qs_data(QS_ENCODE_STR), 3u8)
+    lib_put(mut vm, out, "hexTable", qs_hex_table(mut vm))
+    lib_put(mut vm, out, "isHexTable", qs_is_hex_table(mut vm))
+    val_obj(out)
+}
+
+priv fn lib_querystring_open(mut vm: Vm, buf_proto: Slot) -> Slot {
+    if val_is_obj(buf_proto) && !val_is_obj(js_kept(mut vm, "buffer proto")) {
+        js_keep(mut vm, "buffer proto", buf_proto)
+    }
+    let out = js_object(mut vm)
+    let unesc_buf = bi_core_new_native(mut vm, "unescapeBuffer", BI_LIB, qs_data(QS_UNESCAPE_BUF), 2u8, false)
+    let unesc = bi_core_new_native(mut vm, "qsUnescape", BI_LIB, qs_data(QS_UNESCAPE), 2u8, false)
+    let esc = bi_core_new_native(mut vm, "qsEscape", BI_LIB, qs_data(QS_ESCAPE), 1u8, false)
+    let stringify = bi_core_new_native(mut vm, "stringify", BI_LIB, qs_data(QS_STRINGIFY), 4u8, false)
+    let parse = bi_core_new_native(mut vm, "parse", BI_LIB, qs_data(QS_PARSE), 4u8, false)
+    lib_put(mut vm, out, "unescapeBuffer", unesc_buf)
+    lib_put(mut vm, out, "unescape", unesc)
+    lib_put(mut vm, out, "escape", esc)
+    lib_put(mut vm, out, "stringify", stringify)
+    lib_put(mut vm, out, "encode", stringify)
+    lib_put(mut vm, out, "parse", parse)
+    lib_put(mut vm, out, "decode", parse)
+    js_keep(mut vm, "qs module", val_obj(out))
+    js_keep(mut vm, "qs orig escape", esc)
+    js_keep(mut vm, "qs orig unescape", unesc)
+    val_obj(out)
+}
+
+priv fn lib_querystring(mut vm: Vm, op: i64, _detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    if op == QS_ENCODE_STR {
+        return qs_encode_str_js(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2))
+    }
+    if op == QS_UNESCAPE_BUF {
+        return qs_unescape_buffer(mut vm, first, ops_truthy(vm, bi_core_arg(args, 1)))
+    }
+    if op == QS_UNESCAPE {
+        return qs_unescape(mut vm, first, bi_core_arg(args, 1))
+    }
+    if op == QS_ESCAPE {
+        return qs_escape(mut vm, first)
+    }
+    if op == QS_STRINGIFY {
+        return qs_stringify(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2), bi_core_arg(args, 3))
+    }
+    if op == QS_PARSE {
+        return qs_parse(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2), bi_core_arg(args, 3))
+    }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------
+
+priv fn qs_push_pct(mut out: Vec<u8>, byte: u8) {
+    out.push(37)
+    out.push(QS_HEX_DIGITS[(byte >> 4).to_u64()])
+    out.push(QS_HEX_DIGITS[(byte & 15).to_u64()])
+}
+
+priv fn qs_push_utf8_pct(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80 {
+        qs_push_pct(mut out, cp.to_u8())
+    } else if cp < 0x800 {
+        qs_push_pct(mut out, (0xC0 | (cp >> 6)).to_u8())
+        qs_push_pct(mut out, (0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        qs_push_pct(mut out, (0xE0 | (cp >> 12)).to_u8())
+        qs_push_pct(mut out, (0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        qs_push_pct(mut out, (0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        qs_push_pct(mut out, (0xF0 | (cp >> 18)).to_u8())
+        qs_push_pct(mut out, (0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        qs_push_pct(mut out, (0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        qs_push_pct(mut out, (0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn qs_encode_units(mut vm: Vm, sid: u32, auth_colon: bool) -> Slot needs { Js } {
+    if str_len_utf16(vm.strs, sid) == 0 { return val_str(ATOM_EMPTY) }
+    let out: Vec<u8> = []
+    let changed = false
+    if str_ascii_bytes(vm.strs, sid) is .Some(ascii) {
+        for i in 0..ascii.len() {
+            let b = ascii[i]
+            let keep = qs_no_escape(b.to_u16()) || (auth_colon && b == 58)
+            if keep {
+                if changed { out.push(b) }
+            } else {
+                if !changed {
+                    changed = true
+                    out = Vec.with_capacity<u8>(ascii.len() + 16)
+                    for j in 0..i { out.push(ascii[j]) }
+                }
+                qs_push_pct(mut out, b)
+            }
+        }
+        return if !changed { val_str(sid) } else { val_str(str_alloc_ascii_copy(mut vm.strs, out)) }
+    }
+    str_flatten_wide(mut vm.strs, sid)
+    let units = str_utf16_view(vm.strs, sid)
+    let i = 0u64
+    while i < units.len() {
+        let c = units[i]
+        let keep = c < 128 && (qs_no_escape(c) || (auth_colon && c == 58))
+        if keep {
+            if changed { out.push(c.to_u8()) }
+            i += 1
+            continue
+        }
+        if !changed {
+            changed = true
+            out = Vec.with_capacity<u8>(units.len() * 2 + 16)
+            for j in 0..i { out.push(units[j].to_u8()) }
+        }
+        if c < 0x80 {
+            qs_push_pct(mut out, c.to_u8())
+        } else if c < 0xD800 || c >= 0xE000 {
+            qs_push_utf8_pct(mut out, c.to_u32())
+        } else {
+            i += 1
+            if i >= units.len() {
+                return lib_fail(mut vm, "ERR_INVALID_URI", [])
+            }
+            let c2 = (units[i] & 0x3FF).to_u32()
+            qs_push_utf8_pct(mut out, 0x10000u32 + (((c & 0x3FF).to_u32() << 10) | c2))
+        }
+        i += 1
+    }
+    if !changed { val_str(sid) } else { val_str(str_alloc_ascii_copy(mut vm.strs, out)) }
+}
+
+/// Generic `encodeStr(str, noEscapeTable, hexTable)` for `node:internal/querystring`.
+priv fn qs_encode_str_js(mut vm: Vm, s_slot: Slot, table: Slot, hex: Slot) -> Slot needs { Js } {
+    if !val_is_str(s_slot) {
+        vm_throw_type(mut vm, "str must be a string")
+        return SLOT_UNDEF
+    }
+    let sid = val_as_id(s_slot)
+    let len = str_len_utf16(vm.strs, sid)
+    if len == 0 { return val_str(ATOM_EMPTY) }
+    let out = val_str(ATOM_EMPTY)
+    let last_pos = 0u64
+    let i = 0u64
+    while i < len {
+        let c = str_code_unit_at(vm.strs, sid, i) ?? break
+        if c < 0x80 {
+            let ok = js_at(mut vm, table, c.to_u64()) ?? return SLOT_UNDEF
+            if val_as_num(ok) != 1.0 {
+                if last_pos < i {
+                    let piece = val_str(str_slice_utf16(mut vm.strs, sid, last_pos, i))
+                    out = val_str(str_concat(mut vm.strs, val_as_id(out), val_as_id(piece)))
+                }
+                let esc = js_at(mut vm, hex, c.to_u64()) ?? return SLOT_UNDEF
+                let esc_str = js_string_of(mut vm, esc) ?? return SLOT_UNDEF
+                out = val_str(str_concat(mut vm.strs, val_as_id(out), val_as_id(esc_str)))
+                last_pos = i + 1
+            }
+            i += 1
+            continue
+        }
+        if last_pos < i {
+            let piece = val_str(str_slice_utf16(mut vm.strs, sid, last_pos, i))
+            out = val_str(str_concat(mut vm.strs, val_as_id(out), val_as_id(piece)))
+        }
+        let bytes: Vec<u32> = []
+        if c < 0x800 {
+            bytes.push(0xC0u32 | (c >> 6).to_u32())
+            bytes.push(0x80u32 | (c & 0x3F).to_u32())
+        } else if c < 0xD800 || c >= 0xE000 {
+            bytes.push(0xE0u32 | (c >> 12).to_u32())
+            bytes.push(0x80u32 | ((c >> 6) & 0x3F).to_u32())
+            bytes.push(0x80u32 | (c & 0x3F).to_u32())
+        } else {
+            i += 1
+            if i >= len { return lib_fail(mut vm, "ERR_INVALID_URI", []) }
+            let c2 = str_code_unit_at(vm.strs, sid, i) ?? 0u16
+            let cp = 0x10000u32 + (((c & 0x3FF).to_u32() << 10) | (c2 & 0x3FF).to_u32())
+            bytes.push(0xF0u32 | (cp >> 18))
+            bytes.push(0x80u32 | ((cp >> 12) & 0x3F))
+            bytes.push(0x80u32 | ((cp >> 6) & 0x3F))
+            bytes.push(0x80u32 | (cp & 0x3F))
+        }
+        for b in bytes {
+            let esc = js_at(mut vm, hex, b.to_u64()) ?? return SLOT_UNDEF
+            let esc_str = js_string_of(mut vm, esc) ?? return SLOT_UNDEF
+            out = val_str(str_concat(mut vm.strs, val_as_id(out), val_as_id(esc_str)))
+        }
+        last_pos = i + 1
+        i += 1
+    }
+    if last_pos == 0 { return s_slot }
+    if last_pos < len {
+        let piece = val_str(str_slice_utf16(mut vm.strs, sid, last_pos, len))
+        out = val_str(str_concat(mut vm.strs, val_as_id(out), val_as_id(piece)))
+    }
+    out
+}
+
+priv fn qs_escape(mut vm: Vm, value: Slot) -> Slot needs { Js } {
+    let text = if val_is_str(value) { value } else { js_string_of(mut vm, value) ?? return SLOT_UNDEF }
+    qs_encode_units(mut vm, val_as_id(text), false)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+priv fn qs_unescape_buffer(mut vm: Vm, s_slot: Slot, decode_spaces: bool) -> Slot needs { Js } {
+    if !val_is_str(s_slot) {
+        vm_throw_type(mut vm, "Cannot read properties of ${ops_describe(vm, s_slot)}")
+        return SLOT_UNDEF
+    }
+    let units = path_units(mut vm, val_as_id(s_slot))
+    let len = units.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i = 0u64
+    let max_len = if len >= 2 { len - 2 } else { 0 }
+    while i < len {
+        let c = units[i]
+        if c == 43 && decode_spaces {
+            out.push(32)
+            i += 1
+            continue
+        }
+        if c == 37 && len >= 2 && i < max_len {
+            let hi = qs_unhex(units[i + 1])
+            if hi < 0 {
+                out.push(37)
+                i += 1
+                continue
+            }
+            let lo = qs_unhex(units[i + 2])
+            if lo < 0 {
+                out.push(37)
+                i += 1
+                continue
+            }
+            out.push(((hi << 4) | lo).to_u8())
+            i += 3
+            continue
+        }
+        out.push((c & 255).to_u8())
+        i += 1
+    }
+    qs_make_buffer(mut vm, move out)
+}
+
+priv fn qs_unescape(mut vm: Vm, s_slot: Slot, decode_spaces: Slot) -> Slot needs { Js } {
+    let decoded = bi_web_uri_fn(mut vm, 3u64, [s_slot])
+    if !vm.has_exception && !vm.has_fatal { return decoded }
+    let _ = js_catch(mut vm) ?? return SLOT_UNDEF
+    let module = js_kept(mut vm, "qs module")
+    let buf = js_call_method(mut vm, module, "unescapeBuffer", [s_slot, decode_spaces]) ?? return SLOT_UNDEF
+    js_call_method(mut vm, buf, "toString", []) ?? SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// Stringify
+// ---------------------------------------------------------------------------
+
+priv fn qs_primitive_text(mut vm: Vm, v: Slot) -> Slot needs { Js } {
+    if val_is_str(v) { return v }
+    if val_is_num(v) {
+        let n = val_as_num(v)
+        if !n.is_nan() && !n.is_infinite() {
+            return val_str(ops_to_string(mut vm, v) ?? ATOM_EMPTY)
+        }
+        return val_str(ATOM_EMPTY)
+    }
+    if val_is_big(v) { return val_str(ops_to_string(mut vm, v) ?? ATOM_EMPTY) }
+    if v == SLOT_TRUE { return lib_string(mut vm, "true") }
+    if v == SLOT_FALSE { return lib_string(mut vm, "false") }
+    val_str(ATOM_EMPTY)
+}
+
+priv fn qs_encode_val(mut vm: Vm, v: Slot, encode: Slot, is_default: bool) -> Option<Slot> needs { Js } {
+    if val_is_str(v) {
+        if str_len_utf16(vm.strs, val_as_id(v)) == 0 {
+            return if is_default { .Some(val_str(ATOM_EMPTY)) } else { js_call(mut vm, encode, SLOT_UNDEF, [v]) }
+        }
+        if is_default {
+            let enc = qs_encode_units(mut vm, val_as_id(v), false)
+            return if vm.has_exception || vm.has_fatal { .None } else { .Some(enc) }
+        }
+        return js_call(mut vm, encode, SLOT_UNDEF, [v])
+    }
+    if is_default {
+        if val_is_num(v) {
+            let n = val_as_num(v)
+            if n.is_nan() || n.is_infinite() { return .Some(val_str(ATOM_EMPTY)) }
+            let text = val_str(ops_to_string(mut vm, v) ?? return .None)
+            let abs = if n < 0.0 { -n } else { n }
+            if abs < 1e21 { return .Some(text) }
+            let enc = qs_encode_units(mut vm, val_as_id(text), false)
+            return if vm.has_exception || vm.has_fatal { .None } else { .Some(enc) }
+        }
+        return .Some(qs_primitive_text(mut vm, v))
+    }
+    let prim = qs_primitive_text(mut vm, v)
+    js_call(mut vm, encode, SLOT_UNDEF, [prim])
+}
+
+priv fn qs_stringify(mut vm: Vm, obj: Slot, sep_slot: Slot, eq_slot: Slot, options: Slot) -> Slot needs { Js } {
+    let sep = if ops_truthy(vm, sep_slot) { sep_slot } else { lib_string(mut vm, "&") }
+    let eq = if ops_truthy(vm, eq_slot) { eq_slot } else { lib_string(mut vm, "=") }
+    vm_hold(mut vm, sep)
+    vm_hold(mut vm, eq)
+    let module = js_kept(mut vm, "qs module")
+    let orig_esc = js_kept(mut vm, "qs orig escape")
+    let encode = if val_is_obj(module) { js_get(mut vm, module, "escape") ?? return SLOT_UNDEF } else { orig_esc }
+    if ops_truthy(vm, options) {
+        let opt_enc = js_get(mut vm, options, "encodeURIComponent") ?? return SLOT_UNDEF
+        if js_is_function(vm, opt_enc) { encode = opt_enc }
+    }
+    let is_default = !val_is_obj(encode) || encode == orig_esc
+    if !val_is_obj(obj) { return val_str(ATOM_EMPTY) }
+    let keys = ops_own_keys_full(mut vm, val_as_id(obj), false, false) ?? return SLOT_UNDEF
+    let sep_s = js_string_of(mut vm, sep) ?? return SLOT_UNDEF
+    let eq_s = js_string_of(mut vm, eq) ?? return SLOT_UNDEF
+    let fields = val_str(ATOM_EMPTY)
+    let sep_id = val_as_id(sep_s)
+    let eq_id = val_as_id(eq_s)
+    for k in keys {
+        if k.is_sym { continue }
+        let v = js_get_key(mut vm, obj, k.key, false) ?? return SLOT_UNDEF
+        let ks = qs_encode_val(mut vm, val_str(k.key), encode, is_default) ?? return SLOT_UNDEF
+        let kseq = str_concat(mut vm.strs, val_as_id(ks), eq_id)
+        if val_is_obj(v) && vm_obj_kind(vm, val_as_id(v)) == KIND_ARRAY {
+            let vlen_slot = js_get(mut vm, v, "length") ?? return SLOT_UNDEF
+            let vlen = val_as_num(vlen_slot).to_u64()
+            if vlen == 0 { continue }
+            if str_len_utf16(vm.strs, val_as_id(fields)) > 0 {
+                fields = val_str(str_concat(mut vm.strs, val_as_id(fields), sep_id))
+            }
+            for j in 0..vlen {
+                if j > 0 { fields = val_str(str_concat(mut vm.strs, val_as_id(fields), sep_id)) }
+                let elem = js_at(mut vm, v, j) ?? return SLOT_UNDEF
+                let es = qs_encode_val(mut vm, elem, encode, is_default) ?? return SLOT_UNDEF
+                fields = val_str(str_concat(mut vm.strs, val_as_id(fields), kseq))
+                fields = val_str(str_concat(mut vm.strs, val_as_id(fields), val_as_id(es)))
+            }
+        } else {
+            if str_len_utf16(vm.strs, val_as_id(fields)) > 0 {
+                fields = val_str(str_concat(mut vm.strs, val_as_id(fields), sep_id))
+            }
+            let vs = qs_encode_val(mut vm, v, encode, is_default) ?? return SLOT_UNDEF
+            fields = val_str(str_concat(mut vm.strs, val_as_id(fields), kseq))
+            fields = val_str(str_concat(mut vm.strs, val_as_id(fields), val_as_id(vs)))
+        }
+    }
+    fields
+}
+
+// ---------------------------------------------------------------------------
+// Parse
+// ---------------------------------------------------------------------------
+
+priv fn qs_decode_str(mut vm: Vm, s: Slot, decode: Slot) -> Option<Slot> needs { Js } {
+    if !val_is_obj(decode) || decode == js_kept(mut vm, "qs orig unescape") {
+        let out = qs_unescape(mut vm, s, SLOT_TRUE)
+        return if vm.has_exception || vm.has_fatal { .None } else { .Some(out) }
+    }
+    if js_call(mut vm, decode, SLOT_UNDEF, [s]) is .Some(ans) { return .Some(ans) }
+    let _ = js_catch(mut vm) ?? return .None
+    let module = js_kept(mut vm, "qs module")
+    let fallback = js_get(mut vm, module, "unescape") ?? return .None
+    js_call(mut vm, fallback, SLOT_UNDEF, [s, SLOT_TRUE])
+}
+
+priv fn qs_add_kv(mut vm: Vm, obj: u32, key_in: Slot, value_in: Slot, key_enc: bool, val_enc: bool, decode: Slot) -> bool needs { Js } {
+    let key = key_in
+    let value = value_in
+    if key_enc && str_len_utf16(vm.strs, val_as_id(key)) > 0 {
+        key = qs_decode_str(mut vm, key, decode) ?? return false
+    }
+    if val_enc && str_len_utf16(vm.strs, val_as_id(value)) > 0 {
+        value = qs_decode_str(mut vm, value, decode) ?? return false
+    }
+    let k_id = str_intern_id(mut vm.strs, val_as_id(key))
+    let existing = ops_get_prop(mut vm, val_obj(obj), k_id, false) ?? return false
+    if val_is_undef(existing) {
+        return ops_set_prop(mut vm, val_obj(obj), k_id, false, value)
+    }
+    if val_is_obj(existing) && vm_obj_kind(vm, val_as_id(existing)) == KIND_ARRAY {
+        let at = vm.heap.objs[val_as_id(existing)].payload.to_u64()
+        vm.heap.arrays[at].push(value)
+        return true
+    }
+    let arr = js_array(mut vm, [existing, value])
+    ops_set_prop(mut vm, val_obj(obj), k_id, false, arr)
+}
+
+priv fn qs_append_slice(mut vm: Vm, cur: Slot, src: u32, from: u64, to: u64) -> Slot {
+    if from >= to { return cur }
+    let piece = str_slice_utf16(mut vm.strs, src, from, to)
+    val_str(str_concat(mut vm.strs, val_as_id(cur), piece))
+}
+
+priv fn qs_parse(mut vm: Vm, qs_slot: Slot, sep_slot: Slot, eq_slot: Slot, options: Slot) -> Slot needs { Js } {
+    let obj = bi_core_new_object(mut vm, -1i32)
+    vm_hold(mut vm, val_obj(obj))
+    if !val_is_str(qs_slot) { return val_obj(obj) }
+    let qs_id = val_as_id(qs_slot)
+    let qs_units = path_units(mut vm, qs_id)
+    let len = qs_units.len()
+    if len == 0 { return val_obj(obj) }
+
+    let sep_units: Vec<u16> = if ops_truthy(vm, sep_slot) {
+        let s = js_string_of(mut vm, sep_slot) ?? return SLOT_UNDEF
+        path_units(mut vm, val_as_id(s))
+    } else { [38] }
+    let eq_units: Vec<u16> = if ops_truthy(vm, eq_slot) {
+        let e = js_string_of(mut vm, eq_slot) ?? return SLOT_UNDEF
+        path_units(mut vm, val_as_id(e))
+    } else { [61] }
+    let sep_len = sep_units.len()
+    let eq_len = eq_units.len()
+
+    let pairs = 1000i64
+    if ops_truthy(vm, options) {
+        let mk = js_get(mut vm, options, "maxKeys") ?? return SLOT_UNDEF
+        if val_is_num(mk) {
+            let n = val_as_num(mk)
+            pairs = if n > 0.0 && !n.is_infinite() { n.to_i64() } else if n.is_infinite() && n > 0.0 { -1 } else { -1 }
+        }
+    }
+    let module = js_kept(mut vm, "qs module")
+    let orig_unesc = js_kept(mut vm, "qs orig unescape")
+    let decode = if val_is_obj(module) { js_get(mut vm, module, "unescape") ?? return SLOT_UNDEF } else { orig_unesc }
+    if ops_truthy(vm, options) {
+        let opt_dec = js_get(mut vm, options, "decodeURIComponent") ?? return SLOT_UNDEF
+        if js_is_function(vm, opt_dec) { decode = opt_dec }
+    }
+    let custom_decode = val_is_obj(decode) && decode != orig_unesc
+    let plus = if custom_decode { lib_string(mut vm, "%20") } else { lib_string(mut vm, " ") }
+    vm_hold(mut vm, plus)
+
+    let last_pos = 0u64
+    let sep_idx = 0u64
+    let eq_idx = 0u64
+    let key = val_str(ATOM_EMPTY)
+    let value = val_str(ATOM_EMPTY)
+    let key_enc = custom_decode
+    let val_enc = custom_decode
+    let encode_check = 0u8
+    let i = 0u64
+    while i < len {
+        let code = qs_units[i]
+        if sep_len > 0 && code == sep_units[sep_idx] {
+            sep_idx += 1
+            if sep_idx == sep_len {
+                let end = i + 1 - sep_idx
+                if eq_idx < eq_len {
+                    if last_pos < end {
+                        key = qs_append_slice(mut vm, key, qs_id, last_pos, end)
+                    } else if str_len_utf16(vm.strs, val_as_id(key)) == 0 {
+                        pairs -= 1
+                        if pairs == 0 { return val_obj(obj) }
+                        last_pos = i + 1
+                        sep_idx = 0
+                        eq_idx = 0
+                        i += 1
+                        continue
+                    }
+                } else if last_pos < end {
+                    value = qs_append_slice(mut vm, value, qs_id, last_pos, end)
+                }
+                if !qs_add_kv(mut vm, obj, key, value, key_enc, val_enc, decode) { return SLOT_UNDEF }
+                pairs -= 1
+                if pairs == 0 { return val_obj(obj) }
+                key_enc = custom_decode
+                val_enc = custom_decode
+                key = val_str(ATOM_EMPTY)
+                value = val_str(ATOM_EMPTY)
+                encode_check = 0
+                last_pos = i + 1
+                sep_idx = 0
+                eq_idx = 0
+            }
+            i += 1
+            continue
+        }
+        sep_idx = 0
+        if eq_idx < eq_len {
+            if code == eq_units[eq_idx] {
+                eq_idx += 1
+                if eq_idx == eq_len {
+                    let end = i + 1 - eq_idx
+                    if last_pos < end { key = qs_append_slice(mut vm, key, qs_id, last_pos, end) }
+                    encode_check = 0
+                    last_pos = i + 1
+                }
+                i += 1
+                continue
+            }
+            eq_idx = 0
+            if !key_enc {
+                if code == 37 {
+                    encode_check = 1
+                    i += 1
+                    continue
+                } else if encode_check > 0 {
+                    if qs_is_hex(code) {
+                        encode_check += 1
+                        if encode_check == 3 { key_enc = true }
+                        i += 1
+                        continue
+                    } else {
+                        encode_check = 0
+                    }
+                }
+            }
+            if code == 43 {
+                key = qs_append_slice(mut vm, key, qs_id, last_pos, i)
+                key = val_str(str_concat(mut vm.strs, val_as_id(key), val_as_id(plus)))
+                last_pos = i + 1
+                i += 1
+                continue
+            }
+        }
+        if code == 43 {
+            value = qs_append_slice(mut vm, value, qs_id, last_pos, i)
+            value = val_str(str_concat(mut vm.strs, val_as_id(value), val_as_id(plus)))
+            last_pos = i + 1
+        } else if !val_enc {
+            if code == 37 {
+                encode_check = 1
+            } else if encode_check > 0 {
+                if qs_is_hex(code) {
+                    encode_check += 1
+                    if encode_check == 3 { val_enc = true }
+                } else {
+                    encode_check = 0
+                }
+            }
+        }
+        i += 1
+    }
+    if last_pos < len {
+        if eq_idx < eq_len {
+            key = qs_append_slice(mut vm, key, qs_id, last_pos, len)
+        } else if sep_idx < sep_len {
+            value = qs_append_slice(mut vm, value, qs_id, last_pos, len)
+        }
+    } else if eq_idx == 0 && str_len_utf16(vm.strs, val_as_id(key)) == 0 {
+        return val_obj(obj)
+    }
+    if !qs_add_kv(mut vm, obj, key, value, key_enc, val_enc, decode) { return SLOT_UNDEF }
+    val_obj(obj)
+}

@@ -1,0 +1,356 @@
+/// `node:punycode`: RFC 3492 bootstring codec, domain mapping and UCS-2 helpers over code units and code points.
+namespace ps
+
+priv const PC_DECODE: i64 = 0
+priv const PC_ENCODE: i64 = 1
+priv const PC_TO_ASCII: i64 = 2
+priv const PC_TO_UNICODE: i64 = 3
+priv const PC_UCS2_DECODE: i64 = 4
+priv const PC_UCS2_ENCODE: i64 = 5
+
+priv const PC_BASE: u64 = 36
+priv const PC_TMIN: u64 = 1
+priv const PC_TMAX: u64 = 26
+priv const PC_SKEW: u64 = 38
+priv const PC_DAMP: u64 = 700
+priv const PC_INITIAL_BIAS: u64 = 72
+priv const PC_INITIAL_N: u64 = 128
+priv const PC_MAX_INT: u64 = 2147483647
+
+priv fn pc_data(op: i64) -> i64 { lib_data(LIB_PUNYCODE, op, 0) }
+
+priv fn lib_punycode_open(mut vm: Vm) -> Slot {
+    let ucs2 = js_object(mut vm)
+    lib_put_function(mut vm, ucs2, "decode", pc_data(PC_UCS2_DECODE), 1u8)
+    lib_put_function(mut vm, ucs2, "encode", pc_data(PC_UCS2_ENCODE), 1u8)
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "version", lib_string(mut vm, "2.1.0"))
+    lib_put(mut vm, out, "ucs2", val_obj(ucs2))
+    lib_put_function(mut vm, out, "decode", pc_data(PC_DECODE), 1u8)
+    lib_put_function(mut vm, out, "encode", pc_data(PC_ENCODE), 1u8)
+    lib_put_function(mut vm, out, "toASCII", pc_data(PC_TO_ASCII), 1u8)
+    lib_put_function(mut vm, out, "toUnicode", pc_data(PC_TO_UNICODE), 1u8)
+    val_obj(out)
+}
+
+priv fn lib_punycode(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    if op == PC_UCS2_DECODE {
+        if !val_is_str(first) { return lib_wrong_type(mut vm, "string", "of type string", first) }
+        let points = pc_units_to_points(path_units(mut vm, val_as_id(first)))
+        let items: Vec<Slot> = Vec.with_capacity<Slot>(points.len())
+        for cp in points { items.push(val_num(cp.to_f64())) }
+        return js_array(mut vm, items)
+    }
+    if op == PC_UCS2_ENCODE {
+        if !val_is_obj(first) || vm_obj_kind(vm, val_as_id(first)) != KIND_ARRAY {
+            return lib_wrong_type(mut vm, "codePoints", "an instance of Array", first)
+        }
+        return pc_ucs2_encode_array(mut vm, first)
+    }
+    let name = if op == PC_TO_ASCII || op == PC_TO_UNICODE { "domain" } else { "input" }
+    if !val_is_str(first) { return lib_wrong_type(mut vm, name, "of type string", first) }
+    let units = path_units(mut vm, val_as_id(first))
+    if op == PC_DECODE {
+        let points = pc_decode_points(mut vm, units) ?? return SLOT_UNDEF
+        return val_str(str_alloc_utf16(mut vm.strs, pc_points_to_units(points)))
+    }
+    if op == PC_ENCODE {
+        let points = pc_units_to_points(units)
+        let out = pc_encode_units(mut vm, points) ?? return SLOT_UNDEF
+        return val_str(str_alloc_ascii_copy(mut vm.strs, out))
+    }
+    let mapped = pc_map_domain(mut vm, units, op == PC_TO_ASCII) ?? return SLOT_UNDEF
+    val_str(str_alloc_utf16(mut vm.strs, mapped))
+}
+
+// ---------------------------------------------------------------------------
+// UCS-2 helpers
+// ---------------------------------------------------------------------------
+
+priv fn pc_units_to_points(units: [u16]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(units.len())
+    let i = 0u64
+    while i < units.len() {
+        let code = units[i]
+        if code >= 0xD800 && code <= 0xDBFF && i + 1 < units.len() {
+            let next = units[i + 1]
+            if next >= 0xDC00 && next <= 0xDFFF {
+                out.push(0x10000u32 + ((code - 0xD800).to_u32() << 10) + (next - 0xDC00).to_u32())
+                i += 2
+                continue
+            }
+        }
+        out.push(code.to_u32())
+        i += 1
+    }
+    out
+}
+
+priv fn pc_points_to_units(points: [u32]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(points.len())
+    for cp in points {
+        if cp <= 0xFFFF {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            out.push((0xD800u32 + (v >> 10)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FF)).to_u16())
+        }
+    }
+    out
+}
+
+priv fn pc_ucs2_encode_array(mut vm: Vm, arr: Slot) -> Slot needs { Js } {
+    let len_slot = js_get(mut vm, arr, "length") ?? return SLOT_UNDEF
+    let len = val_as_num(len_slot).to_u64()
+    let out: Vec<u16> = Vec.with_capacity<u16>(len)
+    for i in 0..len {
+        let elem = js_at(mut vm, arr, i) ?? return SLOT_UNDEF
+        let n = ops_to_number(mut vm, elem) ?? return SLOT_UNDEF
+        if n.is_nan() || n.is_infinite() || n.floor() != n || n < 0.0 || n > 1114111.0 {
+            vm_throw_range(mut vm, "Invalid code point ${n}")
+            return SLOT_UNDEF
+        }
+        let cp = n.to_u32()
+        if cp <= 0xFFFF {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000u32
+            out.push((0xD800u32 + (v >> 10)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FF)).to_u16())
+        }
+    }
+    val_str(str_alloc_utf16(mut vm.strs, move out))
+}
+
+// ---------------------------------------------------------------------------
+// RFC 3492 codec
+// ---------------------------------------------------------------------------
+
+priv fn pc_digit_value(code: u16) -> u64 {
+    if code >= 48 && code <= 57 { return (code - 22).to_u64() }
+    if code >= 65 && code <= 90 { return (code - 65).to_u64() }
+    if code >= 97 && code <= 122 { return (code - 97).to_u64() }
+    PC_BASE
+}
+
+priv fn pc_encode_digit(digit: u64) -> u8 {
+    (digit + 22 + (if digit < 26 { 75 } else { 0 })).to_u8()
+}
+
+priv fn pc_threshold(k: u64, bias: u64) -> u64 {
+    if k <= bias { PC_TMIN } else if k >= bias + PC_TMAX { PC_TMAX } else { k - bias }
+}
+
+priv fn pc_adapt(delta: u64, num_points: u64, first_time: bool) -> u64 {
+    let d = if first_time { delta / PC_DAMP } else { delta >> 1 }
+    d += d / num_points
+    let k = 0u64
+    let limit = ((PC_BASE - PC_TMIN) * PC_TMAX) >> 1
+    while d > limit {
+        d /= PC_BASE - PC_TMIN
+        k += PC_BASE
+    }
+    k + (PC_BASE - PC_TMIN + 1) * d / (d + PC_SKEW)
+}
+
+priv fn pc_overflow(mut vm: Vm) {
+    vm_throw_range(mut vm, "Overflow: input needs wider integers to process")
+}
+
+priv fn pc_decode_points(mut vm: Vm, input: [u16]) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    let basic = -1i64
+    for i in 0..input.len() {
+        if input[i] == 45 { basic = i.to_i64() }
+    }
+    let basic_len = if basic < 0 { 0u64 } else { basic.to_u64() }
+    for i in 0..basic_len {
+        if input[i] >= 128 {
+            vm_throw_range(mut vm, "Illegal input >= 0x80 (not a basic code point)")
+            return .None
+        }
+        out.push(input[i].to_u32())
+    }
+    let i = if basic < 0 { 0u64 } else { basic_len + 1 }
+    let n = PC_INITIAL_N
+    let bias = PC_INITIAL_BIAS
+    let pos = 0u64
+    while i < input.len() {
+        let oldi = pos
+        let w = 1u64
+        let k = PC_BASE
+        while true {
+            if i >= input.len() {
+                vm_throw_range(mut vm, "Invalid input")
+                return .None
+            }
+            let digit = pc_digit_value(input[i])
+            i += 1
+            if digit >= PC_BASE {
+                vm_throw_range(mut vm, "Invalid input")
+                return .None
+            }
+            if digit > (PC_MAX_INT - pos) / w {
+                pc_overflow(mut vm)
+                return .None
+            }
+            pos += digit * w
+            let t = pc_threshold(k, bias)
+            if digit < t { break }
+            let base_minus_t = PC_BASE - t
+            if w > PC_MAX_INT / base_minus_t {
+                pc_overflow(mut vm)
+                return .None
+            }
+            w *= base_minus_t
+            k += PC_BASE
+        }
+        let count = out.len() + 1
+        bias = pc_adapt(pos - oldi, count, oldi == 0)
+        if pos / count > PC_MAX_INT - n {
+            pc_overflow(mut vm)
+            return .None
+        }
+        n += pos / count
+        pos %= count
+        // Insert n at pos.
+        out.push(n.to_u32())
+        let j = out.len() - 1
+        while j > pos {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[pos] = n.to_u32()
+        pos += 1
+    }
+    .Some(out)
+}
+
+priv fn pc_encode_units(mut vm: Vm, codes: [u32]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(codes.len() * 2)
+    for code in codes {
+        if code < 128 { out.push(code.to_u8()) }
+    }
+    let basic = out.len()
+    let handled = basic
+    if basic > 0 { out.push(45) }
+    let n = PC_INITIAL_N.to_u32()
+    let delta = 0u64
+    let bias = PC_INITIAL_BIAS
+    while handled < codes.len() {
+        let m = PC_MAX_INT.to_u32()
+        for code in codes {
+            if code >= n && code < m { m = code }
+        }
+        let step = (m - n).to_u64()
+        if step > (PC_MAX_INT - delta) / (handled + 1) {
+            pc_overflow(mut vm)
+            return .None
+        }
+        delta += step * (handled + 1)
+        n = m
+        for code in codes {
+            if code < n {
+                delta += 1
+                if delta > PC_MAX_INT {
+                    pc_overflow(mut vm)
+                    return .None
+                }
+                continue
+            }
+            if code == n {
+                let q = delta
+                let k = PC_BASE
+                while true {
+                    let t = pc_threshold(k, bias)
+                    if q < t { break }
+                    let base_minus_t = PC_BASE - t
+                    out.push(pc_encode_digit(t + (q - t) % base_minus_t))
+                    q = (q - t) / base_minus_t
+                    k += PC_BASE
+                }
+                out.push(pc_encode_digit(q))
+                bias = pc_adapt(delta, handled + 1, handled == basic)
+                delta = 0
+                handled += 1
+            }
+        }
+        delta += 1
+        n += 1
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Domain mapping
+// ---------------------------------------------------------------------------
+
+priv fn pc_is_separator(c: u16) -> bool {
+    c == 0x2E || c == 0x3002 || c == 0xFF0E || c == 0xFF61
+}
+
+priv fn pc_has_non_ascii(label: [u16]) -> bool {
+    for c in label {
+        if c >= 0x80 { return true }
+    }
+    false
+}
+
+priv fn pc_is_ace(label: [u16]) -> bool {
+    if label.len() < 4 { return false }
+    (label[0] | 32) == 120 && (label[1] | 32) == 110 && label[2] == 45 && label[3] == 45
+}
+
+priv fn pc_lower_ascii_slice(slice: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(slice.len())
+    for c in slice {
+        out.push(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    out
+}
+
+priv fn pc_map_domain(mut vm: Vm, domain: [u16], to_ascii: bool) -> Option<Vec<u16>> {
+    let at = -1i64
+    for i in 0..domain.len() {
+        if domain[i] == 64 { at = i.to_i64() }
+    }
+    let out: Vec<u16> = Vec.with_capacity<u16>(domain.len() + 8)
+    let start = if at < 0 { 0u64 } else { at.to_u64() + 1 }
+    for i in 0..start { out.push(domain[i]) }
+    let i = start
+    while i <= domain.len() {
+        let stop = i
+        while stop < domain.len() && !pc_is_separator(domain[stop]) { stop += 1 }
+        if stop > i {
+            let label = domain[i..stop]
+            if to_ascii {
+                if !pc_has_non_ascii(label) {
+                    for c in label { out.push(c) }
+                } else {
+                    let encoded = pc_encode_units(mut vm, pc_units_to_points(label)) ?? return .None
+                    out.push(120); out.push(110); out.push(45); out.push(45)
+                    for b in encoded { out.push(b.to_u16()) }
+                }
+            } else if pc_is_ace(label) {
+                let lowered = pc_lower_ascii_slice(label[4..label.len()])
+                match pc_decode_points(mut vm, lowered) {
+                    .Some(points) => {
+                        for u in pc_points_to_units(points) { out.push(u) }
+                    }
+                    .None => {
+                        vm.has_exception = false
+                        vm.exception = SLOT_UNDEF
+                        for c in label { out.push(c) }
+                    }
+                }
+            } else {
+                for c in label { out.push(c) }
+            }
+        }
+        if stop < domain.len() { out.push(46) }
+        i = stop + 1
+    }
+    .Some(out)
+}

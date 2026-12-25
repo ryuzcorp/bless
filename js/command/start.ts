@@ -256,10 +256,12 @@ const _prepare = ({ env, execPath, argv0, arch, pid }: Started): void => {
     setTimeout: timers.setTimeout, setInterval: timers.setInterval, setImmediate: timers.setImmediate,
     clearTimeout: timers.clearTimeout, clearInterval: timers.clearInterval, clearImmediate: timers.clearImmediate,
   });
+  // How Node shows them, and its errors.
+  __ps_lib("url/globals", undefined, () => (_builtinExports("internal/inspect") as { inspect: unknown }).inspect);
   // Most programs start without them.
   const lazy = {
     performance: "perf_hooks", PerformanceEntry: "perf_hooks", PerformanceMark: "perf_hooks", PerformanceMeasure: "perf_hooks", PerformanceObserver: "perf_hooks", PerformanceObserverEntryList: "perf_hooks",
-    MessageChannel: "internal/threads", MessagePort: "internal/threads", BroadcastChannel: "internal/threads", URL: "internal/whatwg_url", URLSearchParams: "internal/whatwg_url",
+    MessageChannel: "internal/threads", MessagePort: "internal/threads", BroadcastChannel: "internal/threads",
     fetch: "internal/fetch", Request: "internal/fetch", Response: "internal/fetch",
   };
   for (const [name, from] of Object.entries(lazy)) {
