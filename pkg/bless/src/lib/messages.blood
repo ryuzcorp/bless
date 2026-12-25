@@ -1,0 +1,149 @@
+/// `MessageChannel` and `MessagePort`: what is posted into one end is copied, and comes out of the other as an event, in a turn of its own.
+namespace ps
+
+/// A port of the class `MessagePort` is an event target, and has what it stands on behind the listeners: an object with `peer`, null once it is
+/// closed or handed over; `port`; `waiting`, what came before anyone listened; `started`; and `send` for an end that stands for one in another
+/// process, which takes what comes and brings it there.
+priv const PORT_STATE: u64 = 1
+
+priv const PORTS_NEW_STATE: i64 = 0
+priv const PORTS_NEW: i64 = 1
+priv const PORTS_STATE_OF: i64 = 2
+priv const PORTS_PASS: i64 = 3
+
+priv const PORT_POST: i64 = 0
+priv const PORT_START: i64 = 1
+priv const PORT_CLOSE: i64 = 2
+priv const PORT_GET_HANDLER: i64 = 3
+priv const PORT_SET_HANDLER: i64 = 4
+
+priv fn messages_install(mut vm: Vm) {
+    let target = vm.globals.lookup(js_key(mut vm, "EventTarget")) ?? SLOT_UNDEF
+    let (port, of_port) = js_class(mut vm, "MessagePort", CLASS_PORT, clone_data(CLONE_PORT_NEW, 0), 0u8, target)
+    for (name, what, length) in [("postMessage", PORT_POST, 1u8), ("start", PORT_START, 0u8), ("close", PORT_CLOSE, 0u8)] { js_method(mut vm, of_port, name, clone_data(CLONE_PORT_DO, what), length, true) }
+    js_accessor(mut vm, of_port, "onmessage", clone_data(CLONE_PORT_DO, PORT_GET_HANDLER), clone_data(CLONE_PORT_DO, PORT_SET_HANDLER), true)
+    let (channel, of_channel) = js_class(mut vm, "MessageChannel", CLASS_CHANNEL, clone_data(CLONE_CHANNEL_NEW, 0), 0u8, SLOT_UNDEF)
+    for (name, i) in [("port1", 0i64), ("port2", 1)] { js_accessor(mut vm, of_channel, name, clone_data(CLONE_CHANNEL_GET, i), 0, true) }
+    vm_define_global(mut vm, "MessagePort", port)
+    vm_define_global(mut vm, "MessageChannel", channel)
+}
+
+priv fn port_state_new(mut vm: Vm) -> Slot {
+    let state = js_object(mut vm)
+    vm_hold(mut vm, val_obj(state))
+    for name in ["peer", "port"] { lib_put(mut vm, state, name, SLOT_NULL) }
+    let waiting = js_array(mut vm, [])
+    lib_put(mut vm, state, "waiting", waiting)
+    lib_put(mut vm, state, "started", SLOT_FALSE)
+    val_obj(state)
+}
+
+priv fn port_new(mut vm: Vm, state: Slot) -> Option<Slot> needs { Js } {
+    let port = target_new(mut vm, CLASS_PORT, false)?
+    vm_hold(mut vm, port)
+    js_set_field(mut vm, listener_at(vm, port), PORT_STATE, state)
+    put(mut vm, state, "port", port)
+    .Some(port)
+}
+
+/// The state of a port. None if it is something else, and that has thrown.
+priv fn port_state(mut vm: Vm, port: Slot) -> Option<Slot> { .Some(js_field(vm, js_this(mut vm, port, CLASS_PORT)?, PORT_STATE)) }
+
+priv fn port_is_open(mut vm: Vm, value: Slot) -> bool {
+    let at = js_record(vm, value, CLASS_PORT) ?? return false
+    own(mut vm, js_field(vm, at, PORT_STATE), "port") == value
+}
+
+/// Hands a port over to a new one, and leaves it closed.
+priv fn port_move(mut vm: Vm, from: Slot, to: Slot) {
+    let state = js_field(vm, listener_at(vm, from), PORT_STATE)
+    put(mut vm, state, "port", to)
+    put(mut vm, state, "started", SLOT_FALSE)
+    js_set_field(mut vm, listener_at(vm, to), PORT_STATE, state)
+    let closed = port_state_new(mut vm)
+    js_set_field(mut vm, listener_at(vm, from), PORT_STATE, closed)
+}
+
+priv fn ports_do(mut vm: Vm, which: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    match which {
+        PORTS_NEW_STATE => port_state_new(mut vm)
+        PORTS_NEW => port_new(mut vm, first) ?? SLOT_UNDEF
+        PORTS_STATE_OF => port_state(mut vm, first) ?? SLOT_UNDEF
+        _ => { let _ = port_pass(mut vm, first, bi_core_arg(args, 1)); SLOT_UNDEF }
+    }
+}
+
+/// A message, an object with `data` and `ports`, comes to the end with this state. False if something threw.
+priv fn port_pass(mut vm: Vm, state: Slot, message: Slot) -> bool needs { Js } {
+    let send = own(mut vm, state, "send")
+    if js_is_function(vm, send) { return js_call(mut vm, send, state, [message]) is .Some(_) }
+    array_push(mut vm, own(mut vm, state, "waiting"), message)
+    own(mut vm, state, "started") != SLOT_TRUE || port_deliver(mut vm, state)
+}
+
+priv fn port_deliver(mut vm: Vm, state: Slot) -> bool needs { Js } {
+    let run = js_closure(mut vm, "", clone_data(CLONE_PORT_TURN, 0), [state], 0u8)
+    let in_turn = clone_host(mut vm, "inTurn")
+    if !js_is_function(vm, in_turn) { in_turn = vm.globals.lookup(js_key(mut vm, "setTimeout")) ?? SLOT_UNDEF }
+    js_call(mut vm, in_turn, SLOT_UNDEF, [run, val_int(0)]) is .Some(_)
+}
+
+priv fn port_turn(mut vm: Vm, state: Slot) -> Slot needs { Js } {
+    let port = own(mut vm, state, "port")
+    let waiting = own(mut vm, state, "waiting")
+    let next = array_item(vm, waiting, 0)
+    if own(mut vm, state, "started") != SLOT_TRUE || !val_is_obj(port) || !val_is_obj(next) { return SLOT_UNDEF }
+    vm_hold(mut vm, next)
+    array_remove(mut vm, waiting, 0)
+    let event = message_event(mut vm, own(mut vm, next, "data"), own(mut vm, next, "ports")) ?? return SLOT_UNDEF
+    let _ = target_dispatch(mut vm, port, event, listener_at(vm, event))
+    SLOT_UNDEF
+}
+
+priv fn port_do(mut vm: Vm, port: Slot, which: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let state = port_state(mut vm, port) ?? return SLOT_UNDEF
+    let first = bi_core_arg(args, 0)
+    let kind = val_str(js_key(mut vm, "message"))
+    if which == PORT_GET_HANDLER { return target_handler(mut vm, port, kind, .None) }
+    if which == PORT_SET_HANDLER { let _ = target_handler(mut vm, port, kind, .Some(first)) }
+    if which == PORT_SET_HANDLER || which == PORT_START {
+        if own(mut vm, state, "started") == SLOT_TRUE { return SLOT_UNDEF }
+        put(mut vm, state, "started", SLOT_TRUE)
+        let i = 0u64
+        let waiting = own(mut vm, state, "waiting")
+        while !val_is_undef(array_item(vm, waiting, i)) {
+            if !port_deliver(mut vm, state) { return SLOT_UNDEF }
+            i += 1
+        }
+        return SLOT_UNDEF
+    }
+    let peer = own(mut vm, state, "peer")
+    if which == PORT_CLOSE {
+        put(mut vm, state, "peer", SLOT_NULL)
+        if val_is_obj(peer) { put(mut vm, peer, "peer", SLOT_NULL) }
+        return SLOT_UNDEF
+    }
+    // Either a list of what is handed over, or an object with one.
+    let options = bi_core_arg(args, 1)
+    if val_is_obj(options) && !js_is_function(vm, js_get_key(mut vm, options, SYM_ITERATOR, true) ?? return SLOT_UNDEF) { options = js_get(mut vm, options, "transfer") ?? return SLOT_UNDEF }
+    let transfer = if val_is_nullish(options) { [] } else { js_list(mut vm, options) ?? return SLOT_UNDEF }
+    let (value, ports) = clone_for(mut vm, first, transfer, port) ?? return SLOT_UNDEF
+    if !val_is_obj(peer) { return SLOT_UNDEF }
+    let message = js_object(mut vm)
+    vm_hold(mut vm, val_obj(message))
+    lib_put(mut vm, message, "data", value)
+    let list = js_array(mut vm, ports)
+    lib_put(mut vm, message, "ports", list)
+    let _ = port_pass(mut vm, peer, val_obj(message))
+    SLOT_UNDEF
+}
+
+priv fn channel_new(mut vm: Vm, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "MessageChannel") { return SLOT_UNDEF }
+    let (one, two) = (port_state_new(mut vm), port_state_new(mut vm))
+    put(mut vm, one, "peer", two)
+    put(mut vm, two, "peer", one)
+    let ports: Vec<Slot> = [port_new(mut vm, one) ?? return SLOT_UNDEF, port_new(mut vm, two) ?? return SLOT_UNDEF]
+    js_new(mut vm, CLASS_CHANNEL, true, ports) ?? SLOT_UNDEF
+}

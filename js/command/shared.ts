@@ -1,7 +1,7 @@
 /// For js/command/node/internal/threads.ts.
 const _ports = {
-  stateOf: _portState, newState: _noState, newPort: _newPort, pass: _pass, prototype: MessagePort.prototype,
-  setTurn: (inTurn: (run: () => void) => void): void => { _inTurn = inTurn; },
+  stateOf: _portState, newState: _newState, newPort: _newPort, pass: _pass, prototype: MessagePort.prototype,
+  setTurn: (inTurn: (run: () => void) => void): void => { _cloneHost.inTurn = inTurn; },
 };
 
 // ---------------------------------------------------------------------------

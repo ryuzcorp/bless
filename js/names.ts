@@ -7,6 +7,6 @@ _defineGlobals({
   ReadableStreamBYOBReader, ReadableStreamBYOBRequest, ReadableByteStreamController,
   WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController,
   TransformStream, TransformStreamDefaultController, CountQueuingStrategy, ByteLengthQueuingStrategy,
-  TextEncoderStream, TextDecoderStream, CompressionStream, DecompressionStream, URLPattern, MessageChannel, MessagePort,
+  TextEncoderStream, TextDecoderStream, CompressionStream, DecompressionStream, URLPattern,
   navigator: _navigator,
 });

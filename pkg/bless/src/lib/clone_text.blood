@@ -1,0 +1,429 @@
+/// Structured clone as JSON text, for what goes to another process or to a disk. Plain data is its own text, so it stays readable. An object
+/// with a `$` stands for something that JSON cannot say; plain data with such a key is wrapped in one itself.
+namespace ps
+
+/// The errors of the language that are made of a message only.
+priv const ERROR_NAMES: [str; 7] = ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError"]
+
+priv struct CloneWriter {
+    out: std.bytes.Bytes
+    is_ascii: bool
+    /// Each object, and whether it is referred to more than once: those get a number for the others to name.
+    shared: Map<u32, bool>
+    numbers: Map<u32, i32>
+    /// How deep the text is here. What reads it has a limit.
+    depth: u32
+    /// Where the walk is, for the message about a value that cannot be cloned: twice an index, or twice a name and 1.
+    path: Vec<u64>
+    /// May say how to write an object that is none of these.
+    special: Slot
+}
+
+priv fn clone_encode(mut vm: Vm, value: Slot, special: Slot) -> Slot needs { Js } {
+    let w = CloneWriter { out: std.bytes.Bytes.with_capacity(256), is_ascii: true, shared: Map.new<u32, bool>(), numbers: Map.new<u32, i32>(), depth: 0, path: [], special }
+    if val_is_obj(value) && !clone_count(mut vm, mut w, value, 0) { return SLOT_UNDEF }
+    if !clone_write(mut vm, mut w, value) { return SLOT_UNDEF }
+    if w.out.len() > MAX_STRING_LEN { vm_throw_range(mut vm, "Invalid string length"); return SLOT_UNDEF }
+    if !bi_str_charge(mut vm, w.out.len()) { return SLOT_UNDEF }
+    val_str(if w.is_ascii { str_alloc_adopt_ascii_bytes(mut vm.strs, move w.out) } else { str_alloc(mut vm.strs, std.text.from_utf8_lossy(w.out.view_of())) })
+}
+
+/// Marks what is there more than once. False if something threw.
+priv fn clone_count(mut vm: Vm, mut w: CloneWriter, value: Slot, depth: u32) -> bool needs { Js } {
+    if !val_is_obj(value) || js_is_function(vm, value) { return true }
+    let id = val_as_id(value)
+    if w.shared.lookup(id) is .Some(_) { w.shared.insert(id, true); return true }
+    w.shared.insert(id, false)
+    if depth > MAX_JSON_DEPTH { vm_throw_range(mut vm, "Maximum call stack size exceeded"); return false }
+    let kind = vm_obj_kind(vm, id)
+    if bi_arr_is_array(vm, value) {
+        let length = bi_arr_len_ok(mut vm, value) ?? return false
+        for i in 0..length {
+            let item = bi_arr_get(mut vm, value, i)
+            if vm.has_exception || !clone_count(mut vm, mut w, item, depth + 1) { return false }
+        }
+        return true
+    }
+    if kind == KIND_MAP || kind == KIND_SET {
+        for (key, item) in clone_entries(vm, id) {
+            if !clone_count(mut vm, mut w, key, depth + 1) || !clone_count(mut vm, mut w, item, depth + 1) { return false }
+        }
+        return true
+    }
+    let keys: Vec<u32> = if clone_is_error(vm, value) { if clone_is_dom(mut vm, value) { return true } else { clone_details(mut vm, value) ?? return false } } else if clone_is_plain(mut vm, value) ?? return false { clone_keys(mut vm, id) ?? return false } else { return true }
+    for key in keys {
+        let item = js_get_key(mut vm, value, key, false) ?? return false
+        if !clone_count(mut vm, mut w, item, depth + 1) { return false }
+    }
+    true
+}
+
+/// What is in a map or a set now, without the places of what was deleted.
+priv fn clone_entries(vm: Vm, id: u32) -> Vec<(Slot, Slot)> {
+    let out: Vec<(Slot, Slot)> = []
+    for entry in vm.heap.maps[vm.heap.objs[id].payload.to_u64()].entries { if entry.alive { out.push((entry.key, entry.val)) } }
+    out
+}
+
+/// The names of its own enumerable properties, in the order of the language.
+priv fn clone_keys(mut vm: Vm, id: u32) -> Option<Vec<u32>> needs { Js } {
+    let out: Vec<u32> = []
+    for key in ops_own_keys_full(mut vm, id, false, false)? { if !key.is_sym { out.push(key.key) } }
+    .Some(out)
+}
+
+priv fn clone_is_error(vm: Vm, value: Slot) -> bool { clone_descends(vm, value, vm.protos.error_proto) }
+
+priv fn clone_is_dom(mut vm: Vm, value: Slot) -> bool {
+    let proto = js_kept(mut vm, "class ${CLASS_DOM_EXCEPTION}")
+    val_is_obj(proto) && clone_descends(vm, value, val_as_id(proto))
+}
+
+priv fn clone_descends(vm: Vm, value: Slot, from: u32) -> bool {
+    let at = vm.heap.objs[val_as_id(value)].proto
+    while at >= 0 {
+        if at.to_u32() == from { return true }
+        at = vm.heap.objs[at.to_u64()].proto
+    }
+    false
+}
+
+/// Whether it is an object that a literal makes.
+priv fn clone_is_plain(mut vm: Vm, value: Slot) -> Option<bool> needs { Js } {
+    let kind = vm_obj_kind(vm, val_as_id(value))
+    if kind == KIND_PROXY {
+        let proto = ops_get_prototype_of(mut vm, value)?
+        return .Some(val_is_null(proto) || val_is_obj(proto) && val_as_id(proto) == vm.protos.object_proto)
+    }
+    let proto = vm.heap.objs[val_as_id(value)].proto
+    .Some(kind == KIND_ORDINARY && (proto < 0 || proto.to_u32() == vm.protos.object_proto) || kind == KIND_ARGUMENTS)
+}
+
+/// What an error has besides its name, message and stack.
+priv fn clone_details(mut vm: Vm, error: Slot) -> Option<Vec<u32>> needs { Js } {
+    let stack = js_key(mut vm, "stack")
+    let out: Vec<u32> = []
+    for key in clone_keys(mut vm, val_as_id(error))? { if key != ATOM_NAME && key != ATOM_MESSAGE && key != stack { out.push(key) } }
+    for name in ["cause", "errors"] {
+        let key = js_key(mut vm, name)
+        if !out.contains(key) && !val_is_undef(js_get_key(mut vm, error, key, false)?) { out.push(key) }
+    }
+    .Some(out)
+}
+
+priv fn clone_quote(mut vm: Vm, mut w: CloneWriter, text: u32) { if bi_json_quote(mut w.out, vm.strs, text) { w.is_ascii = false } }
+
+/// `{"$":"kind","v":` and what follows from the caller.
+priv fn clone_node(mut w: CloneWriter, kind: str) { w.out.push_str("{\"$$\":\"${kind}\",\"v\":") }
+
+priv fn clone_write_at(mut vm: Vm, mut w: CloneWriter, value: Slot, step: u64) -> bool needs { Js } {
+    w.path.push(step)
+    let is_done = clone_write(mut vm, mut w, value)
+    w.path.truncate(w.path.len() - 1)
+    is_done
+}
+
+priv fn clone_write(mut vm: Vm, mut w: CloneWriter, value: Slot) -> bool needs { Js } {
+    if val_is_str(value) { clone_quote(mut vm, mut w, val_as_id(value)); return true }
+    if val_is_num(value) {
+        let number = val_as_num(value)
+        let is_plain = number.is_finite() && !(number == 0.0 && 1.0 / number < 0.0)
+        let text = if number == 0.0 && !is_plain { "-0" } else { val_f64_to_str(number) }
+        w.out.push_str(if is_plain { text } else { "{\"$$\":\"number\",\"v\":\"${text}\"}" })
+        return true
+    }
+    if val_is_null(value) { w.out.push_str("null"); return true }
+    if val_is_bool(value) { w.out.push_str(if value == SLOT_TRUE { "true" } else { "false" }); return true }
+    if val_is_undef(value) { w.out.push_str("{\"$$\":\"undefined\"}"); return true }
+    if val_is_big(value) { w.out.push_str("{\"$$\":\"bigint\",\"v\":\"${big_to_str(vm.heap.bigints[val_as_id(value).to_u64()], 10)}\"}"); return true }
+    if !val_is_obj(value) || js_is_function(vm, value) { return clone_refuse(mut vm, w, if val_is_sym(value) { "a symbol" } else { "a function" }) }
+    let id = val_as_id(value)
+    if w.shared.lookup(id) != .Some(true) { return clone_write_object(mut vm, mut w, value) }
+    if w.numbers.lookup(id) is .Some(number) { w.out.push_str("{\"$$\":\"ref\",\"id\":${number}}"); return true }
+    let number = w.numbers.len().to_i32()
+    w.numbers.insert(id, number)
+    w.out.push_str("{\"$$\":\"def\",\"id\":${number},\"v\":")
+    if !clone_write_object(mut vm, mut w, value) { return false }
+    w.out.push_str("}")
+    true
+}
+
+priv fn clone_refuse(mut vm: Vm, w: CloneWriter, what: str) -> bool {
+    let place = ""
+    for step in w.path { place.push(if step & 1 == 0 { "[${step >> 1}]" } else { ".${str_get_utf8(vm.strs, (step >> 1).to_u32())}" }) }
+    vm_throw_type(mut vm, "Cannot clone ${what} at $$${place}")
+    false
+}
+
+priv fn clone_write_object(mut vm: Vm, mut w: CloneWriter, value: Slot) -> bool needs { Js } {
+    // At most: a number, a node, a list and a pair in it.
+    if w.depth + 4 > MAX_JSON_DEPTH { vm_throw_range(mut vm, "Value exceeds the maximum depth of ${MAX_JSON_DEPTH}."); return false }
+    let kind = vm_obj_kind(vm, val_as_id(value))
+    let levels: u32 = (if w.shared.lookup(val_as_id(value)) == .Some(true) { 1 } else { 0 }) + if kind == KIND_ORDINARY || kind == KIND_ARRAY { 1 } else { 3 }
+    w.depth += levels
+    vm.native_depth += 1
+    let is_done = clone_write_content(mut vm, mut w, value)
+    vm.native_depth -= 1
+    w.depth -= levels
+    is_done
+}
+
+priv fn clone_write_content(mut vm: Vm, mut w: CloneWriter, value: Slot) -> bool needs { Js } {
+    let id = val_as_id(value)
+    let kind = vm_obj_kind(vm, id)
+    if bi_arr_is_array(vm, value) {
+        let length = bi_arr_len_ok(mut vm, value) ?? return false
+        w.out.push_str("[")
+        for i in 0..length {
+            if i > 0 { w.out.push_str(",") }
+            let item = bi_arr_get(mut vm, value, i)
+            if vm.has_exception { return false }
+            if item == SLOT_UNINIT { w.out.push_str("{\"$$\":\"hole\"}") } else if !clone_write_at(mut vm, mut w, item, i << 1) { return false }
+        }
+        w.out.push_str("]")
+        return true
+    }
+    if kind == KIND_DATE {
+        let time = vm.heap.dates[vm.heap.objs[id].payload.to_u64()]
+        clone_node(mut w, "Date")
+        w.out.push_str(if time.is_nan() { "null}" } else { "${val_f64_to_str(time)}}" })
+        return true
+    }
+    if kind == KIND_REGEXP {
+        clone_node(mut w, "RegExp")
+        for (opens, name) in [("[", "source"), (",", "flags")] {
+            w.out.push_str(opens)
+            clone_quote(mut vm, mut w, ops_to_string(mut vm, js_get(mut vm, value, name) ?? return false) ?? return false)
+        }
+        w.out.push_str("]}")
+        return true
+    }
+    if kind == KIND_MAP || kind == KIND_SET {
+        clone_node(mut w, if kind == KIND_MAP { "Map" } else { "Set" })
+        w.out.push_str("[")
+        let i = 0u64
+        for (key, item) in clone_entries(vm, id) {
+            if i > 0 { w.out.push_str(",") }
+            if kind == KIND_MAP { w.out.push_str("[") }
+            if !clone_write_at(mut vm, mut w, key, i << 1) { return false }
+            if kind == KIND_MAP { w.out.push_str(","); if !clone_write_at(mut vm, mut w, item, i << 1) { return false }; w.out.push_str("]") }
+            i += 1
+        }
+        w.out.push_str("]}")
+        return true
+    }
+    if js_has_bytes(vm, value) {
+        let range = buf_range(mut vm, value) ?? return false
+        let name = if bi_typed_view_of(vm, id) is .Some(view) { if view.elem_kind == ELEM_DATA_VIEW { "DataView" } else { bi_typed_kind_name(view.elem_kind) } } else { "ArrayBuffer" }
+        clone_node(mut w, name)
+        w.out.push_str("\"")
+        w.out.push_str(bi_typed_b64_encode(buf_view(vm, range), false, true))
+        w.out.push_str("\"}")
+        return true
+    }
+    if clone_is_error(vm, value) {
+        let is_dom = clone_is_dom(mut vm, value)
+        clone_node(mut w, if is_dom { "DOMException" } else { "Error" })
+        for (opens, name) in [("[", "name"), (",", "message")] {
+            w.out.push_str(opens)
+            clone_quote(mut vm, mut w, ops_to_string(mut vm, js_get(mut vm, value, name) ?? return false) ?? return false)
+        }
+        if !is_dom {
+            w.out.push_str(",")
+            let details = clone_details(mut vm, value) ?? return false
+            if !clone_write_members(mut vm, mut w, value, details) { return false }
+        }
+        w.out.push_str("]}")
+        return true
+    }
+    if !(clone_is_plain(mut vm, value) ?? return false) { return clone_write_special(mut vm, mut w, value) }
+    let is_wrapped = obj_get_own(vm.heap, id, js_key(mut vm, "$$"), false) is .Some(_)
+    if is_wrapped { clone_node(mut w, "object") }
+    let keys = clone_keys(mut vm, id) ?? return false
+    if !clone_write_members(mut vm, mut w, value, keys) { return false }
+    if is_wrapped { w.out.push_str("}") }
+    true
+}
+
+priv fn clone_write_members(mut vm: Vm, mut w: CloneWriter, value: Slot, keys: Vec<u32>) -> bool needs { Js } {
+    w.out.push_str("{")
+    let is_first = true
+    for key in keys {
+        if !is_first { w.out.push_str(",") }
+        is_first = false
+        clone_quote(mut vm, mut w, key)
+        w.out.push_str(":")
+        let item = js_get_key(mut vm, value, key, false) ?? return false
+        if !val_is_obj(item) && !val_is_sym(item) { if !clone_write(mut vm, mut w, item) { return false } } else if !clone_write_at(mut vm, mut w, item, key.to_u64() << 1 | 1) { return false }
+    }
+    w.out.push_str("}")
+    true
+}
+
+priv fn clone_write_special(mut vm: Vm, mut w: CloneWriter, value: Slot) -> bool needs { Js } {
+    if js_is_function(vm, w.special) {
+        let node = js_call(mut vm, w.special, SLOT_UNDEF, [value]) ?? return false
+        if val_is_obj(node) {
+            let text = bi_json_stringify_value(mut vm, node, SLOT_UNDEF, false, [], false, "", MAX_JSON_DEPTH, true) ?? return false
+            if str_ascii_bytes(vm.strs, text) is .None { w.is_ascii = false }
+            w.out.push_str(str_get_utf8(vm.strs, text))
+            return true
+        }
+    }
+    let name = clone_class_name(mut vm, value) ?? return false
+    clone_refuse(mut vm, w, "a ${name}")
+}
+
+/// What its constructor is called, or its tag.
+priv fn clone_class_name(mut vm: Vm, value: Slot) -> Option<str> needs { Js } {
+    let ctor = js_get(mut vm, value, "constructor")?
+    if val_is_obj(ctor) {
+        let name = js_get(mut vm, ctor, "name")?
+        if val_is_str(name) && lib_text(vm, name) != "" { return .Some(lib_text(vm, name)) }
+    }
+    let tag = js_get_key(mut vm, value, SYM_TO_STRING_TAG, true)?
+    .Some(if val_is_str(tag) { lib_text(vm, tag) } else { "Object" })
+}
+
+// ---------------------------------------------------------------------------
+// And back
+// ---------------------------------------------------------------------------
+
+priv struct CloneReader {
+    /// What has a number so far, by the slot of the number.
+    known: Map<u64, Slot>
+    /// May make an object of a node that is none of these.
+    special: Slot
+}
+
+/// `text` may be anything that a program wrote where only the runtime should: it can make this throw, or give the program a strange value of
+/// its own.
+priv fn clone_decode(mut vm: Vm, text: Slot, special: Slot) -> Slot needs { Js } {
+    let id = ops_to_string(mut vm, text) ?? return SLOT_UNDEF
+    let has_nodes = std.text.contains(str_get_utf8(vm.strs, id), "\"$$\"") || std.text.contains(str_get_utf8(vm.strs, id), "\\u0024")
+    let tree = bi_json_parse_id(mut vm, id, true) ?? return SLOT_UNDEF
+    if !has_nodes || !val_is_obj(tree) { return tree }
+    vm_hold(mut vm, tree)
+    let r = CloneReader { known: Map.new<u64, Slot>(), special }
+    clone_read(mut vm, mut r, tree, .None) ?? SLOT_UNDEF
+}
+
+priv fn clone_malformed(mut vm: Vm) -> Option<Slot> { vm_throw_type(mut vm, "Malformed structured clone data"); .None }
+
+/// The value that a node of the tree stands for. Arrays and objects are filled in where they are. `number` is what others name it by: that has to
+/// be known before what it contains, which may contain it.
+priv fn clone_read(mut vm: Vm, mut r: CloneReader, node: Slot, number: Option<Slot>) -> Option<Slot> needs { Js } {
+    if !val_is_obj(node) { return .Some(node) }
+    if bi_arr_is_array(vm, node) {
+        if number is .Some(it) { r.known.insert(it.raw, node) }
+        let at = vm.heap.objs[val_as_id(node)].payload.to_u64()
+        for i in 0..vm.heap.arrays[at].len() {
+            let item = vm.heap.arrays[at][i]
+            if !val_is_obj(item) { continue }
+            let kind = clone_kind(mut vm, item)
+            vm.heap.arrays[at][i] = if kind == "hole" { SLOT_UNINIT } else { clone_read(mut vm, mut r, item, .None)? }
+        }
+        return .Some(node)
+    }
+    if js_own(mut vm, node, "$$") is .None { return clone_read_members(mut vm, mut r, node, number) }
+    let (kind, value) = (clone_kind(mut vm, node), own(mut vm, node, "v"))
+    if kind == "object" { return if val_is_obj(value) { clone_read_members(mut vm, mut r, value, number) } else { clone_malformed(mut vm) } }
+    if kind == "def" { return clone_read(mut vm, mut r, value, .Some(own(mut vm, node, "id"))) }
+    if kind == "ref" { return .Some(r.known.lookup(own(mut vm, node, "id").raw) ?? return clone_malformed(mut vm)) }
+    if kind == "undefined" { return .Some(SLOT_UNDEF) }
+    if kind == "number" { return .Some(val_num(ops_to_number(mut vm, value)?)) }
+    if kind == "bigint" {
+        let big = big_from_str(lib_text(vm, value)) ?? { vm_throw_syntax(mut vm, "Cannot convert ${lib_text(vm, value)} to a BigInt"); return .None }
+        return .Some(val_big(heap_alloc_bigint(mut vm.heap, move big)))
+    }
+    let made = clone_make(mut vm, kind, node, value, r.special)?
+    vm_hold(mut vm, made)
+    if number is .Some(it) { r.known.insert(it.raw, made) }
+    if kind == "Error" {
+        let details = array_item(vm, value, 2)
+        if val_is_obj(details) { for key in clone_keys(mut vm, val_as_id(details))? { clone_read_member(mut vm, mut r, details, made, key)? } }
+    }
+    if kind == "Map" || kind == "Set" {
+        let i = 0u64
+        while i < vm.heap.arrays[vm.heap.objs[val_as_id(value)].payload.to_u64()].len() {
+            let entry = array_item(vm, value, i)
+            i += 1
+            if kind == "Map" && !(val_is_obj(entry) && bi_arr_is_array(vm, entry)) { return clone_malformed(mut vm) }
+            let key = clone_read(mut vm, mut r, if kind == "Map" { array_item(vm, entry, 0) } else { entry }, .None)?
+            let item = if kind == "Map" { clone_read(mut vm, mut r, array_item(vm, entry, 1), .None)? } else { SLOT_UNDEF }
+            omap_heap_set(mut vm.heap, vm.heap.objs[val_as_id(made)].payload, vm.strs, if key == SLOT_NEG_ZERO { SLOT_ZERO } else { key }, item)
+        }
+    }
+    .Some(made)
+}
+
+priv fn clone_kind(mut vm: Vm, node: Slot) -> str {
+    let kind = own(mut vm, node, "$$")
+    if val_is_str(kind) { lib_text(vm, kind) } else { "" }
+}
+
+priv fn clone_read_members(mut vm: Vm, mut r: CloneReader, object: Slot, number: Option<Slot>) -> Option<Slot> needs { Js } {
+    if number is .Some(it) { r.known.insert(it.raw, object) }
+    for key in obj_own_keys(vm.heap, val_as_id(object), false, false) { clone_read_member(mut vm, mut r, object, object, key.key)? }
+    .Some(object)
+}
+
+priv fn clone_read_member(mut vm: Vm, mut r: CloneReader, from: Slot, to: Slot, key: u32) -> Option<Slot> needs { Js } {
+    let own = obj_get_own(vm.heap, val_as_id(from), key, false) ?? return .Some(SLOT_UNDEF)
+    if from == to && !val_is_obj(own.val) { return .Some(SLOT_UNDEF) }
+    let value = clone_read(mut vm, mut r, own.val, .None)?
+    if from != to || value != own.val { obj_define_prop(mut vm.heap, val_as_id(to), key, false, value, PROP_DEFAULT) }
+    .Some(value)
+}
+
+/// The object that a node stands for, still without what it contains.
+priv fn clone_make(mut vm: Vm, kind: str, node: Slot, value: Slot, special: Slot) -> Option<Slot> needs { Js } {
+    let is_list = val_is_obj(value) && bi_arr_is_array(vm, value)
+    if kind == "Date" { return .Some(val_obj(heap_alloc_date(mut vm.heap, vm.protos.date_proto.to_i32(), if val_is_num(value) { val_as_num(value) } else { val_as_num(SLOT_NAN) }))) }
+    if kind == "Map" && is_list { return .Some(val_obj(heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32()))) }
+    if kind == "Set" && is_list { return .Some(val_obj(heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32()))) }
+    if kind == "RegExp" && is_list { return vm_construct(mut vm, (obj_get_own(vm.heap, vm.protos.regexp_proto, ATOM_CONSTRUCTOR, false) ?? return .None).val, [array_item(vm, value, 0), array_item(vm, value, 1)]) }
+    if (kind == "Error" || kind == "DOMException") && is_list {
+        let (name, message) = (val_str(ops_to_string(mut vm, array_item(vm, value, 0))?), array_item(vm, value, 1))
+        return if kind == "DOMException" { .Some(js_dom_error(mut vm, lib_text(vm, name), js_to_text(mut vm, message)?)) } else { clone_error(mut vm, name, message) }
+    }
+    if val_is_str(value) {
+        let elem = clone_elem_kind(kind)
+        if kind == "ArrayBuffer" || kind == "DataView" || elem is .Some(_) {
+            let bytes = bi_typed_u8_from_base64(mut vm, SLOT_UNDEF, [value])
+            if vm.has_exception { return .None }
+            let whole = buf_range(mut vm, bytes)?
+            let (_, buffer) = bi_typed_new_buffer(mut vm, buf_view(vm, whole).to_vec())
+            vm_hold(mut vm, val_obj(buffer))
+            let made = if elem is .Some(one) { bi_typed_ta_construct(mut vm, one, [val_obj(buffer)], true) } else if kind == "DataView" { bi_typed_dv_construct(mut vm, [val_obj(buffer)], true) } else { val_obj(buffer) }
+            return if vm.has_exception { .None } else { .Some(made) }
+        }
+    }
+    if js_is_function(vm, special) {
+        let made = js_call(mut vm, special, SLOT_UNDEF, [node])?
+        if val_is_obj(made) { return .Some(made) }
+    }
+    clone_malformed(mut vm)
+}
+
+priv fn clone_elem_kind(name: str) -> Option<u8> {
+    for kind in [ELEM_I8, ELEM_U8, ELEM_U8C, ELEM_I16, ELEM_U16, ELEM_I32, ELEM_U32, ELEM_F16, ELEM_F32, ELEM_F64, ELEM_BIG_I64, ELEM_BIG_U64] { if bi_typed_kind_name(kind) == name { return .Some(kind) } }
+    .None
+}
+
+/// An error with this name: of the class of the language that is called so, if there is one.
+priv fn clone_error(mut vm: Vm, named: Slot, message: Slot) -> Option<Slot> needs { Js } {
+    let name = js_to_text(mut vm, named)?
+    let is_many = name == "AggregateError"
+    let is_known = is_many || one_of(ERROR_NAMES, name)
+    let text = if val_is_undef(message) { ATOM_EMPTY } else { ops_to_string(mut vm, message)? }
+    let made = vm_make_error(mut vm, if is_known { name } else { "Error" }, str_get_utf8(vm.strs, text))
+    vm_hold(mut vm, made)
+    if val_is_undef(message) { let _ = obj_delete_prop(mut vm.heap, val_as_id(made), ATOM_MESSAGE, false) } else {
+        // The units of a string need not be text.
+        put_hidden(mut vm, made, "message", val_str(text))
+    }
+    if is_many { put_hidden(mut vm, made, "errors", js_array(mut vm, [])) }
+    if !is_known { lib_put(mut vm, val_as_id(made), "name", named) }
+    .Some(made)
+}

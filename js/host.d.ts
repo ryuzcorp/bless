@@ -53,7 +53,15 @@ declare class URLSearchParams {
   forEach(callback: (value: string, key: string, parent: URLSearchParams) => void): void;
   [Symbol.iterator](): IterableIterator<[string, string]>;
 }
-declare function structuredClone<T>(value: T): T;
+declare function structuredClone<T>(value: T, options?: { transfer?: Iterable<unknown> } | null): T;
+interface MessagePort extends EventTarget {
+  onmessage: EventListener | null;
+  postMessage(message: unknown, options?: Iterable<unknown> | { transfer?: Iterable<unknown> }): void;
+  start(): void;
+  close(): void;
+}
+declare const MessagePort: { readonly prototype: MessagePort };
+declare class MessageChannel { readonly port1: MessagePort; readonly port2: MessagePort }
 declare function atob(text: string): string;
 declare function btoa(text: string): string;
 /// Base64 and hex on bytes: the VM's own, beyond TypeScript's `ESNext` library.

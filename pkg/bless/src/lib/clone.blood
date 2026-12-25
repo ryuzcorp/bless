@@ -1,0 +1,254 @@
+/// `structuredClone`, and what posts messages does with them: a copy of a value, of which some parts may be handed over instead.
+namespace ps
+
+/// How deep a copy may go where nothing says that there is room for more.
+priv const CLONE_DEPTH: u32 = 1000
+
+priv const CLONE_ENCODE: i64 = 0
+priv const CLONE_DECODE: i64 = 1
+priv const CLONE_ERROR: i64 = 2
+priv const CLONE_PUBLIC: i64 = 3
+priv const CLONE_PORTS: i64 = 4
+priv const CLONE_PORT_NEW: i64 = 5
+priv const CLONE_PORT_DO: i64 = 6
+priv const CLONE_PORT_TURN: i64 = 7
+priv const CLONE_CHANNEL_NEW: i64 = 8
+priv const CLONE_CHANNEL_GET: i64 = 9
+
+priv fn clone_data(op: i64, detail: i64) -> i64 { lib_data(LIB_CLONE, op, detail) }
+
+priv fn lib_clone_install(mut vm: Vm) {
+    let copy = bi_core_new_native(mut vm, "structuredClone", BI_LIB, clone_data(CLONE_PUBLIC, 0), 1u8, false)
+    vm_define_global(mut vm, "structuredClone", copy)
+    messages_install(mut vm)
+}
+
+/// A host may have `inTurn(run)`, which gives a message its turn, and `copy(object)`, which copies an object of the runtime.
+priv fn lib_clone_open(mut vm: Vm, host: Slot) -> Slot {
+    js_keep(mut vm, "clone host", host)
+    let out = js_object(mut vm)
+    for (name, op, detail, length) in [("encode", CLONE_ENCODE, 0i64, 2u8), ("decode", CLONE_DECODE, 0, 2u8), ("makeError", CLONE_ERROR, 0, 2u8), ("structuredClone", CLONE_PUBLIC, 0, 1u8), ("newState", CLONE_PORTS, PORTS_NEW_STATE, 0u8), ("newPort", CLONE_PORTS, PORTS_NEW, 1u8), ("stateOf", CLONE_PORTS, PORTS_STATE_OF, 1u8), ("pass", CLONE_PORTS, PORTS_PASS, 2u8)] {
+        lib_put_function(mut vm, out, name, clone_data(op, detail), length)
+    }
+    val_obj(out)
+}
+
+priv fn lib_clone(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    match op {
+        CLONE_ENCODE => clone_encode(mut vm, first, bi_core_arg(args, 1))
+        CLONE_DECODE => clone_decode(mut vm, first, bi_core_arg(args, 1))
+        CLONE_ERROR => clone_error(mut vm, first, bi_core_arg(args, 1)) ?? SLOT_UNDEF
+        CLONE_PUBLIC => {
+            if args.is_empty() { vm_throw_type(mut vm, "structuredClone requires 1 argument"); return SLOT_UNDEF }
+            let transfer = js_option(mut vm, bi_core_arg(args, 1), "transfer") ?? return SLOT_UNDEF
+            let (value, _) = clone_for(mut vm, first, if val_is_nullish(transfer) { [] } else { js_list(mut vm, transfer) ?? return SLOT_UNDEF }, SLOT_UNDEF) ?? return SLOT_UNDEF
+            value
+        }
+        CLONE_PORTS => ports_do(mut vm, detail, args)
+        CLONE_PORT_NEW => { let _ = lib_illegal(mut vm); SLOT_UNDEF }
+        CLONE_PORT_DO => port_do(mut vm, this_val, detail, args)
+        CLONE_PORT_TURN => port_turn(mut vm, first)
+        CLONE_CHANNEL_NEW => channel_new(mut vm, is_new)
+        _ => js_field(vm, js_this(mut vm, this_val, CLASS_CHANNEL) ?? return SLOT_UNDEF, detail.to_u64())
+    }
+}
+
+priv fn lib_illegal(mut vm: Vm) -> Slot { vm_throw_type(mut vm, "Illegal constructor"); SLOT_UNDEF }
+
+/// A copy of `value`, and new ports for those that are handed over in `transfer`. `sender` cannot hand over itself.
+priv fn clone_for(mut vm: Vm, value: Slot, transfer: Vec<Slot>, sender: Slot) -> Option<(Slot, Vec<Slot>)> needs { Js } {
+    let known = Map.new<u32, Slot>()
+    let buffers: Vec<Slot> = []
+    let ports: Vec<Slot> = []
+    for one in transfer {
+        if !val_is_obj(one) { return clone_error_of(mut vm, "Found invalid value in transferList.") }
+        if one == sender { return clone_error_of(mut vm, "Transfer list contains source port") }
+        if known.lookup(val_as_id(one)) is .Some(_) { return clone_error_of(mut vm, "Transfer list contains duplicate ${if js_has_bytes(vm, one) { "ArrayBuffer" } else { "MessagePort" }}") }
+        if vm_obj_kind(vm, val_as_id(one)) == KIND_STORAGE {
+            if vm.heap.storages[vm.heap.objs[val_as_id(one)].payload.to_u64()].detached { return clone_detached(mut vm) }
+            buffers.push(one)
+        } else if port_is_open(mut vm, one) { ports.push(one) } else { return clone_error_of(mut vm, "Found invalid value in transferList.") }
+        known.insert(val_as_id(one), one)
+    }
+    if buffers.len() == 1 && ports.is_empty() && value == buffers[0] { return .Some((buffer_take(mut vm, value)?, [])) }
+    // What is handed over leaves its owner only once nothing can fail any more.
+    for one in buffers { let copy = clone_buffer(mut vm, one); known.insert(val_as_id(one), copy) }
+    let moved: Vec<Slot> = []
+    for one in ports {
+        let to = port_new(mut vm, port_state_new(mut vm))?
+        known.insert(val_as_id(one), to)
+        moved.push(to)
+    }
+    let made = clone_any(mut vm, mut known, value, 0)?
+    for one in buffers { let _ = buffer_take(mut vm, one)? }
+    for i in 0..ports.len() { port_move(mut vm, ports[i], moved[i]) }
+    .Some((made, moved))
+}
+
+/// What `transfer()` answers.
+priv fn buffer_take(mut vm: Vm, buffer: Slot) -> Option<Slot> needs { Js } {
+    let made = bi_typed_ab_transfer(mut vm, buffer, [], "transfer")
+    if vm.has_exception { .None } else { .Some(made) }
+}
+
+priv fn clone_buffer(mut vm: Vm, buffer: Slot) -> Slot {
+    let store = vm.heap.objs[val_as_id(buffer)].payload.to_u64()
+    let bytes = vm.heap.storages[store].data.clone()
+    let (made, id) = bi_typed_new_buffer(mut vm, move bytes)
+    vm.heap.storages[made.to_u64()].max_len = vm.heap.storages[store].max_len
+    vm_hold(mut vm, val_obj(id))
+    val_obj(id)
+}
+
+priv fn clone_any(mut vm: Vm, mut known: Map<u32, Slot>, value: Slot, depth: u32) -> Option<Slot> needs { Js } {
+    if val_is_sym(value) || js_is_function(vm, value) { return clone_refused(mut vm, value) }
+    if !val_is_obj(value) { return .Some(value) }
+    let id = val_as_id(value)
+    if known.lookup(id) is .Some(found) { return .Some(found) }
+    if depth > CLONE_DEPTH && depth > vm.limits.max_native_depth * 2 { vm_throw_range(mut vm, "Maximum call stack size exceeded"); return .None }
+    let kind = vm_obj_kind(vm, id)
+    if kind == KIND_ARRAY { return clone_array(mut vm, mut known, value, depth) }
+    if kind == KIND_MAP || kind == KIND_SET {
+        let made = if kind == KIND_MAP { heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32()) } else { heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32()) }
+        vm_hold(mut vm, val_obj(made))
+        known.insert(id, val_obj(made))
+        for (key, item) in clone_entries(vm, id) {
+            let (to, of) = (clone_any(mut vm, mut known, key, depth + 1)?, clone_any(mut vm, mut known, item, depth + 1)?)
+            omap_heap_set(mut vm.heap, vm.heap.objs[made].payload, vm.strs, to, of)
+        }
+        return .Some(val_obj(made))
+    }
+    if kind == KIND_ORDINARY {
+        if clone_is_platform(mut vm, value)? { return clone_foreign(mut vm, mut known, value) }
+        let made = js_object(mut vm)
+        vm_hold(mut vm, val_obj(made))
+        known.insert(id, val_obj(made))
+        clone_members(mut vm, mut known, value, val_obj(made), depth)?
+        return .Some(val_obj(made))
+    }
+    let made = clone_leaf(mut vm, mut known, value, kind, depth)?
+    vm_hold(mut vm, made)
+    known.insert(id, made)
+    if kind == KIND_ERROR && !clone_is_dom(mut vm, value) && js_own(mut vm, value, "cause") is .Some(cause) {
+        let copy = clone_any(mut vm, mut known, cause, depth + 1)?
+        put_hidden(mut vm, made, "cause", copy)
+    }
+    .Some(made)
+}
+
+/// What contains nothing, or only a buffer.
+priv fn clone_leaf(mut vm: Vm, mut known: Map<u32, Slot>, value: Slot, kind: u8, depth: u32) -> Option<Slot> needs { Js } {
+    let payload = vm.heap.objs[val_as_id(value)].payload.to_u64()
+    if kind == KIND_DATE { return .Some(val_obj(heap_alloc_date(mut vm.heap, vm.protos.date_proto.to_i32(), vm.heap.dates[payload]))) }
+    if kind == KIND_REGEXP {
+        // It starts at 0 again: `lastIndex` is not a part of the value.
+        let from = vm.heap.regexps[payload]
+        return .Some(val_obj(heap_alloc_regexp(mut vm.heap, vm.protos.regexp_proto.to_i32(), from.pattern, from.flags)))
+    }
+    if kind == KIND_BOXED_PRIM && !val_is_sym(vm.heap.boxed_prims[payload]) { return .Some(val_obj(ops_to_object(mut vm, vm.heap.boxed_prims[payload])?)) }
+    if kind == KIND_STORAGE { return if !clone_descends(vm, value, vm.protos.array_buffer_proto) {
+        // It is shared, and there is one thread.
+        .Some(value)
+    } else if vm.heap.storages[payload].detached { clone_detached(mut vm) } else { .Some(clone_buffer(mut vm, value)) } }
+    if bi_typed_view_of(vm, val_as_id(value)) is .Some(view) {
+        let buffer = clone_any(mut vm, mut known, js_get(mut vm, value, "buffer")?, depth + 1)?
+        let args: Vec<Slot> = [buffer, val_num(view.byte_offset.to_f64())]
+        if !view.tracks { args.push(val_num((if view.elem_kind == ELEM_DATA_VIEW { view.byte_len } else { view.elem_len }).to_f64())) }
+        let made = if view.elem_kind == ELEM_DATA_VIEW { bi_typed_dv_construct(mut vm, args, true) } else { bi_typed_ta_construct(mut vm, view.elem_kind, args, true) }
+        return if vm.has_exception { .None } else { .Some(made) }
+    }
+    if kind == KIND_ERROR {
+        let name = js_to_text(mut vm, js_get(mut vm, value, "name")?)?
+        let message = js_own(mut vm, value, "message") ?? SLOT_UNDEF
+        if clone_is_dom(mut vm, value) { return .Some(js_dom_error(mut vm, name, js_to_text(mut vm, message)?)) }
+        let kind_of = js_text(mut vm, if one_of(ERROR_NAMES, name) { name } else { "Error" })
+        let made = clone_error(mut vm, kind_of, message)?
+        put_hidden(mut vm, made, "stack", js_get(mut vm, value, "stack")?)
+        return .Some(made)
+    }
+    clone_foreign(mut vm, mut known, value)
+}
+
+priv fn clone_array(mut vm: Vm, mut known: Map<u32, Slot>, value: Slot, depth: u32) -> Option<Slot> needs { Js } {
+    let length = bi_arr_len_ok(mut vm, value)?
+    let made = val_obj(bi_arr_new_len(mut vm, length)?)
+    vm_hold(mut vm, made)
+    known.insert(val_as_id(value), made)
+    if !bi_arr_is_dense(vm, value) || !bi_arr_is_dense(vm, made) { clone_members(mut vm, mut known, value, made, depth)?; return .Some(made) }
+    for i in 0..length {
+        let item = bi_arr_get(mut vm, value, i)
+        if vm.has_exception { return .None }
+        if item == SLOT_UNINIT { continue }
+        let copy = clone_any(mut vm, mut known, item, depth + 1)?
+        array_put(mut vm, made, i, copy)
+    }
+    if vm.heap.objs[val_as_id(value)].props.len() > 0 {
+        for key in obj_own_keys(vm.heap, val_as_id(value), false, false) { clone_member(mut vm, mut known, value, made, key.key, depth)? }
+    }
+    .Some(made)
+}
+
+priv fn clone_members(mut vm: Vm, mut known: Map<u32, Slot>, from: Slot, to: Slot, depth: u32) -> Option<()> needs { Js } {
+    for key in clone_keys(mut vm, val_as_id(from))? { clone_member(mut vm, mut known, from, to, key, depth)? }
+    .Some(())
+}
+
+priv fn clone_member(mut vm: Vm, mut known: Map<u32, Slot>, from: Slot, to: Slot, key: u32, depth: u32) -> Option<()> needs { Js } {
+    let item = js_get_key(mut vm, from, key, false)?
+    let copy = clone_any(mut vm, mut known, item, depth + 1)?
+    if vm_obj_kind(vm, val_as_id(to)) == KIND_ARRAY { return if ops_set_prop(mut vm, to, key, false, copy) { .Some(()) } else { .None } }
+    obj_define_prop(mut vm.heap, val_as_id(to), key, false, copy, PROP_DEFAULT)
+    .Some(())
+}
+
+/// Whether an object of the program's own making is of a class of the runtime, which is among the globals under the name of its tag.
+priv fn clone_is_platform(mut vm: Vm, value: Slot) -> Option<bool> needs { Js } {
+    let tag = js_get_key(mut vm, value, SYM_TO_STRING_TAG, true)?
+    if !val_is_str(tag) || lib_text(vm, tag) == "Object" { return .Some(false) }
+    let class = vm.globals.lookup(js_key(mut vm, lib_text(vm, tag))) ?? return .Some(false)
+    if !val_is_obj(class) || !js_is_function(vm, class) { return .Some(false) }
+    let proto = js_own(mut vm, class, "prototype") ?? return .Some(false)
+    .Some(val_is_obj(proto) && clone_descends(vm, value, val_as_id(proto)))
+}
+
+priv fn clone_host(mut vm: Vm, name: str) -> Slot {
+    let host = js_kept(mut vm, "clone host")
+    if val_is_obj(host) { js_own(mut vm, host, name) ?? SLOT_UNDEF } else { SLOT_UNDEF }
+}
+
+/// An object of the runtime.
+priv fn clone_foreign(mut vm: Vm, mut known: Map<u32, Slot>, value: Slot) -> Option<Slot> needs { Js } {
+    // Nobody can write to the bytes of either.
+    let made = if js_record(vm, value, CLASS_BLOB) is .Some(_) { blob_share(mut vm, value) } else {
+        if vm_obj_kind(vm, val_as_id(value)) == KIND_WASM_MODULE { vm_throw(mut vm, vm_make_error(mut vm, "Error", "Unable to deserialize cloned data.")); return .None }
+        let copy = clone_host(mut vm, "copy")
+        if js_is_function(vm, copy) { js_call(mut vm, copy, SLOT_UNDEF, [value])? } else { SLOT_UNDEF }
+    }
+    if !val_is_obj(made) { return clone_refused(mut vm, value) }
+    known.insert(val_as_id(value), made)
+    .Some(made)
+}
+
+priv fn clone_error_of<T>(mut vm: Vm, message: str) -> Option<T> {
+    vm_throw(mut vm, js_dom_error(mut vm, "DataCloneError", message))
+    .None
+}
+
+priv fn clone_detached<T>(mut vm: Vm) -> Option<T> { clone_error_of(mut vm, "An ArrayBuffer is detached and could not be cloned.") }
+
+/// The `DataCloneError` about a value.
+priv fn clone_refused<T>(mut vm: Vm, value: Slot) -> Option<T> needs { Js } {
+    let what = ""
+    if val_is_obj(value) && !js_is_function(vm, value) {
+        let tag = js_get_key(mut vm, value, SYM_TO_STRING_TAG, true)?
+        let shown = if val_is_str(tag) { lib_text(vm, tag) } else { "" }
+        let is_of_language = shown == "" || shown == "Object" || shown == "Promise"
+        for (part, at_start) in [("Weak", true), ("Finalization", true), ("WebAssembly", true), ("Generator", false), ("Iterator", false), ("Buffer", false)] { if if at_start { shown.starts_with(part) } else { shown.ends_with(part) } { is_of_language = true } }
+        if !is_of_language && (vm_obj_kind(vm, val_as_id(value)) != KIND_ORDINARY || clone_is_platform(mut vm, value)?) {
+            return clone_error_of(mut vm, "Could not serialize object of type \"${shown}\". This type does not support serialization.")
+        }
+        what = "#<${clone_class_name(mut vm, value)?}>"
+    } else if val_is_sym(value) { what = vm_sym_text(vm, val_as_id(value)) } else { what = js_to_text(mut vm, value)? }
+    clone_error_of(mut vm, "${what} could not be cloned.")
+}
