@@ -29,6 +29,8 @@ diff <(echo 'in 2') <(echo 'console.log("in", 1 + 1)' | ../../../bin/bless -) ||
 diff <(echo "[ 'a', 'b' ] undefined") <(../../../bin/bless -e 'console.log(process.argv.slice(1), typeof require)' a b) || failed=1
 diff <(echo "[eval]") <(../../../bin/bless --input-type=commonjs -e 'console.log(__filename)') || failed=1
 diff <(echo "function") <(../../../bin/bless -p 'typeof require') || failed=1
+# Node ends its own process over this one.
+diff <(echo 'still here true') <(../../../bin/bless own/gone.mjs) || failed=1
 status=0; ../../../bin/bless -e 'await new Promise(() => {})' 2>/dev/null || status=$?
 [[ $status == 13 ]] || { echo "an await that never ends: $status, not 13"; failed=1; }
 exit $failed

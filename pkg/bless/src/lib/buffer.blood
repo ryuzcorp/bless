@@ -130,6 +130,7 @@ priv fn lib_buffer(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<S
     }
     let numbers: Vec<f64> = []
     for i in 2..6u64 { numbers.push(lib_whole(mut vm, args, i, 0.0) ?? return SLOT_UNDEF) }
+    if !buf_is_there(vm, at) || !buf_is_there(vm, other) { return buf_gone(mut vm) }
     if op == BUF_COPY {
         let to = other.from + buf_clamp(numbers[0], other.len())
         let from = at.from + buf_clamp(numbers[1], at.len())
@@ -173,10 +174,17 @@ priv fn buf_range(mut vm: Vm, value: Slot) -> Option<Bytes> needs { ps.Host, ps.
         let _ = lib_wrong_type(mut vm, "buffer", "Buffer", value)
         return .None
     }
-    let why: Vec<Slot> = [lib_string(mut vm, "Cannot validate on a detached buffer")]
-    let _ = lib_fail(mut vm, "ERR_INVALID_STATE", why)
+    let _ = buf_gone(mut vm)
     .None
 }
+
+priv fn buf_gone(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let why: Vec<Slot> = [lib_string(mut vm, "Cannot validate on a detached buffer")]
+    lib_fail(mut vm, "ERR_INVALID_STATE", why)
+}
+
+/// To be asked after every conversion of an argument: that may run code of the program, which can hand the buffer over.
+priv fn buf_is_there(vm: Vm, at: Bytes) -> bool { at.to <= vm.heap.storages[at.store].data.len() }
 
 /// The first place where they differ, eight bytes at a time.
 priv fn buf_compare(a: [u8], b: [u8]) -> f64 {
@@ -193,6 +201,7 @@ priv fn buf_compare(a: [u8], b: [u8]) -> f64 {
 /// `args[2]` is where the search begins, from the end if it is below zero. `unit` is 2 where only every other byte begins a character.
 priv fn buf_find(mut vm: Vm, at: Bytes, sought: [u8], args: Vec<Slot>, unit: u64, forward: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let .Some(offset) = lib_whole(mut vm, args, 2, 0.0) else { return SLOT_UNDEF }
+    if !buf_is_there(vm, at) { return buf_gone(mut vm) }
     let len = at.len().to_f64()
     let size = sought.len().to_f64()
     let from = if offset < 0.0 { if offset + len >= 0.0 { len + offset } else if forward || size == 0.0 { 0.0 } else { -1.0 } } else if offset + size <= len { offset } else if size == 0.0 { len } else if forward { -1.0 } else { len - 1.0 }
@@ -256,6 +265,7 @@ priv fn buf_fill(mut vm: Vm, at: Bytes, args: Vec<Slot>) -> f64 needs { ps.Host,
         [(val_to_int32(ops_to_number(mut vm, value) ?? return 0.0) & 255).to_u8()]
     }
     if given.is_empty() { return -1.0 }
+    if !buf_is_there(vm, part) { let _ = buf_gone(mut vm); return 0.0 }
     let filled = std.num.min(given.len(), part.len())
     for i in 0..filled { vm.heap.storages[part.store].data[part.from + i] = given[i] }
     // What is there already goes behind itself, twice as much each time.
@@ -355,6 +365,7 @@ priv fn buf_slice(mut vm: Vm, encoding: i64, this_val: Slot, args: Vec<Slot>) ->
     let .Some(whole) = buf_range(mut vm, this_val) else { return SLOT_UNDEF }
     let .Some(from) = lib_whole(mut vm, args, 0, 0.0) else { return SLOT_UNDEF }
     let .Some(end) = lib_whole(mut vm, args, 1, whole.len().to_f64()) else { return SLOT_UNDEF }
+    if !buf_is_there(vm, whole) { return buf_gone(mut vm) }
     let to = if end > from { end } else { from }
     if from < 0.0 || to > whole.len().to_f64() {
         let _ = lib_fail(mut vm, "ERR_INDEX", [val_num(if from < 0.0 { from } else { to })])
@@ -395,6 +406,7 @@ priv fn buf_write(mut vm: Vm, encoding: i64, target: Slot, args: Vec<Slot>, is_c
     let len = whole.len().to_f64()
     let .Some(offset) = lib_whole(mut vm, args, 1, 0.0) else { return SLOT_UNDEF }
     let .Some(length) = lib_whole(mut vm, args, 2, len) else { return SLOT_UNDEF }
+    if !buf_is_there(vm, whole) { return buf_gone(mut vm) }
     if !is_checked && (offset < 0.0 || offset > len) { return lib_fail(mut vm, "ERR_BUFFER_OUT_OF_BOUNDS", [lib_string(mut vm, "offset")]) }
     if !is_checked && length < 0.0 { return lib_fail(mut vm, "ERR_BUFFER_OUT_OF_BOUNDS", [lib_string(mut vm, "length")]) }
     let room = whole.part(offset, offset + length)
@@ -522,6 +534,7 @@ priv fn buf_write_number(mut vm: Vm, how: Number, this_val: Slot, args: Vec<Slot
             if width > 4 { bits = bits | val_to_uint32((given / 4294967296.0).floor()).to_u64() << 32 }
         }
     }
+    if !buf_is_there(vm, whole) { return buf_gone(mut vm) }
     let .Some(at) = buf_place(mut vm, whole, offset, width) else { return SLOT_UNDEF }
     for i in 0..width { vm.heap.storages[at.store].data[at.from + (if how.big_endian { width - 1 - i } else { i })] = (bits >> (i * 8) & 255).to_u8() }
     val_num((at.to - whole.from).to_f64())
