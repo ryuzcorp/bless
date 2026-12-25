@@ -387,7 +387,18 @@ const _secretBits = ({ name, hash, length }: KeyAlgorithm): number => {
   return length === 128 || length === 192 || length === 256 ? length : _refuse("OperationError", "An AES key has 128, 192 or 256 bits");
 };
 
-const _generateKey = (algorithm: KeyAlgorithm, extractable: unknown, usages: string[]): CryptoKey | { privateKey: CryptoKey; publicKey: CryptoKey } => {
+/// A prime for a new RSA key. How long that takes is chance, so other work gets its turn in between.
+const _newPrime = async (bits: unknown): Promise<Uint8Array> => {
+  const seed = _random(32);
+  for (let count = 0; ; count++) {
+    const found = _tryCrypto("searchPrime", seed, bits, count);
+    await new Promise((resolve) => { setTimeout(resolve as TimerFn, 0); });
+    if (found instanceof Uint8Array) return found;
+    if (found === null) _refuse("OperationError", "An RSA key has 2048 to 4096 bits, in steps of 128");
+  }
+};
+
+const _generateKey = async (algorithm: KeyAlgorithm, extractable: unknown, usages: string[]): Promise<CryptoKey | { privateKey: CryptoKey; publicKey: CryptoKey }> => {
   const { name } = algorithm;
   const types = _USAGES[name];
   if (types.secret) {
@@ -400,7 +411,8 @@ const _generateKey = (algorithm: KeyAlgorithm, extractable: unknown, usages: str
   if (group === "RSA") {
     if ((algorithm.publicExponent as Uint8Array).toHex().replace(/^0+/, "") !== "10001") _refuse("OperationError", "The exponent must be 65537");
     if (own.length === 0) _refuse("SyntaxError", "A key needs a use");
-    const made = _crypto("newRsa", _NOTHING, algorithm.modulusLength, _random(32)), numbers: Uint8Array[] = [];
+    const bits = algorithm.modulusLength;
+    const made = _crypto("newRsa", await _newPrime(bits), bits, await _newPrime(bits)), numbers: Uint8Array[] = [];
     for (let at = 0; at < made.length;) {
       const end = at + 2 + made[at] * 256 + made[at + 1];
       numbers.push(made.slice(at + 2, end));

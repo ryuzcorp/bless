@@ -7,4 +7,4 @@ blood pkg fetch
 blood check
 # A warning fails, advice does not. The packages that came from elsewhere keep their own style.
 blood lint wasm intl crypto compress wasm_spec test262
-blood test --engine native pkg/veia pkg/regex pkg/wasm pkg/intl pkg/crypto pkg/compress
+blood test --engine native pkg/veia pkg/regex pkg/rsa pkg/wasm pkg/intl pkg/crypto pkg/compress

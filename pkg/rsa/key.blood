@@ -4,9 +4,9 @@ namespace rsa
 /// The only public exponent that new keys get.
 priv const NEW_E: u64 = 65537
 /// Candidates for primes are first tried with what fits below this.
-priv const SIEVE: u64 = 2048
-/// How far to look from one random number before taking another.
-priv const SPAN: u64 = 65536
+priv const SIEVE: u64 = 65536
+/// How far one search looks from its random number: about 50 tests, which find a prime half of the time.
+priv const SPAN: u64 = 1024
 
 /// What the files from `tls` know of its types.
 @derive(Eq, Show, Copy)
@@ -71,29 +71,53 @@ pub fn public_op(n: [u8], e: [u8], block: [u8]) -> Option<Vec<u8>> {
 // New keys
 // ---------------------------------------------------------------------------
 
-/// The hashes of a seed and a count.
-priv struct Random { seed: [u8; 32], count: u64 }
-
-priv fn Random.number(mut r: Random, limbs: u64) -> [u64; 66] {
+/// A random number of `limbs` limbs: hashes of a seed and which number it is.
+priv fn random_number(seed: [u8; 32], count: u64, limbs: u64) -> [u64; 66] {
     let out: [u64; 66] = [0; 66]
     for i in 0..limbs {
-        let bytes: [u8; 40] = [0; 40]
-        for at in 0..32 { bytes[at] = r.seed[at] }
-        r.count += 1
-        std.bytes.store_u64_be_slice(mut bytes, 32, r.count)
+        let bytes: [u8; 48] = [0; 48]
+        for at in 0..32 { bytes[at] = seed[at] }
+        std.bytes.store_u64_be_slice(mut bytes, 32, count)
+        std.bytes.store_u64_be_slice(mut bytes, 40, i)
         out[i] = be64(std.crypto.sha256(bytes), 0)
     }
     out
 }
 
-/// A new key of 2048 to 4096 bits from 32 random bytes.
-pub fn generate(bits: u64, seed: [u8; 32]) -> Option<Numbers> {
-    if bits < 2048 || bits > 4096 || bits % 128 != 0 { return .None }
-    let k = bits / 128
-    let random = Random { seed, count: 0 }
+/// The limbs of each prime of a key of 2048 to 4096 bits.
+priv fn prime_limbs(bits: u64) -> Option<u64> { if bits < 2048 || bits > 4096 || bits % 128 != 0 { .None } else { .Some(bits / 128) } }
+
+pub enum Search { Found { prime: Vec<u8> }, Nothing }
+
+/// Looks for a prime of a new key near the random number `count` that `seed` gives. How many searches it takes to find
+/// one is chance, so the caller can do something else between two of them.
+pub fn search(bits: u64, seed: [u8; 32], count: u64) -> Option<Search> {
+    let k = prime_limbs(bits)?
+    // With its two highest bits set, a product of two has all of its bits.
+    let start = random_number(seed, count, k)
+    start[k - 1] = start[k - 1] | (3u64 << 62)
+    start[0] = start[0] | 1
     let small = small_primes()
-    let p = prime(mut random, small, k)
-    let q = prime(mut random, small, k)
+    let rests: Vec<u64> = []
+    for by in small { rests.push(remainder(start, k, by)) }
+    let off: u64 = 0
+    while off < SPAN {
+        if !divides_one(small, rests, off) {
+            let x = start
+            if add(mut x, k, off) && remainder(x, k, NEW_E) != 1 && is_prime(x, k) { return .Some(.Found { prime: magnitude(x, k) }) }
+        }
+        off += 2
+    }
+    .Some(.Nothing)
+}
+
+/// The key of two primes that `search` found.
+pub fn key_of(bits: u64, first: [u8], second: [u8]) -> Option<Numbers> {
+    let k = prime_limbs(bits)?
+    if first.len != 8 * k || second.len != 8 * k || std.crypto.ct_eq(first, second) { return .None }
+    let (p, q): ([u64; 66], [u64; 66]) = ([0; 66], [0; 66])
+    mont_load_be(mut p, first)
+    mont_load_be(mut q, second)
     let n: [u64; 66] = [0; 66]
     rsa_ct_mul_big(mut n, p, q, k, k)
     let (p1, q1) = (p, q)
@@ -116,40 +140,44 @@ pub fn generate(bits: u64, seed: [u8; 32]) -> Option<Numbers> {
     })
 }
 
-/// A random prime of `k` limbs with its two highest bits set, so that a product of two has all of its bits.
-priv fn prime(mut random: Random, small: [u64], k: u64) -> [u64; 66] {
-    loop {
-        let start = random.number(k)
-        start[k - 1] = start[k - 1] | (3u64 << 62)
-        start[0] = start[0] | 1
-        let rests: Vec<u64> = []
-        for by in small { rests.push(remainder(start, k, by)) }
-        let off: u64 = 0
-        while off < SPAN {
-            if !divides_one(small, rests, off) {
-                let x = start
-                if add(mut x, k, off) && remainder(x, k, NEW_E) != 1 && is_prime(x, k) { return x }
-            }
-            off += 2
-        }
-    }
-}
-
 priv fn divides_one(small: [u64], rests: [u64], off: u64) -> bool {
     for i in 0..small.len() { if (rests[i] + off) % small[i] == 0 { return true } }
     false
 }
 
 priv fn is_prime(x: [u64; 66], k: u64) -> bool {
-    let rr: [u64; 66] = [0; 66]
     let n0 = mont_n0inv(x[0])
+    if !passes_two(x, k, n0) { return false }
+    let rr: [u64; 66] = [0; 66]
     rsa_ct_rr(mut rr, x, k)
-    // One quick test sorts out nearly all of the others.
-    let (two, less, out): ([u64; 66], [u64; 66], [u64; 66]) = ([0; 66], x, [0; 66])
-    two[0] = 2
-    let _ = rsa_ct_minus_one(mut less, k)
-    rsa_ct_exp_mod(mut out, two, less, x, k, rr, n0)
-    rsa_ct_is_one(out) && rsa_ct_probable_prime(x, k, rr, n0)
+    rsa_ct_probable_prime(x, k, rr, n0)
+}
+
+/// Whether two to the power of `x - 1` is one, which sorts out nearly all numbers that are no primes. Multiplying by two
+/// is adding, so this takes only the squares of the full test. In constant time, for the one that is kept.
+priv fn passes_two(x: [u64; 66], k: u64, n0: u64) -> bool {
+    let (t, w): ([u64; 66], [u64; 133]) = ([0; 66], [0; 133])
+    // One as the squares have it: 2^(64k) modulo x, whose highest bit is set.
+    let one: [u64; 66] = [0; 66]
+    let zero: [u64; 66] = [0; 66]
+    let _ = mont_sub_into(mut one, zero, x, k)
+    let (acc, square, twice) = (one, zero, zero)
+    for step in 0..64 * k {
+        let at = 64 * k - 1 - step
+        rsa_ct_sqr_scratch(mut square, acc, x, k, n0, mut t, mut w)
+        twice = square
+        mont_double_mod(mut twice, x, mut t, k)
+        // The lowest bit of x - 1 is not set.
+        let bit = if at == 0 { 0 } else { (x[at >> 6] >> (at & 63)) & 1 }
+        mont_select_into(bit, mut acc, twice, square, k)
+    }
+    let same = mont_eq(acc, one, k)
+    rsa_ct_wipe(mut acc)
+    rsa_ct_wipe(mut square)
+    rsa_ct_wipe(mut twice)
+    rsa_ct_wipe(mut t)
+    std.mem.volatile_zero_slice(mut w)
+    same
 }
 
 priv fn small_primes() -> Vec<u64> {
