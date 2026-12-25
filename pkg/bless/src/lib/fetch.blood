@@ -1,0 +1,282 @@
+/// `fetch`: a request sent with the client of `node:http`, its answer as a `Response`. See `fetch_types.blood`.
+namespace ps
+
+// One call of `fetch`. The first fields are those of its request.
+priv const FETCH_PROMISE: u64 = 18
+priv const FETCH_SENT: u64 = 19
+/// The answer as Node has it, once it came.
+priv const FETCH_ANSWER: u64 = 20
+priv const FETCH_HOPS: u64 = 21
+priv const FETCH_ABORT: u64 = 22
+priv const FETCH_FIELDS: u64 = 23
+
+/// How often a request may be sent on, as in browsers.
+priv const FETCH_MOST_HOPS: i32 = 20
+
+// What happened to a request that was sent.
+priv const FETCH_CAME: i64 = 0
+priv const FETCH_WENT_WRONG: i64 = 1
+priv const FETCH_ABORTED: i64 = 2
+priv const FETCH_OVER: i64 = 3
+priv const FETCH_GIVES: i64 = 4
+priv const FETCH_MORE: i64 = 5
+priv const FETCH_NOT_GIVEN: i64 = 6
+priv const FETCH_IGNORED: i64 = 7
+
+/// `host` has the classes that the program may not have replaced, `request(address, options)` which sends, and
+/// `unpacked(answer, encoding)`, a stream of what an answer had before it was compressed.
+priv fn lib_fetch_open(mut vm: Vm, host: Slot) -> Slot {
+    for name in ["ReadableStream", "Headers", "URL", "AbortSignal", "isDisturbed", "JSON.parse", "JSON.stringify", "Math.random", "request", "unpacked"] {
+        js_keep(mut vm, if name == "request" { "fetch request" } else { name }, js_own(mut vm, host, name) ?? SLOT_UNDEF)
+    }
+    let out = js_object(mut vm)
+    fetch_install_types(mut vm, out)
+    lib_put_function(mut vm, out, "fetch", fetch_data(FETCH_SEND, 0), 1u8)
+    val_obj(out)
+}
+
+priv fn lib_fetch(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if op == FETCH_SEND {
+        let made = fetch_begin(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1))
+        return if vm.has_exception { js_rejected(mut vm) } else { made }
+    }
+    if op == FETCH_STEP { return fetch_step(mut vm, detail, args) }
+    fetch_types(mut vm, op, detail, this_val, args, is_new)
+}
+
+priv fn fetch_begin(mut vm: Vm, input: Slot, init: Slot) -> Slot needs { Js } {
+    let fields = request_fields_of(mut vm, input, init) ?? return SLOT_UNDEF
+    for field in fields { vm_hold(mut vm, field) }
+    let promise = js_promise(mut vm)
+    vm_hold(mut vm, val_obj(promise))
+    for more in [val_obj(promise), SLOT_UNDEF, SLOT_UNDEF, val_int(0), SLOT_UNDEF] { fields.push(more) }
+    let follows = fields[REQUEST_SIGNAL]
+    let job = js_new(mut vm, CLASS_FETCH, false, fields) ?? return SLOT_UNDEF
+    vm_hold(mut vm, job)
+    let at = js_record(vm, job, CLASS_FETCH) ?? return SLOT_UNDEF
+    let signal = if bi_arr_is_array(vm, follows) { array_item(vm, follows, 0) } else { SLOT_UNDEF }
+    if val_is_obj(signal) {
+        let aborted = js_get(mut vm, signal, "aborted") ?? return SLOT_UNDEF
+        if ops_truthy(vm, aborted) {
+            let reason = js_get(mut vm, signal, "reason") ?? return SLOT_UNDEF
+            prom_reject(mut vm, promise, reason)
+            return val_obj(promise)
+        }
+        let told = js_closure(mut vm, "", fetch_data(FETCH_STEP, FETCH_ABORTED), [job, signal], 0u8)
+        js_set_field(mut vm, at, FETCH_ABORT, js_array(mut vm, [signal, told]))
+        let _ = js_call_method(mut vm, signal, "addEventListener", [js_name(mut vm, "abort"), told]) ?? return SLOT_UNDEF
+    }
+    fetch_send(mut vm, job, at)
+    if js_catch(mut vm) is .Some(error) { fetch_refuse(mut vm, at, "fetch failed", error) }
+    val_obj(promise)
+}
+
+priv fn fetch_refuse(mut vm: Vm, at: u64, words: str, cause: Slot) {
+    let error = fetch_error(mut vm, words, cause)
+    prom_reject(mut vm, val_as_id(js_field(vm, at, FETCH_PROMISE)), error)
+}
+
+/// Sends the request, or answers it if its address has all there is.
+priv fn fetch_send(mut vm: Vm, job: Slot, at: u64) needs { Js } {
+    let address = lib_text(vm, js_field(vm, at, REQUEST_URL))
+    if address.starts_with("data:") { return fetch_data_url(mut vm, at, address) }
+    if !address.starts_with("http:") && !address.starts_with("https:") {
+        vm_throw_type(mut vm, "unknown scheme")
+        return
+    }
+    let headers = fetch_headers(mut vm, at)
+    vm_hold(mut vm, headers)
+    let options = js_object(mut vm)
+    lib_put(mut vm, options, "method", js_field(vm, at, REQUEST_METHOD))
+    lib_put(mut vm, options, "headers", headers)
+    let text = js_field(vm, at, REQUEST_URL)
+    let sent = js_call(mut vm, js_kept(mut vm, "fetch request"), SLOT_UNDEF, [text, val_obj(options)]) ?? return
+    put_hidden(mut vm, sent, "_freesEarly", SLOT_TRUE)
+    js_set_field(mut vm, at, FETCH_SENT, sent)
+    for (event, what) in [("response", FETCH_CAME), ("error", FETCH_WENT_WRONG)] {
+        let told = js_closure(mut vm, "", fetch_data(FETCH_STEP, what), [job, sent], 1u8)
+        let _ = js_call_method(mut vm, sent, "on", [js_name(mut vm, event), told]) ?? return
+    }
+    let (bytes, stream) = (js_field(vm, at, BODY_BYTES), js_field(vm, at, BODY_STREAM))
+    let node = js_field(vm, at, BODY_NODE)
+    if !val_is_undef(node) { stream = body_stream(mut vm, at); if vm.has_exception { return } }
+    if val_is_obj(stream) {
+        let reader = js_call_method(mut vm, stream, "getReader", []) ?? return
+        return fetch_give(mut vm, [job, sent, reader])
+    }
+    let _ = js_call_method(mut vm, sent, "end", if val_is_undef(bytes) { [] } else { [bytes] })
+}
+
+/// The headers of a request with what every request has, as `node:http` takes them.
+priv fn fetch_headers(mut vm: Vm, at: u64) -> Slot needs { Js } {
+    let out = js_object(mut vm)
+    let entries = headers_entries(vm, js_field(vm, at, BODY_HEADERS))
+    for entry in entries {
+        // Those that the connection needs are not the program's to say.
+        if one_of(["connection", "content-length", "expect", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade"], entry.key) { continue }
+        let value = js_text(mut vm, bi_web_headers_join(entries, entry.key))
+        lib_put(mut vm, out, entry.key, value)
+    }
+    for (name, value) in [("accept", "*/*"), ("accept-language", "*"), ("user-agent", "bless"), ("accept-encoding", "gzip, deflate")] {
+        if !bi_web_headers_has_name(entries, name) { let text = js_text(mut vm, value); lib_put(mut vm, out, name, text) }
+    }
+    let bytes = js_field(vm, at, BODY_BYTES)
+    let method = lib_text(vm, js_field(vm, at, REQUEST_METHOD))
+    if js_has_bytes(vm, bytes) {
+        if buf_range(mut vm, bytes) is .Some(range) { lib_put(mut vm, out, "content-length", val_num((range.to - range.from).to_f64())) }
+    } else if !val_is_undef(js_field(vm, at, BODY_STREAM)) || !val_is_undef(js_field(vm, at, BODY_NODE)) { let text = js_text(mut vm, "chunked"); lib_put(mut vm, out, "transfer-encoding", text) } else if method == "POST" || method == "PUT" || method == "PATCH" { lib_put(mut vm, out, "content-length", val_int(0)) }
+    val_obj(out)
+}
+
+/// The next piece of a body that is a stream. `state` has the call, what was sent, and the reader.
+priv fn fetch_give(mut vm: Vm, state: Vec<Slot>) needs { Js } {
+    let more = js_call_method(mut vm, state[2], "read", []) ?? return
+    vm_hold(mut vm, more)
+    let (came, failed) = (js_closure(mut vm, "", fetch_data(FETCH_STEP, FETCH_GIVES), state, 1u8), js_closure(mut vm, "", fetch_data(FETCH_STEP, FETCH_NOT_GIVEN), state, 1u8))
+    let _ = js_then(mut vm, more, came, failed)
+}
+
+priv fn fetch_step(mut vm: Vm, what: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    if what == FETCH_IGNORED { return SLOT_UNDEF }
+    let job = args[0]
+    let at = js_record(vm, job, CLASS_FETCH) ?? return SLOT_UNDEF
+    let given = args[args.len() - 1]
+    if what == FETCH_ABORTED {
+        let reason = js_get(mut vm, args[1], "reason") ?? return SLOT_UNDEF
+        prom_reject(mut vm, val_as_id(js_field(vm, at, FETCH_PROMISE)), reason)
+        for on in [js_field(vm, at, FETCH_ANSWER), js_field(vm, at, FETCH_SENT)] { if val_is_obj(on) { put_hidden(mut vm, on, "_wasAborted", SLOT_TRUE); let _ = js_call_method(mut vm, on, "destroy", [reason]) ?? return SLOT_UNDEF } }
+        return SLOT_UNDEF
+    }
+    if what == FETCH_OVER {
+        let abort = js_field(vm, at, FETCH_ABORT)
+        if !val_is_obj(abort) { return SLOT_UNDEF }
+        js_set_field(mut vm, at, FETCH_ABORT, SLOT_UNDEF)
+        return js_call_method(mut vm, array_item(vm, abort, 0), "removeEventListener", [js_name(mut vm, "abort"), array_item(vm, abort, 1)]) ?? SLOT_UNDEF
+    }
+    // Of a request that was sent on, the earlier ones no longer matter.
+    if js_field(vm, at, FETCH_SENT) != args[1] { return SLOT_UNDEF }
+    if what == FETCH_WENT_WRONG || what == FETCH_NOT_GIVEN {
+        fetch_refuse(mut vm, at, "fetch failed", given)
+        if what == FETCH_NOT_GIVEN { let _ = js_call_method(mut vm, args[1], "destroy", []) }
+        return fetch_step(mut vm, FETCH_OVER, [job])
+    }
+    if what == FETCH_CAME {
+        fetch_answered(mut vm, job, at, given)
+        if js_catch(mut vm) is .Some(error) { fetch_refuse(mut vm, at, "fetch failed", error) }
+        return SLOT_UNDEF
+    }
+    let state: Vec<Slot> = [job, args[1], args[2]]
+    if what == FETCH_GIVES {
+        let done = js_get(mut vm, given, "done") ?? return SLOT_UNDEF
+        if ops_truthy(vm, done) { return js_call_method(mut vm, args[1], "end", []) ?? SLOT_UNDEF }
+        let piece = js_get(mut vm, given, "value") ?? return SLOT_UNDEF
+        if !js_has_bytes(vm, piece) {
+            vm_throw_type(mut vm, "Received non-Uint8Array chunk")
+            let error = js_catch(mut vm) ?? return SLOT_UNDEF
+            return fetch_step(mut vm, FETCH_NOT_GIVEN, [job, args[1], error])
+        }
+        let goes_on = js_call_method(mut vm, args[1], "write", [piece]) ?? return SLOT_UNDEF
+        if !ops_truthy(vm, goes_on) {
+            let later = js_closure(mut vm, "", fetch_data(FETCH_STEP, FETCH_MORE), state, 0u8)
+            return js_call_method(mut vm, args[1], "once", [js_name(mut vm, "drain"), later]) ?? SLOT_UNDEF
+        }
+    }
+    fetch_give(mut vm, state)
+    SLOT_UNDEF
+}
+
+/// An answer: the request is sent on, or the program gets a `Response`.
+priv fn fetch_answered(mut vm: Vm, job: Slot, at: u64, answer: Slot) needs { Js } {
+    let status = val_as_num(js_get(mut vm, answer, "statusCode") ?? return).to_i32()
+    let raw = js_list(mut vm, js_get(mut vm, answer, "rawHeaders") ?? return) ?? return
+    let headers = headers_make(mut vm, SLOT_UNDEF) ?? return
+    vm_hold(mut vm, headers)
+    let i = 0u64
+    while i + 1 < raw.len() { headers_append(mut vm, headers, std.text.lower(lib_text(vm, raw[i])), std.text.trim(lib_text(vm, raw[i + 1])).clone()); i += 2 }
+    let redirect = lib_text(vm, js_field(vm, at, REQUEST_FIRST_CHOICE + 3))
+    let is_moved = status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+    if is_moved && redirect != "manual" {
+        if headers_get(vm, headers, "location") is .Some(to) {
+            let ignored = js_closure(mut vm, "", fetch_data(FETCH_STEP, FETCH_IGNORED), [], 0u8)
+            let _ = js_call_method(mut vm, answer, "on", [js_name(mut vm, "error"), ignored]) ?? return
+            let _ = js_call_method(mut vm, answer, "resume", []) ?? return
+            if redirect == "error" { vm_throw_type(mut vm, "unexpected redirect"); return }
+            return fetch_sent_on(mut vm, job, at, status, to)
+        }
+    }
+    headers_freeze(mut vm, headers)
+    let words = js_get(mut vm, answer, "statusMessage") ?? return
+    let fields: Vec<Slot> = std.Vec.filled<Slot>(RESPONSE_FIELDS, SLOT_UNDEF)
+    fields[BODY_USED] = SLOT_FALSE
+    fields[BODY_HEADERS] = headers
+    fields[RESPONSE_STATUS] = val_int(status)
+    fields[RESPONSE_WORDS] = words
+    fields[RESPONSE_TYPE] = js_text(mut vm, "basic")
+    let address = lib_text(vm, js_field(vm, at, REQUEST_URL)).split("#")[0].clone()
+    fields[RESPONSE_URL] = js_text(mut vm, address)
+    fields[RESPONSE_WAS_SENT_ON] = val_bool(js_field(vm, at, FETCH_HOPS) != val_int(0))
+    for field in fields { vm_hold(mut vm, field) }
+    let stream = answer
+    let encoding = std.text.lower(headers_get(vm, headers, "content-encoding") ?? "")
+    let has_body = status != 204 && status != 205 && status != 304 && lib_text(vm, js_field(vm, at, REQUEST_METHOD)) != "HEAD"
+    if has_body && one_of(["gzip", "x-gzip", "deflate"], encoding) { stream = js_call(mut vm, js_kept(mut vm, "unpacked"), SLOT_UNDEF, [answer, js_text(mut vm, encoding)]) ?? return }
+    js_set_field(mut vm, at, FETCH_ANSWER, stream)
+    // An error is for who reads the body, and nobody has to.
+    let ignored = js_closure(mut vm, "", fetch_data(FETCH_STEP, FETCH_IGNORED), [], 0u8)
+    let _ = js_call_method(mut vm, stream, "on", [js_name(mut vm, "error"), ignored]) ?? return
+    let over = js_closure(mut vm, "", fetch_data(FETCH_STEP, FETCH_OVER), [job], 0u8)
+    let _ = js_call_method(mut vm, stream, "on", [js_name(mut vm, "close"), over]) ?? return
+    if has_body { fields[BODY_NODE] = stream } else { let _ = js_call_method(mut vm, stream, "resume", []) ?? return }
+    let response = js_new(mut vm, CLASS_FETCH_RESPONSE, false, fields) ?? return
+    prom_resolve(mut vm, val_as_id(js_field(vm, at, FETCH_PROMISE)), response)
+}
+
+/// Sends the request to where the answer says.
+priv fn fetch_sent_on(mut vm: Vm, job: Slot, at: u64, status: i32, to: str) needs { Js } {
+    let hops = val_as_num(js_field(vm, at, FETCH_HOPS)).to_i32() + 1
+    if hops > FETCH_MOST_HOPS { vm_throw_type(mut vm, "redirect count exceeded"); return }
+    let before = js_field(vm, at, REQUEST_URL)
+    let url = vm_construct(mut vm, js_kept(mut vm, "URL"), [js_text(mut vm, to), before]) ?? return
+    let was = vm_construct(mut vm, js_kept(mut vm, "URL"), [before]) ?? return
+    let href = js_get(mut vm, url, "href") ?? return
+    if !lib_text(vm, href).starts_with("http") { vm_throw_type(mut vm, "URL scheme must be a HTTP(S) scheme"); return }
+    let (origin, old) = (js_get(mut vm, url, "origin") ?? return, js_get(mut vm, was, "origin") ?? return)
+    let method = lib_text(vm, js_field(vm, at, REQUEST_METHOD))
+    let drops: Vec<str> = if same_text(vm, origin, old) { [] } else { ["authorization", "proxy-authorization", "cookie", "host"] }
+    if (status == 301 || status == 302) && method == "POST" || status == 303 && method != "GET" && method != "HEAD" {
+        js_set_field(mut vm, at, REQUEST_METHOD, js_name(mut vm, "GET"))
+        for field in [BODY_BYTES, BODY_STREAM, BODY_NODE] { js_set_field(mut vm, at, field, SLOT_UNDEF) }
+        for name in ["content-encoding", "content-language", "content-location", "content-type", "content-length"] { drops.push(name.clone()) }
+    } else if !val_is_undef(js_field(vm, at, BODY_STREAM)) { vm_throw_type(mut vm, "a body that is a stream cannot be sent twice"); return }
+    let headers = headers_make(mut vm, SLOT_UNDEF) ?? return
+    for entry in headers_entries(vm, js_field(vm, at, BODY_HEADERS)) { if !drops.contains(entry.key) { headers_append(mut vm, headers, entry.key, entry.val) } }
+    js_set_field(mut vm, at, BODY_HEADERS, headers)
+    js_set_field(mut vm, at, REQUEST_URL, href)
+    js_set_field(mut vm, at, FETCH_HOPS, val_int(hops))
+    fetch_send(mut vm, job, at)
+}
+
+/// `data:text/plain;base64,aGk=`
+priv fn fetch_data_url(mut vm: Vm, at: u64, address: str) needs { Js } {
+    let whole = address.split("#")[0].clone()
+    let cut = (try whole.find(",")).ok() ?? { vm_throw_type(mut vm, "invalid data: URL"); return }
+    let mime = std.text.trim(whole[5..cut]).clone()
+    let bytes = percent_bytes(whole[cut + 1..whole.len()])
+    let is_packed = std.text.lower(mime).ends_with("base64") && mime.contains(";")
+    if is_packed {
+        mime = std.text.trim(mime[0..mime.len() - 6]).clone()
+        if mime.ends_with(";") { mime = std.text.trim(mime[0..mime.len() - 1]).clone() }
+        bytes = buf_from_base64(bytes)
+    }
+    if mime.starts_with(";") { mime = "text/plain${mime}" }
+    if mime == "" || !mime.contains("/") { mime = "text/plain;charset=US-ASCII" }
+    let made = bytes_made(mut vm, move bytes)
+    vm_hold(mut vm, made)
+    let fields = response_fields_of(mut vm, made, SLOT_UNDEF, mime) ?? return
+    fields[RESPONSE_TYPE] = js_text(mut vm, "basic")
+    fields[RESPONSE_WORDS] = js_text(mut vm, "OK")
+    fields[RESPONSE_URL] = js_text(mut vm, whole)
+    headers_freeze(mut vm, fields[BODY_HEADERS])
+    let response = js_new(mut vm, CLASS_FETCH_RESPONSE, false, fields) ?? return
+    prom_resolve(mut vm, val_as_id(js_field(vm, at, FETCH_PROMISE)), response)
+}

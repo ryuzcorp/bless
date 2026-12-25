@@ -1,0 +1,91 @@
+/// `Blob`, `File`, `FormData`, `Request` and `Response` of `lib/form.blood` and `lib/fetch_types.blood`. What needs a network
+/// is in tests/command.
+namespace ps
+
+priv const FETCH_LIB: str = """
+const { Blob, File, FormData, parseForm } = __ps_lib('form', undefined, {});
+const lib = (more) => __ps_lib('fetch', undefined, { Headers, URL, AbortSignal, 'JSON.parse': JSON.parse, 'JSON.stringify': JSON.stringify, 'Math.random': Math.random, ...more });
+const { Request, Response } = lib();
+const thrown = (run) => { try { run(); return 'fine'; } catch (e) { return e.name + ': ' + e.message; } };
+"""
+
+test "fetch: blobs, files and forms" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let out: OutcomeData = rt_eval(mut rt, """
+${FETCH_LIB}
+const blob = new Blob(['a', new Uint8Array([98]), new Blob(['cd'])], { type: 'Text/X' });
+const part = blob.slice(-3, 3), file = new File([blob], 'n', { lastModified: 5 });
+const form = new FormData();
+form.append('a', '1'); form.append('b', blob); form.append('a', '2'); form.append('c', file, 'other');
+const kept = [...form].map(([k, v]) => k + '=' + (v.name ?? v));
+form.set('a', '3'); form.delete('b');
+return [
+  blob.size, blob.type, await part.text(), file.lastModified, file instanceof Blob, kept.join(), [...form.keys()].join(), form.get('a'), form.has('b'),
+  String(form), thrown(() => FormData()), thrown(() => new Blob(1)), thrown(() => form.append('x')), thrown(() => new Response('', { status: 1 })),
+]
+""")
+        assert out.ok
+        assert out.value_json == "[4,\"text/x\",\"bc\",5,true,\"a=1,b=blob,a=2,c=other\",\"a,c\",\"3\",false,\"[object FormData]\",\"TypeError: Class constructor FormData cannot be invoked without 'new'\",\"TypeError: The parts of a Blob must be a sequence\",\"TypeError: 2 arguments required, but only 1 present.\",\"RangeError: init[\\\"status\\\"] must be in the range of 200 to 599, inclusive.\"]"
+    }
+}
+
+test "fetch: a form as a body, there and back" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let out: OutcomeData = rt_eval(mut rt, """
+${FETCH_LIB}
+const form = new FormData();
+form.append('q\\"\\n', 'x\\ny'); form.append('empty', ''); form.append('f', new File([new Uint8Array([0, 13, 10, 45, 45])], 'ü.bin', { type: 'a/b' }));
+const response = new Response(form), back = await response.formData(), file = back.get('f');
+const plain = await new Response('a=b+c%20d&e', { headers: { 'content-type': 'application/x-www-form-urlencoded' } }).formData();
+const refused = async (type, body) => { try { await new Response(body, { headers: { 'content-type': type } }).formData(); return 'fine'; } catch (e) { return e.message; } };
+return [
+  [...back.keys()], back.get('q\\"\\r\\n'), back.get('empty'), file.name, file.type, [...await file.bytes()], [...plain].flat(),
+  await refused('text/plain', 'x'), await refused('multipart/form-data; boundary=x', '--x\\r\\ncut'), await refused('multipart/form-data', '--'),
+  await refused('multipart/form-data; boundary=\\"x\\"', '--x\\r\\nContent-Disposition: form-data; name=a\\r\\n\\r\\n1\\r\\n--x--'),
+]
+""")
+        assert out.ok
+        assert out.value_json == "[[\"q\\\"\\r\\n\",\"empty\",\"f\"],\"x\\r\\ny\",\"\",\"ü.bin\",\"a/b\",[0,13,10,45,45],[\"a\",\"b c d\",\"e\",\"\"],\"The body is not a form\",\"The form is cut off or malformed\",\"The form is cut off or malformed\",\"fine\"]"
+    }
+}
+
+test "fetch: requests and responses" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let out: OutcomeData = rt_eval(mut rt, """
+${FETCH_LIB}
+const first = new Request('http://a/b?c#d', { method: 'post', body: 'hi', headers: { X: '1' } }), second = new Request(first, { headers: { Y: '2' } });
+const used = [first.bodyUsed, second.bodyUsed, first.headers.get('content-type'), second.headers.get('x')];
+const answer = Response.json([1], { status: 201, statusText: 'Made', headers: { 'content-type': 'x/y' } }), copy = answer.clone();
+const moved = Response.redirect('http://a/', 307);
+return [
+  second.method, second.url, used, await second.text(), await second.text().catch((e) => e.message),
+  answer.status, answer.statusText, answer.ok, answer.headers.get('content-type'), await answer.json(), await copy.text(),
+  moved.status, moved.headers.get('location'), thrown(() => moved.headers.set('a', 'b')), moved.headers instanceof Headers,
+  thrown(() => new Request('http://a/', { body: 'x' })), thrown(() => new Request('http://a/', { method: 'TRACE' })), thrown(() => new Response('x', { status: 204 })), thrown(() => Response.json()),
+  [...await new Response(new Uint8Array([1, 2, 3]).subarray(1)).bytes()], (await new Response().text()).length, await new Response('{').json().catch((e) => e.name),
+]
+""")
+        assert out.ok
+        assert out.value_json == "[\"POST\",\"http://a/b?c#d\",[true,false,\"text/plain;charset=UTF-8\",null],\"hi\",\"Body is unusable: Body has already been read\",201,\"Made\",true,\"x/y\",[1],\"[1]\",307,\"http://a/\",\"TypeError: immutable\",true,\"TypeError: Request with GET/HEAD method cannot have body.\",\"TypeError: 'TRACE' is not a valid HTTP method.\",\"TypeError: Response constructor: Invalid response status code 204\",\"TypeError: Value is not JSON serializable\",[2,3],0,\"SyntaxError\"]"
+    }
+}
+
+test "fetch: a constructor that throws leaves nothing behind for the built-in function that goes on" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let out: OutcomeData = rt_eval(mut rt, """
+${FETCH_LIB}
+const seen = [];
+for (const URL of [class { constructor() { const a = 1, b = 2; throw new Error('class'); } }, function () { const a = 1, b = 2; throw new Error('function'); }]) {
+    const { fetch } = lib({ URL }), local = 1, promise = fetch('x');
+    seen.push(local, await promise.catch((e) => e.cause.message));
+}
+return seen
+""")
+        assert out.ok
+        assert out.value_json == "[1,\"class\",1,\"function\"]"
+    }
+}

@@ -55,8 +55,7 @@ const _cloneAny = (root: unknown, known: Map<object, object>): unknown => {
       return made;
     }
     // Nobody can write to the bytes of either.
-    if (v instanceof File) { const made = keep(new File([], v.name, { type: v.type, lastModified: v.lastModified })); made._bytes = v._bytes; return made; }
-    if (v instanceof Blob) { const made = keep(new Blob([], { type: v.type })); made._bytes = v._bytes; return made; }
+    if (v instanceof Blob) return keep(_sameBlob(v));
     if (_wasmRaw.kind(v) === 1) throw new Error("Unable to deserialize cloned data.");
     return _isPlatform(v) ? _refuseClone(v) : fill(keep({}));
   };

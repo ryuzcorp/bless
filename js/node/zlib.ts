@@ -1,5 +1,6 @@
 // `node:zlib`: the formats of DEFLATE as streams and as functions of a whole value, on the codecs that
 // `CompressionStream` has too (pkg/compress). Brotli and Zstandard are not there.
+import * as all from "node:zlib";
 import { nextTick } from "node:internal/next_tick";
 import { Buffer } from "node:buffer";
 import { coded, type AnyFn, type CodedError, invalidArgType, outOfRange, validateFunction } from "node:internal/errors";
@@ -575,3 +576,12 @@ export const brotliCompress = _none("brotliCompress");
 export const brotliCompressSync = _none("brotliCompressSync");
 export const brotliDecompress = _none("brotliDecompress");
 export const brotliDecompressSync = _none("brotliDecompressSync");
+export const ZstdCompress = _none("ZstdCompress");
+export const ZstdDecompress = _none("ZstdDecompress");
+export const createZstdCompress = _none("createZstdCompress");
+export const createZstdDecompress = _none("createZstdDecompress");
+export const zstdCompress = _none("zstdCompress");
+export const zstdCompressSync = _none("zstdCompressSync");
+export const zstdDecompress = _none("zstdDecompress");
+export const zstdDecompressSync = _none("zstdDecompressSync");
+export default all;

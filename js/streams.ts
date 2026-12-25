@@ -116,15 +116,6 @@ const _closeBytes = (controller: ReadableByteStreamController): void => {
   controller.byobRequest?.respond(0);
 };
 
-/// A stream of these bytes, which it takes over.
-const _bytesStream = (bytes: Uint8Array): ReadableStream => new ReadableStream({
-  type: "bytes",
-  pull(controller) {
-    if (bytes.byteLength > 0) controller.enqueue(bytes as Uint8Array<ArrayBuffer>);
-    _closeBytes(controller);
-  },
-}, { highWaterMark: 0 });
-
 /// Bytes written to one stream are read from the other after `work`. The reader takes `room` bytes ahead; at 0 a
 /// write ends when its bytes have been read.
 const _bytePair = (work: ByteWork, room: number, strategy?: QueuingStrategy | null): StreamPair => {

@@ -260,6 +260,7 @@ const _prepare = ({ env, execPath, argv0, arch, pid }: Started): void => {
   const lazy = {
     performance: "perf_hooks", PerformanceEntry: "perf_hooks", PerformanceMark: "perf_hooks", PerformanceMeasure: "perf_hooks", PerformanceObserver: "perf_hooks", PerformanceObserverEntryList: "perf_hooks",
     MessageChannel: "internal/threads", MessagePort: "internal/threads", BroadcastChannel: "internal/threads", URL: "internal/whatwg_url", URLSearchParams: "internal/whatwg_url",
+    fetch: "internal/fetch", Request: "internal/fetch", Response: "internal/fetch",
   };
   for (const [name, from] of Object.entries(lazy)) {
     const plain = _globalThis[name], set = (value: unknown): void => { Object.defineProperty(_globalThis, name, { value, writable: true, enumerable: false, configurable: true }); };

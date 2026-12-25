@@ -1,0 +1,573 @@
+/// `Request` and `Response` of the Fetch standard. What sends them is in `fetch.blood`.
+namespace ps
+
+// The body of a request or a response. One of the first three is set if there is one: bytes, a stream of the web, or a stream of Node.
+priv const BODY_BYTES: u64 = 0
+priv const BODY_STREAM: u64 = 1
+priv const BODY_NODE: u64 = 2
+priv const BODY_USED: u64 = 3
+priv const BODY_HEADERS: u64 = 4
+priv const BODY_FIELDS: u64 = 5
+
+priv const REQUEST_URL: u64 = 5
+priv const REQUEST_METHOD: u64 = 6
+priv const REQUEST_SIGNAL: u64 = 7
+/// The place in `REQUEST_CHOICES` + 8.
+priv const REQUEST_FIRST_CHOICE: u64 = 8
+priv const REQUEST_FIELDS: u64 = 18
+
+/// What else a request says, and what that is unless it is given.
+priv const REQUEST_CHOICES: [(str, str); 10] = [
+    ("mode", "cors"), ("credentials", "same-origin"), ("cache", "default"), ("redirect", "follow"), ("referrer", "about:client"), ("referrerPolicy", ""), ("integrity", ""), ("destination", ""), ("duplex", "half"), ("keepalive", ""),
+]
+
+priv const RESPONSE_STATUS: u64 = 5
+priv const RESPONSE_WORDS: u64 = 6
+priv const RESPONSE_TYPE: u64 = 7
+priv const RESPONSE_URL: u64 = 8
+priv const RESPONSE_WAS_SENT_ON: u64 = 9
+priv const RESPONSE_FIELDS: u64 = 10
+
+priv const FETCH_REFUSE: i64 = 0
+priv const FETCH_SEND: i64 = 1
+priv const FETCH_STEP: i64 = 2
+priv const FETCH_NEW_REQUEST: i64 = 3
+priv const FETCH_NEW_RESPONSE: i64 = 4
+priv const FETCH_BODY: i64 = 5
+priv const FETCH_BODY_USED: i64 = 6
+priv const FETCH_READ: i64 = 7
+priv const FETCH_REQUEST_GET: i64 = 8
+priv const FETCH_RESPONSE_GET: i64 = 9
+priv const FETCH_CLONE: i64 = 10
+priv const FETCH_MAKE: i64 = 11
+priv const FETCH_PIECE: i64 = 12
+priv const FETCH_NODE: i64 = 13
+priv const FETCH_SOURCE: i64 = 14
+priv const FETCH_FAILED: i64 = 15
+
+priv const RESPONSE_GETTERS: [str; 7] = ["status", "statusText", "type", "url", "redirected", "ok", "headers"]
+
+priv fn fetch_data(op: i64, detail: i64) -> i64 { lib_data(LIB_FETCH, op, detail) }
+
+priv fn fetch_install_types(mut vm: Vm, out: u32) {
+    let fixed = bi_core_new_object(mut vm, vm.protos.headers_proto.to_i32())
+    for (name, length) in [("append", 2u8), ("delete", 1u8), ("set", 2u8)] { js_method(mut vm, fixed, name, fetch_data(FETCH_REFUSE, 0), length, false) }
+    js_keep(mut vm, "fixed headers", val_obj(fixed))
+    let (request, of_request) = js_class(mut vm, "Request", CLASS_FETCH_REQUEST, fetch_data(FETCH_NEW_REQUEST, 0), 1u8, SLOT_UNDEF)
+    let (response, of_response) = js_class(mut vm, "Response", CLASS_FETCH_RESPONSE, fetch_data(FETCH_NEW_RESPONSE, 0), 0u8, SLOT_UNDEF)
+    for i in 0..REQUEST_CHOICES.len() { js_accessor(mut vm, of_request, REQUEST_CHOICES[i].0, fetch_data(FETCH_REQUEST_GET, i.to_i64() + REQUEST_FIRST_CHOICE.to_i64()), 0, true) }
+    for (name, field) in [("url", REQUEST_URL), ("method", REQUEST_METHOD), ("signal", REQUEST_SIGNAL), ("headers", BODY_HEADERS)] { js_accessor(mut vm, of_request, name, fetch_data(FETCH_REQUEST_GET, field.to_i64()), 0, true) }
+    for i in 0..RESPONSE_GETTERS.len() { js_accessor(mut vm, of_response, RESPONSE_GETTERS[i], fetch_data(FETCH_RESPONSE_GET, i.to_i64()), 0, true) }
+    for on in [of_request, of_response] {
+        js_accessor(mut vm, on, "body", fetch_data(FETCH_BODY, 0), 0, true)
+        js_accessor(mut vm, on, "bodyUsed", fetch_data(FETCH_BODY_USED, 0), 0, true)
+        for (name, how) in [("arrayBuffer", READ_BUFFER), ("blob", READ_BLOB), ("bytes", READ_BYTES), ("formData", READ_FORM), ("json", READ_JSON), ("text", READ_TEXT)] { js_method(mut vm, on, name, fetch_data(FETCH_READ, how), 0u8, true) }
+        js_method(mut vm, on, "clone", fetch_data(FETCH_CLONE, 0), 0u8, true)
+    }
+    for (name, how, length) in [("error", 0i64, 0u8), ("json", 1i64, 1u8), ("redirect", 2i64, 1u8)] { js_method(mut vm, val_as_id(response), name, fetch_data(FETCH_MAKE, how), length, true) }
+    lib_put(mut vm, out, "Request", request)
+    lib_put(mut vm, out, "Response", response)
+}
+
+priv fn fetch_types(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    if op == FETCH_REFUSE { vm_throw_type(mut vm, "immutable"); return SLOT_UNDEF }
+    if op == FETCH_NEW_REQUEST { return request_made(mut vm, first, bi_core_arg(args, 1), is_new) }
+    if op == FETCH_NEW_RESPONSE { return response_made(mut vm, first, bi_core_arg(args, 1), is_new) }
+    if op == FETCH_MAKE { return response_static(mut vm, detail, args) }
+    if op == FETCH_PIECE || op == FETCH_FAILED || op == FETCH_NODE { return body_came(mut vm, op, detail, args) }
+    if op == FETCH_SOURCE { return node_source(mut vm, detail, first, bi_core_arg(args, 1)) }
+    let at = if js_record(vm, this_val, CLASS_FETCH_RESPONSE) is .Some(own_at) { own_at } else {
+        if op == FETCH_READ && js_record(vm, this_val, CLASS_FETCH_REQUEST) is .None {
+            vm_throw_type(mut vm, "Illegal invocation")
+            return js_rejected(mut vm)
+        }
+        js_this(mut vm, this_val, CLASS_FETCH_REQUEST) ?? return SLOT_UNDEF
+    }
+    if op == FETCH_BODY { return body_stream(mut vm, at) }
+    if op == FETCH_BODY_USED { return val_bool(body_is_used(mut vm, at) ?? return SLOT_UNDEF) }
+    if op == FETCH_READ { return body_read(mut vm, at, detail) }
+    if op == FETCH_CLONE { return body_clone(mut vm, this_val, at) }
+    if op == FETCH_REQUEST_GET {
+        if js_record(vm, this_val, CLASS_FETCH_REQUEST) is .None { let _ = js_this(mut vm, this_val, CLASS_FETCH_REQUEST); return SLOT_UNDEF }
+        if detail.to_u64() == REQUEST_SIGNAL { return request_signal(mut vm, at) }
+        return js_field(vm, at, detail.to_u64())
+    }
+    if js_record(vm, this_val, CLASS_FETCH_RESPONSE) is .None { let _ = js_this(mut vm, this_val, CLASS_FETCH_RESPONSE); return SLOT_UNDEF }
+    if detail == 5 { let status = val_as_num(js_field(vm, at, RESPONSE_STATUS)); return val_bool(status >= 200.0 && status < 300.0) }
+    js_field(vm, at, if detail == 6 { BODY_HEADERS } else { RESPONSE_STATUS + detail.to_u64() })
+}
+
+// ---------------------------------------------------------------------------
+// `Headers`, a class of the VM
+// ---------------------------------------------------------------------------
+
+priv fn headers_make(mut vm: Vm, init: Slot) -> Option<Slot> needs { Js } { vm_construct(mut vm, js_kept(mut vm, "Headers"), if val_is_undef(init) { [] } else { [init] }) }
+
+/// The fields: the names in small letters, and one name can be there more than once.
+priv fn headers_entries(vm: Vm, headers: Slot) -> Vec<KeyValPair> {
+    let id = bi_web_headers_of(vm, headers) ?? return []
+    vm.heap.headers[vm.heap.objs[id.to_u64()].payload.to_u64()].entries.clone()
+}
+
+/// The value of all fields with this name together. None if there is no such field.
+priv fn headers_get(vm: Vm, headers: Slot, name: str) -> Option<str> {
+    let entries = headers_entries(vm, headers)
+    if bi_web_headers_has_name(entries, name) { .Some(bi_web_headers_join(entries, name)) } else { .None }
+}
+
+priv fn headers_append(mut vm: Vm, headers: Slot, name: str, value: str) {
+    let id = bi_web_headers_of(vm, headers) ?? return
+    vm.heap.headers[vm.heap.objs[id.to_u64()].payload.to_u64()].entries.push(KeyValPair { key: name.clone(), val: value.clone() })
+}
+
+/// Headers of an answer cannot be changed: the methods that would do so are in a prototype between them and `Headers`.
+priv fn headers_freeze(mut vm: Vm, headers: Slot) {
+    let proto = js_kept(mut vm, "fixed headers")
+    vm.heap.objs[val_as_id(headers).to_u64()].proto = val_as_id(proto).to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// Bodies
+// ---------------------------------------------------------------------------
+
+/// Takes a body: fills in the fields, and answers with its content type, or "". None if it threw.
+priv fn body_take(mut vm: Vm, mut fields: Vec<Slot>, body: Slot) -> Option<str> needs { Js } {
+    if js_record(vm, body, CLASS_FORM) is .Some(_) {
+        let (bytes, boundary) = form_encode(mut vm, body) ?? return .None
+        fields[BODY_BYTES] = bytes_made(mut vm, move bytes)
+        return .Some("multipart/form-data; boundary=${boundary}")
+    }
+    if js_record(vm, body, CLASS_BLOB) is .Some(at) {
+        fields[BODY_BYTES] = js_field(vm, at, BLOB_BYTES)
+        return .Some(lib_text(vm, js_field(vm, at, BLOB_TYPE)))
+    }
+    if js_has_bytes(vm, body) {
+        let range = buf_range(mut vm, body) ?? return .None
+        fields[BODY_BYTES] = bytes_made(mut vm, buf_view(vm, range).to_vec())
+        return .Some("")
+    }
+    if val_is_obj(body) {
+        let reads = js_get(mut vm, body, "getReader") ?? return .None
+        if js_is_function(vm, reads) {
+            if stream_is_taken(mut vm, body)? { vm_throw_type(mut vm, "Response body object should not be disturbed or locked"); return .None }
+            fields[BODY_STREAM] = body
+            return .Some("")
+        }
+        let gives = js_get_key(mut vm, body, SYM_ASYNC_ITERATOR, true) ?? return .None
+        if js_is_function(vm, gives) {
+            fields[BODY_STREAM] = js_call_method(mut vm, js_kept(mut vm, "ReadableStream"), "from", [body])?
+            return .Some("")
+        }
+    }
+    let is_search = bi_web_params_of(vm, body) is .Some(_)
+    let text = js_to_text(mut vm, body)?
+    fields[BODY_BYTES] = bytes_made(mut vm, std.bytes.of_str(text))
+    .Some(if is_search { "application/x-www-form-urlencoded;charset=UTF-8" } else { "text/plain;charset=UTF-8" })
+}
+
+priv fn stream_is_taken(mut vm: Vm, stream: Slot) -> Option<bool> needs { Js } {
+    if ops_truthy(vm, js_get(mut vm, stream, "locked")?) { return .Some(true) }
+    let disturbed = js_kept(mut vm, "isDisturbed")
+    .Some(js_is_function(vm, disturbed) && ops_truthy(vm, js_call(mut vm, disturbed, SLOT_UNDEF, [stream])?))
+}
+
+priv fn body_is_there(vm: Vm, at: u64) -> bool { !val_is_undef(js_field(vm, at, BODY_BYTES)) || !val_is_undef(js_field(vm, at, BODY_STREAM)) || !val_is_undef(js_field(vm, at, BODY_NODE)) }
+
+priv fn body_is_used(mut vm: Vm, at: u64) -> Option<bool> needs { Js } {
+    if js_field(vm, at, BODY_USED) == SLOT_TRUE { return .Some(true) }
+    let stream = js_field(vm, at, BODY_STREAM)
+    if val_is_undef(stream) { return .Some(false) }
+    let disturbed = js_kept(mut vm, "isDisturbed")
+    .Some(js_is_function(vm, disturbed) && ops_truthy(vm, js_call(mut vm, disturbed, SLOT_UNDEF, [stream])?))
+}
+
+/// `body`: the stream is made when somebody asks for it.
+priv fn body_stream(mut vm: Vm, at: u64) -> Slot needs { Js } {
+    if !body_is_there(vm, at) { return SLOT_NULL }
+    let known = js_field(vm, at, BODY_STREAM)
+    if !val_is_undef(known) { return known }
+    let (bytes, node) = (js_field(vm, at, BODY_BYTES), js_field(vm, at, BODY_NODE))
+    let made = SLOT_UNDEF
+    if !val_is_undef(node) { made = node_stream(mut vm, node) } else {
+        let range = buf_range(mut vm, bytes) ?? return SLOT_UNDEF
+        made = bytes_stream(mut vm, buf_view(vm, range).to_vec())
+        // One whose bytes were read already is a stream that was.
+        if js_field(vm, at, BODY_USED) == SLOT_TRUE && val_is_obj(made) {
+            let reader = js_call_method(mut vm, made, "getReader", []) ?? return SLOT_UNDEF
+            let _ = js_call_method(mut vm, reader, "cancel", []) ?? return SLOT_UNDEF
+            let _ = js_call_method(mut vm, reader, "releaseLock", [])
+        }
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    js_set_field(mut vm, at, BODY_STREAM, made)
+    js_set_field(mut vm, at, BODY_BYTES, SLOT_UNDEF)
+    js_set_field(mut vm, at, BODY_NODE, SLOT_UNDEF)
+    made
+}
+
+/// `text()`, `json()` and the others: a promise.
+priv fn body_read(mut vm: Vm, at: u64, how: i64) -> Slot needs { Js } {
+    let stream = js_field(vm, at, BODY_STREAM)
+    let is_used = body_is_used(mut vm, at) ?? return js_rejected(mut vm)
+    let is_locked = if val_is_obj(stream) { stream_is_taken(mut vm, stream) ?? return js_rejected(mut vm) } else { false }
+    if is_used || is_locked {
+        vm_throw_type(mut vm, "Body is unusable: Body has already been read")
+        return js_rejected(mut vm)
+    }
+    let mime = headers_get(vm, js_field(vm, at, BODY_HEADERS), "content-type") ?? ""
+    if !body_is_there(vm, at) { return body_done(mut vm, [], how, mime) }
+    js_set_field(mut vm, at, BODY_USED, SLOT_TRUE)
+    let bytes = js_field(vm, at, BODY_BYTES)
+    if !val_is_undef(bytes) {
+        let range = buf_range(mut vm, bytes) ?? return js_rejected(mut vm)
+        return body_done(mut vm, buf_view(vm, range).to_vec(), how, mime)
+    }
+    let kind = js_text(mut vm, mime)
+    vm_hold(mut vm, kind)
+    let promise = js_promise(mut vm)
+    vm_hold(mut vm, val_obj(promise))
+    let pieces = js_array(mut vm, [])
+    vm_hold(mut vm, pieces)
+    let node = js_field(vm, at, BODY_NODE)
+    if !val_is_undef(node) {
+        for (event, what) in [("data", 0i64), ("end", 1), ("error", 2), ("close", 3)] {
+            let told = js_closure(mut vm, "", fetch_data(FETCH_NODE, what), [val_obj(promise), pieces, val_int(how.to_i32()), kind, node], 1u8)
+            let _ = js_call_method(mut vm, node, "on", [js_name(mut vm, event), told]) ?? return js_rejected(mut vm)
+        }
+        return val_obj(promise)
+    }
+    let reader = js_call_method(mut vm, stream, "getReader", []) ?? return js_rejected(mut vm)
+    vm_hold(mut vm, reader)
+    body_next(mut vm, [val_obj(promise), pieces, val_int(how.to_i32()), kind, reader])
+    if vm.has_exception { return js_rejected(mut vm) }
+    val_obj(promise)
+}
+
+/// A promise of what the bytes are.
+priv fn body_done(mut vm: Vm, move bytes: Vec<u8>, how: i64, mime: str) -> Slot needs { Js } {
+    let made = bytes_as(mut vm, move bytes, how, mime)
+    if vm.has_exception { js_rejected(mut vm) } else { js_resolved(mut vm, made) }
+}
+
+/// Asks the stream for more: `state` has the promise, the pieces so far, how it is read, the content type and the reader.
+priv fn body_next(mut vm: Vm, state: Vec<Slot>) needs { Js } {
+    let more = js_call_method(mut vm, state[4], "read", []) ?? return
+    vm_hold(mut vm, more)
+    let (came, failed) = (js_closure(mut vm, "", fetch_data(FETCH_PIECE, 0), state, 1u8), js_closure(mut vm, "", fetch_data(FETCH_FAILED, 0), state, 1u8))
+    let _ = js_then(mut vm, more, came, failed)
+}
+
+/// A piece of a body, its end, or an error, from either kind of stream.
+priv fn body_came(mut vm: Vm, op: i64, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let promise = val_as_id(args[0])
+    let pieces = args[1]
+    let how = val_as_num(args[2]).to_i64()
+    let given = args[args.len() - 1]
+    if op == FETCH_FAILED || op == FETCH_NODE && detail == 2 {
+        let error = if op == FETCH_FAILED { given } else { body_error(mut vm, args[4], given) }
+        prom_reject(mut vm, promise, error)
+        return SLOT_UNDEF
+    }
+    if op == FETCH_NODE && detail == 3 {
+        // Without an end it was cut off. After one this changes nothing any more.
+        let error = fetch_error(mut vm, "terminated", SLOT_UNDEF)
+        prom_reject(mut vm, promise, error)
+        return SLOT_UNDEF
+    }
+    if op == FETCH_NODE && detail == 0 { array_push(mut vm, pieces, given); return SLOT_UNDEF }
+    if op == FETCH_PIECE {
+        let done = js_get(mut vm, given, "done") ?? return SLOT_UNDEF
+        if !ops_truthy(vm, done) {
+            let value = js_get(mut vm, given, "value") ?? return SLOT_UNDEF
+            if !js_has_bytes(vm, value) {
+                vm_throw_type(mut vm, "Received non-Uint8Array chunk")
+                let reason = js_catch(mut vm) ?? return SLOT_UNDEF
+                prom_reject(mut vm, promise, reason)
+                return js_call_method(mut vm, args[4], "cancel", [reason]) ?? SLOT_UNDEF
+            }
+            array_push(mut vm, pieces, value)
+            body_next(mut vm, args.slice(0, 5))
+            return SLOT_UNDEF
+        }
+    }
+    let whole: Vec<u8> = []
+    let i = 0u64
+    while !val_is_undef(array_item(vm, pieces, i)) {
+        let range = buf_range(mut vm, array_item(vm, pieces, i)) ?? return SLOT_UNDEF
+        whole.push_bytes(buf_view(vm, range))
+        i += 1
+    }
+    let made = bytes_as(mut vm, move whole, how, lib_text(vm, args[3]))
+    if js_catch(mut vm) is .Some(reason) { prom_reject(mut vm, promise, reason) } else { prom_resolve(mut vm, promise, made) }
+    SLOT_UNDEF
+}
+
+/// What a program hears when the body of an answer ends in an error: its own reason if it aborted that.
+priv fn body_error(mut vm: Vm, node: Slot, error: Slot) -> Slot { if own(mut vm, node, "_wasAborted") == SLOT_TRUE { error } else { fetch_error(mut vm, "terminated", error) } }
+
+/// A stream of Node as one of the web.
+priv fn node_stream(mut vm: Vm, node: Slot) -> Slot needs { Js } {
+    let _ = js_call_method(mut vm, node, "pause", []) ?? return SLOT_UNDEF
+    let source = js_object(mut vm)
+    let kind = js_text(mut vm, "bytes")
+    lib_put(mut vm, source, "type", kind)
+    for (name, what) in [("start", 0i64), ("pull", 1), ("cancel", 2)] { let does = js_closure(mut vm, "", fetch_data(FETCH_SOURCE, what), [node], 1u8); lib_put(mut vm, source, name, does) }
+    let strategy = js_object(mut vm)
+    lib_put(mut vm, strategy, "highWaterMark", val_int(0))
+    vm_construct(mut vm, js_kept(mut vm, "ReadableStream"), [val_obj(source), val_obj(strategy)]) ?? SLOT_UNDEF
+}
+
+priv fn node_source(mut vm: Vm, what: i64, node: Slot, given: Slot) -> Slot needs { Js } {
+    if what == 1 { return js_call_method(mut vm, node, "resume", []) ?? SLOT_UNDEF }
+    if what == 2 { let _ = js_call_method(mut vm, node, "destroy", []); return SLOT_UNDEF }
+    if what == 0 {
+        for (event, told) in [("data", 3i64), ("end", 4), ("error", 5), ("close", 6)] {
+            let hears = js_closure(mut vm, "", fetch_data(FETCH_SOURCE, told), [js_array(mut vm, [node, given, SLOT_FALSE])], 1u8)
+            let _ = js_call_method(mut vm, node, "on", [js_name(mut vm, event), hears]) ?? return SLOT_UNDEF
+        }
+        let _ = js_call_method(mut vm, node, "pause", [])
+        return SLOT_UNDEF
+    }
+    // `node` is here `[node, controller, is over]`.
+    let (stream, controller) = (array_item(vm, node, 0), array_item(vm, node, 1))
+    let is_over = own(mut vm, stream, "_isEnqueued") == SLOT_TRUE
+    if is_over { return SLOT_UNDEF }
+    if what == 3 {
+        // One at a time: `pull` asks for the next.
+        let _ = js_call_method(mut vm, stream, "pause", []) ?? return SLOT_UNDEF
+        let range = buf_range(mut vm, given) ?? return SLOT_UNDEF
+        let piece = bytes_made(mut vm, buf_view(vm, range).to_vec())
+        return js_call_method(mut vm, controller, "enqueue", [piece]) ?? SLOT_UNDEF
+    }
+    put_hidden(mut vm, stream, "_isEnqueued", SLOT_TRUE)
+    if what == 4 { return bytes_pulled(mut vm, SLOT_NULL, controller) }
+    let error = if what == 5 { body_error(mut vm, stream, given) } else { fetch_error(mut vm, "terminated", SLOT_UNDEF) }
+    js_call_method(mut vm, controller, "error", [error]) ?? SLOT_UNDEF
+}
+
+priv fn fetch_error(mut vm: Vm, words: str, cause: Slot) -> Slot {
+    let id = error_make(mut vm, val_as_id(js_type_error_proto(vm)), words, "TypeError")
+    vm_hold(mut vm, val_obj(id))
+    if !val_is_undef(cause) { put_hidden(mut vm, val_obj(id), "cause", cause) }
+    val_obj(id)
+}
+
+priv fn js_type_error_proto(vm: Vm) -> Slot { val_obj(vm_error_proto_for(vm, "TypeError").to_u32()) }
+
+/// `clone()`: a stream is shared by two, bytes are the same for both.
+priv fn body_clone(mut vm: Vm, original: Slot, at: u64) -> Slot needs { Js } {
+    let stream = js_field(vm, at, BODY_STREAM)
+    let is_taken = (body_is_used(mut vm, at) ?? return SLOT_UNDEF) || (if val_is_obj(stream) { stream_is_taken(mut vm, stream) ?? return SLOT_UNDEF } else { false })
+    let is_response = js_record(vm, original, CLASS_FETCH_RESPONSE) is .Some(_)
+    if is_taken { vm_throw_type(mut vm, "${if is_response { "Response" } else { "Request" }}.clone: Body has already been consumed."); return SLOT_UNDEF }
+    if !val_is_undef(js_field(vm, at, BODY_NODE)) { let _ = body_stream(mut vm, at); if vm.has_exception { return SLOT_UNDEF } }
+    let fields: Vec<Slot> = []
+    for i in 0..if is_response { RESPONSE_FIELDS } else { REQUEST_FIELDS } { fields.push(js_field(vm, at, i)) }
+    if !val_is_undef(fields[BODY_STREAM]) {
+        let both = js_call_method(mut vm, fields[BODY_STREAM], "tee", []) ?? return SLOT_UNDEF
+        js_set_field(mut vm, at, BODY_STREAM, array_item(vm, both, 0))
+        fields[BODY_STREAM] = array_item(vm, both, 1)
+        vm_hold(mut vm, both)
+    }
+    let was_fixed = vm.heap.objs[val_as_id(fields[BODY_HEADERS]).to_u64()].proto
+    fields[BODY_HEADERS] = headers_make(mut vm, fields[BODY_HEADERS]) ?? return SLOT_UNDEF
+    vm.heap.objs[val_as_id(fields[BODY_HEADERS]).to_u64()].proto = was_fixed
+    vm_hold(mut vm, fields[BODY_HEADERS])
+    if !is_response { let signal = request_signal(mut vm, at); vm_hold(mut vm, signal); fields[REQUEST_SIGNAL] = js_array(mut vm, [signal]) }
+    js_new(mut vm, if is_response { CLASS_FETCH_RESPONSE } else { CLASS_FETCH_REQUEST }, false, fields) ?? SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// `Request`
+// ---------------------------------------------------------------------------
+
+/// The signal of a request, which is its own. It is made when somebody asks: until then the field has a list with the one to follow.
+priv fn request_signal(mut vm: Vm, at: u64) -> Slot needs { Js } {
+    let kept = js_field(vm, at, REQUEST_SIGNAL)
+    if !val_is_undef(kept) && !bi_arr_is_array(vm, kept) { return kept }
+    let any = js_get(mut vm, js_kept(mut vm, "AbortSignal"), "any") ?? return SLOT_UNDEF
+    let follows = if val_is_undef(kept) { js_array(mut vm, []) } else { kept }
+    let made = js_call(mut vm, any, js_kept(mut vm, "AbortSignal"), [follows]) ?? return SLOT_UNDEF
+    js_set_field(mut vm, at, REQUEST_SIGNAL, made)
+    made
+}
+
+priv fn method_name(mut vm: Vm, given: Slot) -> Option<Slot> needs { Js } {
+    let text = js_to_text(mut vm, given) ?? return .None
+    let is_fine = text != ""
+    for byte in std.bytes.of_str(text) { if !http_is_token(byte) { is_fine = false } }
+    let large = std.text.upper(text)
+    if !is_fine || large == "CONNECT" || large == "TRACE" || large == "TRACK" { vm_throw_type(mut vm, "'${text}' is not a valid HTTP method."); return .None }
+    for known in ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"] { if large == known { return .Some(js_name(mut vm, known)) } }
+    .Some(js_name(mut vm, text))
+}
+
+priv fn request_made(mut vm: Vm, input: Slot, init: Slot, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "Request") { return SLOT_UNDEF }
+    let nt = ops_take_new_target(mut vm)
+    let fields = request_fields_of(mut vm, input, init) ?? return SLOT_UNDEF
+    vm.pending_new_target = nt
+    js_new(mut vm, CLASS_FETCH_REQUEST, true, fields) ?? SLOT_UNDEF
+}
+
+/// The fields of a request, from an address or another request and what is said beside it.
+priv fn request_fields_of(mut vm: Vm, input: Slot, init: Slot) -> Option<Vec<Slot>> needs { Js } {
+    if !val_is_nullish(init) && !val_is_obj(init) { vm_throw_type(mut vm, "Request constructor: init must be an object"); return .None }
+    let fields: Vec<Slot> = std.Vec.filled<Slot>(REQUEST_FIELDS, SLOT_UNDEF)
+    fields[BODY_USED] = SLOT_FALSE
+    let from = js_record(vm, input, CLASS_FETCH_REQUEST)
+    let given = SLOT_UNDEF
+    if from is .Some(at) {
+        for i in BODY_FIELDS..REQUEST_FIELDS { fields[i] = js_field(vm, at, i) }
+        let signal = request_signal(mut vm, at)
+        if vm.has_exception { return .None }
+        fields[REQUEST_SIGNAL] = js_array(mut vm, [signal])
+        vm_hold(mut vm, fields[REQUEST_SIGNAL])
+        given = js_field(vm, at, BODY_HEADERS)
+    } else {
+        let text = js_string_of(mut vm, input)?
+        let url = vm_construct(mut vm, js_kept(mut vm, "URL"), [text]) ?? return url_refused(mut vm, text)
+        let (user, password) = (js_get(mut vm, url, "username")?, js_get(mut vm, url, "password")?)
+        if lib_text(vm, user) != "" || lib_text(vm, password) != "" { vm_throw_type(mut vm, "Request cannot be constructed from a URL that includes credentials: ${lib_text(vm, text)}"); return .None }
+        fields[REQUEST_URL] = js_get(mut vm, url, "href")?
+        fields[REQUEST_METHOD] = js_name(mut vm, "GET")
+        for i in 0..REQUEST_CHOICES.len() { fields[REQUEST_FIRST_CHOICE + i] = js_text(mut vm, REQUEST_CHOICES[i].1); vm_hold(mut vm, fields[REQUEST_FIRST_CHOICE + i]) }
+        fields[REQUEST_FIELDS - 1] = SLOT_FALSE
+    }
+    for field in fields { vm_hold(mut vm, field) }
+    let body = SLOT_UNDEF
+    if val_is_obj(init) {
+        for i in 0..REQUEST_CHOICES.len() {
+            let name = REQUEST_CHOICES[i].0.clone()
+            if name == "destination" { continue }
+            let value = js_get(mut vm, init, name)?
+            if val_is_undef(value) { continue }
+            fields[REQUEST_FIRST_CHOICE + i] = if name == "keepalive" { val_bool(ops_truthy(vm, value)) } else { js_string_of(mut vm, value)? }
+            if name == "redirect" && !one_of(["follow", "error", "manual"], lib_text(vm, fields[REQUEST_FIRST_CHOICE + i])) { vm_throw_type(mut vm, "Request constructor: ${lib_text(vm, fields[REQUEST_FIRST_CHOICE + i])} is not an accepted type. Expected one of follow, error, manual."); return .None }
+        }
+        let method = js_get(mut vm, init, "method")?
+        if !val_is_undef(method) { fields[REQUEST_METHOD] = method_name(mut vm, method)? }
+        let signal = js_get(mut vm, init, "signal")?
+        if !val_is_undef(signal) {
+            if !val_is_null(signal) && js_record(vm, signal, CLASS_ABORT_SIGNAL) is .None { vm_throw_type(mut vm, "Failed to construct 'Request': member signal is not of type AbortSignal."); return .None }
+            fields[REQUEST_SIGNAL] = if val_is_null(signal) { SLOT_UNDEF } else { js_array(mut vm, [signal]) }
+            vm_hold(mut vm, fields[REQUEST_SIGNAL])
+        }
+        let headers = js_get(mut vm, init, "headers")?
+        if !val_is_undef(headers) { given = headers }
+        body = js_get(mut vm, init, "body")?
+    }
+    fields[BODY_HEADERS] = headers_make(mut vm, given)?
+    vm_hold(mut vm, fields[BODY_HEADERS])
+    let method = lib_text(vm, fields[REQUEST_METHOD])
+    let has_body = !val_is_nullish(body)
+    if from is .Some(at) && !has_body && body_is_there(vm, at) {
+        // The body goes over to the new request.
+        let stream = js_field(vm, at, BODY_STREAM)
+        if body_is_used(mut vm, at)? || (if val_is_obj(stream) { stream_is_taken(mut vm, stream)? } else { false }) { vm_throw_type(mut vm, "Cannot construct a Request with a Request object that has already been used."); return .None }
+        for field in [BODY_BYTES, BODY_STREAM, BODY_NODE] { fields[field] = js_field(vm, at, field) }
+        js_set_field(mut vm, at, BODY_USED, SLOT_TRUE)
+        has_body = true
+    }
+    if has_body && (method == "GET" || method == "HEAD") { vm_throw_type(mut vm, "Request with GET/HEAD method cannot have body."); return .None }
+    if val_is_nullish(body) { return .Some(fields) }
+    let kind = body_take(mut vm, mut fields, body) ?? return .None
+    if !val_is_undef(fields[BODY_STREAM]) && val_is_undef(js_get(mut vm, init, "duplex")?) { vm_throw_type(mut vm, "RequestInit: duplex option is required when sending a body."); return .None }
+    headers_say_type(mut vm, fields[BODY_HEADERS], kind)
+    .Some(fields)
+}
+
+priv fn url_refused(mut vm: Vm, text: Slot) -> Option<Vec<Slot>> {
+    let cause = js_catch(mut vm) ?? return .None
+    let error = fetch_error(mut vm, "Failed to parse URL from ${lib_text(vm, text)}", cause)
+    vm_throw(mut vm, error)
+    .None
+}
+
+/// Says the type of the body, unless the program has said it.
+priv fn headers_say_type(mut vm: Vm, headers: Slot, kind: str) { if kind != "" && headers_get(vm, headers, "content-type") is .None { headers_append(mut vm, headers, "content-type", kind) } }
+
+// ---------------------------------------------------------------------------
+// `Response`
+// ---------------------------------------------------------------------------
+
+/// The fields of a response with this body and init. The content type of the body counts if the init has none.
+priv fn response_fields_of(mut vm: Vm, body: Slot, init: Slot, mime: str) -> Option<Vec<Slot>> needs { Js } {
+    let fields: Vec<Slot> = std.Vec.filled<Slot>(RESPONSE_FIELDS, SLOT_UNDEF)
+    let empty = js_text(mut vm, "")
+    fields[BODY_USED] = SLOT_FALSE
+    fields[RESPONSE_STATUS] = val_int(200)
+    fields[RESPONSE_WORDS] = empty
+    fields[RESPONSE_TYPE] = js_text(mut vm, "default")
+    fields[RESPONSE_URL] = empty
+    fields[RESPONSE_WAS_SENT_ON] = SLOT_FALSE
+    for field in fields { vm_hold(mut vm, field) }
+    let headers = SLOT_UNDEF
+    if !val_is_nullish(init) {
+        if !val_is_obj(init) { vm_throw_type(mut vm, "Response constructor: init must be an object"); return .None }
+        let status = js_get(mut vm, init, "status")?
+        if !val_is_undef(status) {
+            let number = ops_to_number(mut vm, status)?
+            if !(number >= 200.0 && number < 600.0) {
+                let error = error_coded(mut vm, [SLOT_NULL, js_text(mut vm, "init[\"status\"] must be in the range of 200 to 599, inclusive."), error_class(vm, "RangeError")])?
+                vm_throw(mut vm, error)
+                return .None
+            }
+            fields[RESPONSE_STATUS] = val_num(number.floor())
+        }
+        let words = js_get(mut vm, init, "statusText")?
+        if !val_is_undef(words) {
+            let text = js_string_of(mut vm, words)?
+            for unit in str_to_utf16(vm.strs, val_as_id(text)) { if !(unit == 9 || unit >= 32 && unit != 127 && unit < 256) { vm_throw_type(mut vm, "Invalid statusText"); return .None } }
+            fields[RESPONSE_WORDS] = text
+        }
+        headers = js_get(mut vm, init, "headers")?
+    }
+    fields[BODY_HEADERS] = headers_make(mut vm, headers)?
+    vm_hold(mut vm, fields[BODY_HEADERS])
+    if val_is_nullish(body) { return .Some(fields) }
+    let status = val_as_num(fields[RESPONSE_STATUS])
+    if status == 204.0 || status == 205.0 || status == 304.0 { vm_throw_type(mut vm, "Response constructor: Invalid response status code ${val_f64_to_str(status)}"); return .None }
+    let kind = body_take(mut vm, mut fields, body) ?? return .None
+    headers_say_type(mut vm, fields[BODY_HEADERS], if mime == "" { kind } else { mime })
+    .Some(fields)
+}
+
+priv fn response_made(mut vm: Vm, body: Slot, init: Slot, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "Response") { return SLOT_UNDEF }
+    let nt = ops_take_new_target(mut vm)
+    let fields = response_fields_of(mut vm, body, init, "") ?? return SLOT_UNDEF
+    vm.pending_new_target = nt
+    js_new(mut vm, CLASS_FETCH_RESPONSE, true, fields) ?? SLOT_UNDEF
+}
+
+/// `Response.error()`, `Response.json(data, init)`, `Response.redirect(url, status)`.
+priv fn response_static(mut vm: Vm, how: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    if how == 1 {
+        let text = js_call(mut vm, js_kept(mut vm, "JSON.stringify"), SLOT_UNDEF, [first]) ?? return SLOT_UNDEF
+        if val_is_undef(text) { vm_throw_type(mut vm, "Value is not JSON serializable"); return SLOT_UNDEF }
+        let fields = response_fields_of(mut vm, text, bi_core_arg(args, 1), "application/json") ?? return SLOT_UNDEF
+        return js_new(mut vm, CLASS_FETCH_RESPONSE, false, fields) ?? SLOT_UNDEF
+    }
+    let fields = response_fields_of(mut vm, SLOT_NULL, SLOT_UNDEF, "") ?? return SLOT_UNDEF
+    if how == 0 {
+        fields[RESPONSE_TYPE] = js_text(mut vm, "error")
+        fields[RESPONSE_STATUS] = val_int(0)
+    } else {
+        let status = if val_is_undef(bi_core_arg(args, 1)) { 302.0 } else { ops_to_number(mut vm, args[1]) ?? return SLOT_UNDEF }
+        let text = js_string_of(mut vm, first) ?? return SLOT_UNDEF
+        let url = vm_construct(mut vm, js_kept(mut vm, "URL"), [text]) ?? { let _ = url_refused(mut vm, text); return SLOT_UNDEF }
+        if status != 301.0 && status != 302.0 && status != 303.0 && status != 307.0 && status != 308.0 {
+            let error = error_coded(mut vm, [SLOT_NULL, js_text(mut vm, "Invalid status code ${val_f64_to_str(status)}"), error_class(vm, "RangeError")]) ?? return SLOT_UNDEF
+            vm_throw(mut vm, error)
+            return SLOT_UNDEF
+        }
+        fields[RESPONSE_STATUS] = val_num(status)
+        let to = js_get(mut vm, url, "href") ?? return SLOT_UNDEF
+        headers_append(mut vm, fields[BODY_HEADERS], "location", lib_text(vm, to))
+    }
+    headers_freeze(mut vm, fields[BODY_HEADERS])
+    js_new(mut vm, CLASS_FETCH_RESPONSE, false, fields) ?? SLOT_UNDEF
+}
