@@ -2121,7 +2121,7 @@ function formatProperty(ctx, value, recurseTimes, key, type, desc,
   }
   if (typeof key === 'symbol') {
     const tmp = key.toString().replace(strEscapeSequencesReplacer, escapeFn);
-    name = `[${ctx.stylize(tmp, 'symbol')}]`;
+    name = ctx.stylize(tmp, 'symbol'); // In brackets before Node 24.
   } else if (key === '__proto__') {
     name = "['__proto__']";
   } else if (desc.enumerable === false) {
