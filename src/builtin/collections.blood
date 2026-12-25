@@ -742,54 +742,67 @@ priv fn bi_col_map_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot
     let target: Slot = val_obj(oid)
     let src: Slot = bi_col_arg(args, 0u64)
     if !val_is_nullish(src) {
-        if !bi_col_fill_map(mut vm, target, src) { return SLOT_UNDEF }
+        if !bi_col_fill(mut vm, target, src) { return SLOT_UNDEF }
     }
     target
 }
 
-/// Adds every `[key, value]` pair of `src` to the Map `target`.
-priv fn bi_col_fill_map(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let mp: u32 = vm.heap.objs[val_as_id(target).to_u64()].payload
-    let got: Option<Slot> = iter_get(mut vm, src)
-    if got is .None { return false }
-    let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+/// Adds what `src` yields to a new Map, Set, WeakMap or WeakSet: with its `set` or `add`, which a class that extends it
+/// may have replaced. The built-in one is called without a call.
+priv fn bi_col_fill(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let id: u32 = val_as_id(target)
+    let kind: u8 = ops_obj_kind(vm, id)
+    let pairs: bool = kind == KIND_MAP || kind == KIND_WEAKMAP
+    let name: str = if pairs { "set" } else { "add" }
+    let adder: Slot = ops_get_prop(mut vm, target, str_intern(mut vm.strs, name), false) ?? return false
+    if !ops_is_callable(vm, adder) {
+        vm_throw_type(mut vm, "'${ops_describe(vm, adder)}' returned for property '${name}' of object '${ops_describe(vm, target)}' is not a function")
+        return false
+    }
+    let (native, op): (u32, u64) = if kind == KIND_MAP { (BI_MAP_PROTO, BI_MP_SET) } else if kind == KIND_SET { (BI_SET_PROTO, BI_SP_ADD) } else if kind == KIND_WEAKMAP { (BI_WEAKMAP_PROTO, BI_WMP_SET) } else { (BI_WEAKSET_PROTO, BI_WSP_ADD) }
+    let own: bool = false
+    if ops_obj_kind(vm, val_as_id(adder)) == KIND_NATIVE {
+        let n: NativeObj = vm.heap.natives[vm.heap.objs[val_as_id(adder).to_u64()].payload.to_u64()]
+        own = n.native_id == native && n.data == op.to_i64()
+    }
+    let table: u32 = vm.heap.objs[id.to_u64()].payload
+    let it: Slot = iter_get(mut vm, src) ?? return false
     let key0: u32 = str_intern(mut vm.strs, "0")
     let key1: u32 = str_intern(mut vm.strs, "1")
-    let done: bool = false
-    while !done {
-        let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
-        if step is .None {
+    let held: (u64, u64) = vm_held(vm)
+    while true {
+        vm_release(mut vm, held)
+        let (item, done) = iter_next(mut vm, it, SLOT_UNDEF) ?? return false
+        if done { return true }
+        if !bi_col_fill_one(mut vm, target, table, kind, pairs, own, adder, item, key0, key1) || !vm_check_limits(mut vm, 8u64) {
             iter_close(mut vm, it)
             return false
-        }
-        let (item, finished): (Slot, bool) = if step is .Some(p) { p } else { (SLOT_UNDEF, true) }
-        if finished {
-            done = true
-        } else if !val_is_obj(item) {
-            iter_close(mut vm, it)
-            vm_throw_type(mut vm, "new Map(...) expects [key, value] pairs as entry objects.")
-            return false
-        } else {
-            let first: Option<Slot> = ops_get_prop(mut vm, item, key0, false)
-            if first is .None {
-                iter_close(mut vm, it)
-                return false
-            }
-            let second: Option<Slot> = ops_get_prop(mut vm, item, key1, false)
-            if second is .None {
-                iter_close(mut vm, it)
-                return false
-            }
-            let k: Slot = bi_col_canon(if first is .Some(v) { v } else { SLOT_UNDEF })
-            let v: Slot = if second is .Some(x) { x } else { SLOT_UNDEF }
-            omap_heap_set(mut vm.heap, mp, vm.strs, k, v)
-            if !vm_check_limits(mut vm, 8u64) {
-                iter_close(mut vm, it)
-                return false
-            }
         }
     }
     true
+}
+
+priv fn bi_col_fill_one(mut vm: Vm, target: Slot, table: u32, kind: u8, pairs: bool, own: bool, adder: Slot, item: Slot, key0: u32, key1: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key: Slot = item
+    let value: Slot = SLOT_UNDEF
+    if pairs {
+        if !val_is_obj(item) {
+            vm_throw_type(mut vm, "Iterator value ${ops_describe(vm, item)} is not an entry object")
+            return false
+        }
+        key = ops_get_prop(mut vm, item, key0, false) ?? return false
+        value = ops_get_prop(mut vm, item, key1, false) ?? return false
+    }
+    if own && (kind == KIND_MAP || kind == KIND_SET) {
+        omap_heap_set(mut vm.heap, table, vm.strs, bi_col_canon(key), value)
+        return true
+    }
+    let args: Vec<Slot> = if pairs { [key, value] } else { [key] }
+    if own {
+        let _: Slot = if pairs { bi_col_weakmap_proto(mut vm, BI_WMP_SET, target, args) } else { bi_col_weakset_proto(mut vm, BI_WSP_ADD, target, args) }
+        return !vm.has_exception && !vm.has_fatal
+    }
+    vm_call(mut vm, adder, target, args) is .Some(_)
 }
 
 /// `Map.prototype.size`.
@@ -935,7 +948,9 @@ priv fn bi_col_map_for_each(mut vm: Vm, mp: u32, this_val: Slot, args: Vec<Slot>
     let next_hint: u64 = 0u64
     let step: u64 = 0u64
     let done: bool = false
+    let held: (u64, u64) = vm_held(vm)
     while !done {
+        vm_release(mut vm, held)
         let n: u64 = vm.heap.maps[mi].entries.len()
         let start: u64 = if !has_last {
             0u64
@@ -990,6 +1005,7 @@ priv fn bi_col_map_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
     if !bi_col_check_cb(mut vm, cb, "Map.groupBy") { return SLOT_UNDEF }
     let oid: u32 = heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32())
     let mp: u32 = vm.heap.objs[oid.to_u64()].payload
+    vm_hold(mut vm, val_obj(oid))
     let got: Option<Slot> = iter_get(mut vm, items)
     if got is .None { return SLOT_UNDEF }
     let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
@@ -998,12 +1014,11 @@ priv fn bi_col_map_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
     // in place, so the loop never allocates one per item.
     let call_args: Vec<Slot> = [SLOT_UNDEF, SLOT_UNDEF]
     let done: bool = false
+    let held: (u64, u64) = vm_held(vm)
     while !done {
+        vm_release(mut vm, held)
         let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
-        if step is .None {
-            iter_close(mut vm, it)
-            return SLOT_UNDEF
-        }
+        if step is .None { return SLOT_UNDEF }
         let (item, finished): (Slot, bool) = if step is .Some(p) { p } else { (SLOT_UNDEF, true) }
         if finished {
             done = true
@@ -1057,33 +1072,9 @@ priv fn bi_col_set_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot
     let target: Slot = val_obj(oid)
     let src: Slot = bi_col_arg(args, 0u64)
     if !val_is_nullish(src) {
-        if !bi_col_fill_set(mut vm, target, src) { return SLOT_UNDEF }
+        if !bi_col_fill(mut vm, target, src) { return SLOT_UNDEF }
     }
     target
-}
-
-/// Adds every value of `src` to the Set `target`.
-priv fn bi_col_fill_set(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let sp: u32 = vm.heap.objs[val_as_id(target).to_u64()].payload
-    let got: Option<Slot> = iter_get(mut vm, src)
-    if got is .None { return false }
-    let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
-    let done: bool = false
-    while !done {
-        let value: Option<Slot> = bi_col_step(mut vm, it)
-        if value is .None {
-            done = true
-        } else {
-            let item: Slot = if value is .Some(v) { v } else { SLOT_UNDEF }
-            omap_heap_set(mut vm.heap, sp, vm.strs, bi_col_canon(item), SLOT_UNDEF)
-            if !vm_check_limits(mut vm, 8u64) {
-                iter_close(mut vm, it)
-                return false
-            }
-        }
-    }
-    if vm.has_exception || vm.has_fatal { return false }
-    true
 }
 
 /// `Set.prototype.size`.
@@ -1190,7 +1181,9 @@ priv fn bi_col_set_for_each(mut vm: Vm, sp: u32, this_val: Slot, args: Vec<Slot>
     let next_hint: u64 = 0u64
     let step: u64 = 0u64
     let done: bool = false
+    let held: (u64, u64) = vm_held(vm)
     while !done {
+        vm_release(mut vm, held)
         let n: u64 = vm.heap.maps[mi].entries.len()
         let start: u64 = if !has_last {
             0u64
@@ -1420,60 +1413,9 @@ priv fn bi_col_weakmap_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> 
     let target: Slot = val_obj(oid)
     let src: Slot = bi_col_arg(args, 0u64)
     if !val_is_nullish(src) {
-        if !bi_col_fill_weakmap(mut vm, target, src) { return SLOT_UNDEF }
+        if !bi_col_fill(mut vm, target, src) { return SLOT_UNDEF }
     }
     target
-}
-
-/// Adds every `[key, value]` pair of `src` to the WeakMap `target`.
-priv fn bi_col_fill_weakmap(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let mp: u32 = vm.heap.objs[val_as_id(target).to_u64()].payload
-    let got: Option<Slot> = iter_get(mut vm, src)
-    if got is .None { return false }
-    let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
-    let key0: u32 = str_intern(mut vm.strs, "0")
-    let key1: u32 = str_intern(mut vm.strs, "1")
-    let done: bool = false
-    while !done {
-        let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
-        if step is .None {
-            iter_close(mut vm, it)
-            return false
-        }
-        let (item, finished): (Slot, bool) = if step is .Some(p) { p } else { (SLOT_UNDEF, true) }
-        if finished {
-            done = true
-        } else if !val_is_obj(item) {
-            iter_close(mut vm, it)
-            vm_throw_type(mut vm, "new WeakMap(...) expects [key, value] pairs as entry objects.")
-            return false
-        } else {
-            let first: Option<Slot> = ops_get_prop(mut vm, item, key0, false)
-            if first is .None {
-                iter_close(mut vm, it)
-                return false
-            }
-            let second: Option<Slot> = ops_get_prop(mut vm, item, key1, false)
-            if second is .None {
-                iter_close(mut vm, it)
-                return false
-            }
-            let k: Slot = if first is .Some(v) { v } else { SLOT_UNDEF }
-            let v: Slot = if second is .Some(x) { x } else { SLOT_UNDEF }
-            if !val_is_obj(k) || ops_obj_kind(vm, val_as_id(k)) == KIND_NAMESPACE {
-                iter_close(mut vm, it)
-                let desc: str = ops_describe(vm, k)
-                vm_throw_type(mut vm, "Invalid value used as weak map key: ${desc} cannot be held weakly.")
-                return false
-            }
-            omap_heap_set(mut vm.heap, mp, vm.strs, k, v)
-            if !vm_check_limits(mut vm, 8u64) {
-                iter_close(mut vm, it)
-                return false
-            }
-        }
-    }
-    true
 }
 
 /// One `WeakMap.prototype` method.
@@ -1542,7 +1484,7 @@ priv fn bi_col_weakset_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> 
     let target: Slot = val_obj(oid)
     let src: Slot = bi_col_arg(args, 0u64)
     if !val_is_nullish(src) {
-        if !bi_col_fill_weakset(mut vm, target, src) { return SLOT_UNDEF }
+        if !bi_col_fill(mut vm, target, src) { return SLOT_UNDEF }
     }
     target
 }
@@ -1571,7 +1513,7 @@ priv fn bi_col_weakref_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> 
     // is always live. An object target is a raw id the collector never marks: only liveness, as
     // `deref` rechecks it, decides what it answers.
     let stored: u32 = if val_is_sym(target) { val_as_id(target) | BI_WR_SYM_TAG } else { val_as_id(target) }
-    let oid: u32 = heap_alloc_weakref(mut vm.heap, vm.protos.weakref_proto.to_i32(), stored)
+    let oid: u32 = heap_alloc_weakref(mut vm.heap, bi_col_sub_proto(mut vm, vm.protos.weakref_proto).to_i32(), stored)
     val_obj(oid)
 }
 
@@ -1607,7 +1549,7 @@ priv fn bi_col_finreg_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> S
         vm_throw_type(mut vm, "FinalizationRegistry: cleanup must be callable")
         return SLOT_UNDEF
     }
-    let oid: u32 = heap_alloc_finreg(mut vm.heap, vm.protos.finreg_proto.to_i32())
+    let oid: u32 = heap_alloc_finreg(mut vm.heap, bi_col_sub_proto(mut vm, vm.protos.finreg_proto).to_i32())
     val_obj(oid)
 }
 
@@ -1686,36 +1628,6 @@ priv fn bi_col_bad_token(mut vm: Vm, token: Slot) -> Slot needs { ps.Host, ps.Se
     let show: str = str_get_utf8(vm.strs, text)
     vm_throw_type(mut vm, "Invalid unregisterToken ('${show}')")
     SLOT_UNDEF
-}
-
-/// Adds every value of `src` to the WeakSet `target`.
-priv fn bi_col_fill_weakset(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let sp: u32 = vm.heap.objs[val_as_id(target).to_u64()].payload
-    let got: Option<Slot> = iter_get(mut vm, src)
-    if got is .None { return false }
-    let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
-    let done: bool = false
-    while !done {
-        let value: Option<Slot> = bi_col_step(mut vm, it)
-        if value is .None {
-            done = true
-        } else {
-            let item: Slot = if value is .Some(v) { v } else { SLOT_UNDEF }
-            if !val_is_obj(item) || ops_obj_kind(vm, val_as_id(item)) == KIND_NAMESPACE {
-                iter_close(mut vm, it)
-                let desc: str = ops_describe(vm, item)
-                vm_throw_type(mut vm, "Invalid value used in weak set: ${desc} cannot be held weakly.")
-                return false
-            }
-            omap_heap_set(mut vm.heap, sp, vm.strs, item, SLOT_UNDEF)
-            if !vm_check_limits(mut vm, 8u64) {
-                iter_close(mut vm, it)
-                return false
-            }
-        }
-    }
-    if vm.has_exception || vm.has_fatal { return false }
-    true
 }
 
 /// One `WeakSet.prototype` method.

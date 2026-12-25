@@ -186,7 +186,7 @@ priv fn ps_word_is(p: Parser, word: str) -> bool {
 
 /// Can a token kind begin a class element key? (Used to tell modifiers from member names.)
 priv fn ps_key_start_kind(k: u8) -> bool {
-    lex_tok_is_ident_like(k) || k == TOK_STR || k == TOK_NUM || k == TOK_BIGINT || k == TOK_LBRACKET || k == TOK_STAR
+    lex_tok_is_ident_like(k) || k == TOK_STR || k == TOK_NUM || k == TOK_BIGINT || k == TOK_LBRACKET || k == TOK_STAR || k == TOK_PRIVATE
 }
 
 /// Consume `static`/`async`/`get`/`set` only when a property name follows it.
@@ -256,6 +256,8 @@ priv fn ps_pool_push(mut p: Parser, move ids: Vec<u32>) -> (u32, u32) {
 
 /// Parse statements until `stop` (or end of input) and return a contiguous id_pool slice.
 priv fn ps_parse_stmt_list(mut p: Parser, stop: u8, top_level: bool) -> (u32, u32) {
+    let outer: u8 = p.using
+    p.using = 0u8
     let ids: Vec<u32> = []
     while p.lex.cur.kind != stop && p.lex.cur.kind != TOK_EOF && !p.has_err {
         let before: u32 = p.lex.cur.start
@@ -266,6 +268,15 @@ priv fn ps_parse_stmt_list(mut p: Parser, stop: u8, top_level: bool) -> (u32, u3
             break
         }
         if id != AST_NONE { ids.push(id) }
+    }
+    let using: u8 = p.using
+    p.using = outer
+    if using != 0u8 && !p.has_err {
+        if top_level {
+            pe_error(mut p, "'using' is not supported at the top level: put it in a function or a block.", p.lex.cur.start)
+        } else {
+            ids = us_block(mut p, move ids, using)
+        }
     }
     ps_pool_push(mut p, move ids)
 }
@@ -396,11 +407,7 @@ priv fn ps_parse_stmt_inner(mut p: Parser, top_level: bool) -> u32 {
         return ps_parse_expr_stmt(mut p)
     }
     if k == TOK_KW_AWAIT {
-        let nxt: Token = ps_peek(mut p)
-        if nxt.kind == TOK_IDENT && nxt.str_val.eq("using") {
-            ps_skip(mut p)
-            return ps_parse_var_stmt(mut p, VAR_CONST)
-        }
+        if us_at_decl(mut p) { return us_parse_decl(mut p) }
         return ps_parse_expr_stmt(mut p)
     }
     if k == TOK_IDENT {
@@ -409,9 +416,7 @@ priv fn ps_parse_stmt_inner(mut p: Parser, top_level: bool) -> u32 {
         if p.lex.cur.str_val.eq("async") && nk == TOK_KW_FUNCTION && !nxt.had_newline {
             return ps_parse_async_func_decl(mut p)
         }
-        if p.lex.cur.str_val.eq("using") && (nk == TOK_IDENT || nk == TOK_LBRACE || nk == TOK_LBRACKET) {
-            return ps_parse_var_stmt(mut p, VAR_CONST)
-        }
+        if us_at_decl(mut p) { return us_parse_decl(mut p) }
         if nk == TOK_COLON { return ps_parse_labeled(mut p) }
     }
     ps_parse_expr_stmt(mut p)
@@ -596,7 +601,7 @@ priv fn ps_parse_class_decl(mut p: Parser) -> u32 {
 /// `{` class elements `}` -> contiguous arena.props slice.
 ///
 /// Handles `;`, `constructor`, `static`, `async`, `*`, `get`/`set`, computed keys, methods and
-/// fields (`x = 1;`, `static x;`). Private `#x` members and `static { ... }` blocks are refused.
+/// fields (`x = 1;`, `static x;`), and `static { ... }` blocks. A private `#x` is a computed key.
 priv fn ps_parse_class_members(mut p: Parser) -> (u32, u32) {
     if !ps_at(p, TOK_LBRACE) {
         pe_error(mut p, "Expected '{'.", ps_pos(p))
@@ -611,23 +616,17 @@ priv fn ps_parse_class_members(mut p: Parser) -> (u32, u32) {
             continue
         }
         if ps_at(p, TOK_ERROR) {
-            // The lexer has no `#` token, so `#name` arrives here as a lexer error. The class is
-            // recorded as refused and throws when its definition runs, as the reference does.
-            if p.lex.src.byte(mpos.to_u64()) == '#' {
-                members.push(ps_unsupported_member(PROP_KIND_UNSUPPORTED, "PrivateIdentifier", mpos))
-                ps_class_skip_body(mut p)
-            } else {
-                ps_lex_error(mut p)
-            }
+            ps_lex_error(mut p)
             break
         }
         let is_static: bool = false
         if ps_word_is(p, "static") {
             let sk: u8 = ps_peek_kind(mut p)
             if sk == TOK_LBRACE {
-                members.push(ps_unsupported_member(PROP_KIND_UNSUPPORTED, "StaticBlock", mpos))
-                ps_class_skip_body(mut p)
-                break
+                ps_skip(mut p)
+                members.push(ps_parse_static_block(mut p, mpos))
+                if p.has_err { break }
+                continue
             }
             if ps_key_start_kind(sk) {
                 ps_skip(mut p)
@@ -683,6 +682,10 @@ priv fn ps_parse_class_members(mut p: Parser) -> (u32, u32) {
         node.key_str = key_str
         node.key_expr = key_expr
         node.val_expr = val
+        if key_expr != AST_NONE && p.arena.exprs[key_expr].kind == EXPR_PRIVATE {
+            ps_check_private(mut p, members, node)
+            if p.has_err { break }
+        }
         members.push(node)
     }
     if p.has_err { return (0, 0) }
@@ -699,25 +702,44 @@ priv fn ps_parse_class_members(mut p: Parser) -> (u32, u32) {
     (start, n)
 }
 
-/// A refused class element, recorded so the class throws when its definition runs.
-priv fn ps_unsupported_member(kind: u8, move name: str, pos: u32) -> ObjPropNode {
-    let node: ObjPropNode = ps_prop_node(kind, pos)
-    node.key_str = name
+/// `static { ... }`: a static field without a key, whose value is a call of an arrow function with the block's
+/// statements. `shorthand` marks it.
+priv fn ps_parse_static_block(mut p: Parser, pos: u32) -> ObjPropNode {
+    let (body_start, body_len) = ps_parse_func_body(mut p, false, false)
+    let block: ExprNode = ps_expr_node(EXPR_ARROW, pos)
+    block.end_pos = ps_pos(p)
+    block.a = body_len
+    block.c = body_start
+    block.b = p.arena.id_pool.len().to_u32()
+    block.d = 0u32
+    let call: ExprNode = ps_expr_node(EXPR_CALL, pos)
+    call.end_pos = block.end_pos
+    call.a = ps_add_expr(mut p, move block)
+    call.c = p.arena.id_pool.len().to_u32()
+    call.d = 0u32
+    let node: ObjPropNode = ps_prop_node(PROP_KIND_FIELD, pos)
+    node.is_static = true
+    node.shorthand = true
+    node.val_expr = ps_add_expr(mut p, move call)
     node
 }
 
-/// Skips the rest of a class body, leaving the parser on the `}` that closes it.
-priv fn ps_class_skip_body(mut p: Parser) {
-    let depth: u32 = 0u32
-    while !ps_at(p, TOK_EOF) {
-        let k: u8 = p.lex.cur.kind
-        if k == TOK_LBRACE {
-            depth = depth + 1u32
-        } else if k == TOK_RBRACE {
-            if depth == 0u32 { return }
-            depth = depth - 1u32
+/// Refuses a private name that the class has already, other than the other half of an accessor.
+priv fn ps_check_private(mut p: Parser, members: Vec<ObjPropNode>, node: ObjPropNode) {
+    let name: str = p.arena.exprs[node.key_expr].str_val.clone()
+    if name == "#constructor" {
+        pe_error(mut p, "Classes may not have a private field named '#constructor'", node.pos)
+        return
+    }
+    for i in 0..members.len() {
+        let e: u32 = members[i].key_expr
+        if e == AST_NONE || p.arena.exprs[e].kind != EXPR_PRIVATE || p.arena.exprs[e].str_val != name { continue }
+        let halves: bool = (members[i].kind == PROP_KIND_GET && node.kind == PROP_KIND_SET)
+            || (members[i].kind == PROP_KIND_SET && node.kind == PROP_KIND_GET)
+        if !halves || members[i].is_static != node.is_static {
+            pe_error(mut p, "Identifier '${name}' has already been declared", node.pos)
+            return
         }
-        ps_skip(mut p)
     }
 }
 
@@ -734,6 +756,7 @@ priv fn ps_parse_member_key(mut p: Parser) -> (bool, str, u32) {
         ps_skip(mut p)
         return (true, "", e)
     }
+    if ps_at(p, TOK_PRIVATE) { return (true, "", pe_take_private(mut p)) }
     if pe_at_lone_str(p) { return (true, "", pe_parse_primary(mut p)) }
     if ps_at(p, TOK_STR) {
         let t: Token = ps_take(mut p)
@@ -825,7 +848,8 @@ priv fn ps_parse_do_while(mut p: Parser) -> u32 {
     let test_expr: u32 = ps_paren_expr(mut p)
     if p.has_err { return AST_NONE }
     let end_pos: u32 = ps_pos(p)
-    ps_eat_semi(mut p)
+    // The one statement whose semicolon may be left out on the same line.
+    if ps_at(p, TOK_SEMI) { ps_skip(mut p) }
     let s: StmtNode = ps_stmt(STMT_DO_WHILE, pos, end_pos)
     s.a = body
     s.b = test_expr
@@ -842,6 +866,7 @@ priv fn ps_parse_for(mut p: Parser) -> u32 {
         return AST_NONE
     }
     ps_skip(mut p)
+    if us_at_decl(mut p) { return us_parse_for(mut p, pos, is_await) }
     let (init, is_decl) = ps_parse_for_head(mut p)
     if p.has_err { return AST_NONE }
     let is_of: bool = ps_word_is(p, "of")
@@ -887,6 +912,11 @@ priv fn ps_parse_for(mut p: Parser) -> u32 {
         pe_error(mut p, "Expected ';'.", ps_pos(p))
         return AST_NONE
     }
+    ps_parse_for_rest(mut p, pos, init, is_decl)
+}
+
+/// The rest of a `for (;;)` from its first `;` on.
+priv fn ps_parse_for_rest(mut p: Parser, pos: u32, init: u32, is_decl: bool) -> u32 {
     ps_skip(mut p)
     let test_expr: u32 = AST_NONE
     if !ps_at(p, TOK_SEMI) {
@@ -1004,6 +1034,8 @@ priv fn ps_parse_switch(mut p: Parser) -> u32 {
 
 /// The statements of one `case`/`default` clause (stops at the next clause or `}`).
 priv fn ps_parse_case_body(mut p: Parser) -> (u32, u32) {
+    let outer: u8 = p.using
+    p.using = 0u8
     let ids: Vec<u32> = []
     while !ps_at(p, TOK_KW_CASE) && !ps_at(p, TOK_KW_DEFAULT) && !ps_at(p, TOK_RBRACE) && !ps_at(p, TOK_EOF) && !p.has_err {
         let before: u32 = ps_pos(p)
@@ -1015,6 +1047,8 @@ priv fn ps_parse_case_body(mut p: Parser) -> (u32, u32) {
         }
         if id != AST_NONE { ids.push(id) }
     }
+    if p.using != 0u8 { pe_error(mut p, "'using' is not allowed directly in a case: put it in a block.", ps_pos(p)) }
+    p.using = outer
     ps_pool_push(mut p, move ids)
 }
 

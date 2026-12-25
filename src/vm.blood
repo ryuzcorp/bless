@@ -242,6 +242,12 @@ priv struct Vm {
     /// The same for the collector and the heap limit. Native code that walks an iterable checks the
     /// limits on every element, which must not put these off.
     last_heap_steps: u64
+    /// How many collections there were, and how many the batch now running has seen. One in a loop inside this one
+    /// spared what this one holds.
+    collections: u64
+    collections_seen: u64
+    /// How many frames there were when `ops_refuse` threw last.
+    refused_at: u64
     start_ns: u64
     slice_start_ns: u64
     rng_state: u64
@@ -381,6 +387,8 @@ priv const VM_MAX_NATIVE_DEPTH: u32 = 120u32
 
 /// Instructions between limit and collector checks.
 priv const FUEL_CHECK_INTERVAL: u64 = 4096u64
+
+priv const NOT_REFUSED: u64 = std.u64.MAX
 
 /// Guard against a microtask queue that keeps replenishing itself forever.
 priv const VM_MAX_DRAIN_ROUNDS: u64 = 1_000_000u64
@@ -562,6 +570,9 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         steps: 0u64
         last_limit_steps: 0u64
         last_heap_steps: 0u64
+        collections: 0u64
+        collections_seen: 0u64
+        refused_at: NOT_REFUSED
         start_ns: 0u64
         slice_start_ns: 0u64
         rng_state: seed
@@ -983,7 +994,8 @@ priv fn vm_end_loop(mut vm: Vm, mark: (u64, u64)) {
     vm_release(mut vm, mark)
     vm_hold(mut vm, vm_peek(vm))
     vm_hold(mut vm, vm.program_result)
-    vm_hold(mut vm, vm.exception)
+    // Only one on its way out: the last one caught stays in `vm.exception` and would pile up here.
+    if vm.has_exception { vm_hold(mut vm, vm.exception) }
     vm.held_roots = vm_held(vm)
 }
 
@@ -1657,7 +1669,7 @@ priv fn vm_make_error(mut vm: Vm, kind_name: str, msg: str) -> Slot {
     let msg_id: u32 = str_intern(mut vm.strs, msg)
     let proto: i32 = vm_error_proto_for(vm, kind_name)
     let id: u32 = heap_alloc_error(mut vm.heap, proto, kind_id, msg_id)
-    obj_define_prop(mut vm.heap, id, ATOM_MESSAGE, false, val_str(msg_id), PROP_WRIT | PROP_FIXED)
+    obj_define_prop(mut vm.heap, id, ATOM_MESSAGE, false, val_str(msg_id), PROP_HIDDEN)
     vm_capture_stack(mut vm, id)
     val_obj(id)
 }
@@ -3645,7 +3657,7 @@ priv fn vm_define_native_method(mut vm: Vm, obj_id: u32, name: str, native_id: u
     let payload: u64 = vm.heap.objs[fn_id.to_u64()].payload.to_u64()
     vm.heap.natives[payload].data = data
     vm_native_props(mut vm, fn_id, name_id, length)
-    obj_define_prop(mut vm.heap, obj_id, name_id, false, val_obj(fn_id), PROP_WRIT | PROP_FIXED)
+    obj_define_prop(mut vm.heap, obj_id, name_id, false, val_obj(fn_id), PROP_HIDDEN)
 }
 
 /// One accessor half: a native with `data` bound, or `SLOT_UNDEF` when `native_id` is `0`.
@@ -3672,7 +3684,7 @@ priv fn vm_define_native_getter(mut vm: Vm, obj_id: u32, name: str, get_native_i
     let get_slot: Slot = vm_make_native_half(mut vm, get_name_id, get_native_id, get_data)
     let set_slot: Slot = vm_make_native_half(mut vm, set_name_id, set_native_id, set_data)
     let acc: u32 = heap_alloc_accessor(mut vm.heap, get_slot, set_slot)
-    obj_define_prop(mut vm.heap, obj_id, name_id, false, Slot { raw: acc.to_u64() }, PROP_ACCESSOR | PROP_FIXED)
+    obj_define_prop(mut vm.heap, obj_id, name_id, false, Slot { raw: acc.to_u64() }, PROP_ACCESSOR)
 }
 
 /// What a bare name that is no binding finds on the global object: what the program put there, or what every object
@@ -3762,6 +3774,7 @@ priv fn vm_collect(mut vm: Vm) {
     let roots: Vec<Slot> = vm_collect_roots(vm)
     let cell_roots: Vec<u32> = vm_collect_cell_roots(vm)
     let _ = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, cell_roots, roots)
+    vm.collections += 1u64
     vm.free_cells.clear()
     for i in 0..vm.cells.len() {
         if vm.gc.cell_marked[i] != GC_WHITE { continue }
@@ -3901,6 +3914,9 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(vm.running_job.reaction.on_fulfill)
         roots.push(vm.running_job.reaction.on_reject)
         roots.push(vm.running_job.reaction.ctx)
+        if vm.running_job.reaction.kind == REACT_AWAIT_GEN || vm.running_job.reaction.kind == REACT_GEN_RETURN {
+            roots.push(val_obj(vm.running_job.reaction.aux_id))
+        }
         if vm.running_job.reaction.child_promise >= 0i32 {
             roots.push(val_obj(vm.running_job.reaction.child_promise.to_u32()))
         }
@@ -4383,6 +4399,9 @@ priv fn vm_fuel_batch(vm: Vm) -> u32 {
 @inline
 priv fn vm_fuel_settle(mut vm: Vm, fuel_batch: u32, fuel: u32) -> (u32, u32) {
     vm.steps += (fuel_batch - fuel).to_u64()
+    // What was popped is held until the batch ends, and so few instructions can make a lot: end it once a
+    // collection is due, or was made while this batch held on.
+    if vm.collections != vm.collections_seen || gc_meter_needs_collection(vm.meter, vm_live_objs(vm) + vm_live_strs(vm)) { return (1u32, 1u32) }
     let nb: u32 = vm_fuel_batch(vm)
     // Never reset `fuel` back up to 4096 across cold ops/calls: keep the remaining
     // countdown ticking to 0 so timeout, GC and heap-limit checks always fire on schedule.
@@ -4961,7 +4980,7 @@ priv fn vm_make_closure(mut vm: Vm, proto_id: u32, fi: u64) -> Slot {
                 vm.protos.gen_proto.to_i32()
             }
             let gproto: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, gparent, 0u32)
-            obj_define_prop(mut vm.heap, id, ATOM_PROTOTYPE, false, val_obj(gproto), PROP_WRIT)
+            obj_define_prop(mut vm.heap, id, ATOM_PROTOTYPE, false, val_obj(gproto), PROP_WRIT | PROP_FIXED)
         }
         if vm.program.protos[proto_id.to_u64()].home && fi < vm.frames.len() {
             let cidx: u32 = vm.frames[fi].closure_idx
@@ -5252,6 +5271,8 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
     let fuel_batch: u32 = vm_fuel_batch(vm)
     let fuel: u32 = fuel_batch
     let heap_round: u64 = vm.steps >> 16u64
+    let seen_before: u64 = vm.collections_seen
+    vm.collections_seen = vm.collections
     // The three Float32 views the last element accesses touched, and the generator the last
     // `OP_ITER_STEP` stepped into, kept in this loop's own registers. Every entry is dropped
     // wherever program code, a collection or a buffer operation can run behind the loop's back.
@@ -5339,6 +5360,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 break
             }
             vm_gc_if_needed(mut vm)
+            vm.collections_seen = vm.collections
             vm.last_heap_steps = vm.steps
             if vm.has_fatal {
                 fuel = fuel_batch
@@ -5592,7 +5614,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 // `ReferenceError`, with the same name and the same text.
                 if !vm.has_exception && !vm.has_fatal {
                     let nm: str = str_get_utf8(vm.strs, name_id)
-                    vm_throw_ref(mut vm, "Unknown identifier '${nm}'.")
+                    vm_throw_ref(mut vm, "${nm} is not defined")
                 }
             }
             29u8 => { // OP_THIS
@@ -8574,6 +8596,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
     // The instructions run since the last settle are charged here, so every exit from the loop
     // leaves `vm.steps` exact: the count a step limit, a snapshot or a host callback sees.
     vm.steps += (fuel_batch - fuel).to_u64()
+    vm.collections_seen = seen_before
     // A loop short enough never to spend a batch of its own - the inner `for` of a nested kernel, a
     // walk whose every turn returns before 4096 instructions - is entered and left again and again
     // from a native, and each entry used to restart the batch. Once a whole interval of steps has
@@ -9615,7 +9638,11 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
                     ops_name_function(mut vm, value, k)
                 }
             }
-            vm_define_data_key(mut vm, obj, k, value)
+            if ops_is_private(vm, key) {
+                let _: bool = ops_private_add(mut vm, obj, k.key, value, PROP_WRIT)
+            } else {
+                vm_define_data_key(mut vm, obj, k, value)
+            }
             vm_stack_note_home(mut vm, value, obj)
         }
     } else if op == OP_DEFINE_ACCESSOR {
@@ -9646,6 +9673,17 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
         } else {
             vm.stack.push(vm.frames[fi].ctor_obj)
         }
+    } else if op == OP_PRIVATE_NAME {
+        vm.stack.push(ops_private_name(mut vm, a))
+    } else if op == OP_USING {
+        let value: Slot = if b == 1u32 { vm_pop(mut vm) } else { SLOT_UNDEF }
+        let list: Slot = if a.to_u8() == USING_NEW { SLOT_UNDEF } else { vm_pop(mut vm) }
+        let mark: (u64, u64) = vm_held(vm)
+        vm_hold(mut vm, list)
+        vm_hold(mut vm, value)
+        let out: Slot = using_step(mut vm, a.to_u8(), list, value)
+        vm_release(mut vm, mark)
+        vm.stack.push(out)
     } else if op == OP_DEFINE_PROTO {
         // `{ __proto__: v }`: an object or null becomes the fresh literal's prototype, anything
         // else has no effect. The object is fresh, so neither a cycle nor a frozen target is
@@ -9694,12 +9732,18 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
         let fn_slot: Slot = vm_pop(mut vm)
         let key: Slot = vm_pop(mut vm)
         let target: Slot = vm_pop(mut vm)
+        let flags: u8 = b.to_u8()
         let out: Option<PropKey> = ops_to_prop_key(mut vm, key)
         if out is .Some(k) {
-            ops_define_method(mut vm, target, k, fn_slot, b.to_u8())
+            if ops_is_private(vm, key) {
+                ops_define_private_method(mut vm, target, k, fn_slot, flags)
+            } else {
+                ops_define_method(mut vm, target, k, fn_slot, flags)
+            }
         }
-        vm_note_method_home(mut vm, target, fn_slot, b.to_u8())
+        if (flags & METHOD_READY) == 0u8 { vm_note_method_home(mut vm, target, fn_slot, flags) }
         vm.stack.push(target)
+        if (flags & METHOD_DETACHED) != 0u8 { vm.stack.push(fn_slot) }
     } else if op == OP_SET_FIELDS {
         let fn_slot: Slot = vm_pop(mut vm)
         let cls: Slot = vm_pop(mut vm)

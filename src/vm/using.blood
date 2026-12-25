@@ -1,0 +1,79 @@
+namespace ps
+
+// The steps of a block with `using` (see parser/using.blood). The resources are an array only the block can reach:
+// whether an error is kept, that error, what the last disposal returned, and then three slots for each resource: the
+// value, its method, and whether to await what the method returns.
+priv const US_FAILED: u64 = 0u64
+priv const US_KEPT: u64 = 1u64
+priv const US_RETURNED: u64 = 2u64
+priv const US_FIRST: u64 = 3u64
+
+priv fn using_step(mut vm: Vm, op: u8, list: Slot, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if op == USING_NEW {
+        let made: u32 = bi_core_new_array(mut vm)
+        for v in [SLOT_FALSE, SLOT_UNDEF, SLOT_UNDEF] { bi_core_array_push(mut vm, made, v) }
+        return val_obj(made)
+    }
+    let id: u32 = val_as_id(list)
+    let at: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    let n: u64 = vm.heap.arrays[at].len()
+    if op == USING_SYNC || op == USING_ASYNC { return using_add(mut vm, id, value, op == USING_ASYNC) }
+    if op == USING_MORE { return val_bool(n > US_FIRST) }
+    if op == USING_RESULT { return vm.heap.arrays[at][US_RETURNED] }
+    if op == USING_FAIL {
+        let error: Slot = value
+        if val_as_bool(vm.heap.arrays[at][US_FAILED]) { error = using_suppressed(mut vm, value, vm.heap.arrays[at][US_KEPT]) }
+        vm.heap.arrays[at][US_KEPT] = error
+        vm.heap.arrays[at][US_FAILED] = SLOT_TRUE
+        return SLOT_UNDEF
+    }
+    if op == USING_END {
+        if val_as_bool(vm.heap.arrays[at][US_FAILED]) { vm_throw(mut vm, vm.heap.arrays[at][US_KEPT]) }
+        return SLOT_UNDEF
+    }
+    let resource: Slot = vm.heap.arrays[at][n - 3u64]
+    let method: Slot = vm.heap.arrays[at][n - 2u64]
+    let wait: Slot = vm.heap.arrays[at][n - 1u64]
+    vm_hold(mut vm, resource)
+    vm_hold(mut vm, method)
+    vm.heap.arrays[at].truncate(n - 3u64)
+    vm.heap.arrays[at][US_RETURNED] = SLOT_UNDEF
+    if val_is_undef(method) { return SLOT_TRUE }
+    let out: Slot = vm_call(mut vm, method, resource, []) ?? return SLOT_UNDEF
+    if val_as_bool(wait) { vm.heap.arrays[at][US_RETURNED] = out }
+    // The method of `using` that `await using` fell back to is not awaited, but the block still waits a turn.
+    val_bool(val_is_null(wait) || val_as_bool(wait))
+}
+
+/// AddDisposableResource: `null` and `undefined` need no disposal, everything else an object with the method.
+priv fn using_add(mut vm: Vm, id: u32, value: Slot, async: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let method: Slot = SLOT_UNDEF
+    let wait: Slot = val_bool(async)
+    if val_is_null(value) || val_is_undef(value) {
+        if !async { return value }
+    } else {
+        if !val_is_obj(value) {
+            vm_throw_type(mut vm, "An object is expected with `using` declarations")
+            return SLOT_UNDEF
+        }
+        if async { method = ops_get_prop(mut vm, value, SYM_ASYNC_DISPOSE, true) ?? return SLOT_UNDEF }
+        if val_is_undef(method) || val_is_null(method) {
+            method = ops_get_prop(mut vm, value, SYM_DISPOSE, true) ?? return SLOT_UNDEF
+            if async { wait = SLOT_NULL }
+        }
+        if !ops_is_callable(vm, method) {
+            vm_throw_type(mut vm, if async { "Symbol(Symbol.asyncDispose) is not a function" } else { "Symbol(Symbol.dispose) is not a function" })
+            return SLOT_UNDEF
+        }
+    }
+    for v in [value, method, wait] { bi_core_array_push(mut vm, id, v) }
+    value
+}
+
+/// A `SuppressedError` with both errors. An app that took that class away gets the later one.
+priv fn using_suppressed(mut vm: Vm, error: Slot, suppressed: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor: Slot = ops_get_prop(mut vm, val_obj(vm.global_obj), str_intern(mut vm.strs, "SuppressedError"), false) ?? return error
+    if !ops_is_callable(vm, ctor) { return error }
+    let text: Slot = val_str(str_intern(mut vm.strs, "An error was suppressed during disposal"))
+    vm_construct(mut vm, ctor, [error, suppressed, text]) ?? error
+}

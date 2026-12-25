@@ -294,8 +294,13 @@ priv fn iter_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, arg
             vm_throw_type(mut vm, "Constructor Iterator requires 'new'.")
             return SLOT_UNDEF
         }
-        vm_throw_type(mut vm, "Iterator is abstract; use Iterator.from(...) or a built-in iterator.")
-        return SLOT_UNDEF
+        // Only a class that extends it can be constructed.
+        if !val_is_obj(vm.pending_new_target) {
+            vm_throw_type(mut vm, "Abstract class Iterator not directly constructable")
+            return SLOT_UNDEF
+        }
+        let proto: u32 = ops_take_new_target_proto(mut vm, vm.protos.iter_proto) ?? return SLOT_UNDEF
+        return val_obj(heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto.to_i32(), 0u32))
     }
     if native_id == ITER_NATIVE_FROM { return iter_from(mut vm, args) }
     if native_id == ITER_NATIVE_MAP { return iter_method_map(mut vm, this_val, args) }
@@ -881,6 +886,19 @@ priv fn iter_is_iterable(mut vm: Vm, s: Slot) -> Option<bool> needs { ps.Host, p
     .Some(!val_is_nullish(m))
 }
 
+/// Whether an object from `root` down to the prototype `id` has an own `key`, which hides that of `id` also when it is
+/// not enumerable.
+priv fn iter_shadowed(vm: Vm, root: u32, id: u32, key: u32) -> bool {
+    let at: u32 = root
+    while at != id {
+        if obj_get_own(vm.heap, at, key, false) is .Some(_) { return true }
+        let next: i32 = vm.heap.objs[at.to_u64()].proto
+        if next < 0i32 { return false }
+        at = next.to_u32()
+    }
+    false
+}
+
 priv fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(obj) {
         let pair: (Slot, u32) = lbl_unlabel(vm, obj)
@@ -932,7 +950,7 @@ priv fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secr
         for k in keys {
             if k.is_sym { continue }
             // One object has no key twice: only a prototype can repeat what was seen before it.
-            if depth > 0u64 && iter_seen_has(vm, seen, k.key) { continue }
+            if depth > 0u64 && (iter_seen_has(vm, seen, k.key) || iter_shadowed(vm, root, id, k.key)) { continue }
             seen.push(k.key)
             out.push(k.key)
         }
@@ -1297,30 +1315,31 @@ priv fn iter_step_result(mut vm: Vm, step: Option<(Slot, bool)>) -> Slot {
     iter_make_result(mut vm, v, d)
 }
 
-/// GetIteratorDirect: `this` must be an object with a callable `next`.
-priv fn iter_direct_ok(mut vm: Vm, self_val: Slot, name: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if !val_is_obj(self_val) {
-        vm_throw_type(mut vm, "${name} called on a value that is not an object.")
-        return false
-    }
-    let nxt: Option<Slot> = ops_get_prop(mut vm, self_val, ATOM_NEXT, false)
-    if nxt is .None { return false }
-    let f: Slot = if nxt is .Some(x) { x } else { SLOT_UNDEF }
-    if !ops_is_callable(vm, f) {
-        vm_throw_type(mut vm, "${name} called on a value whose next is not a function.")
-        return false
-    }
-    true
+/// Whether `this` of an iterator method is an object, or a TypeError.
+priv fn iter_this_ok(mut vm: Vm, this_val: Slot, name: str) -> bool {
+    if val_is_obj(this_val) { return true }
+    vm_throw_type(mut vm, "${name} called on non-object")
+    false
 }
 
-/// A callback argument, required to be callable.
-priv fn iter_need_callback(mut vm: Vm, args: Vec<Slot>, name: str) -> Slot {
+/// The callback of an iterator method. Without one, the iterator is closed and a TypeError thrown.
+priv fn iter_need_callback(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let cb: Slot = iter_arg(args, 0u64)
-    if !ops_is_callable(vm, cb) {
-        vm_throw_type(mut vm, "${name} expects a function callback.")
-        return SLOT_UNDEF
-    }
-    cb
+    if ops_is_callable(vm, cb) { return .Some(cb) }
+    vm_throw_type(mut vm, "${ops_describe(vm, cb)} is not a function")
+    iter_close(mut vm, this_val)
+    .None
+}
+
+/// GetIteratorDirect: a record of `iter` and its `next`, which is read only once.
+priv fn iter_direct(mut vm: Vm, iter: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let kind: u8 = ops_obj_kind(vm, val_as_id(iter))
+    if kind == KIND_ITER || kind == KIND_GENERATOR { return .Some(iter) }
+    let next: Slot = ops_get_prop(mut vm, iter, ATOM_NEXT, false) ?? return .None
+    let rec: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_CUSTOM, iter)
+    vm.heap.iters[iter_payload(vm, rec)].callback = next
+    vm_hold(mut vm, val_obj(rec))
+    .Some(val_obj(rec))
 }
 
 /// A lazy helper around `source` (an iterator record) for `op`.
@@ -1398,44 +1417,48 @@ priv fn iter_flattenable(mut vm: Vm, value: Slot, allow_string: bool, name: str)
 
 /// `Iterator.prototype.map`.
 priv fn iter_method_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.map") { return SLOT_UNDEF }
-    let cb: Slot = iter_need_callback(mut vm, args, "Iterator.prototype.map")
-    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
-    iter_new_helper(mut vm, this_val, ITER_HELP_MAP, cb, 0u64)
+    if !iter_this_ok(mut vm, this_val, "Iterator.prototype.map") { return SLOT_UNDEF }
+    let cb: Slot = iter_need_callback(mut vm, this_val, args) ?? return SLOT_UNDEF
+    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
+    iter_new_helper(mut vm, source, ITER_HELP_MAP, cb, 0u64)
 }
 
 /// `Iterator.prototype.filter`.
 priv fn iter_method_filter(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.filter") { return SLOT_UNDEF }
-    let cb: Slot = iter_need_callback(mut vm, args, "Iterator.prototype.filter")
-    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
-    iter_new_helper(mut vm, this_val, ITER_HELP_FILTER, cb, 0u64)
+    if !iter_this_ok(mut vm, this_val, "Iterator.prototype.filter") { return SLOT_UNDEF }
+    let cb: Slot = iter_need_callback(mut vm, this_val, args) ?? return SLOT_UNDEF
+    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
+    iter_new_helper(mut vm, source, ITER_HELP_FILTER, cb, 0u64)
 }
 
 /// `Iterator.prototype.take`.
 priv fn iter_method_take(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.take") { return SLOT_UNDEF }
-    let count: Option<u64> = iter_count_arg(mut vm, args, "take")
-    if count is .None { return SLOT_UNDEF }
-    let limit: u64 = if count is .Some(n) { n } else { 0u64 }
-    iter_new_helper(mut vm, this_val, ITER_HELP_TAKE, SLOT_UNDEF, limit)
+    if !iter_this_ok(mut vm, this_val, "Iterator.prototype.take") { return SLOT_UNDEF }
+    let limit: u64 = iter_count_arg(mut vm, args, "take") ?? {
+        iter_close(mut vm, this_val)
+        return SLOT_UNDEF
+    }
+    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
+    iter_new_helper(mut vm, source, ITER_HELP_TAKE, SLOT_UNDEF, limit)
 }
 
 /// `Iterator.prototype.drop`.
 priv fn iter_method_drop(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.drop") { return SLOT_UNDEF }
-    let count: Option<u64> = iter_count_arg(mut vm, args, "drop")
-    if count is .None { return SLOT_UNDEF }
-    let limit: u64 = if count is .Some(n) { n } else { 0u64 }
-    iter_new_helper(mut vm, this_val, ITER_HELP_DROP, SLOT_UNDEF, limit)
+    if !iter_this_ok(mut vm, this_val, "Iterator.prototype.drop") { return SLOT_UNDEF }
+    let limit: u64 = iter_count_arg(mut vm, args, "drop") ?? {
+        iter_close(mut vm, this_val)
+        return SLOT_UNDEF
+    }
+    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
+    iter_new_helper(mut vm, source, ITER_HELP_DROP, SLOT_UNDEF, limit)
 }
 
 /// `Iterator.prototype.flatMap`.
 priv fn iter_method_flat_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.flatMap") { return SLOT_UNDEF }
-    let cb: Slot = iter_need_callback(mut vm, args, "Iterator.prototype.flatMap")
-    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
-    iter_new_helper(mut vm, this_val, ITER_HELP_FLAT_MAP, cb, 0u64)
+    if !iter_this_ok(mut vm, this_val, "Iterator.prototype.flatMap") { return SLOT_UNDEF }
+    let cb: Slot = iter_need_callback(mut vm, this_val, args) ?? return SLOT_UNDEF
+    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
+    iter_new_helper(mut vm, source, ITER_HELP_FLAT_MAP, cb, 0u64)
 }
 
 /// `Iterator.prototype.toArray`.
@@ -1445,19 +1468,22 @@ priv fn iter_method_flat_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slo
 /// of running forever), and every element charges the slot it grows the result by. The result is a
 /// native local while the source steps, so it is held for the whole drain.
 priv fn iter_method_to_array(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.toArray") { return SLOT_UNDEF }
+    if !iter_this_ok(mut vm, this_val, "Iterator.prototype.toArray") { return SLOT_UNDEF }
+    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
     let arr: u32 = iter_new_array(mut vm)
     let keep: u8 = iter_hold(mut vm, arr)
     let steps: u64 = 0u64
     let running: bool = true
     let ok: bool = true
+    let held: (u64, u64) = vm_held(vm)
     while running {
+        vm_release(mut vm, held)
         steps += 1u64
         if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) {
             running = false
             ok = false
         } else {
-            let step: Option<(Slot, bool)> = iter_next(mut vm, this_val, SLOT_UNDEF)
+            let step: Option<(Slot, bool)> = iter_next(mut vm, source, SLOT_UNDEF)
             if step is .None {
                 running = false
                 ok = false
@@ -1479,9 +1505,9 @@ priv fn iter_method_to_array(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host
 
 /// `Iterator.prototype.reduce`.
 priv fn iter_method_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.reduce") { return SLOT_UNDEF }
-    let cb: Slot = iter_need_callback(mut vm, args, "Iterator.prototype.reduce")
-    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
+    if !iter_this_ok(mut vm, this_val, "Iterator.prototype.reduce") { return SLOT_UNDEF }
+    let cb: Slot = iter_need_callback(mut vm, this_val, args) ?? return SLOT_UNDEF
+    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
     let has: bool = args.len() > 1u64
     let acc: Slot = if has { args[1u64] } else { SLOT_UNDEF }
     let index: u64 = 0u64
@@ -1493,7 +1519,7 @@ priv fn iter_method_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
         vm_hold(mut vm, acc)
         steps += 1u64
         if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return SLOT_UNDEF }
-        let step: Option<(Slot, bool)> = iter_next(mut vm, this_val, SLOT_UNDEF)
+        let step: Option<(Slot, bool)> = iter_next(mut vm, source, SLOT_UNDEF)
         if step is .None { return SLOT_UNDEF }
         let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
         if d {
@@ -1522,16 +1548,18 @@ priv fn iter_method_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
 
 /// `forEach`, `some`, `every` and `find`, which differ only in what ends the loop early.
 priv fn iter_method_test(mut vm: Vm, this_val: Slot, args: Vec<Slot>, mode: u8, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if !iter_direct_ok(mut vm, this_val, name) { return SLOT_UNDEF }
-    let cb: Slot = iter_need_callback(mut vm, args, name)
-    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
+    if !iter_this_ok(mut vm, this_val, name) { return SLOT_UNDEF }
+    let cb: Slot = iter_need_callback(mut vm, this_val, args) ?? return SLOT_UNDEF
+    let source: Slot = iter_direct(mut vm, this_val) ?? return SLOT_UNDEF
     let index: u64 = 0u64
     let steps: u64 = 0u64
     let running: bool = true
+    let held: (u64, u64) = vm_held(vm)
     while running {
+        vm_release(mut vm, held)
         steps += 1u64
         if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return SLOT_UNDEF }
-        let step: Option<(Slot, bool)> = iter_next(mut vm, this_val, SLOT_UNDEF)
+        let step: Option<(Slot, bool)> = iter_next(mut vm, source, SLOT_UNDEF)
         if step is .None { return SLOT_UNDEF }
         let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
         if d {
@@ -1796,11 +1824,11 @@ priv fn iter_helper_return_native(mut vm: Vm, this_val: Slot, val: Slot) -> Slot
     let already: bool = vm.heap.iters[p].done
     vm.heap.iters[p].done = true
     if !already {
-        let src: Slot = vm.heap.iters[p].target
-        if val_is_obj(src) { iter_close(mut vm, src) }
         let inner: Slot = vm.heap.iters[p].inner_iter
         if val_is_obj(inner) { iter_close(mut vm, inner) }
         vm.heap.iters[p].inner_iter = SLOT_UNDEF
+        let src: Slot = vm.heap.iters[p].target
+        if val_is_obj(src) { iter_close(mut vm, src) }
     }
     if vm.has_exception { return SLOT_UNDEF }
     iter_make_result(mut vm, val, true)
