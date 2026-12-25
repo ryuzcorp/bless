@@ -1,0 +1,142 @@
+/// Instructions that the interpreter's loop does itself although it has no arm of its own for them: what they do
+/// with plain values needs no program code, no message and no object, and so nothing that the loop holds in its
+/// registers goes stale. False leaves the instruction as it was, for `vm_exec_cold`.
+namespace ps
+
+@inline
+priv fn vm_quick(mut vm: Vm, ins: Inst, fi: u64, base: u64, mut pc: u64) -> bool {
+    match ins.op {
+        81u8 => { // OP_STRICT_EQ
+            let n = vm.stack.len()
+            if n < 2u64 { return false }
+            let (x, y): (Slot, Slot) = (vm.stack[n - 2u64], vm.stack[n - 1u64])
+            if val_is_lbl(x) || val_is_lbl(y) { return false }
+            let same = ops_strict_eq(vm, x, y)
+            vm.stack[n - 2u64] = val_bool(same)
+            vm.stack.truncate(n - 1u64)
+        }
+        82u8 => { // OP_STRICT_NE
+            let n = vm.stack.len()
+            if n < 2u64 { return false }
+            let (x, y): (Slot, Slot) = (vm.stack[n - 2u64], vm.stack[n - 1u64])
+            if val_is_lbl(x) || val_is_lbl(y) { return false }
+            let same = ops_strict_eq(vm, x, y)
+            vm.stack[n - 2u64] = val_bool(!same)
+            vm.stack.truncate(n - 1u64)
+        }
+        73u8 | 74u8 | 75u8 | 76u8 | 77u8 | 78u8 => { // OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_SHL, OP_SHR, OP_USHR
+            let n = vm.stack.len()
+            if n < 2u64 { return false }
+            let (x, y): (Slot, Slot) = (vm.stack[n - 2u64], vm.stack[n - 1u64])
+            if !val_is_num(x) || !val_is_num(y) { return false }
+            vm.stack[n - 2u64] = vm_quick_bits(ins.op, val_as_num(x), val_as_num(y))
+            vm.stack.truncate(n - 1u64)
+        }
+        100u8 => { // OP_FOR_LOOP_LT
+            let n = vm.stack.len()
+            let slot = base + ins.a.to_u64()
+            if n < 1u64 || slot >= n - 1u64 { return false }
+            let (at, bound): (Slot, Slot) = (vm.stack[slot], vm.stack[n - 1u64])
+            if !val_is_num(at) || !val_is_num(bound) { return false }
+            vm.stack.truncate(n - 1u64)
+            if !(val_as_num(at) < val_as_num(bound)) { pc = ins.b.to_u64() }
+        }
+        21u8 => { // OP_GET_CELL
+            let slot = base + ins.a.to_u64()
+            if slot >= vm.stack.len() { return false }
+            let cell = vm_cell_id(vm.stack[slot]).to_u64()
+            if cell >= vm.cells.len() { return false }
+            vm.stack.push(vm.cells[cell])
+        }
+        23u8 => { // OP_GET_CELL_CHK
+            let slot = base + ins.a.to_u64()
+            if slot >= vm.stack.len() { return false }
+            let cell = vm_cell_id(vm.stack[slot]).to_u64()
+            if cell >= vm.cells.len() || val_is_uninit(vm.cells[cell]) { return false }
+            vm.stack.push(vm.cells[cell])
+        }
+        22u8 => { // OP_SET_CELL
+            let slot = base + ins.a.to_u64()
+            let n = vm.stack.len()
+            if n < 1u64 || slot >= n - 1u64 { return false }
+            let cell = vm_cell_id(vm.stack[slot]).to_u64()
+            if cell >= vm.cells.len() { return false }
+            vm.cells[cell] = vm.stack[n - 1u64]
+            vm.stack.truncate(n - 1u64)
+        }
+        20u8 => { // OP_NEW_CELL
+            let slot = base + ins.a.to_u64()
+            if slot >= vm.stack.len() { return false }
+            let cell = vm_new_cell(mut vm, vm.stack[slot])
+            vm.stack[slot] = val_u32(cell)
+        }
+        26u8 => { // OP_GET_UPVAL_CHK
+            let cell = vm_frame_upval(vm, fi, ins.a).to_u64()
+            if cell >= vm.cells.len() || val_is_uninit(vm.cells[cell]) { return false }
+            vm.stack.push(vm.cells[cell])
+        }
+        94u8 => { // OP_TO_NUMERIC
+            let n = vm.stack.len()
+            if n < 1u64 || !val_is_num(vm.stack[n - 1u64]) { return false }
+        }
+        92u8 => { // OP_INC
+            let n = vm.stack.len()
+            if n < 1u64 || !val_is_num(vm.stack[n - 1u64]) { return false }
+            vm.stack[n - 1u64] = val_num(val_as_num(vm.stack[n - 1u64]) + 1.0)
+        }
+        93u8 => { // OP_DEC
+            let n = vm.stack.len()
+            if n < 1u64 || !val_is_num(vm.stack[n - 1u64]) { return false }
+            vm.stack[n - 1u64] = val_num(val_as_num(vm.stack[n - 1u64]) - 1.0)
+        }
+        109u8 => { // OP_JUMP_IF_TRUE_KEEP
+            let n = vm.stack.len()
+            if n < 1u64 || val_is_lbl(vm.stack[n - 1u64]) { return false }
+            if ops_truthy(vm, vm.stack[n - 1u64]) { pc = ins.a.to_u64() } else { vm.stack.truncate(n - 1u64) }
+        }
+        108u8 => { // OP_JUMP_IF_FALSE_KEEP
+            let n = vm.stack.len()
+            if n < 1u64 || val_is_lbl(vm.stack[n - 1u64]) { return false }
+            if !ops_truthy(vm, vm.stack[n - 1u64]) { pc = ins.a.to_u64() } else { vm.stack.truncate(n - 1u64) }
+        }
+        110u8 => { // OP_JUMP_IF_NOT_NULLISH_KEEP
+            let n = vm.stack.len()
+            if n < 1u64 || val_is_lbl(vm.stack[n - 1u64]) { return false }
+            if !val_is_nullish(vm.stack[n - 1u64]) { pc = ins.a.to_u64() } else { vm.stack.truncate(n - 1u64) }
+        }
+        4u8 => { // OP_SWAP
+            let n = vm.stack.len()
+            if n < 2u64 { return false }
+            let top = vm.stack[n - 1u64]
+            vm.stack[n - 1u64] = vm.stack[n - 2u64]
+            vm.stack[n - 2u64] = top
+        }
+        10u8 => { // OP_UNINIT
+            vm.stack.push(SLOT_UNINIT)
+        }
+        129u8 => { // OP_PUSH_FINALLY
+            vm.handlers.push(Handler { pc: ins.a, sp: vm.stack.len().to_u32(), is_finally: true, frame_idx: fi.to_u32() })
+        }
+        130u8 => { // OP_POP_TRY
+            let count = vm.handlers.len()
+            if count > vm.frames[fi].hbase.to_u64() { vm.handlers.truncate(count - 1u64) }
+        }
+        _ => return false
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn vm_quick_bits(op: u8, x: f64, y: f64) -> Slot {
+    let (a, b): (u32, u32) = (val_to_uint32(x), val_to_uint32(y))
+    let bits: u32 = match op {
+        73u8 => a & b
+        74u8 => a | b
+        75u8 => a ^ b
+        76u8 => a << (b & 31u32)
+        77u8 => (a.to_i32() >> (b & 31u32).to_i32()).to_u32()
+        _ => { return val_u32(a >> (b & 31u32)) }
+    }
+    val_int(bits.to_i32())
+}

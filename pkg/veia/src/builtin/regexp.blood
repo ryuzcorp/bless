@@ -1,0 +1,3268 @@
+/// RegExp constructor, prototype, and cached matcher glue (native ids 700..=708).
+namespace ps
+
+// -- native ids --------------------------------------------------------------------------
+
+priv const BI_RE_CTOR: u32 = 700u32
+priv const BI_RE_PROTO_EXEC: u32 = 701u32
+priv const BI_RE_PROTO_TEST: u32 = 702u32
+priv const BI_RE_PROTO_STRING: u32 = 703u32
+priv const BI_RE_GETTER: u32 = 704u32
+priv const BI_RE_LAST_INDEX_GET: u32 = 705u32
+priv const BI_RE_LAST_INDEX_SET: u32 = 706u32
+priv const BI_RE_FLAG_GET: u32 = 707u32
+priv const BI_RE_ESCAPE: u32 = 708u32
+
+// -- RegExp flag bits --------------------------------------------------------------------
+
+priv const BI_RE_FLAG_G: u8 = 1u8
+priv const BI_RE_FLAG_I: u8 = 2u8
+priv const BI_RE_FLAG_M: u8 = 4u8
+priv const BI_RE_FLAG_S: u8 = 8u8
+priv const BI_RE_FLAG_U: u8 = 16u8
+priv const BI_RE_FLAG_Y: u8 = 32u8
+priv const BI_RE_FLAG_D: u8 = 64u8
+priv const BI_RE_FLAG_V: u8 = 128u8
+
+// -- RegExp compiled-matcher size bounds & per-VM LRU cache ------------------------------
+
+priv const BI_RE_BASE_BYTES: u64 = 1024u64
+priv const BI_RE_MAX_OPS: u64 = 32_768u64
+priv const BI_RE_OP_BYTES: u64 = 48u64
+priv const BI_RE_FOLDS_BYTES: u64 = 49_152u64
+priv const BI_RE_PROP_SET_BYTES: u64 = 32_768u64
+priv const BI_RE_CLASS_BYTES: u64 = 64u64
+priv const BI_RE_CLASS_BYTE_COST: u64 = 32u64
+priv const BI_RE_CAP_NAME_BYTES: u64 = 32u64
+priv const BI_RE_MAX_EXTRA_BYTES: u64 = 268_435_456u64
+priv const BI_RE_CACHE_MAX_ENTRIES: u64 = 32u64
+priv const BI_RE_CACHE_MAX_PAT_LEN: u64 = 2048u64
+priv const BI_RE_CACHE_MAX_BYTES: u64 = 262_144u64
+priv const BI_RE_CACHE_MIN_BYTES: u64 = 16_384u64
+priv const BI_RE_COMPILE_FLAGS: u8 = BI_RE_FLAG_I | BI_RE_FLAG_M | BI_RE_FLAG_S | BI_RE_FLAG_U | BI_RE_FLAG_V
+priv const BI_RE_MODE_FIND: u8 = 0u8
+priv const BI_RE_MODE_CAP: u8 = 1u8
+
+priv struct ReCacheEntry {
+    pattern: str,
+    flags: u8,
+    mode: u8,
+    est_bytes: u64,
+    matcher: regex.PcreMatcher,
+}
+
+// -- RegExp getter selectors -------------------------------------------------------------
+
+priv const BI_RE_ID_SOURCE: u64 = 0u64
+priv const BI_RE_ID_FLAGS: u64 = 1u64
+priv const BI_RE_ID_HAS_INDICES: u64 = 0u64
+priv const BI_RE_ID_GLOBAL: u64 = 1u64
+priv const BI_RE_ID_IGNORE_CASE: u64 = 2u64
+priv const BI_RE_ID_MULTILINE: u64 = 3u64
+priv const BI_RE_ID_STICKY: u64 = 4u64
+priv const BI_RE_ID_UNICODE: u64 = 5u64
+priv const BI_RE_ID_UNICODE_SETS: u64 = 6u64
+priv const BI_RE_ID_DOT_ALL: u64 = 7u64
+
+// =======================================================================================
+// RegExp
+// =======================================================================================
+
+// The flag bit of flag character b, or 0.
+priv fn bi_re_flag_bit(b: u8) -> u8 {
+    if b == 100u8 { return BI_RE_FLAG_D }
+    if b == 103u8 { return BI_RE_FLAG_G }
+    if b == 105u8 { return BI_RE_FLAG_I }
+    if b == 109u8 { return BI_RE_FLAG_M }
+    if b == 115u8 { return BI_RE_FLAG_S }
+    if b == 117u8 { return BI_RE_FLAG_U }
+    if b == 118u8 { return BI_RE_FLAG_V }
+    if b == 121u8 { return BI_RE_FLAG_Y }
+    0u8
+}
+
+// Parse a RegExp flags string; SyntaxError on an unknown or repeated flag.
+priv fn bi_re_flags_from_str(mut vm: Vm, text: str) -> Option<u8> {
+    let flags: u8 = 0u8
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        let bit: u8 = bi_re_flag_bit(b)
+        if bit == 0u8 || (flags & bit) != 0u8 {
+            let msg: str = bi_web_concat3("Invalid flags supplied to RegExp constructor '", text, "'")
+            vm_throw_syntax(mut vm, msg)
+            return .None
+        }
+        flags = flags | bit
+        i = i + 1u64
+    }
+    if (flags & BI_RE_FLAG_U) != 0u8 && (flags & BI_RE_FLAG_V) != 0u8 {
+        vm_throw_syntax(mut vm, "Invalid flags supplied to RegExp constructor: u and v cannot be combined")
+        return .None
+    }
+    .Some(flags)
+}
+
+// Canonical flag text in dgimsuvy order.
+priv fn bi_re_flags_text(flags: u8) -> str {
+    let out: str = std.text.with_capacity(8u64)
+    if (flags & BI_RE_FLAG_D) != 0u8 { out.push_byte(100u8) }
+    if (flags & BI_RE_FLAG_G) != 0u8 { out.push_byte(103u8) }
+    if (flags & BI_RE_FLAG_I) != 0u8 { out.push_byte(105u8) }
+    if (flags & BI_RE_FLAG_M) != 0u8 { out.push_byte(109u8) }
+    if (flags & BI_RE_FLAG_S) != 0u8 { out.push_byte(115u8) }
+    if (flags & BI_RE_FLAG_U) != 0u8 { out.push_byte(117u8) }
+    if (flags & BI_RE_FLAG_V) != 0u8 { out.push_byte(118u8) }
+    if (flags & BI_RE_FLAG_Y) != 0u8 { out.push_byte(121u8) }
+    out
+}
+
+// The source text: an empty pattern reads "(?:)", a slash and line terminators escape.
+priv fn bi_re_source_text(src: str) -> str {
+    if src.len() == 0u64 { return "(?:)" }
+    let out: str = std.text.with_capacity(src.len() + 4u64)
+    let i: u64 = 0u64
+    let escaped: bool = false
+    while i < src.len() {
+        let b: u8 = src.byte(i)
+        if escaped {
+            if b < 128u8 {
+                out.push_byte(b)
+                i = i + 1u64
+            } else {
+                let w: u64 = bi_web_utf8_width(b)
+                out.push(src[i..(i + w)].clone())
+                i = i + w
+            }
+            escaped = false
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            escaped = true
+            i = i + 1u64
+        } else if b == 47u8 {
+            out.push_byte(92u8)
+            out.push_byte(47u8)
+            i = i + 1u64
+        } else if b == 10u8 {
+            out.push("\\n")
+            i = i + 1u64
+        } else if b == 13u8 {
+            out.push("\\r")
+            i = i + 1u64
+        } else if b == 0xe2u8 && i + 2u64 < src.len() && src.byte(i + 1u64) == 0x80u8 && (src.byte(i + 2u64) == 0xa8u8 || src.byte(i + 2u64) == 0xa9u8) {
+            if src.byte(i + 2u64) == 0xa8u8 { out.push("\\u2028") } else { out.push("\\u2029") }
+            i = i + 3u64
+        } else if b < 128u8 {
+            out.push_byte(b)
+            i = i + 1u64
+        } else {
+            let w: u64 = bi_web_utf8_width(b)
+            out.push(src[i..(i + w)].clone())
+            i = i + w
+        }
+    }
+    out
+}
+
+// Emit one code point in PCRE escape form.
+@overflow(wrap)
+priv fn bi_re_emit_cp(mut out: str, cp: u32) {
+    out.push("\\x{")
+    if cp == 0u32 {
+        out.push_byte(48u8)
+    } else {
+        let digits: str = std.text.with_capacity(8u64)
+        let v: u32 = cp
+        while v > 0u32 {
+            digits.push_byte(bi_web_hex_upper((v & 15u32).to_u8()) & 127u8)
+            v = v >> 4u32
+        }
+        let n: u64 = digits.len()
+        let k: u64 = 0u64
+        while k < n {
+            let db: u8 = digits.byte(n - 1u64 - k)
+            if db < 128u8 { out.push_byte(db) }
+            k = k + 1u64
+        }
+    }
+    out.push_byte(125u8)
+}
+
+// Four hex digits at at, or -1.
+@overflow(wrap)
+priv fn bi_re_hex4(s: str, at: u64) -> i32 {
+    if at + 4u64 > s.len() { return -1i32 }
+    let v: i32 = 0i32
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let h: i32 = bi_web_hex_val(s.byte(at + k))
+        if h < 0i32 { return -1i32 }
+        v = v * 16i32 + h
+        k = k + 1u64
+    }
+    v
+}
+
+// Variable hex digits at start up to stop, or 0x110000 when invalid.
+@overflow(wrap)
+priv fn bi_re_hex_var(s: str, start: u64, stop: u64) -> u32 {
+    if start >= stop { return 0x110000u32 }
+    let v: u32 = 0u32
+    let k: u64 = start
+    while k < stop {
+        let h: i32 = bi_web_hex_val(s.byte(k))
+        if h < 0i32 { return 0x110000u32 }
+        v = v * 16u32 + h.to_u32()
+        if v > 0x10ffffu32 { return 0x110000u32 }
+        k = k + 1u64
+    }
+    v
+}
+
+// Emit digit, word or space classes with JavaScript's ASCII sets.
+priv fn bi_re_emit_class(mut out: str, c: u8, in_class: bool) {
+    if c == 100u8 {
+        if in_class { out.push("0-9") } else { out.push("[0-9]") }
+    } else if c == 68u8 {
+        if in_class { out.push("\\x00-\\x2f\\x3a-\\x{10ffff}") } else { out.push("[\\x00-\\x2f\\x3a-\\x{10ffff}]") }
+    } else if c == 119u8 {
+        if in_class { out.push("A-Za-z0-9_") } else { out.push("[A-Za-z0-9_]") }
+    } else if c == 87u8 {
+        if in_class { out.push("\\x00-\\x2f\\x3a-\\x40\\x5b-\\x5e\\x60\\x7b-\\x{10ffff}") } else { out.push("[\\x00-\\x2f\\x3a-\\x40\\x5b-\\x5e\\x60\\x7b-\\x{10ffff}]") }
+    } else if c == 115u8 {
+        if in_class { out.push("\\x09\\x0a\\x0b\\x0c\\x0d\\x20\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}\\x{feff}") } else { out.push("[\\x09\\x0a\\x0b\\x0c\\x0d\\x20\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}\\x{feff}]") }
+    } else {
+        if in_class { out.push("\\x00-\\x08\\x0e-\\x1f\\x21-\\x9f\\x{a1}-\\x{167f}\\x{1681}-\\x{1fff}\\x{200b}-\\x{2027}\\x{202a}-\\x{202e}\\x{2030}-\\x{205e}\\x{2060}-\\x{2fff}\\x{3001}-\\x{fefe}\\x{ff00}-\\x{10ffff}") } else { out.push("[\\x00-\\x08\\x0e-\\x1f\\x21-\\x9f\\x{a1}-\\x{167f}\\x{1681}-\\x{1fff}\\x{200b}-\\x{2027}\\x{202a}-\\x{202e}\\x{2030}-\\x{205e}\\x{2060}-\\x{2fff}\\x{3001}-\\x{fefe}\\x{ff00}-\\x{10ffff}]") }
+    }
+}
+
+// Copy the scalar at at into out and return the next index.
+priv fn bi_re_copy_scalar(s: str, at: u64, mut out: str) -> u64 {
+    let b: u8 = s.byte(at)
+    if b < 128u8 {
+        out.push_byte(b)
+        return at + 1u64
+    }
+    let w: u64 = bi_web_utf8_width(b)
+    out.push(s[at..(at + w)].clone())
+    at + w
+}
+
+// Translate one backslash escape; returns the index after it.
+@overflow(wrap)
+priv fn bi_re_translate_escape(pat: str, at: u64, unicode: bool, in_class: bool, mut out: str) -> u64 {
+    if at + 1u64 >= pat.len() {
+        out.push_byte(92u8)
+        return at + 1u64
+    }
+    let c: u8 = pat.byte(at + 1u64)
+    if c == 100u8 || c == 68u8 || c == 119u8 || c == 87u8 || c == 115u8 || c == 83u8 {
+        bi_re_emit_class(mut out, c, in_class)
+        return at + 2u64
+    }
+    if c == 117u8 {
+        if at + 2u64 < pat.len() && pat.byte(at + 2u64) == 123u8 {
+            if !unicode {
+                out.push_byte(117u8)
+                return at + 2u64
+            }
+            let close: i64 = bi_web_find_byte(pat, 125u8, at + 3u64)
+            if close < 0i64 {
+                out.push("\\x{110000}")
+                return pat.len()
+            }
+            let cp: u32 = bi_re_hex_var(pat, at + 3u64, close.to_u64())
+            if cp > 0x10ffffu32 {
+                out.push("\\x{110000}")
+            } else if cp >= 0xd800u32 && cp <= 0xdfffu32 {
+                // A half of a pair reaches the matcher as U+FFFD, here as below.
+                bi_re_emit_cp(mut out, 65533u32)
+            } else {
+                bi_re_emit_cp(mut out, cp)
+            }
+            return close.to_u64() + 1u64
+        }
+        let hi: i32 = bi_re_hex4(pat, at + 2u64)
+        if hi < 0i32 {
+            if !unicode {
+                out.push_byte(117u8)
+                return at + 2u64
+            }
+            out.push("\\x{110000}")
+            return at + 2u64
+        }
+        if hi >= 55296i32 && hi <= 56319i32 {
+            if at + 12u64 <= pat.len() && pat.byte(at + 6u64) == 92u8 && pat.byte(at + 7u64) == 117u8 {
+                let lo: i32 = bi_re_hex4(pat, at + 8u64)
+                if lo >= 56320i32 && lo <= 57343i32 {
+                    let cp: u32 = 65536u32 + ((hi.to_u32() & 1023u32) << 10u32) + (lo.to_u32() & 1023u32)
+                    bi_re_emit_cp(mut out, cp)
+                    return at + 12u64
+                }
+            }
+            bi_re_emit_cp(mut out, 65533u32)
+            return at + 6u64
+        }
+        if hi >= 56320i32 && hi <= 57343i32 {
+            bi_re_emit_cp(mut out, 65533u32)
+            return at + 6u64
+        }
+        bi_re_emit_cp(mut out, hi.to_u32())
+        return at + 6u64
+    }
+    if c == 120u8 {
+        out.push_byte(92u8)
+        out.push_byte(120u8)
+        return at + 2u64
+    }
+    if c == 99u8 {
+        let letter: u8 = if at + 2u64 < pat.len() { pat.byte(at + 2u64) } else { 0u8 }
+        if bi_web_is_alpha(letter) || (in_class && !unicode && (letter == 95u8 || (letter >= 48u8 && letter <= 57u8))) {
+            bi_re_emit_cp(mut out, (letter & 31u8).to_u32())
+            return at + 3u64
+        }
+        if unicode {
+            out.push("\\x{110000}")
+            return at + 2u64
+        }
+        // No control character: the backslash stands for itself, and so does what follows it.
+        bi_re_emit_cp(mut out, 92u32)
+        return at + 1u64
+    }
+    if c == 48u8 {
+        bi_re_emit_cp(mut out, 0u32)
+        return at + 2u64
+    }
+    if c == 98u8 {
+        if in_class {
+            bi_re_emit_cp(mut out, 8u32)
+        } else {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        }
+        return at + 2u64
+    }
+    if c == 66u8 && !in_class {
+        out.push_byte(92u8)
+        out.push_byte(66u8)
+        return at + 2u64
+    }
+    if (c == 112u8 || c == 80u8) && unicode {
+        out.push_byte(92u8)
+        out.push_byte(c)
+        if at + 2u64 < pat.len() && pat.byte(at + 2u64) == 123u8 {
+            let close: i64 = bi_web_find_byte(pat, 125u8, at + 3u64)
+            if close < 0i64 {
+                out.push_byte(123u8)
+                return pat.len()
+            }
+            out.push(pat[(at + 2u64)..(close.to_u64() + 1u64)].clone())
+            return close.to_u64() + 1u64
+        }
+        return at + 2u64
+    }
+    let pass: bool = c == 102u8 || c == 110u8 || c == 114u8 || c == 116u8 || c == 118u8 || c == 107u8 || (c >= 49u8 && c <= 57u8)
+    if pass && c < 128u8 {
+        out.push_byte(92u8)
+        out.push_byte(c)
+        return at + 2u64
+    }
+    if bi_web_is_alpha(c) && c < 128u8 {
+        if !unicode {
+            out.push_byte(c)
+            return at + 2u64
+        }
+        out.push_byte(92u8)
+        out.push_byte(c)
+        return at + 2u64
+    }
+    // Any other character stands for itself, also one that the matcher knows no escape of.
+    if c < 128u8 {
+        bi_re_emit_cp(mut out, c.to_u32())
+        return at + 2u64
+    }
+    bi_re_copy_scalar(pat, at + 1u64, mut out)
+}
+
+priv fn bi_re_sat_add(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+priv fn bi_re_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if std.u64.MAX / a < b { std.u64.MAX } else { a * b }
+}
+
+priv fn bi_re_clamp_ops(v: u64) -> u64 {
+    if v > BI_RE_MAX_OPS { BI_RE_MAX_OPS } else { v }
+}
+
+priv fn bi_re_clamp_extra(v: u64) -> u64 {
+    if v > BI_RE_MAX_EXTRA_BYTES { BI_RE_MAX_EXTRA_BYTES } else { v }
+}
+
+priv fn bi_re_is_inline_flag_letter(b: u8) -> bool {
+    b == 105u8 || b == 117u8 || b == 115u8 || b == 109u8 || b == 120u8 || b == 85u8
+}
+
+priv fn bi_re_is_inline_flag_byte(b: u8) -> bool {
+    b == 45u8 || bi_re_is_inline_flag_letter(b)
+}
+
+priv fn bi_re_skip_comment(s: str, start: u64) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = start
+    while i < n {
+        let cb: u8 = s.byte(i)
+        if cb == 92u8 && i + 1u64 < n {
+            i = i + 2u64
+        } else if cb == 41u8 {
+            return i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    n
+}
+
+priv fn bi_re_skip_quote(s: str, start: u64) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = start
+    while i < n {
+        if s.byte(i) == 92u8 && i + 1u64 < n && s.byte(i + 1u64) == 69u8 {
+            return i + 2u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+priv fn bi_re_skip_line(s: str, start: u64) -> u64 {
+    let nl: i64 = bi_web_find_byte(s, 10u8, start)
+    if nl >= 0i64 { nl.to_u64() + 1u64 } else { s.len() }
+}
+
+priv fn bi_re_skip_class(s: str, open: u64, mut extra: u64) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = open + 1u64
+    if i < n && s.byte(i) == 94u8 { i = i + 1u64 }
+    let in_quote: bool = false
+    let first_item: bool = true
+    let end: u64 = n
+    while i < n {
+        while i + 1u64 < n && s.byte(i) == 92u8 {
+            let qb: u8 = s.byte(i + 1u64)
+            if !in_quote && qb == 81u8 {
+                in_quote = true
+                i = i + 2u64
+            } else if qb == 69u8 {
+                in_quote = false
+                i = i + 2u64
+            } else {
+                break
+            }
+        }
+        if i >= n { break }
+        let cb: u8 = s.byte(i)
+        if !in_quote && cb == 93u8 && !first_item {
+            end = i + 1u64
+            break
+        }
+        first_item = false
+        if in_quote {
+            i = i + 1u64
+        } else if cb == 92u8 && i + 1u64 < n {
+            let ec: u8 = s.byte(i + 1u64)
+            if ec == 112u8 || ec == 80u8
+                || ec == 119u8 || ec == 87u8
+                || ec == 100u8 || ec == 68u8
+                || ec == 115u8 || ec == 83u8 {
+                extra = bi_re_clamp_extra(bi_re_sat_add(extra, BI_RE_PROP_SET_BYTES))
+            }
+            i = i + 2u64
+        } else if cb == 91u8 && i + 1u64 < n && s.byte(i + 1u64) == 58u8 {
+            let j: u64 = i + 2u64
+            if j < n && s.byte(j) == 94u8 { j = j + 1u64 }
+            let name_start: u64 = j
+            while j < n && s.byte(j) >= 97u8 && s.byte(j) <= 122u8 {
+                j = j + 1u64
+            }
+            if j > name_start && j + 1u64 < n && s.byte(j) == 58u8 && s.byte(j + 1u64) == 93u8 {
+                extra = bi_re_clamp_extra(bi_re_sat_add(extra, BI_RE_PROP_SET_BYTES))
+                i = j + 2u64
+            } else {
+                i = i + 1u64
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    let class_len: u64 = if end > open { end - open } else { 0u64 }
+    extra = bi_re_clamp_extra(bi_re_sat_add(extra, bi_re_sat_mul(BI_RE_CLASS_BYTE_COST, class_len)))
+    end
+}
+
+// Scans a translated PCRE pattern once, returning a conservative retained-byte estimate (excluding
+// capture-name storage) and setting has_neg_u if any active inline flag list clears `u`.
+priv fn bi_re_scan_pattern(s: str, flags: u8, mut has_neg_u: bool) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    let cur: u64 = 0u64
+    let alt: u64 = 0u64
+    let last: u64 = 0u64
+    let extra: u64 = 0u64
+    let has_icase: bool = (flags & BI_RE_FLAG_I) != 0u8
+    let has_backref: bool = false
+    let uncacheable: bool = false
+    let ext: bool = false
+    let stk: Vec<u64> = Vec.new<u64>()
+    let ext_stk: Vec<bool> = Vec.new<bool>()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 92u8 {
+            if i + 1u64 >= n {
+                i = n
+            } else {
+                let c: u8 = s.byte(i + 1u64)
+                if c == 81u8 {
+                    let q_start: u64 = i + 2u64
+                    let q_end: u64 = bi_re_skip_quote(s, q_start)
+                    let q_bytes: u64 = if q_end >= q_start + 2u64 && s.byte(q_end - 2u64) == 92u8 && s.byte(q_end - 1u64) == 69u8 {
+                        q_end - q_start - 2u64
+                    } else {
+                        q_end - q_start
+                    }
+                    if q_bytes > 0u64 {
+                        cur = bi_re_clamp_ops(bi_re_sat_add(cur, q_bytes))
+                        last = 1u64
+                    }
+                    i = q_end
+                } else if c == 69u8 {
+                    i = i + 2u64
+                } else {
+                    if (c >= 49u8 && c <= 57u8) || c == 107u8 || c == 103u8 {
+                        has_backref = true
+                    }
+                    // compile_pcre_with always runs with Unicode mode enabled (and (?-u) is rejected).
+                    if c == 112u8 || c == 80u8
+                        || c == 98u8 || c == 66u8
+                        || c == 82u8
+                        || c == 119u8 || c == 87u8
+                        || c == 100u8 || c == 68u8
+                        || c == 115u8 || c == 83u8
+                        || c == 104u8 || c == 72u8
+                        || c == 118u8 || c == 86u8 {
+                        extra = bi_re_clamp_extra(bi_re_sat_add(extra, BI_RE_PROP_SET_BYTES))
+                    }
+                    if i + 2u64 < n {
+                        let d: u8 = s.byte(i + 2u64)
+                        let close_b: u8 = if (c == 120u8 || c == 117u8 || c == 112u8 || c == 80u8 || c == 103u8) && d == 123u8 {
+                            125u8
+                        } else if (c == 107u8 || c == 103u8) && d == 60u8 {
+                            62u8
+                        } else if (c == 107u8 || c == 103u8) && d == 39u8 {
+                            39u8
+                        } else {
+                            0u8
+                        }
+                        if close_b != 0u8 {
+                            let end_i: i64 = bi_web_find_byte(s, close_b, i + 3u64)
+                            i = if end_i >= 0i64 { end_i.to_u64() + 1u64 } else { n }
+                        } else {
+                            i = i + 2u64
+                        }
+                    } else {
+                        i = i + 2u64
+                    }
+                    cur = bi_re_clamp_ops(bi_re_sat_add(cur, 1u64))
+                    last = 1u64
+                }
+            }
+        } else if ext && ((b >= 9u8 && b <= 13u8) || b == 32u8) {
+            i = i + 1u64
+        } else if ext && b == 35u8 {
+            i = bi_re_skip_line(s, i + 1u64)
+        } else if b == 91u8 {
+            extra = bi_re_clamp_extra(bi_re_sat_add(extra, BI_RE_CLASS_BYTES))
+            i = bi_re_skip_class(s, i, mut extra)
+            cur = bi_re_clamp_ops(bi_re_sat_add(cur, 1u64))
+            last = 1u64
+        } else if b == 40u8 {
+            if i + 1u64 < n && s.byte(i + 1u64) == 63u8 {
+                let k: u64 = i + 2u64
+                if k < n && s.byte(k) == 35u8 {
+                    i = bi_re_skip_comment(s, k + 1u64)
+                } else if k < n && bi_re_is_inline_flag_byte(s.byte(k)) {
+                    let j: u64 = k
+                    let neg: bool = false
+                    let next_ext: bool = ext
+                    while j < n {
+                        let fb: u8 = s.byte(j)
+                        if fb == 45u8 {
+                            neg = true
+                            j = j + 1u64
+                        } else if bi_re_is_inline_flag_letter(fb) {
+                            if fb == 105u8 && !neg { has_icase = true }
+                            if fb == 117u8 && neg { has_neg_u = true }
+                            if fb == 120u8 { next_ext = !neg }
+                            j = j + 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    if j < n && s.byte(j) == 58u8 {
+                        stk.push(alt)
+                        stk.push(cur)
+                        ext_stk.push(ext)
+                        ext = next_ext
+                        alt = 0u64
+                        cur = 0u64
+                        last = 0u64
+                        i = j + 1u64
+                    } else if j < n && s.byte(j) == 41u8 {
+                        ext = next_ext
+                        i = j + 1u64
+                    } else {
+                        i = j
+                    }
+                } else if k + 1u64 < n && s.byte(k) == 80u8 && s.byte(k + 1u64) == 61u8 {
+                    has_backref = true
+                    i = k + 2u64
+                    while i < n {
+                        let cb: u8 = s.byte(i)
+                        i = i + 1u64
+                        if cb == 41u8 { break }
+                    }
+                    cur = bi_re_clamp_ops(bi_re_sat_add(cur, 1u64))
+                    last = 1u64
+                } else {
+                    stk.push(alt)
+                    stk.push(cur)
+                    ext_stk.push(ext)
+                    alt = 0u64
+                    cur = 0u64
+                    last = 0u64
+                    if k < n && (s.byte(k) == 58u8 || s.byte(k) == 61u8 || s.byte(k) == 33u8 || s.byte(k) == 62u8 || s.byte(k) == 124u8) {
+                        i = k + 1u64
+                    } else if k < n && s.byte(k) == 60u8 {
+                        if k + 1u64 < n && (s.byte(k + 1u64) == 61u8 || s.byte(k + 1u64) == 33u8) {
+                            i = k + 2u64
+                        } else {
+                            let gt: i64 = bi_web_find_byte(s, 62u8, k + 1u64)
+                            i = if gt >= 0i64 { gt.to_u64() + 1u64 } else { n }
+                        }
+                    } else if k + 1u64 < n && s.byte(k) == 80u8 && s.byte(k + 1u64) == 60u8 {
+                        let gt: i64 = bi_web_find_byte(s, 62u8, k + 2u64)
+                        i = if gt >= 0i64 { gt.to_u64() + 1u64 } else { n }
+                    } else {
+                        i = k
+                    }
+                }
+            } else {
+                stk.push(alt)
+                stk.push(cur)
+                ext_stk.push(ext)
+                alt = 0u64
+                cur = 0u64
+                last = 0u64
+                i = i + 1u64
+            }
+        } else if b == 124u8 {
+            alt = bi_re_clamp_ops(bi_re_sat_add(alt, bi_re_sat_add(cur, 2u64)))
+            cur = 0u64
+            last = 0u64
+            i = i + 1u64
+        } else if b == 41u8 {
+            let grp: u64 = bi_re_clamp_ops(bi_re_sat_add(bi_re_sat_add(alt, cur), 2u64))
+            if stk.len() >= 2u64 {
+                let pc: u64 = stk.pop() ?? 0u64
+                let pa: u64 = stk.pop() ?? 0u64
+                alt = pa
+                cur = bi_re_clamp_ops(bi_re_sat_add(pc, grp))
+            } else {
+                alt = 0u64
+                cur = grp
+            }
+            if ext_stk.len() > 0u64 {
+                ext = ext_stk.pop() ?? false
+            }
+            last = grp
+            i = i + 1u64
+        } else if b == 123u8 {
+            let j: u64 = i + 1u64
+            let min_v: u64 = 0u64
+            let min_raw: u64 = 0u64
+            let has_min: bool = false
+            let q_over: bool = false
+            while j < n && bi_web_is_digit(s.byte(j)) {
+                has_min = true
+                let d: u64 = (s.byte(j) - 48u8).to_u64()
+                if min_raw > (std.u64.MAX - d) / 10u64 {
+                    q_over = true
+                } else {
+                    min_raw = min_raw * 10u64 + d
+                }
+                min_v = bi_re_clamp_ops(bi_re_sat_add(bi_re_sat_mul(min_v, 10u64), d))
+                j = j + 1u64
+            }
+            let has_comma: bool = false
+            let max_v: u64 = min_v
+            let max_raw: u64 = min_raw
+            let has_max: bool = false
+            if j < n && s.byte(j) == 44u8 {
+                has_comma = true
+                j = j + 1u64
+                max_v = 0u64
+                max_raw = 0u64
+                while j < n && bi_web_is_digit(s.byte(j)) {
+                    has_max = true
+                    let d: u64 = (s.byte(j) - 48u8).to_u64()
+                    if max_raw > (std.u64.MAX - d) / 10u64 {
+                        q_over = true
+                    } else {
+                        max_raw = max_raw * 10u64 + d
+                    }
+                    max_v = bi_re_clamp_ops(bi_re_sat_add(bi_re_sat_mul(max_v, 10u64), d))
+                    j = j + 1u64
+                }
+            }
+            if (has_min || (has_comma && has_max)) && j < n && s.byte(j) == 125u8 {
+                if q_over { uncacheable = true }
+                let reps: u64 = if has_comma {
+                    if has_max {
+                        if max_v > min_v { max_v } else { min_v }
+                    } else if min_v <= 1u64 {
+                        1u64
+                    } else {
+                        bi_re_clamp_ops(bi_re_sat_add(min_v, 1u64))
+                    }
+                } else {
+                    min_v
+                }
+                let step: u64 = if last > 0u64 { last } else { 1u64 }
+                let added: u64 = bi_re_clamp_ops(bi_re_sat_mul(reps, step))
+                let base_ops: u64 = if cur > last { cur - last } else { 0u64 }
+                cur = bi_re_clamp_ops(bi_re_sat_add(base_ops, added))
+                last = added
+                i = j + 1u64
+            } else {
+                cur = bi_re_clamp_ops(bi_re_sat_add(cur, 1u64))
+                last = 1u64
+                i = i + 1u64
+            }
+        } else if b == 42u8 || b == 43u8 || b == 63u8 {
+            cur = bi_re_clamp_ops(bi_re_sat_add(cur, 2u64))
+            i = i + 1u64
+        } else {
+            let w: u64 = if b < 128u8 { 1u64 } else { bi_web_utf8_width(b) }
+            cur = bi_re_clamp_ops(bi_re_sat_add(cur, 1u64))
+            last = 1u64
+            i = if i + w > n { n } else { i + w }
+        }
+    }
+    if uncacheable || s.contains("(?|") || s.contains("{,") {
+        return std.u64.MAX
+    }
+    let total_ops: u64 = bi_re_clamp_ops(bi_re_sat_add(alt, cur))
+    while stk.len() >= 2u64 {
+        let pc: u64 = stk.pop() ?? 0u64
+        let pa: u64 = stk.pop() ?? 0u64
+        total_ops = bi_re_clamp_ops(bi_re_sat_add(bi_re_sat_add(pa, pc), total_ops))
+    }
+    if total_ops == 0u64 { total_ops = 1u64 }
+    if has_icase && has_backref {
+        extra = bi_re_clamp_extra(bi_re_sat_add(extra, BI_RE_FOLDS_BYTES))
+    }
+    let name_bytes: u64 = bi_re_sat_mul(4u64, n)
+    bi_re_sat_add(bi_re_sat_add(bi_re_sat_add(BI_RE_BASE_BYTES, total_ops * BI_RE_OP_BYTES), extra), name_bytes)
+}
+
+priv fn bi_re_compiled_bytes(source: str, translated: str, flags: u8, m: regex.PcreMatcher) -> u64 {
+    if source.contains("(?|") || source.contains("{,") {
+        return std.u64.MAX
+    }
+    let neg_u: bool = false
+    let total: u64 = bi_re_scan_pattern(translated, flags, mut neg_u)
+    let _ = neg_u
+    if total == std.u64.MAX { return std.u64.MAX }
+    let raw_names: [str] = m.capture_names()
+    let extra: u64 = 0u64
+    let ni: u64 = 0u64
+    while ni < raw_names.len() {
+        extra = bi_re_clamp_extra(bi_re_sat_add(extra, bi_re_sat_add(BI_RE_CAP_NAME_BYTES, raw_names[ni].len())))
+        ni = ni + 1u64
+    }
+    bi_re_sat_add(total, extra)
+}
+
+/// Whether `pat` has an escape at `at` that stands for many characters, as `\w`. Next to one, `-` makes no range.
+priv fn bi_re_is_set(pat: str, at: u64) -> bool {
+    if at + 1u64 >= pat.len() || pat.byte(at) != 92u8 { return false }
+    let c: u8 = pat.byte(at + 1u64)
+    c == 100u8 || c == 68u8 || c == 119u8 || c == 87u8 || c == 115u8 || c == 83u8
+}
+
+// Translate a JavaScript pattern into PCRE syntax for the vendored engine.
+priv fn bi_re_translate_pattern(pat: str, flags: u8, mut err: u8) -> str {
+    if pat.len() == 0u64 { return "(?:)" }
+    let unicode: bool = (flags & (BI_RE_FLAG_U | BI_RE_FLAG_V)) != 0u8
+    let vmode: bool = (flags & BI_RE_FLAG_V) != 0u8
+    let out: str = std.text.with_capacity(pat.len() + 32u64)
+    let in_class: bool = false
+    let i: u64 = 0u64
+    let v_cache: Vec<VPropEntry> = Vec.new<VPropEntry>()
+    let v_work: u64 = 0u64
+    while i < pat.len() {
+        let b: u8 = pat.byte(i)
+        if b == 92u8 {
+            if vmode && !in_class && i + 1u64 < pat.len() {
+                // `\q` (and `\Q`) has no meaning outside a class in Unicode Sets mode.
+                let c: u8 = pat.byte(i + 1u64)
+                if c == 113u8 || c == 81u8 {
+                    err = V_ESC
+                    return ""
+                }
+            }
+            let set: bool = in_class && !unicode && bi_re_is_set(pat, i)
+            i = bi_re_translate_escape(pat, i, unicode, in_class, mut out)
+            if set && i + 1u64 < pat.len() && pat.byte(i) == 45u8 && pat.byte(i + 1u64) != 93u8 {
+                out.push("\\x{2d}")
+                i = i + 1u64
+            }
+        } else if in_class && b == 45u8 && !unicode && bi_re_is_set(pat, i + 1u64) {
+            out.push("\\x{2d}")
+            i = i + 1u64
+        } else if !in_class && b == 91u8 && vmode {
+            let st: VParse = VParse {
+                err: V_OK
+                pos: i
+                neg_depth: 0u64
+                depth: 0u64
+                seen_sub: false
+                seen_and: false
+                prop_cache: move v_cache
+                work: v_work
+            }
+            let ok: bool = bi_re_v_class(mut st, pat, flags, mut out)
+            v_work = st.work
+            v_cache = move st.prop_cache
+            if !ok {
+                err = st.err
+                return ""
+            }
+            i = st.pos
+        } else if !in_class && b == 93u8 && vmode {
+            err = V_LONE
+            return ""
+        } else if !in_class && b == 91u8 {
+            if i + 1u64 < pat.len() && pat.byte(i + 1u64) == 93u8 {
+                out.push("(?!)")
+                i = i + 2u64
+            } else if i + 2u64 < pat.len() && pat.byte(i + 1u64) == 94u8 && pat.byte(i + 2u64) == 93u8 {
+                out.push("[\\x{0}-\\x{10ffff}]")
+                i = i + 3u64
+            } else {
+                out.push_byte(91u8)
+                i = i + 1u64
+                in_class = true
+                if i < pat.len() && pat.byte(i) == 94u8 {
+                    out.push_byte(94u8)
+                    i = i + 1u64
+                }
+                if i < pat.len() && pat.byte(i) == 93u8 {
+                    out.push("\\x{5d}")
+                    i = i + 1u64
+                }
+            }
+        } else if in_class && b == 91u8 && (flags & BI_RE_FLAG_V) == 0u8 {
+            out.push("\\[")
+            i = i + 1u64
+        } else if in_class && b == 93u8 {
+            out.push_byte(93u8)
+            in_class = false
+            i = i + 1u64
+        } else if !in_class && b == 94u8 && (flags & BI_RE_FLAG_M) == 0u8 {
+            out.push("\\A")
+            i = i + 1u64
+        } else if !in_class && b == 36u8 && (flags & BI_RE_FLAG_M) == 0u8 {
+            out.push("\\z")
+            i = i + 1u64
+        } else if !in_class && b == 46u8 && (flags & BI_RE_FLAG_S) == 0u8 {
+            out.push("[^\\n\\r\\x{2028}\\x{2029}]")
+            i = i + 1u64
+        } else {
+            i = bi_re_copy_scalar(pat, i, mut out)
+        }
+    }
+    if out.contains("(?") {
+        let neg_u: bool = false
+        let _: u64 = bi_re_scan_pattern(out, flags, mut neg_u)
+        if neg_u { return "(?@)" }
+    }
+    out
+}
+
+// A pattern failure message.
+priv fn bi_re_invalid_message(source: str, reason: str) -> str {
+    let out: str = std.text.with_capacity(source.len() + reason.len() + 32u64)
+    out.push("Invalid regular expression: /")
+    out.push(source)
+    out.push("/: ")
+    out.push(reason)
+    out
+}
+
+// Maximum retained bytes allowed in vm.re_cache for this VM's heap limit.
+priv fn bi_re_cache_cap(vm: Vm) -> u64 {
+    if !vm.limits.has_max_heap_bytes {
+        return BI_RE_CACHE_MAX_BYTES
+    }
+    let quarter: u64 = vm.limits.max_heap_bytes / 4u64
+    let cap: u64 = if quarter < BI_RE_CACHE_MAX_BYTES { quarter } else { BI_RE_CACHE_MAX_BYTES }
+    if cap < BI_RE_CACHE_MIN_BYTES { 0u64 } else { cap }
+}
+
+// Drops every cached matcher and resets the accounting (called on every GC cycle).
+priv fn bi_re_cache_clear(mut vm: Vm) {
+    vm.re_cache = Vec.new<ReCacheEntry>()
+    vm.re_cache_bytes = 0u64
+}
+
+priv fn bi_re_cache_remove(mut vm: Vm, idx: u64) -> Option<ReCacheEntry> {
+    let n: u64 = vm.re_cache.len()
+    if idx >= n { return .None }
+    let est: u64 = vm.re_cache[idx].est_bytes
+    let k: u64 = idx
+    while k + 1u64 < n {
+        vm.re_cache.swap(k, k + 1u64)
+        k = k + 1u64
+    }
+    if vm.re_cache_bytes > est {
+        vm.re_cache_bytes = vm.re_cache_bytes - est
+    } else {
+        vm.re_cache_bytes = 0u64
+    }
+    let out: Option<ReCacheEntry> = try {
+        .Some(vm.re_cache.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    out
+}
+
+priv fn bi_re_cache_has(vm: Vm, pattern: str, flags: u8) -> bool {
+    if pattern.len() > BI_RE_CACHE_MAX_PAT_LEN { return false }
+    let key_flags: u8 = flags & BI_RE_COMPILE_FLAGS
+    let i: u64 = vm.re_cache.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if vm.re_cache[i].flags == key_flags && vm.re_cache[i].pattern == pattern {
+            return true
+        }
+    }
+    false
+}
+
+/// Where the matcher of a pattern is in the cache. Matching with it there saves moving it out and back in.
+priv fn bi_re_cached_at(vm: Vm, pattern_id: u32, flags: u8) -> Option<u64> {
+    if !str_entry_ok(vm.strs, pattern_id) { return .None }
+    let pattern: [u8] = str_utf8_view(vm.strs, pattern_id)
+    let key_flags: u8 = flags & BI_RE_COMPILE_FLAGS
+    let i: u64 = vm.re_cache.len()
+    while i > 0u64 {
+        i -= 1u64
+        if vm.re_cache[i].mode == BI_RE_MODE_CAP && vm.re_cache[i].flags == key_flags && std.bytes.of_str(vm.re_cache[i].pattern) == pattern { return .Some(i) }
+    }
+    .None
+}
+
+// Removes and returns the matching cached matcher (scanning from MRU tail), writing its estimated
+// retained bytes into out_est.
+priv fn bi_re_take_cached(mut vm: Vm, pattern: str, flags: u8, mode: u8, mut out_est: u64) -> Option<regex.PcreMatcher> {
+    if pattern.len() > BI_RE_CACHE_MAX_PAT_LEN { return .None }
+    let key_flags: u8 = flags & BI_RE_COMPILE_FLAGS
+    let n: u64 = vm.re_cache.len()
+    let found: u64 = n
+    let i: u64 = n
+    while i > 0u64 {
+        i = i - 1u64
+        if vm.re_cache[i].mode == mode && vm.re_cache[i].flags == key_flags && vm.re_cache[i].pattern == pattern {
+            found = i
+            break
+        }
+    }
+    if found >= n { return .None }
+    let entry_opt: Option<ReCacheEntry> = bi_re_cache_remove(mut vm, found)
+    let entry: ReCacheEntry = match entry_opt {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    out_est = entry.est_bytes
+    let matcher: regex.PcreMatcher = move entry.matcher
+    .Some(matcher)
+}
+
+// Inserts matcher at the MRU tail if it fits the per-VM cache limits, evicting any duplicate key
+// and oldest entries (index 0) first.
+priv fn bi_re_put_cached(mut vm: Vm, pattern: str, flags: u8, mode: u8, est_bytes: u64, move matcher: regex.PcreMatcher) {
+    if pattern.len() > BI_RE_CACHE_MAX_PAT_LEN { return }
+    let cap: u64 = bi_re_cache_cap(vm)
+    if cap == 0u64 { return }
+    let max_single: u64 = cap / 2u64
+    if est_bytes > max_single { return }
+    let key_flags: u8 = flags & BI_RE_COMPILE_FLAGS
+    let i: u64 = vm.re_cache.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if vm.re_cache[i].mode == mode && vm.re_cache[i].flags == key_flags && vm.re_cache[i].pattern == pattern {
+            let _ = bi_re_cache_remove(mut vm, i)
+            break
+        }
+    }
+    while vm.re_cache.len() >= BI_RE_CACHE_MAX_ENTRIES
+        || (vm.re_cache.len() > 0u64 && (vm.re_cache_bytes > cap || est_bytes > cap - vm.re_cache_bytes)) {
+        let evicted: Option<ReCacheEntry> = bi_re_cache_remove(mut vm, 0u64)
+        match evicted {
+            .Some(_) => (),
+            .None => break,
+        }
+    }
+    if vm.re_cache.len() >= BI_RE_CACHE_MAX_ENTRIES || vm.re_cache_bytes > cap || est_bytes > cap - vm.re_cache_bytes {
+        return
+    }
+    vm.re_cache.push(ReCacheEntry {
+        pattern: pattern.clone(),
+        flags: key_flags,
+        mode: mode,
+        est_bytes: est_bytes,
+        matcher: move matcher,
+    })
+    vm.re_cache_bytes = vm.re_cache_bytes + est_bytes
+}
+
+// Compile a pattern through the JS translation, writing its estimated retained size when measure is
+// true; None after a SyntaxError.
+priv fn bi_re_compile_inner(mut vm: Vm, source: str, flags: u8, need_captures: bool, measure: bool, mut out_bytes: u64) -> Option<regex.PcreMatcher> {
+    let terr: u8 = V_OK
+    let translated: str = bi_re_translate_pattern(source, flags, mut terr)
+    if terr != V_OK {
+        vm_throw_syntax(mut vm, bi_re_invalid_message(source, bi_re_v_reason(terr)))
+        return .None
+    }
+    let opts: regex.PcreOptions = regex.PcreOptions {
+        case_insensitive: (flags & BI_RE_FLAG_I) != 0u8,
+        multi_line: (flags & BI_RE_FLAG_M) != 0u8,
+        dot_all: (flags & BI_RE_FLAG_S) != 0u8,
+        crlf: false,
+        need_captures: need_captures,
+        ecma_unicode: (flags & (BI_RE_FLAG_U | BI_RE_FLAG_V)) != 0u8,
+        ecma_sets: (flags & BI_RE_FLAG_V) != 0u8,
+    }
+    let built_opt: Option<regex.PcreMatcher> = try {
+        .Some(regex.compile_pcre_with(translated, opts)?)
+    } catch {
+        regex.Refused { why, .. } => {
+            let msg: str = bi_re_invalid_message(source, bi_re_literal_reason(why) ?? "not supported here: $why")
+            vm_throw_syntax(mut vm, msg)
+            .None
+        }
+    }
+    let built: regex.PcreMatcher = match built_opt {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    if measure {
+        out_bytes = bi_re_compiled_bytes(source, translated, flags, built)
+    }
+    .Some(built)
+}
+
+// Checks out a cached matcher for (source, flags, need_captures) or compiles one; None after a
+// SyntaxError. Callers return it via bi_re_put_cached before running any JS callback.
+priv fn bi_re_acquire_src(mut vm: Vm, source: str, flags: u8, need_captures: bool, mut out_mode: u8, mut out_est: u64) -> Option<regex.PcreMatcher> {
+    let eff_caps: bool = need_captures || !source.contains("(")
+    let mode: u8 = if eff_caps { BI_RE_MODE_CAP } else { BI_RE_MODE_FIND }
+    out_mode = mode
+    let est: u64 = 0u64
+    let hit: Option<regex.PcreMatcher> = bi_re_take_cached(mut vm, source, flags, mode, mut est)
+    match hit {
+        .Some(m) => {
+            out_est = est
+            return .Some(m)
+        },
+        .None => (),
+    }
+    let want_measure: bool = source.len() <= BI_RE_CACHE_MAX_PAT_LEN && bi_re_cache_cap(vm) > 0u64
+    let built_opt: Option<regex.PcreMatcher> = bi_re_compile_inner(mut vm, source, flags, eff_caps, want_measure, mut est)
+    out_est = if want_measure { est } else { std.u64.MAX }
+    built_opt
+}
+
+// Validates a RegExp literal (pattern and flags) at compile time; Some(msg) on SyntaxError.
+priv fn bi_re_validate_literal(source: str, raw_flags: str) -> Option<str> {
+    let flags: u8 = 0u8
+    let i: u64 = 0u64
+    while i < raw_flags.len() {
+        let bit: u8 = bi_re_flag_bit(raw_flags.byte(i))
+        if bit == 0u8 || (flags & bit) != 0u8 {
+            return .Some("Invalid regular expression flag")
+        }
+        flags = flags | bit
+        i = i + 1u64
+    }
+    if (flags & BI_RE_FLAG_U) != 0u8 && (flags & BI_RE_FLAG_V) != 0u8 {
+        return .Some("Invalid regular expression flag")
+    }
+    let terr: u8 = V_OK
+    let translated: str = bi_re_translate_pattern(source, flags, mut terr)
+    if terr != V_OK {
+        return .Some(bi_re_invalid_message(source, bi_re_v_reason(terr)))
+    }
+    let opts: regex.PcreOptions = regex.PcreOptions {
+        case_insensitive: (flags & BI_RE_FLAG_I) != 0u8,
+        multi_line: (flags & BI_RE_FLAG_M) != 0u8,
+        dot_all: (flags & BI_RE_FLAG_S) != 0u8,
+        crlf: false,
+        need_captures: true,
+        ecma_unicode: (flags & (BI_RE_FLAG_U | BI_RE_FLAG_V)) != 0u8,
+        ecma_sets: (flags & BI_RE_FLAG_V) != 0u8,
+    }
+    try {
+        let _ = regex.compile_pcre_with(translated, opts)?
+        .None
+    } catch {
+        // A pattern the engine only has no room for throws where it is evaluated, as its constructor does: a
+        // program that never gets there runs.
+        regex.Refused { why, .. } => if bi_re_literal_reason(why) is .Some(reason) { .Some(bi_re_invalid_message(source, reason)) } else { .None },
+    }
+}
+
+/// What is wrong with a pattern that no engine takes, in V8's words, or `None` if this one refuses it for itself.
+priv fn bi_re_literal_reason(why: str) -> Option<str> {
+    if why == "a group needs `)`" { return .Some("Unterminated group") }
+    if why == "an unmatched `)`" { return .Some("Unmatched ')'") }
+    if why == "a repetition has nothing before it to repeat"
+        || why == "a repetition bound has nothing before it to repeat"
+        || why == "quantifier does not follow a repeatable item" {
+        return .Some("Nothing to repeat")
+    }
+    if why == "duplicate capture group name" { return .Some("Duplicate capture group name") }
+    if why == "a capture group name needs `>`"
+        || why == "a capture group name may not be empty"
+        || why == "a capture group name must match [A-Za-z_][A-Za-z0-9_]*" {
+        return .Some("Invalid capture group name")
+    }
+    if why == "an unknown group prefix is refused" { return .Some("Invalid group") }
+    if why.contains("character class") && why.contains("]") { return .Some("Unterminated character class") }
+    .None
+}
+
+// Allocate a RegExp after validating its pattern; None after a SyntaxError or limit violation.
+priv fn bi_re_new(mut vm: Vm, pat_id: u32, flags: u8) -> Option<Slot> {
+    if (flags & BI_RE_FLAG_U) != 0u8 && (flags & BI_RE_FLAG_V) != 0u8 {
+        vm_throw_syntax(mut vm, "Invalid flags supplied to RegExp constructor: u and v cannot be combined")
+        return .None
+    }
+    let pat_mark: u64 = vm.stack.len()
+    vm.stack.push(val_str(pat_id))
+    let obj_ok: bool = vm_check_obj_limit(mut vm)
+    vm.stack.truncate(pat_mark)
+    if !obj_ok { return .None }
+    let source: str = str_get_utf8(vm.strs, pat_id)
+    if !bi_re_cache_has(vm, source, flags) {
+        let want_measure: bool = source.len() <= BI_RE_CACHE_MAX_PAT_LEN && bi_re_cache_cap(vm) > 0u64
+        let est: u64 = 0u64
+        let built: regex.PcreMatcher = match bi_re_compile_inner(mut vm, source, flags, true, want_measure, mut est) {
+            .Some(m) => m,
+            .None => return .None,
+        }
+        if want_measure {
+            bi_re_put_cached(mut vm, source, flags, BI_RE_MODE_CAP, est, move built)
+        }
+    }
+    let proto: i32 = vm.protos.regexp_proto.to_i32()
+    let id: u32 = heap_alloc_regexp(mut vm.heap, proto, pat_id, flags)
+    if vm.limits.has_max_heap_bytes {
+        if gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES) {
+            let obj_mark: u64 = vm.stack.len()
+            vm.stack.push(val_obj(id))
+            vm_gc_if_needed(mut vm)
+            vm.stack.truncate(obj_mark)
+            if vm.has_fatal { return .None }
+        }
+    }
+    .Some(val_obj(id))
+}
+
+// Whether s is a RegExp object.
+priv fn bi_re_is_obj(vm: Vm, s: Slot) -> bool {
+    if !val_is_obj(s) { return false }
+    let id: u64 = val_as_id(s).to_u64()
+    if id >= vm.heap.objs.len() { return false }
+    if !vm.heap.objs[id].alive { return false }
+    vm.heap.objs[id].kind == KIND_REGEXP
+}
+
+// The regexp arena index of the RegExp object id.
+priv fn bi_re_payload(vm: Vm, id: u32) -> u64 {
+    vm.heap.objs[id.to_u64()].payload.to_u64()
+}
+
+// A match with its UTF-16 bounds.
+@derive(Copy)
+priv struct BiReMatch {
+    value: Slot,
+    start: u64,
+    end: u64,
+}
+
+// Moves pos to UTF-16 index target in valid UTF-8 bytes, and says whether target landed inside a
+// 4-byte surrogate pair without the u/v flag (snaps back to the lead byte when full_unicode is set).
+@overflow(wrap)
+priv fn bi_re_seek_unit(hay: [u8], mut pos: StrPos, target: u64, full_unicode: bool) -> bool {
+    let known: bool = pos.unit <= target
+    let units: u64 = if known { pos.unit } else { 0u64 }
+    let i: u64 = if known { pos.byte } else { 0u64 }
+    let split: bool = false
+    while i < hay.len() && units < target {
+        let w: u64 = bi_web_utf8_width(hay[i])
+        let add: u64 = if w == 4u64 { 2u64 } else { 1u64 }
+        if units + add > target {
+            if full_unicode { break }
+            split = true
+        }
+        units = units + add
+        i = if i + w > hay.len() { hay.len() } else { i + w }
+    }
+    pos.unit = units
+    pos.byte = i
+    split
+}
+
+// UTF-16 index of byte offset target in valid UTF-8 bytes, found from pos.
+@overflow(wrap)
+priv fn bi_re_byte_to_u16(hay: [u8], pos: StrPos, target: u64) -> u64 {
+    let known: bool = pos.byte <= target
+    let units: u64 = if known { pos.unit } else { 0u64 }
+    let i: u64 = if known { pos.byte } else { 0u64 }
+    while i < hay.len() && i < target {
+        let w: u64 = bi_web_utf8_width(hay[i])
+        units = units + (if w == 4u64 { 2u64 } else { 1u64 })
+        i = i + w
+    }
+    units
+}
+
+// Where the last match in this string ended, or its start.
+priv fn bi_re_known_pos(strs: StrTable, id: u32) -> StrPos {
+    if strs.re_pos.id == id { strs.re_pos } else { StrPos { id, unit: 0u64, byte: 0u64 } }
+}
+
+priv fn bi_re_note_pos(hay: [u8], mut pos: StrPos, unit: u64, byte: u64) {
+    // Only the start of a character is a place to walk on from.
+    if byte < hay.len() && (hay[byte] & 0xc0u8) == 0x80u8 { return }
+    pos.unit = unit
+    pos.byte = byte
+}
+
+priv struct BiReRawHit {
+    caps: Vec<Option<str>>,
+    u16_spans: Vec<Option<(u64, u64)>>,
+    names: Vec<str>,
+    start_units: u64,
+    end_units: u64,
+}
+
+/// Cumulative backtracking step and instruction caps applied when a VM has a turn timeout: 0.3 s of a fast machine, so
+/// that a slow one also ends inside the turn, and the program can catch the error.
+priv const BI_RE_STEP_CAP: u64 = 25_000_000u64
+priv const BI_RE_INSN_CAP: u64 = 80_000_000u64
+
+priv fn bi_re_scratch(vm: Vm, m: regex.PcreMatcher) -> regex.PcreScratch {
+    let sc: regex.PcreScratch = m.scratch()
+    if vm.limits.has_timeout_ms { sc.set_ceilings(BI_RE_STEP_CAP, BI_RE_INSN_CAP) }
+    sc
+}
+
+priv fn bi_re_run_bytes(m: regex.PcreMatcher, flags: u8, hay: [u8], mut pos: StrPos, is_ascii: bool, start_u16: u64, want_indices: bool, capped: bool) -> Option<BiReRawHit> fails { regex.MatchLimitExceeded } {
+    let sticky: bool = (flags & BI_RE_FLAG_Y) != 0u8
+    let start_byte: u64 = if is_ascii {
+        start_u16
+    } else {
+        let full_unicode: bool = (flags & (BI_RE_FLAG_U | BI_RE_FLAG_V)) != 0u8
+        if bi_re_seek_unit(hay, mut pos, start_u16, full_unicode) && sticky { return .None }
+        pos.byte
+    }
+    if start_byte > hay.len() { return .None }
+    let sc: regex.PcreScratch = m.scratch()
+    if capped { sc.set_ceilings(BI_RE_STEP_CAP, BI_RE_INSN_CAP) }
+    let caps: Vec<Option<regex.Span>> = match m.try_captures_at_scratch(hay, start_byte, mut sc)? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if caps.len() == 0u64 { return .None }
+    let first: regex.Span = match caps[0] {
+        .Some(sp) => sp,
+        .None => return .None,
+    }
+    if sticky && first.lo != start_byte { return .None }
+    let cap_strs: Vec<Option<str>> = Vec.with_capacity(caps.len())
+    let u16_spans: Vec<Option<(u64, u64)>> = if want_indices { Vec.with_capacity(caps.len()) } else { Vec.new() }
+    let i: u64 = 0u64
+    while i < caps.len() {
+        match caps[i] {
+            .Some(sp) => {
+                let se: u64 = if sp.hi > hay.len() { hay.len() } else { sp.hi }
+                let sl: u64 = if sp.lo > se { se } else { sp.lo }
+                cap_strs.push(.Some(std.text.from_utf8_lossy(hay[sl..se])))
+                if want_indices {
+                    let lo_u: u64 = if is_ascii { sl } else { bi_re_byte_to_u16(hay, pos, sl) }
+                    let hi_u: u64 = if is_ascii { se } else { bi_re_byte_to_u16(hay, pos, se) }
+                    u16_spans.push(.Some((lo_u, hi_u)))
+                }
+            },
+            .None => {
+                cap_strs.push(.None)
+                if want_indices { u16_spans.push(.None) }
+            },
+        }
+        i = i + 1u64
+    }
+    let start_units: u64 = if is_ascii { first.lo } else { bi_re_byte_to_u16(hay, pos, first.lo) }
+    let end_units: u64 = if is_ascii { first.hi } else { bi_re_byte_to_u16(hay, pos, first.hi) }
+    bi_re_note_pos(hay, mut pos, end_units, first.hi)
+    let raw_names: [str] = m.capture_names()
+    let has_named: bool = false
+    let ng: u64 = 0u64
+    while ng < raw_names.len() {
+        if raw_names[ng].len() > 0u64 {
+            has_named = true
+            break
+        }
+        ng = ng + 1u64
+    }
+    let names: Vec<str> = if has_named { Vec.with_capacity(raw_names.len()) } else { Vec.new() }
+    if has_named {
+        let g: u64 = 0u64
+        while g < raw_names.len() {
+            names.push(raw_names[g].clone())
+            g = g + 1u64
+        }
+    }
+    .Some(BiReRawHit { caps: cap_strs, u16_spans, names, start_units, end_units })
+}
+
+priv fn bi_re_test_bytes(m: regex.PcreMatcher, flags: u8, hay: [u8], mut pos: StrPos, is_ascii: bool, start_u16: u64, capped: bool) -> Option<u64> fails { regex.MatchLimitExceeded } {
+    let sticky: bool = (flags & BI_RE_FLAG_Y) != 0u8
+    let start_byte: u64 = if is_ascii {
+        start_u16
+    } else {
+        let full_unicode: bool = (flags & (BI_RE_FLAG_U | BI_RE_FLAG_V)) != 0u8
+        if bi_re_seek_unit(hay, mut pos, start_u16, full_unicode) && sticky { return .None }
+        pos.byte
+    }
+    if start_byte > hay.len() { return .None }
+    let sc: regex.PcreScratch = m.scratch()
+    if capped { sc.set_ceilings(BI_RE_STEP_CAP, BI_RE_INSN_CAP) }
+    let sp: regex.Span = match m.try_find_at_scratch(hay, start_byte, mut sc)? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if sticky && sp.lo != start_byte { return .None }
+    let end_units: u64 = if is_ascii { sp.hi } else { bi_re_byte_to_u16(hay, pos, sp.hi) }
+    bi_re_note_pos(hay, mut pos, end_units, sp.hi)
+    .Some(end_units)
+}
+
+priv fn bi_re_test_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Option<u64> fails { regex.MatchLimitExceeded } {
+    if !bi_re_is_obj(vm, val_obj(re_obj_id)) { return .None }
+    let pidx: u64 = bi_re_payload(vm, re_obj_id)
+    let pat_id: u32 = vm.heap.regexps[pidx].pattern
+    let flags: u8 = vm.heap.regexps[pidx].flags
+    if start_u16 > str_len_utf16(vm.strs, hay_id) { return .None }
+    let capped: bool = vm.limits.has_timeout_ms
+    let pos: StrPos = bi_re_known_pos(vm.strs, hay_id)
+    if str_entry_ok(vm.strs, hay_id) && bi_re_cached_at(vm, pat_id, flags) is .Some(at) {
+        let is_ascii: bool = str_entry_ascii(vm.strs, hay_id)
+        if !is_ascii { str_flatten_wide(mut vm.strs, hay_id) }
+        let found: Option<u64> = bi_re_test_bytes(vm.re_cache[at].matcher, flags, str_utf8_view(vm.strs, hay_id), mut pos, is_ascii, start_u16, capped)?
+        vm.strs.re_pos = pos
+        return found
+    }
+    let source: str = str_get_utf8(vm.strs, pat_id)
+    let mode: u8 = BI_RE_MODE_CAP
+    let est: u64 = std.u64.MAX
+    let m: regex.PcreMatcher = match bi_re_acquire_src(mut vm, source, flags, true, mut mode, mut est) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let res: Option<u64> = if !str_entry_ok(vm.strs, hay_id) {
+        let empty: [u8; 0] = []
+        bi_re_test_bytes(m, flags, empty, mut pos, true, start_u16, capped)?
+    } else {
+        let is_ascii: bool = str_entry_ascii(vm.strs, hay_id)
+        if !is_ascii { str_flatten_wide(mut vm.strs, hay_id) }
+        let hay_d: [u8] = str_utf8_view(vm.strs, hay_id)
+        bi_re_test_bytes(m, flags, hay_d, mut pos, is_ascii, start_u16, capped)?
+    }
+    vm.strs.re_pos = pos
+    bi_re_put_cached(mut vm, source, flags, mode, est, move m)
+    res
+}
+
+// Build the JS match array for the captures at start_u16; None when there is no match.
+priv fn bi_re_match_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Option<BiReMatch> fails { regex.MatchLimitExceeded } {
+    if !bi_re_is_obj(vm, val_obj(re_obj_id)) { return .None }
+    let pidx: u64 = bi_re_payload(vm, re_obj_id)
+    let pat_id: u32 = vm.heap.regexps[pidx].pattern
+    let flags: u8 = vm.heap.regexps[pidx].flags
+    let total: u64 = str_len_utf16(vm.strs, hay_id)
+    if start_u16 > total { return .None }
+    let want_indices: bool = (flags & BI_RE_FLAG_D) != 0u8
+    let capped: bool = vm.limits.has_timeout_ms
+    let pos: StrPos = bi_re_known_pos(vm.strs, hay_id)
+    let has_text: bool = str_entry_ok(vm.strs, hay_id)
+    let is_ascii: bool = !has_text || str_entry_ascii(vm.strs, hay_id)
+    if !is_ascii { str_flatten_wide(mut vm.strs, hay_id) }
+    let raw_hit_opt: Option<BiReRawHit> = if has_text && bi_re_cached_at(vm, pat_id, flags) is .Some(at) {
+        bi_re_run_bytes(vm.re_cache[at].matcher, flags, str_utf8_view(vm.strs, hay_id), mut pos, is_ascii, start_u16, want_indices, capped)?
+    } else {
+        let source: str = str_get_utf8(vm.strs, pat_id)
+        let mode: u8 = BI_RE_MODE_CAP
+        let est: u64 = std.u64.MAX
+        let m: regex.PcreMatcher = match bi_re_acquire_src(mut vm, source, flags, true, mut mode, mut est) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let empty: [u8; 0] = []
+        let hit: Option<BiReRawHit> = bi_re_run_bytes(m, flags, if has_text { str_utf8_view(vm.strs, hay_id) } else { empty[0..0] }, mut pos, is_ascii, start_u16, want_indices, capped)?
+        bi_re_put_cached(mut vm, source, flags, mode, est, move m)
+        hit
+    }
+    vm.strs.re_pos = pos
+    let hit: BiReRawHit = match raw_hit_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(val_str(hay_id))
+    if !vm_check_obj_limit(mut vm) { vm.stack.truncate(root_mark); return .None }
+    let arr: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    vm.stack.push(val_obj(arr))
+    let ap: u64 = vm.heap.objs[arr.to_u64()].payload.to_u64()
+    let i: u64 = 0u64
+    while i < hit.caps.len() {
+        match hit.caps[i] {
+            .Some(text) => {
+                let sid: u32 = match vm_str_alloc_checked(mut vm, text) { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return .None } }
+                vm.heap.arrays[ap].push(val_str(sid))
+            },
+            .None => {
+                vm.heap.arrays[ap].push(SLOT_UNDEF)
+            },
+        }
+        i = i + 1u64
+    }
+    obj_define_prop(mut vm.heap, arr, ATOM_INDEX, false, val_num(hit.start_units.to_f64()), PROP_DEFAULT)
+    obj_define_prop(mut vm.heap, arr, ATOM_INPUT, false, val_str(hay_id), PROP_DEFAULT)
+    if hit.names.len() > 0u64 {
+        let groups: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, -1i32, 0u32)
+        vm.stack.push(val_obj(groups))
+        let g: u64 = 0u64
+        while g < hit.names.len() {
+            if hit.names[g].len() > 0u64 {
+                let key: u32 = match vm_intern_key(mut vm, hit.names[g]) { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return .None } }
+                let key_mark: u64 = vm.stack.len()
+                vm.stack.push(val_str(key))
+                let gv: Slot = if g + 1u64 < hit.caps.len() {
+                    match hit.caps[g + 1u64] {
+                        .Some(text) => {
+                            let sid: u32 = match vm_str_alloc_checked(mut vm, text) { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return .None } }
+                            val_str(sid)
+                        },
+                        .None => SLOT_UNDEF,
+                    }
+                } else {
+                    SLOT_UNDEF
+                }
+                vm.stack.truncate(key_mark)
+                obj_define_prop(mut vm.heap, groups, key, false, gv, PROP_DEFAULT)
+            }
+            g = g + 1u64
+        }
+        obj_define_prop(mut vm.heap, arr, ATOM_GROUPS, false, val_obj(groups), PROP_DEFAULT)
+    } else {
+        obj_define_prop(mut vm.heap, arr, ATOM_GROUPS, false, SLOT_UNDEF, PROP_DEFAULT)
+    }
+    if want_indices {
+        let indices: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+        vm.stack.push(val_obj(indices))
+        let ip: u64 = vm.heap.objs[indices.to_u64()].payload.to_u64()
+        let k: u64 = 0u64
+        while k < hit.u16_spans.len() {
+            match hit.u16_spans[k] {
+                .Some(pair_u) => {
+                    let (lo_u, hi_u) = pair_u
+                    let pair: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+                    let pp: u64 = vm.heap.objs[pair.to_u64()].payload.to_u64()
+                    vm.heap.arrays[pp].push(val_num(lo_u.to_f64()))
+                    vm.heap.arrays[pp].push(val_num(hi_u.to_f64()))
+                    vm.heap.arrays[ip].push(val_obj(pair))
+                },
+                .None => {
+                    vm.heap.arrays[ip].push(SLOT_UNDEF)
+                },
+            }
+            k = k + 1u64
+        }
+        if hit.names.len() > 0u64 {
+            let idx_groups: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, -1i32, 0u32)
+            vm.stack.push(val_obj(idx_groups))
+            let gi: u64 = 0u64
+            while gi < hit.names.len() {
+                if hit.names[gi].len() > 0u64 {
+                    let key: u32 = match vm_intern_key(mut vm, hit.names[gi]) { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return .None } }
+                    if gi + 1u64 < hit.u16_spans.len() {
+                        match hit.u16_spans[gi + 1u64] {
+                            .Some(pair_u) => {
+                                let (lo_u, hi_u) = pair_u
+                                let pair: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+                                let pp: u64 = vm.heap.objs[pair.to_u64()].payload.to_u64()
+                                vm.heap.arrays[pp].push(val_num(lo_u.to_f64()))
+                                vm.heap.arrays[pp].push(val_num(hi_u.to_f64()))
+                                obj_define_prop(mut vm.heap, idx_groups, key, false, val_obj(pair), PROP_DEFAULT)
+                            },
+                            .None => {
+                                obj_define_prop(mut vm.heap, idx_groups, key, false, SLOT_UNDEF, PROP_DEFAULT)
+                            },
+                        }
+                    }
+                }
+                gi = gi + 1u64
+            }
+            obj_define_prop(mut vm.heap, indices, ATOM_GROUPS, false, val_obj(idx_groups), PROP_DEFAULT)
+        } else {
+            obj_define_prop(mut vm.heap, indices, ATOM_GROUPS, false, SLOT_UNDEF, PROP_DEFAULT)
+        }
+        obj_define_prop(mut vm.heap, arr, ATOM_INDICES, false, val_obj(indices), PROP_DEFAULT)
+    }
+    vm.stack.truncate(root_mark)
+    .Some(BiReMatch { value: val_obj(arr), start: hit.start_units, end: hit.end_units })
+}
+
+// The RegExp match array at or after start_u16, or SLOT_NULL.
+priv fn bi_re_exec_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Option<Slot> {
+    let got: Option<BiReMatch> = try {
+        bi_re_match_at(mut vm, re_obj_id, hay_id, start_u16)?
+    } catch {
+        regex.MatchLimitExceeded { .. } => {
+            vm_throw_range(mut vm, "Regular expression match limit exceeded.")
+            return .None
+        }
+    }
+    if vm.has_fatal || vm.has_exception { return .None }
+    match got {
+        .Some(v) => .Some(v.value),
+        .None => .Some(SLOT_NULL),
+    }
+}
+
+// The receiver RegExp id, or None after a TypeError.
+priv fn bi_re_receiver(mut vm: Vm, this_val: Slot, name: str) -> Option<u32> {
+    if bi_re_is_obj(vm, this_val) { return .Some(val_as_id(this_val)) }
+    let desc: str = ops_describe(vm, this_val)
+    vm_throw_type(mut vm, "RegExp.prototype.${name} called on incompatible receiver ${desc}.")
+    .None
+}
+
+// lastIndex of the receiver converted to a length; None when ToNumber threw.
+priv fn bi_re_last_index(mut vm: Vm, re_slot: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let raw: Option<Slot> = ops_get_prop(mut vm, re_slot, ATOM_LAST_INDEX, false)
+    if raw is .None { return .None }
+    let s: Slot = if raw is .Some(v) { v } else { SLOT_ZERO }
+    let n: Option<f64> = ops_to_number(mut vm, s)
+    if n is .None { return .None }
+    let x: f64 = if n is .Some(v) { v } else { 0.0f64 }
+    if std.f64.is_nan(x) { return .Some(0u64) }
+    if x <= 0.0f64 { return .Some(0u64) }
+    if x > 1.0e18f64 { return .Some(1000000000000000000u64) }
+    .Some(x.to_u64())
+}
+
+// Write lastIndex.
+priv fn bi_re_set_last(mut vm: Vm, re_slot: Slot, value: f64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let _ = ops_set_prop(mut vm, re_slot, ATOM_LAST_INDEX, false, val_num(value))
+}
+
+// RegExp.prototype.exec and test.
+priv fn bi_re_proto_exec(mut vm: Vm, this_val: Slot, args: Vec<Slot>, want_test: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let root_mark: u64 = vm.stack.len()
+    let out: Slot = bi_re_proto_exec_inner(mut vm, this_val, args, want_test)
+    vm.stack.truncate(root_mark)
+    out
+}
+
+priv fn bi_re_proto_exec_inner(mut vm: Vm, this_val: Slot, args: Vec<Slot>, want_test: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name: str = if want_test { "test" } else { "exec" }
+    let rid: Option<u32> = bi_re_receiver(mut vm, this_val, name)
+    if rid is .None { return SLOT_UNDEF }
+    let oid: u32 = if rid is .Some(v) { v } else { 0u32 }
+    vm.stack.push(this_val)
+    let pidx: u64 = bi_re_payload(vm, oid)
+    let flags: u8 = vm.heap.regexps[pidx].flags
+    let hay_opt: Option<u32> = ops_to_string(mut vm, bi_web_arg(args, 0u64))
+    if hay_opt is .None { return SLOT_UNDEF }
+    let hay_id: u32 = if hay_opt is .Some(v) { v } else { ATOM_EMPTY }
+    vm.stack.push(val_str(hay_id))
+    let global: bool = (flags & BI_RE_FLAG_G) != 0u8
+    let sticky: bool = (flags & BI_RE_FLAG_Y) != 0u8
+    let tracking: bool = global || sticky
+    let start: u64 = if tracking {
+        let li: Option<u64> = bi_re_last_index(mut vm, this_val)
+        if li is .None { return SLOT_UNDEF }
+        if li is .Some(v) { v } else { 0u64 }
+    } else {
+        0u64
+    }
+    let total: u64 = str_len_utf16(vm.strs, hay_id)
+    if start > total {
+        if tracking { bi_re_set_last(mut vm, this_val, 0.0f64) }
+        if want_test { return SLOT_FALSE }
+        return SLOT_NULL
+    }
+    if want_test {
+        let end_opt: Option<u64> = try {
+            bi_re_test_at(mut vm, oid, hay_id, start)?
+        } catch {
+            regex.MatchLimitExceeded { .. } => {
+                vm_throw_range(mut vm, "Regular expression match limit exceeded.")
+                return SLOT_UNDEF
+            }
+        }
+        if vm.has_fatal || vm.has_exception { return SLOT_UNDEF }
+        return match end_opt {
+            .Some(end_u) => {
+                if tracking { bi_re_set_last(mut vm, this_val, end_u.to_f64()) }
+                SLOT_TRUE
+            },
+            .None => {
+                if tracking { bi_re_set_last(mut vm, this_val, 0.0f64) }
+                SLOT_FALSE
+            },
+        }
+    }
+    let got: Option<BiReMatch> = try {
+        bi_re_match_at(mut vm, oid, hay_id, start)?
+    } catch {
+        regex.MatchLimitExceeded { .. } => {
+            vm_throw_range(mut vm, "Regular expression match limit exceeded.")
+            return SLOT_UNDEF
+        }
+    }
+    if vm.has_fatal || vm.has_exception { return SLOT_UNDEF }
+    let hit: BiReMatch = match got {
+        .Some(v) => v,
+        .None => {
+            if tracking { bi_re_set_last(mut vm, this_val, 0.0f64) }
+            return SLOT_NULL
+        },
+    }
+    vm.stack.push(hit.value)
+    if tracking { bi_re_set_last(mut vm, this_val, hit.end.to_f64()) }
+    hit.value
+}
+
+// RegExp.prototype.toString.
+priv fn bi_re_proto_string(mut vm: Vm, this_val: Slot) -> Slot {
+    let proto_slot: Slot = val_obj(vm.protos.regexp_proto)
+    if ops_strict_eq(vm, this_val, proto_slot) { return bi_web_str_slot(mut vm, "/(?:)/") }
+    let rid: Option<u32> = bi_re_receiver(mut vm, this_val, "toString")
+    if rid is .None { return SLOT_UNDEF }
+    let oid: u32 = if rid is .Some(v) { v } else { 0u32 }
+    let pidx: u64 = bi_re_payload(vm, oid)
+    let pat_id: u32 = vm.heap.regexps[pidx].pattern
+    let flags: u8 = vm.heap.regexps[pidx].flags
+    let source: str = bi_re_source_text(str_get_utf8(vm.strs, pat_id))
+    let text: str = std.text.with_capacity(source.len() + 4u64)
+    text.push("/")
+    text.push(source)
+    text.push("/")
+    text.push(bi_re_flags_text(flags))
+    bi_web_str_slot(mut vm, text)
+}
+
+// RegExp accessor for source and flags.
+priv fn bi_re_getter(mut vm: Vm, which: u64, this_val: Slot) -> Slot {
+    let proto_slot: Slot = val_obj(vm.protos.regexp_proto)
+    if ops_strict_eq(vm, this_val, proto_slot) {
+        if which == BI_RE_ID_SOURCE { return bi_web_str_slot(mut vm, "(?:)") }
+        return bi_web_str_slot(mut vm, "")
+    }
+    let name: str = if which == BI_RE_ID_SOURCE { "source" } else { "flags" }
+    let rid: Option<u32> = bi_re_receiver(mut vm, this_val, name)
+    if rid is .None { return SLOT_UNDEF }
+    let oid: u32 = if rid is .Some(v) { v } else { 0u32 }
+    let pidx: u64 = bi_re_payload(vm, oid)
+    let pat_id: u32 = vm.heap.regexps[pidx].pattern
+    let flags: u8 = vm.heap.regexps[pidx].flags
+    if which == BI_RE_ID_SOURCE {
+        let text: str = bi_re_source_text(str_get_utf8(vm.strs, pat_id))
+        return bi_web_str_slot(mut vm, text)
+    }
+    bi_web_str_slot(mut vm, bi_re_flags_text(flags))
+}
+
+// RegExp lastIndex getter.
+priv fn bi_re_last_get(mut vm: Vm, this_val: Slot) -> Slot {
+    let rid: Option<u32> = bi_re_receiver(mut vm, this_val, "lastIndex")
+    if rid is .None { return SLOT_UNDEF }
+    let oid: u32 = if rid is .Some(v) { v } else { 0u32 }
+    vm.heap.regexps[bi_re_payload(vm, oid)].last_index
+}
+
+// RegExp lastIndex setter.
+priv fn bi_re_last_set(mut vm: Vm, this_val: Slot, value: Slot) -> Slot {
+    let rid: Option<u32> = bi_re_receiver(mut vm, this_val, "lastIndex")
+    if rid is .None { return SLOT_UNDEF }
+    let oid: u32 = if rid is .Some(v) { v } else { 0u32 }
+    vm.heap.regexps[bi_re_payload(vm, oid)].last_index = value
+    SLOT_UNDEF
+}
+
+// A flag getter: undefined on the prototype itself, else the bit.
+priv fn bi_re_flag_get(mut vm: Vm, which: u64, this_val: Slot) -> Slot {
+    let proto_slot: Slot = val_obj(vm.protos.regexp_proto)
+    if ops_strict_eq(vm, this_val, proto_slot) { return SLOT_UNDEF }
+    let fname: str = if which == BI_RE_ID_HAS_INDICES { "hasIndices" } else if which == BI_RE_ID_GLOBAL { "global" } else if which == BI_RE_ID_IGNORE_CASE { "ignoreCase" } else if which == BI_RE_ID_MULTILINE { "multiline" } else if which == BI_RE_ID_STICKY { "sticky" } else if which == BI_RE_ID_UNICODE { "unicode" } else if which == BI_RE_ID_UNICODE_SETS { "unicodeSets" } else { "dotAll" }
+    let rid: Option<u32> = bi_re_receiver(mut vm, this_val, fname)
+    if rid is .None { return SLOT_UNDEF }
+    let oid: u32 = if rid is .Some(v) { v } else { 0u32 }
+    let flags: u8 = vm.heap.regexps[bi_re_payload(vm, oid)].flags
+    let bit: u8 = if which == BI_RE_ID_HAS_INDICES { BI_RE_FLAG_D } else if which == BI_RE_ID_GLOBAL { BI_RE_FLAG_G } else if which == BI_RE_ID_IGNORE_CASE { BI_RE_FLAG_I } else if which == BI_RE_ID_MULTILINE { BI_RE_FLAG_M } else if which == BI_RE_ID_STICKY { BI_RE_FLAG_Y } else if which == BI_RE_ID_UNICODE { BI_RE_FLAG_U } else if which == BI_RE_ID_UNICODE_SETS { BI_RE_FLAG_V } else { BI_RE_FLAG_S }
+    val_bool((flags & bit) != 0u8)
+}
+
+// RegExp.escape.
+priv fn bi_re_escape(mut vm: Vm, args: Vec<Slot>) -> Slot {
+    let s: Slot = bi_web_arg(args, 0u64)
+    if !val_is_str(s) {
+        vm_throw_type(mut vm, "RegExp.escape expects a string")
+        return SLOT_UNDEF
+    }
+    let text: str = str_get_utf8(vm.strs, val_as_id(s))
+    let out: str = std.text.with_capacity(text.len() + 4u64)
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        let syntax: bool = b == 94u8 || b == 36u8 || b == 92u8 || b == 46u8 || b == 42u8 || b == 43u8 || b == 63u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 124u8 || b == 47u8
+        let punctuation: bool = b == 44u8 || b == 45u8 || b == 61u8 || b == 60u8 || b == 62u8 || b == 35u8 || b == 64u8 || b == 126u8 || b == 95u8 || b == 38u8 || b == 33u8 || b == 37u8 || b == 58u8 || b == 59u8 || b == 96u8 || b == 39u8 || b == 34u8
+        let leading: bool = i == 0u64 && (bi_web_is_digit(b) || bi_web_is_alpha(b))
+        if syntax && b < 128u8 {
+            out.push_byte(92u8)
+            out.push_byte(b)
+            i = i + 1u64
+        } else if punctuation || leading {
+            out.push_byte(92u8)
+            out.push_byte(120u8)
+            out.push_byte(bi_web_hex_lower(b >> 4u8) & 127u8)
+            out.push_byte(bi_web_hex_lower(b & 15u8) & 127u8)
+            i = i + 1u64
+        } else {
+            i = bi_re_copy_scalar(text, i, mut out)
+        }
+    }
+    bi_web_str_slot(mut vm, out)
+}
+
+// RegExp(pattern) answers the pattern itself when no flags are given and its constructor is RegExp.
+priv fn bi_re_same_ctor(mut vm: Vm, first: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key: u32 = str_intern(mut vm.strs, "constructor")
+    let got: Option<Slot> = ops_get_prop(mut vm, first, key, false)
+    if got is .None { return false }
+    let ctor: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+    let gkey: u32 = str_intern(mut vm.strs, "RegExp")
+    let global: Option<Slot> = vm.globals.lookup(gkey)
+    if global is .None { return false }
+    let re: Slot = if global is .Some(v) { v } else { SLOT_UNDEF }
+    ctor.raw == re.raw
+}
+
+// RegExp constructor and RegExp(pattern, flags).
+priv fn bi_re_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let first: Slot = bi_web_arg(args, 0u64)
+    let farg: Slot = bi_web_arg(args, 1u64)
+    if !is_ctor && bi_re_is_obj(vm, first) && val_is_undef(farg) {
+        if bi_re_same_ctor(mut vm, first) { return first }
+    }
+    let pat_id: u32 = ATOM_EMPTY
+    let flags: u8 = 0u8
+    if bi_re_is_obj(vm, first) {
+        let rid: u32 = val_as_id(first)
+        let pidx: u64 = bi_re_payload(vm, rid)
+        pat_id = vm.heap.regexps[pidx].pattern
+        flags = vm.heap.regexps[pidx].flags
+    } else if !val_is_undef(first) {
+        let s: Option<u32> = ops_to_string(mut vm, first)
+        if s is .None { return SLOT_UNDEF }
+        pat_id = if s is .Some(v) { v } else { ATOM_EMPTY }
+    }
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(val_str(pat_id))
+    let f: u8 = flags
+    if !val_is_undef(farg) {
+        let fs: Option<u32> = ops_to_string(mut vm, farg)
+        if fs is .None { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+        let fid: u32 = if fs is .Some(v) { v } else { ATOM_EMPTY }
+        let ftext: str = str_get_utf8(vm.strs, fid)
+        let parsed: Option<u8> = bi_re_flags_from_str(mut vm, ftext)
+        if parsed is .None { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+        f = if parsed is .Some(v) { v } else { 0u8 }
+    }
+    let built: Option<Slot> = bi_re_new(mut vm, pat_id, f)
+    vm.stack.truncate(root_mark)
+    if built is .None { return SLOT_UNDEF }
+    if built is .Some(v) { return v }
+    SLOT_UNDEF
+}
+
+
+// -- Unicode Sets (v flag) class compilation ---------------------------------------------------
+//
+// A v-mode class is parsed into explicit code-point ranges plus multi-character strings, exactly
+// as the specification's ClassSetExpression does, and then emitted as the PCRE the vendored engine
+// accepts: a flat class when only single characters remain, an alternation when `\q{...}` strings
+// do. Whatever the engine cannot express (a set operation on a property or whitespace escape, a
+// complement the ranges cannot name) is refused with a SyntaxError.
+
+/// Error codes for v-mode class failures; `bi_re_v_reason` words them as V8 does.
+priv const V_OK: u8 = 0u8
+priv const V_CHAR: u8 = 1u8
+priv const V_SETOP: u8 = 2u8
+priv const V_CLASS: u8 = 3u8
+priv const V_NEGSTR: u8 = 4u8
+priv const V_ESC: u8 = 5u8
+priv const V_UNTERM: u8 = 6u8
+priv const V_RANGE: u8 = 7u8
+priv const V_PROP: u8 = 8u8
+priv const V_UESC: u8 = 9u8
+priv const V_DEC: u8 = 10u8
+priv const V_LONE: u8 = 11u8
+priv const V_UNSUP: u8 = 12u8
+priv const V_DEEP: u8 = 13u8
+priv const V_WORK: u8 = 14u8
+
+/// The V8 wording of a v-mode class failure.
+priv fn bi_re_v_reason(code: u8) -> str {
+    if code == V_CHAR { return "Invalid character in character class" }
+    if code == V_SETOP { return "Invalid set operation in character class" }
+    if code == V_CLASS { return "Invalid character class" }
+    if code == V_NEGSTR { return "Negated character class may contain strings" }
+    if code == V_UNTERM { return "Unterminated character class" }
+    if code == V_RANGE { return "Range out of order in character class" }
+    if code == V_PROP { return "Invalid property name in character class" }
+    if code == V_UESC { return "Invalid Unicode escape" }
+    if code == V_DEC { return "Invalid decimal escape" }
+    if code == V_LONE { return "Lone quantifier brackets" }
+    if code == V_DEEP { return "too much nesting in character class" }
+    if code == V_WORK { return "pattern exceeds the character class work budget" }
+    if code == V_UNSUP { return "character class set operations on this escape are not supported" }
+    "Invalid escape"
+}
+
+/// One closed code-point interval.
+priv struct VRange {
+    lo: u64
+    hi: u64
+}
+
+/// Cached resolved ECMAScript property escape for one pattern compilation.
+priv struct VPropEntry {
+    name: str
+    neg: bool
+    ranges: Vec<VRange>
+}
+
+/// A compiled class operand: explicit ranges, multi-character strings, and raw PCRE snippets for
+/// escapes the engine passes through (`\s`). Snippets union freely but no set operation may touch them.
+priv struct VSet {
+    ranges: Vec<VRange>
+    strings: Vec<str>
+    snippets: Vec<str>
+    refused: bool
+}
+
+/// The running parse: the failure, the byte index, the negation depth (for the strings rule), the
+/// nesting depth (against hostile input), operator kinds at the current level, per-compilation
+/// property cache, and cumulative work counter.
+priv struct VParse {
+    err: u8
+    pos: u64
+    neg_depth: u64
+    depth: u64
+    seen_sub: bool
+    seen_and: bool
+    prop_cache: Vec<VPropEntry>
+    work: u64
+}
+
+/// Maximum cached distinct `(name, neg)` property escapes per pattern compilation.
+priv const V_CACHE_CAP: u64 = 64u64
+
+/// Maximum cumulative merge/operand work units permitted while compiling `v`-mode classes.
+priv const V_MAX_WORK: u64 = 8_000_000u64
+
+/// Maximum disjoint ranges permitted in any intermediate `VSet`.
+priv const V_MAX_RANGES: u64 = 65_536u64
+
+/// Charge `cost` work units to `st`; returns `false` after setting `st.err = V_WORK` when exceeded.
+priv fn bi_re_v_charge(mut st: VParse, cost: u64) -> bool {
+    if st.work > V_MAX_WORK || V_MAX_WORK - st.work < cost {
+        st.err = V_WORK
+        return false
+    }
+    st.work = st.work + cost
+    true
+}
+
+/// Clones a `Vec<VRange>`.
+priv fn bi_re_v_clone_ranges(src: Vec<VRange>) -> Vec<VRange> {
+    let n: u64 = src.len()
+    let out: Vec<VRange> = Vec.with_capacity<VRange>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let r: VRange = src[i]
+        out.push(VRange { lo: r.lo, hi: r.hi })
+        i += 1u64
+    }
+    out
+}
+
+/// Resolves `\p{name}` / `\P{name}` with per-compilation caching (up to `V_CACHE_CAP` entries).
+/// Returns `(cache_idx, VSet)` where `cache_idx >= 0` identifies the cached slot for deduplication.
+priv fn bi_re_v_prop_lookup(mut st: VParse, name: str, neg: bool, flags: u8) -> (i64, VSet) {
+    let i: u64 = 0u64
+    while i < st.prop_cache.len() {
+        let e: VPropEntry = st.prop_cache[i]
+        if e.neg == neg && e.name == name {
+            if !bi_re_v_charge(mut st, 1u64) { return (-1i64, bi_re_v_empty_set()) }
+            return (i.to_i64(), VSet {
+                ranges: bi_re_v_clone_ranges(e.ranges),
+                strings: Vec.new<str>(),
+                snippets: Vec.new<str>(),
+                refused: false,
+            })
+        }
+        i += 1u64
+    }
+    let found_opt: Option<buf<regex.Chars>> = regex.ucd.ecma_property_ranges(name)
+    let found: buf<regex.Chars> = match found_opt {
+        .Some(rs) => rs,
+        .None => {
+            st.err = V_PROP
+            return (-1i64, bi_re_v_empty_set())
+        },
+    }
+    let final_rs: buf<regex.Chars> = if (flags & BI_RE_FLAG_I) != 0u8 {
+        regex.ecma_fold_ranges(found.slice(0u64, found.len()))
+    } else {
+        found
+    }
+    if !bi_re_v_charge(mut st, final_rs.len() + 64u64) {
+        return (-1i64, bi_re_v_empty_set())
+    }
+    let set: VSet = bi_re_v_empty_set()
+    let ri: u64 = 0u64
+    while ri < final_rs.len() {
+        let r: regex.Chars = final_rs.get(ri)
+        if r.hi > r.lo {
+            bi_re_v_push_scalar_range(mut set.ranges, r.lo, r.hi - 1u64)
+        }
+        ri = ri + 1u64
+    }
+    set.ranges = bi_re_v_norm(move set.ranges)
+    if neg {
+        set = bi_re_v_complement(move set)
+    }
+    let cid: i64 = -1i64
+    if st.prop_cache.len() < V_CACHE_CAP {
+        cid = st.prop_cache.len().to_i64()
+        st.prop_cache.push(VPropEntry {
+            name: name.clone(),
+            neg: neg,
+            ranges: bi_re_v_clone_ranges(set.ranges),
+        })
+    }
+    (cid, set)
+}
+
+/// What the last union item was, for the `-` that may follow it.
+priv const PV_NONE: u8 = 0u8
+priv const PV_CHAR: u8 = 1u8
+priv const PV_SET: u8 = 2u8
+priv const PV_STR: u8 = 3u8
+priv const PV_REFUSE: u8 = 4u8
+priv const PV_NEST: u8 = 5u8
+priv const PV_RANGE: u8 = 6u8
+
+/// The largest code point a set may hold.
+priv const V_MAX_CP: u64 = 0x10ffffu64
+
+/// How deep classes may nest before the pattern is refused instead of recursing further.
+priv const V_MAX_DEPTH: u64 = 100u64
+
+/// An empty operand.
+priv fn bi_re_v_empty_set() -> VSet {
+    VSet {
+        ranges: Vec.new<VRange>()
+        strings: Vec.new<str>()
+        snippets: Vec.new<str>()
+        refused: false
+    }
+}
+
+/// The scalar starting at `at`: its value and byte width. The pattern is valid UTF-8, so every
+/// item starts on a scalar boundary.
+priv fn bi_re_v_scalar(pat: str, at: u64) -> (u64, u64) {
+    let b: u64 = pat.byte(at).to_u64()
+    if b < 128u64 {
+        return (b, 1u64)
+    }
+    let w: u64 = bi_web_utf8_width(b.to_u8())
+    if w < 2u64 || w > 4u64 {
+        return (0xfffdu64, 1u64)
+    }
+    let mask: u64 = if w == 2u64 { 31u64 } else if w == 3u64 { 15u64 } else { 7u64 }
+    let v: u64 = b & mask
+    let k: u64 = 1u64
+    while k < w {
+        v = (v << 6u64) | (pat.byte(at + k).to_u64() & 63u64)
+        k += 1u64
+    }
+    (v, w)
+}
+
+/// A hexadecimal digit's value, or -1.
+priv fn bi_re_v_hex(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).to_i64()
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 55u8).to_i64()
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 87u8).to_i64()
+    }
+    -1i64
+}
+
+/// Whether `b` is an ASCII letter.
+priv fn bi_re_v_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Whether `b` is an ASCII word character: letters, digits and `_`. Only a non-word byte after
+/// `\` is an identity escape; the word bytes are escapes of their own, or errors.
+priv fn bi_re_v_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || bi_re_v_alpha(b) || b == 95u8
+}
+
+/// One `\q{...}` alternative: a string of one scalar joins `chars`, a longer one joins `strings`.
+/// `first` is the value of the first scalar, so no second decode is needed.
+priv fn bi_re_v_q_push(move cur: str, cur_n: u64, first: u64, mut chars: Vec<u64>, mut strings: Vec<str>) {
+    if cur_n == 1u64 {
+        chars.push(first)
+        return
+    }
+    strings.push(cur)
+}
+
+/// Parses `\q{...}` with st.pos naming the `q`: alternatives split on `|`, escapes evaluated, and
+/// single-scalar alternatives normalized to characters. `false` with st.err set on any refusal.
+priv fn bi_re_v_q(mut st: VParse, pat: str, mut chars: Vec<u64>, mut strings: Vec<str>) -> bool {
+    st.pos = st.pos + 1u64
+    if st.pos >= pat.len() || pat.byte(st.pos) != 123u8 {
+        st.err = V_ESC
+        return false
+    }
+    st.pos = st.pos + 1u64
+    let cur: str = std.text.with_capacity(8u64)
+    let cur_n: u64 = 0u64
+    let cur_first: u64 = 0u64
+    while cur_n < std.u64.MAX {
+        if st.pos >= pat.len() {
+            st.err = V_CHAR
+            return false
+        }
+        let b: u8 = pat.byte(st.pos)
+        if b == 125u8 {
+            bi_re_v_q_push(move cur, cur_n, cur_first, mut chars, mut strings)
+            if st.neg_depth > 0u64 && strings.len() > 0u64 {
+                // A negated class may not hold a longer string, while a single scalar already
+                // joined the characters.
+                st.err = V_NEGSTR
+                return false
+            }
+            st.pos = st.pos + 1u64
+            return true
+        }
+        if b == 124u8 {
+            bi_re_v_q_push(move cur, cur_n, cur_first, mut chars, mut strings)
+            cur = std.text.with_capacity(8u64)
+            cur_n = 0u64
+            cur_first = 0u64
+            st.pos = st.pos + 1u64
+        } else if b == 92u8 {
+            let v: u64 = bi_re_v_q_esc(mut st, pat)
+            if st.err != V_OK {
+                return false
+            }
+            if cur_n == 0u64 {
+                cur_first = v
+            }
+            cur.push(std.text.from_scalar(v.to_u32()))
+            cur_n += 1u64
+        } else if b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 45u8 {
+            st.err = V_CHAR
+            return false
+        } else {
+            let (v, w): (u64, u64) = bi_re_v_scalar(pat, st.pos)
+            if cur_n == 0u64 {
+                cur_first = v
+            }
+            cur.push(std.text.from_scalar(v.to_u32()))
+            cur_n += 1u64
+            st.pos = st.pos + w
+        }
+    }
+    st.err = V_CHAR
+    false
+}
+
+/// One escape inside `\q{...}`: only single-character escapes qualify, and set escapes are
+/// refused exactly as the reference refuses them.
+priv fn bi_re_v_q_esc(mut st: VParse, pat: str) -> u64 {
+    st.pos = st.pos + 1u64
+    if st.pos >= pat.len() {
+        st.err = V_ESC
+        return std.u64.MAX
+    }
+    let c: u8 = pat.byte(st.pos)
+    if c == 102u8 {
+        st.pos = st.pos + 1u64
+        return 12u64
+    }
+    if c == 110u8 {
+        st.pos = st.pos + 1u64
+        return 10u64
+    }
+    if c == 114u8 {
+        st.pos = st.pos + 1u64
+        return 13u64
+    }
+    if c == 116u8 {
+        st.pos = st.pos + 1u64
+        return 9u64
+    }
+    if c == 118u8 {
+        st.pos = st.pos + 1u64
+        return 11u64
+    }
+    if c == 98u8 {
+        st.pos = st.pos + 1u64
+        return 8u64
+    }
+    if c == 48u8 {
+        if st.pos + 1u64 < pat.len() {
+            let d: u8 = pat.byte(st.pos + 1u64)
+            if d >= 48u8 && d <= 57u8 {
+                st.err = V_DEC
+                return std.u64.MAX
+            }
+        }
+        st.pos = st.pos + 1u64
+        return 0u64
+    }
+    if c == 99u8 {
+        if st.pos + 1u64 < pat.len() && bi_re_v_alpha(pat.byte(st.pos + 1u64)) {
+            let v: u64 = (pat.byte(st.pos + 1u64) & 31u8).to_u64()
+            st.pos = st.pos + 2u64
+            return v
+        }
+        st.err = V_UESC
+        return std.u64.MAX
+    }
+    if c == 120u8 {
+        if st.pos + 2u64 < pat.len() {
+            let hi: i64 = bi_re_v_hex(pat.byte(st.pos + 1u64))
+            let lo: i64 = bi_re_v_hex(pat.byte(st.pos + 2u64))
+            if hi >= 0i64 && lo >= 0i64 {
+                st.pos = st.pos + 3u64
+                return (hi.to_u64() << 4u64) | lo.to_u64()
+            }
+        }
+        st.err = V_ESC
+        return std.u64.MAX
+    }
+    if c == 117u8 {
+        return bi_re_v_u_esc(mut st, pat)
+    }
+    if c == 100u8 || c == 68u8 || c == 115u8 || c == 83u8 || c == 119u8 || c == 87u8 || c == 112u8 || c == 80u8 || c == 107u8 || c == 66u8 {
+        st.err = V_ESC
+        return std.u64.MAX
+    }
+    if c >= 49u8 && c <= 57u8 {
+        // `\8` and `\9` are invalid escapes; `\1` through `\7` are decimal escapes, which never
+        // qualify in Unicode Sets mode.
+        st.err = if c >= 56u8 { V_ESC } else { V_DEC }
+        return std.u64.MAX
+    }
+    if bi_re_v_word(c) {
+        st.err = V_ESC
+        return std.u64.MAX
+    }
+    let (v, w): (u64, u64) = bi_re_v_scalar(pat, st.pos)
+    st.pos = st.pos + w
+    v
+}
+
+/// A `\u` escape with st.pos naming the `u`: four hex digits, or braces with one to six. Lone
+/// surrogates qualify, exactly as the reference allows them in a class.
+priv fn bi_re_v_u_esc(mut st: VParse, pat: str) -> u64 {
+    st.pos = st.pos + 1u64
+    if st.pos < pat.len() && pat.byte(st.pos) == 123u8 {
+        st.pos = st.pos + 1u64
+        let v: u64 = 0u64
+        let n: u64 = 0u64
+        while st.pos < pat.len() && pat.byte(st.pos) != 125u8 {
+            let h: i64 = bi_re_v_hex(pat.byte(st.pos))
+            if h < 0i64 {
+                st.err = V_UESC
+                return std.u64.MAX
+            }
+            v = v * 16u64 + h.to_u64()
+            n += 1u64
+            st.pos = st.pos + 1u64
+            if n > 6u64 {
+                st.err = V_UESC
+                return std.u64.MAX
+            }
+        }
+        if st.pos >= pat.len() || n == 0u64 || v > V_MAX_CP {
+            st.err = V_UESC
+            return std.u64.MAX
+        }
+        st.pos = st.pos + 1u64
+        return v
+    }
+    if st.pos + 3u64 < pat.len() + 1u64 {
+        let a: i64 = if st.pos < pat.len() { bi_re_v_hex(pat.byte(st.pos)) } else { -1i64 }
+        let b: i64 = if st.pos + 1u64 < pat.len() { bi_re_v_hex(pat.byte(st.pos + 1u64)) } else { -1i64 }
+        let c: i64 = if st.pos + 2u64 < pat.len() { bi_re_v_hex(pat.byte(st.pos + 2u64)) } else { -1i64 }
+        let d: i64 = if st.pos + 3u64 < pat.len() { bi_re_v_hex(pat.byte(st.pos + 3u64)) } else { -1i64 }
+        if a >= 0i64 && b >= 0i64 && c >= 0i64 && d >= 0i64 {
+            st.pos = st.pos + 4u64
+            return ((a.to_u64() << 12u64) | (b.to_u64() << 8u64) | (c.to_u64() << 4u64) | d.to_u64())
+        }
+    }
+    st.err = V_UESC
+    std.u64.MAX
+}
+
+/// What a class escape produced.
+priv const VE_CHAR: u8 = 0u8
+priv const VE_SET: u8 = 1u8
+priv const VE_REFUSE: u8 = 2u8
+priv const VE_STR: u8 = 3u8
+
+priv struct VEsc {
+    kind: u8
+    val: u64
+    set: VSet
+}
+
+/// The `\d`, `\w` and complements the engine expands from ASCII bases, exactly the characters the
+/// passed-through escape would match.
+priv fn bi_re_v_base_set(c: u8, mut set: VSet) {
+    if c == 100u8 {
+        set.ranges.push(VRange { lo: 48u64, hi: 57u64 })
+    } else if c == 68u8 {
+        set.ranges.push(VRange { lo: 0u64, hi: 47u64 })
+        set.ranges.push(VRange { lo: 58u64, hi: V_MAX_CP })
+    } else if c == 119u8 {
+        set.ranges.push(VRange { lo: 48u64, hi: 57u64 })
+        set.ranges.push(VRange { lo: 65u64, hi: 90u64 })
+        set.ranges.push(VRange { lo: 95u64, hi: 95u64 })
+        set.ranges.push(VRange { lo: 97u64, hi: 122u64 })
+    } else {
+        set.ranges.push(VRange { lo: 0u64, hi: 47u64 })
+        set.ranges.push(VRange { lo: 58u64, hi: 64u64 })
+        set.ranges.push(VRange { lo: 91u64, hi: 94u64 })
+        set.ranges.push(VRange { lo: 96u64, hi: 96u64 })
+        set.ranges.push(VRange { lo: 123u64, hi: V_MAX_CP })
+    }
+}
+
+/// One `\` escape inside a class with st.pos naming the `\`. Single characters answer VE_CHAR,
+/// expandable sets (including ECMAScript `\p{...}`/`\P{...}`) VE_SET, `\s`/`\S` VE_REFUSE (with
+/// the raw text kept for a plain union), and `\q{...}` VE_STR.
+/// Returns `(VEsc, cache_id)` where `cache_id >= 0` identifies a cached property escape.
+priv fn bi_re_v_escape(mut st: VParse, pat: str, flags: u8) -> (VEsc, i64) {
+    let bad: VEsc = VEsc { kind: VE_CHAR, val: 0u64, set: bi_re_v_empty_set() }
+    st.pos = st.pos + 1u64
+    if st.pos >= pat.len() {
+        st.err = V_UNTERM
+        return (bad, -1i64)
+    }
+    let c: u8 = pat.byte(st.pos)
+    if c == 98u8 {
+        st.pos = st.pos + 1u64
+        return (VEsc { kind: VE_CHAR, val: 8u64, set: bi_re_v_empty_set() }, -1i64)
+    }
+    if c == 102u8 {
+        st.pos = st.pos + 1u64
+        return (VEsc { kind: VE_CHAR, val: 12u64, set: bi_re_v_empty_set() }, -1i64)
+    }
+    if c == 110u8 {
+        st.pos = st.pos + 1u64
+        return (VEsc { kind: VE_CHAR, val: 10u64, set: bi_re_v_empty_set() }, -1i64)
+    }
+    if c == 114u8 {
+        st.pos = st.pos + 1u64
+        return (VEsc { kind: VE_CHAR, val: 13u64, set: bi_re_v_empty_set() }, -1i64)
+    }
+    if c == 116u8 {
+        st.pos = st.pos + 1u64
+        return (VEsc { kind: VE_CHAR, val: 9u64, set: bi_re_v_empty_set() }, -1i64)
+    }
+    if c == 118u8 {
+        st.pos = st.pos + 1u64
+        return (VEsc { kind: VE_CHAR, val: 11u64, set: bi_re_v_empty_set() }, -1i64)
+    }
+    if c == 100u8 || c == 68u8 || c == 119u8 || c == 87u8 {
+        st.pos = st.pos + 1u64
+        let set: VSet = bi_re_v_empty_set()
+        bi_re_v_base_set(c, mut set)
+        return (VEsc { kind: VE_SET, val: 0u64, set: set }, -1i64)
+    }
+    if c == 115u8 || c == 83u8 {
+        // Whitespace differs between the engine's PCRE core and the specification, so a set
+        // operation on it is refused; a plain union keeps the escape untouched.
+        let start: u64 = st.pos - 1u64
+        st.pos = st.pos + 1u64
+        let set: VSet = bi_re_v_empty_set()
+        set.refused = true
+        set.snippets.push(pat[start..st.pos].clone())
+        return (VEsc { kind: VE_REFUSE, val: 0u64, set: set }, -1i64)
+    }
+    if c == 112u8 || c == 80u8 {
+        if st.pos + 1u64 < pat.len() && pat.byte(st.pos + 1u64) == 123u8 {
+            let nstart: u64 = st.pos + 2u64
+            let close: i64 = bi_web_find_byte(pat, 125u8, nstart)
+            if close < 0i64 {
+                st.err = V_UNTERM
+                return (bad, -1i64)
+            }
+            let close_u: u64 = close.to_u64()
+            st.pos = close_u + 1u64
+            let name: str = pat[nstart..close_u].clone()
+            let (cid, set): (i64, VSet) = bi_re_v_prop_lookup(mut st, name, c == 80u8, flags)
+            if st.err != V_OK { return (bad, -1i64) }
+            return (VEsc { kind: VE_SET, val: 0u64, set: set }, cid)
+        }
+        st.err = V_PROP
+        return (bad, -1i64)
+    }
+    if c == 113u8 {
+        let chars: Vec<u64> = Vec.new<u64>()
+        let strings: Vec<str> = Vec.new<str>()
+        if !bi_re_v_q(mut st, pat, mut chars, mut strings) {
+            return (bad, -1i64)
+        }
+        let set: VSet = bi_re_v_empty_set()
+        let i: u64 = 0u64
+        while i < chars.len() {
+            set.ranges.push(VRange { lo: chars[i], hi: chars[i] })
+            i += 1u64
+        }
+        set.ranges = bi_re_v_norm(move set.ranges)
+        i = 0u64
+        while i < strings.len() {
+            set.strings.push(strings[i].clone())
+            i += 1u64
+        }
+        return (VEsc { kind: VE_STR, val: 0u64, set: set }, -1i64)
+    }
+    if c == 48u8 {
+        if st.pos + 1u64 < pat.len() {
+            let d: u8 = pat.byte(st.pos + 1u64)
+            if d >= 48u8 && d <= 57u8 {
+                st.err = V_DEC
+                return (bad, -1i64)
+            }
+        }
+        st.pos = st.pos + 1u64
+        return (VEsc { kind: VE_CHAR, val: 0u64, set: bi_re_v_empty_set() }, -1i64)
+    }
+    if c == 99u8 {
+        if st.pos + 1u64 < pat.len() && bi_re_v_alpha(pat.byte(st.pos + 1u64)) {
+            let v: u64 = (pat.byte(st.pos + 1u64) & 31u8).to_u64()
+            st.pos = st.pos + 2u64
+            return (VEsc { kind: VE_CHAR, val: v, set: bi_re_v_empty_set() }, -1i64)
+        }
+        st.err = V_UESC
+        return (bad, -1i64)
+    }
+    if c == 120u8 {
+        if st.pos + 2u64 < pat.len() {
+            let hi: i64 = bi_re_v_hex(pat.byte(st.pos + 1u64))
+            let lo: i64 = bi_re_v_hex(pat.byte(st.pos + 2u64))
+            if hi >= 0i64 && lo >= 0i64 {
+                st.pos = st.pos + 3u64
+                return (VEsc { kind: VE_CHAR, val: (hi.to_u64() << 4u64) | lo.to_u64(), set: bi_re_v_empty_set() }, -1i64)
+            }
+        }
+        st.err = V_ESC
+        return (bad, -1i64)
+    }
+    if c == 117u8 {
+        let v: u64 = bi_re_v_u_esc(mut st, pat)
+        if st.err != V_OK {
+            return (bad, -1i64)
+        }
+        return (VEsc { kind: VE_CHAR, val: v, set: bi_re_v_empty_set() }, -1i64)
+    }
+    if c == 107u8 || c == 66u8 {
+        st.err = V_ESC
+        return (bad, -1i64)
+    }
+    if c >= 49u8 && c <= 57u8 {
+        st.err = if c >= 56u8 { V_ESC } else { V_DEC }
+        return (bad, -1i64)
+    }
+    if bi_re_v_word(c) {
+        st.err = V_ESC
+        return (bad, -1i64)
+    }
+    let (v, w): (u64, u64) = bi_re_v_scalar(pat, st.pos)
+    st.pos = st.pos + w
+    (VEsc { kind: VE_CHAR, val: v, set: bi_re_v_empty_set() }, -1i64)
+}
+
+/// Sorts `ranges` by start (`O(n log n)` bottom-up merge sort when unsorted) and merges overlaps,
+/// so every set operation walks sorted, disjoint lists.
+priv fn bi_re_v_norm(move ranges: Vec<VRange>) -> Vec<VRange> {
+    let n: u64 = ranges.len()
+    if n <= 1u64 { return ranges }
+    let sorted_disjoint: bool = true
+    let k: u64 = 1u64
+    while k < n {
+        if ranges[k].lo <= ranges[k - 1u64].hi + 1u64 {
+            sorted_disjoint = false
+            break
+        }
+        k += 1u64
+    }
+    if sorted_disjoint { return ranges }
+    let tmp: Vec<VRange> = Vec.with_capacity<VRange>(n)
+    k = 0u64
+    while k < n {
+        let r: VRange = ranges[k]
+        tmp.push(VRange { lo: r.lo, hi: r.hi })
+        k += 1u64
+    }
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid: u64 = if left + width < n { left + width } else { n }
+            let right: u64 = if mid + width < n { mid + width } else { n }
+            let i: u64 = left
+            let j: u64 = mid
+            let dst: u64 = left
+            while i < mid && j < right {
+                if ranges[i].lo <= ranges[j].lo {
+                    tmp[dst] = ranges[i]
+                    i += 1u64
+                } else {
+                    tmp[dst] = ranges[j]
+                    j += 1u64
+                }
+                dst += 1u64
+            }
+            while i < mid { tmp[dst] = ranges[i]; i += 1u64; dst += 1u64 }
+            while j < right { tmp[dst] = ranges[j]; j += 1u64; dst += 1u64 }
+            left = right
+        }
+        let swap_buf: Vec<VRange> = move ranges
+        ranges = move tmp
+        tmp = move swap_buf
+        width = width * 2u64
+    }
+    let out: Vec<VRange> = Vec.new<VRange>()
+    let i: u64 = 0u64
+    while i < n {
+        let lo: u64 = ranges[i].lo
+        let hi: u64 = ranges[i].hi
+        i += 1u64
+        while i < n && ranges[i].lo <= hi + 1u64 {
+            if ranges[i].hi > hi {
+                hi = ranges[i].hi
+            }
+            i += 1u64
+        }
+        out.push(VRange { lo: lo, hi: hi })
+    }
+    out
+}
+
+/// Linearly merges two sorted, disjoint range lists into one sorted, disjoint list.
+priv fn bi_re_v_merge_ranges(a: Vec<VRange>, b: Vec<VRange>) -> Vec<VRange> {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    if na == 0u64 { return bi_re_v_clone_ranges(b) }
+    if nb == 0u64 { return bi_re_v_clone_ranges(a) }
+    let out: Vec<VRange> = Vec.with_capacity<VRange>(if na > nb { na } else { nb })
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < na || j < nb {
+        let cur: VRange = if j >= nb {
+            let r: VRange = a[i]; i += 1u64; r
+        } else if i >= na {
+            let r: VRange = b[j]; j += 1u64; r
+        } else if a[i].lo <= b[j].lo {
+            let r: VRange = a[i]; i += 1u64; r
+        } else {
+            let r: VRange = b[j]; j += 1u64; r
+        }
+        let m: u64 = out.len()
+        if m > 0u64 && cur.lo <= out[m - 1u64].hi + 1u64 {
+            if cur.hi > out[m - 1u64].hi {
+                out[m - 1u64] = VRange { lo: out[m - 1u64].lo, hi: cur.hi }
+            }
+        } else {
+            out.push(cur)
+        }
+    }
+    out
+}
+
+/// Unions `b` into `a`, keeping `ranges` sorted and disjoint in linear time.
+priv fn bi_re_v_union_st(mut st: VParse, move a: VSet, move b: VSet) -> VSet {
+    let na: u64 = a.ranges.len()
+    let nb: u64 = b.ranges.len()
+    // Long classes mostly have their characters in order.
+    let follows: bool = na > 0u64 && nb > 0u64 && a.ranges[na - 1u64].hi + 1u64 < b.ranges[0u64].lo
+    let cost: u64 = if na == 0u64 || nb == 0u64 { 1u64 } else if follows { nb + 1u64 } else { na + nb + 1u64 }
+    if !bi_re_v_charge(mut st, cost) { return bi_re_v_empty_set() }
+    let merged: Vec<VRange> = if na == 0u64 {
+        b.ranges
+    } else if nb == 0u64 {
+        a.ranges
+    } else if follows {
+        let both: Vec<VRange> = move a.ranges
+        let k: u64 = 0u64
+        while k < nb { both.push(VRange { lo: b.ranges[k].lo, hi: b.ranges[k].hi }); k += 1u64 }
+        both
+    } else {
+        bi_re_v_merge_ranges(a.ranges, b.ranges)
+    }
+    if merged.len() > V_MAX_RANGES {
+        st.err = V_WORK
+        return bi_re_v_empty_set()
+    }
+    let i: u64 = 0u64
+    while i < b.strings.len() {
+        a.strings.push(b.strings[i].clone())
+        i += 1u64
+    }
+    i = 0u64
+    while i < b.snippets.len() {
+        a.snippets.push(b.snippets[i].clone())
+        i += 1u64
+    }
+    VSet { ranges: merged, strings: a.strings, snippets: a.snippets, refused: a.refused || b.refused }
+}
+
+/// Intersects `a` with `b` (both already sorted and disjoint). Either side holding snippets is refused by the caller.
+priv fn bi_re_v_inter_st(mut st: VParse, move a: VSet, move b: VSet) -> VSet {
+    let na: Vec<VRange> = a.ranges
+    let nb: Vec<VRange> = b.ranges
+    if !bi_re_v_charge(mut st, na.len() + nb.len() + 1u64) { return bi_re_v_empty_set() }
+    let out: Vec<VRange> = Vec.new<VRange>()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < na.len() && j < nb.len() {
+        let lo: u64 = if na[i].lo > nb[j].lo { na[i].lo } else { nb[j].lo }
+        let hi: u64 = if na[i].hi < nb[j].hi { na[i].hi } else { nb[j].hi }
+        if lo <= hi {
+            out.push(VRange { lo: lo, hi: hi })
+        }
+        if na[i].hi < nb[j].hi {
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    let strings: Vec<str> = Vec.new<str>()
+    i = 0u64
+    while i < a.strings.len() {
+        let k: u64 = 0u64
+        while k < b.strings.len() {
+            if a.strings[i] == b.strings[k] {
+                strings.push(a.strings[i].clone())
+                break
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    VSet { ranges: out, strings: strings, snippets: Vec.new<str>(), refused: false }
+}
+
+/// Subtracts `b` from `a` (both already sorted and disjoint). Either side holding snippets is refused by the caller.
+priv fn bi_re_v_sub_st(mut st: VParse, move a: VSet, move b: VSet) -> VSet {
+    let ra: Vec<VRange> = a.ranges
+    let rb: Vec<VRange> = b.ranges
+    if !bi_re_v_charge(mut st, ra.len() + rb.len() + 1u64) { return bi_re_v_empty_set() }
+    let out: Vec<VRange> = Vec.new<VRange>()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < ra.len() {
+        let lo: u64 = ra[i].lo
+        let hi: u64 = ra[i].hi
+        while j < rb.len() && rb[j].hi < lo {
+            j += 1u64
+        }
+        let k: u64 = j
+        while k < rb.len() && rb[k].lo <= hi {
+            if rb[k].lo > lo {
+                out.push(VRange { lo: lo, hi: rb[k].lo - 1u64 })
+            }
+            if rb[k].hi >= hi {
+                lo = hi + 1u64
+                break
+            }
+            lo = rb[k].hi + 1u64
+            k += 1u64
+        }
+        if lo <= hi {
+            out.push(VRange { lo: lo, hi: hi })
+        }
+        i += 1u64
+    }
+    if out.len() > V_MAX_RANGES {
+        st.err = V_WORK
+        return bi_re_v_empty_set()
+    }
+    let strings: Vec<str> = Vec.new<str>()
+    i = 0u64
+    while i < a.strings.len() {
+        let drop: bool = false
+        let k: u64 = 0u64
+        while k < b.strings.len() {
+            if a.strings[i] == b.strings[k] {
+                drop = true
+                break
+            }
+            k += 1u64
+        }
+        if !drop {
+            strings.push(a.strings[i].clone())
+        }
+        i += 1u64
+    }
+    VSet { ranges: out, strings: strings, snippets: Vec.new<str>(), refused: false }
+}
+
+/// Appends `[lo, hi]` to `out`, omitting UTF-16 surrogates (`0xD800..=0xDFFF`) so emitted `\x{...}`
+/// escapes stay valid Unicode scalar values.
+priv fn bi_re_v_push_scalar_range(mut out: Vec<VRange>, lo: u64, hi: u64) {
+    if lo > hi { return }
+    if hi < 0xd800u64 || lo > 0xdfffu64 {
+        out.push(VRange { lo: lo, hi: hi })
+        return
+    }
+    if lo < 0xd800u64 {
+        out.push(VRange { lo: lo, hi: 0xd7ffu64 })
+    }
+    if hi > 0xdfffu64 {
+        out.push(VRange { lo: 0xe000u64, hi: hi })
+    }
+}
+
+/// Closes `set.ranges` transitively under simple Unicode case folding (`C`/`S`).
+priv fn bi_re_v_fold_set(move set: VSet) -> VSet {
+    let half: buf<regex.Chars> = std.buf.new<regex.Chars>()
+    let rs: Vec<VRange> = bi_re_v_norm(move set.ranges)
+    let i: u64 = 0u64
+    while i < rs.len() {
+        half.push(regex.Chars { lo: rs[i].lo, hi: rs[i].hi + 1u64 })
+        i = i + 1u64
+    }
+    let folded: buf<regex.Chars> = regex.ecma_fold_ranges(half.slice(0u64, half.len()))
+    let out: Vec<VRange> = Vec.with_capacity<VRange>(folded.len())
+    let j: u64 = 0u64
+    while j < folded.len() {
+        let r: regex.Chars = folded.get(j)
+        if r.hi > r.lo {
+            bi_re_v_push_scalar_range(mut out, r.lo, r.hi - 1u64)
+        }
+        j = j + 1u64
+    }
+    VSet { ranges: out, strings: set.strings, snippets: set.snippets, refused: set.refused }
+}
+
+/// Complements `set` within the whole code-point space. Strings never reach here: a negated class
+/// holding any is refused while parsing.
+priv fn bi_re_v_complement(move set: VSet) -> VSet {
+    let rs: Vec<VRange> = bi_re_v_norm(move set.ranges)
+    let out: Vec<VRange> = Vec.new<VRange>()
+    let next: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rs.len() {
+        if rs[i].lo > next {
+            bi_re_v_push_scalar_range(mut out, next, rs[i].lo - 1u64)
+        }
+        next = rs[i].hi + 1u64
+        i += 1u64
+    }
+    if next <= V_MAX_CP {
+        bi_re_v_push_scalar_range(mut out, next, V_MAX_CP)
+    }
+    VSet { ranges: out, strings: Vec.new<str>(), snippets: set.snippets, refused: set.refused }
+}
+
+/// One parsed operand: its set, whether it may stand beside `--`/`&&`, its previous-item kind
+/// for the `-` that may follow (with the character value when it is one), and its cache slot (`-1` if none).
+priv struct VOperand {
+    set: VSet
+    singular: bool
+    prev: u8
+    val: u64
+    cache_id: i64
+}
+
+/// One parsed class level: its set, whether it was negated, whether any item appeared, whether
+/// `\q{...}` appeared, whether the source passes through untouched, and the single cached property id if any.
+priv struct VLevel {
+    set: VSet
+    negated: bool
+    have: bool
+    saw_q: bool
+    simple: bool
+    has_dup: bool
+    single_cache_id: i64
+}
+
+/// Whether `v` is a reserved double punctuator half: two of these in a row are a set operation
+/// the reference rejects, except for `&` and `-`, which are operators of their own.
+priv fn bi_re_v_doubled(v: u64) -> bool {
+    v == 33u64 || v == 35u64 || v == 36u64 || v == 37u64 || v == 42u64 || v == 43u64 || v == 44u64 || v == 58u64 || v == 59u64 || v == 60u64 || v == 61u64 || v == 62u64 || v == 63u64 || v == 64u64 || v == 94u64 || v == 96u64 || v == 126u64
+}
+
+/// Parses one operand with st.pos at its first byte: a nested class, an escape, or one literal.
+/// A `-`, `]`, `|`, bracket or parenthesis in operand position is refused in V8's words; `&` is a
+/// lone literal (the caller kept `&&` for itself).
+priv fn bi_re_v_operand(mut st: VParse, pat: str, flags: u8) -> VOperand {
+    let fail: VOperand = VOperand {
+        set: bi_re_v_empty_set()
+        singular: false
+        prev: PV_NONE
+        val: 0u64
+        cache_id: -1i64
+    }
+    if !bi_re_v_charge(mut st, 1u64) { return fail }
+    if st.pos >= pat.len() {
+        st.err = V_UNTERM
+        return fail
+    }
+    let b: u8 = pat.byte(st.pos)
+    if b == 91u8 {
+        st.pos = st.pos + 1u64
+        let inner: VLevel = bi_re_v_body(mut st, pat, flags, true)
+        if st.err != V_OK {
+            return fail
+        }
+        return VOperand { set: inner.set, singular: true, prev: PV_NEST, val: 0u64, cache_id: inner.single_cache_id }
+    }
+    if b == 92u8 {
+        let (e, cid): (VEsc, i64) = bi_re_v_escape(mut st, pat, flags)
+        if st.err != V_OK {
+            return fail
+        }
+        if e.kind == VE_CHAR {
+            let s: VSet = bi_re_v_empty_set()
+            s.ranges.push(VRange { lo: e.val, hi: e.val })
+            let fs: VSet = if (flags & BI_RE_FLAG_I) != 0u8 { bi_re_v_fold_set(move s) } else { s }
+            return VOperand { set: fs, singular: true, prev: PV_CHAR, val: e.val, cache_id: -1i64 }
+        }
+        if e.kind == VE_SET {
+            return VOperand { set: e.set, singular: true, prev: PV_SET, val: 0u64, cache_id: cid }
+        }
+        if e.kind == VE_REFUSE {
+            return VOperand { set: e.set, singular: true, prev: PV_REFUSE, val: 0u64, cache_id: -1i64 }
+        }
+        // A string disjunction is singular beside `--`/`&&` but never a range character, even
+        // when every alternative normalized to one scalar: the grammar slot it fills is not a
+        // ClassSetCharacter.
+        return VOperand { set: move e.set, singular: true, prev: PV_STR, val: 0u64, cache_id: -1i64 }
+    }
+    if b == 93u8 || b == 40u8 || b == 41u8 || b == 123u8 || b == 125u8 || b == 124u8 || b == 47u8 {
+        st.err = V_CHAR
+        return fail
+    }
+    let (v, w): (u64, u64) = bi_re_v_scalar(pat, st.pos)
+    st.pos = st.pos + w
+    let s: VSet = bi_re_v_empty_set()
+    s.ranges.push(VRange { lo: v, hi: v })
+    let fs: VSet = if (flags & BI_RE_FLAG_I) != 0u8 { bi_re_v_fold_set(move s) } else { s }
+    VOperand { set: fs, singular: true, prev: PV_CHAR, val: v, cache_id: -1i64 }
+}
+
+/// Parses one class body with st.pos after `[` (and an optional `^`); leaves st.pos after `]`.
+/// `nested` marks a `[...]` operand: an empty body is then an empty operand, and every operator
+/// rule applies exactly as at the top.
+priv fn bi_re_v_body(mut st: VParse, pat: str, flags: u8, nested: bool) -> VLevel {
+    let fail: VLevel = VLevel { set: bi_re_v_empty_set(), negated: false, have: false, saw_q: false, simple: true, has_dup: false, single_cache_id: -1i64 }
+    st.depth = st.depth + 1u64
+    if st.depth > V_MAX_DEPTH {
+        st.err = V_DEEP
+        return fail
+    }
+    let negated: bool = false
+    if st.pos < pat.len() && pat.byte(st.pos) == 94u8 {
+        negated = true
+        st.pos = st.pos + 1u64
+        st.neg_depth = st.neg_depth + 1u64
+    }
+    let saved_sub: bool = st.seen_sub
+    let saved_and: bool = st.seen_and
+    st.seen_sub = false
+    st.seen_and = false
+    let acc: VSet = bi_re_v_empty_set()
+    let singular: bool = true
+    let saw_q: bool = false
+    let have: bool = false
+    let prev: u8 = PV_NONE
+    let prev_val: u64 = 0u64
+    let has_op: bool = false
+    let has_nested: bool = false
+    let has_dup: bool = false
+    let seen_cache_mask: u64 = 0u64
+    let item_count: u64 = 0u64
+    let single_cid: i64 = -1i64
+    let done: bool = false
+    while !done {
+        if st.err != V_OK {
+            break
+        }
+        if st.pos >= pat.len() {
+            st.err = V_UNTERM
+            break
+        }
+        let b: u8 = pat.byte(st.pos)
+        if b == 93u8 {
+            st.pos = st.pos + 1u64
+            done = true
+        } else if b == 38u8 && st.pos + 1u64 < pat.len() && pat.byte(st.pos + 1u64) == 38u8 {
+            if !have || !singular || st.seen_sub {
+                // A leading `&&`, one beside a union or range, or one mixed with `--`.
+                st.err = V_SETOP
+                break
+            }
+            if acc.refused {
+                st.err = V_UNSUP
+                break
+            }
+            st.seen_and = true
+            has_op = true
+            if !bi_re_v_chain(mut st, pat, flags, true, single_cid, mut acc) {
+                break
+            }
+            singular = true
+            prev = PV_NONE
+            have = true
+            single_cid = -1i64
+            done = true
+        } else if b == 45u8 && st.pos + 1u64 < pat.len() && pat.byte(st.pos + 1u64) == 45u8 {
+            if !have || !singular || st.seen_and {
+                // A leading `--`, one beside a union or range, or one mixed with `&&`.
+                // A dangling `--` reads as the invalid character it starts with.
+                st.err = if !have { V_CHAR } else { V_SETOP }
+                break
+            }
+            if acc.refused {
+                st.err = V_UNSUP
+                break
+            }
+            st.seen_sub = true
+            has_op = true
+            if !bi_re_v_chain(mut st, pat, flags, false, single_cid, mut acc) {
+                break
+            }
+            singular = true
+            prev = PV_NONE
+            have = true
+            single_cid = -1i64
+            done = true
+        } else if b == 45u8 {
+            if prev == PV_CHAR {
+                if st.pos + 1u64 >= pat.len() {
+                    st.err = V_CHAR
+                    break
+                }
+                st.pos = st.pos + 1u64
+                if st.pos >= pat.len() || pat.byte(st.pos) == 93u8 {
+                    st.err = V_CHAR
+                    break
+                }
+                let ep: VOperand = bi_re_v_operand(mut st, pat, flags)
+                if st.err != V_OK {
+                    break
+                }
+                if ep.prev != PV_CHAR {
+                    st.err = V_CLASS
+                    break
+                }
+                if prev_val > ep.val {
+                    st.err = V_RANGE
+                    break
+                }
+                let r: VSet = bi_re_v_empty_set()
+                r.ranges.push(VRange { lo: prev_val, hi: ep.val })
+                let fr: VSet = if (flags & BI_RE_FLAG_I) != 0u8 { bi_re_v_fold_set(move r) } else { r }
+                acc = bi_re_v_union_st(mut st, move acc, move fr)
+                singular = false
+                prev = PV_RANGE
+                have = true
+                single_cid = -1i64
+            } else if prev == PV_STR || prev == PV_NONE {
+                // A `-` with no character before it, or after a multi-character string, is the
+                // invalid character it starts with.
+                st.err = V_CHAR
+                break
+            } else {
+                st.err = V_CLASS
+                break
+            }
+        } else {
+            let item: VOperand = bi_re_v_operand(mut st, pat, flags)
+            if st.err != V_OK {
+                break
+            }
+            if item.prev == PV_STR {
+                saw_q = true
+            }
+            if prev == PV_CHAR && item.prev == PV_CHAR && item.val == prev_val && bi_re_v_doubled(item.val) {
+                st.err = V_SETOP
+                break
+            }
+            if item.prev == PV_NEST {
+                has_nested = true
+            }
+            prev = item.prev
+            prev_val = item.val
+            let skip_dup: bool = false
+            if item.cache_id >= 0i64 && item.cache_id < 64i64 {
+                let bit: u64 = 1u64 << item.cache_id.to_u64()
+                if (seen_cache_mask & bit) != 0u64 {
+                    skip_dup = true
+                    has_dup = true
+                } else {
+                    seen_cache_mask = seen_cache_mask | bit
+                }
+            }
+            if !skip_dup {
+                acc = bi_re_v_union_st(mut st, move acc, move item.set)
+                if item_count == 0u64 && item.cache_id >= 0i64 && !negated {
+                    single_cid = item.cache_id
+                } else {
+                    single_cid = -1i64
+                }
+                item_count += 1u64
+            }
+            if have {
+                singular = false
+            }
+            have = true
+        }
+    }
+    st.seen_sub = saved_sub
+    st.seen_and = saved_and
+    if st.depth > 0u64 {
+        st.depth = st.depth - 1u64
+    }
+    if st.err != V_OK {
+        return fail
+    }
+    if negated {
+        st.neg_depth = st.neg_depth - 1u64
+        if acc.snippets.len() == 0u64 {
+            acc = bi_re_v_complement(move acc)
+            negated = false
+        }
+        single_cid = -1i64
+    }
+    let simple: bool = !has_op && !has_nested && acc.strings.len() == 0u64
+    VLevel { set: acc, negated: negated, have: have, saw_q: saw_q, simple: simple, has_dup: has_dup, single_cache_id: single_cid }
+}
+
+/// Emits one code point inside a PCRE class: syntax bytes escaped, the rest literal or `\x{}`.
+priv fn bi_re_v_emit_char(v: u64, mut out: str) {
+    if v == 92u64 || v == 93u64 || v == 94u64 || v == 45u64 {
+        out.push_byte(92u8)
+        out.push_byte(v.to_u8())
+        return
+    }
+    if v >= 32u64 && v <= 126u64 {
+        out.push_byte(v.to_u8())
+        return
+    }
+    bi_re_emit_cp(mut out, v.to_u32())
+}
+
+/// Emits one alternative of a string disjunction: regex syntax escaped, the rest raw.
+priv fn bi_re_v_emit_alt(s: str, mut out: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let (v, w): (u64, u64) = bi_re_v_scalar(s, i)
+        if v == 92u64 || v == 46u64 || v == 94u64 || v == 36u64 || v == 124u64 || v == 63u64 || v == 42u64 || v == 43u64 || v == 40u64 || v == 41u64 || v == 91u64 || v == 93u64 || v == 123u64 || v == 125u64 || v == 47u64 || v == 45u64 {
+            out.push_byte(92u8)
+            out.push_byte(v.to_u8())
+        } else {
+            out.push(s[i..(i + w)].clone())
+        }
+        i = i + w
+    }
+}
+
+/// Emits a compiled level: a flat class for characters alone, an alternation when strings or
+/// snippets take part, and a guarded match-all for a negated class the ranges cannot name.
+priv fn bi_re_v_emit(move lvl: VLevel, flags: u8, mut out: str) {
+    let was_negated: bool = lvl.negated
+    let set: VSet = lvl.set
+    if was_negated {
+        out.push("(?!(?:")
+        let rs: Vec<VRange> = bi_re_v_norm(move set.ranges)
+        let need_bar: bool = false
+        if rs.len() > 0u64 {
+            out.push_byte(91u8)
+            let i: u64 = 0u64
+            while i < rs.len() {
+                bi_re_v_emit_char(rs[i].lo, mut out)
+                if rs[i].hi > rs[i].lo {
+                    out.push_byte(45u8)
+                    bi_re_v_emit_char(rs[i].hi, mut out)
+                }
+                i += 1u64
+            }
+            out.push_byte(93u8)
+            need_bar = true
+        }
+        let i: u64 = 0u64
+        while i < set.snippets.len() {
+            if need_bar {
+                out.push_byte(124u8)
+            }
+            out.push(set.snippets[i].clone())
+            need_bar = true
+            i += 1u64
+        }
+        out.push("))[\\x{0}-\\x{10FFFF}]")
+        return
+    }
+    if set.strings.len() == 0u64 && set.snippets.len() == 0u64 {
+        let rs: Vec<VRange> = bi_re_v_norm(move set.ranges)
+        if rs.len() == 0u64 {
+            out.push("(?!)")
+            return
+        }
+        out.push_byte(91u8)
+        let i: u64 = 0u64
+        while i < rs.len() {
+            bi_re_v_emit_char(rs[i].lo, mut out)
+            if rs[i].hi > rs[i].lo {
+                out.push_byte(45u8)
+                bi_re_v_emit_char(rs[i].hi, mut out)
+            }
+            i += 1u64
+        }
+        out.push_byte(93u8)
+        return
+    }
+    out.push("(?:")
+    let need_bar: bool = false
+    let rs: Vec<VRange> = bi_re_v_norm(move set.ranges)
+    if rs.len() > 0u64 {
+        out.push_byte(91u8)
+        let i: u64 = 0u64
+        while i < rs.len() {
+            bi_re_v_emit_char(rs[i].lo, mut out)
+            if rs[i].hi > rs[i].lo {
+                out.push_byte(45u8)
+                bi_re_v_emit_char(rs[i].hi, mut out)
+            }
+            i += 1u64
+        }
+        out.push_byte(93u8)
+        need_bar = true
+    }
+    let i: u64 = 0u64
+    while i < set.snippets.len() {
+        if need_bar {
+            out.push_byte(124u8)
+        }
+        out.push(set.snippets[i].clone())
+        need_bar = true
+        i += 1u64
+    }
+    if set.strings.len() > 0u64 {
+        // Strings match with the pattern's case-insensitivity, scoped to the group so an outer
+        // `(?-i:...)` the translator passed through keeps no say over them.
+        let fold: bool = (flags & BI_RE_FLAG_I) != 0u8
+        if need_bar {
+            out.push_byte(124u8)
+        }
+        if fold {
+            out.push("(?i:")
+        }
+        i = 0u64
+        while i < set.strings.len() {
+            if i > 0u64 {
+                out.push_byte(124u8)
+            }
+            bi_re_v_emit_alt(set.strings[i].clone(), mut out)
+            i += 1u64
+        }
+        if fold {
+            out.push_byte(41u8)
+        }
+    }
+    out.push_byte(41u8)
+}
+
+/// Parses the v-mode class opening at st.pos (which names `[`) and appends its PCRE translation.
+/// `false` with st.err set on any refusal.
+priv fn bi_re_v_class(mut st: VParse, pat: str, flags: u8, mut out: str) -> bool {
+    let start: u64 = st.pos
+    // The caller saw the `[`; the body starts after it.
+    st.pos = st.pos + 1u64
+    let lvl: VLevel = bi_re_v_body(mut st, pat, flags, false)
+    if st.err != V_OK {
+        return false
+    }
+    if lvl.simple && lvl.have && !lvl.saw_q && !lvl.has_dup {
+        out.push(pat[start..st.pos].clone())
+        return true
+    }
+    let lvl_owned: VLevel = move lvl
+    if lvl_owned.set.refused {
+        st.err = V_UNSUP
+        return false
+    }
+    bi_re_v_emit(move lvl_owned, flags, mut out)
+    true
+}
+
+/// Parses one `--` (`and_op` false) or `&&` (true) chain: st.pos names the operator, and the
+/// accumulator holds the singular left side. `false` with st.err set on any refusal.
+priv fn bi_re_v_chain(mut st: VParse, pat: str, flags: u8, and_op: bool, acc_cid: i64, mut acc: VSet) -> bool {
+    let cur_cid: i64 = acc_cid
+    while st.err == V_OK {
+        st.pos = st.pos + 2u64
+        if st.pos < pat.len() && pat.byte(st.pos) == (if and_op { 38u8 } else { 45u8 }) {
+            // `[a&&&b]` and `[a---b]`: the operator may not touch its own kind.
+            st.err = V_CHAR
+            return false
+        }
+        if st.pos >= pat.len() {
+            st.err = V_CHAR
+            return false
+        }
+        let rb: u8 = pat.byte(st.pos)
+        if rb == 93u8 || rb == 45u8 {
+            st.err = V_CHAR
+            return false
+        }
+        if rb == 38u8 {
+            st.err = V_SETOP
+            return false
+        }
+        let right: VOperand = bi_re_v_operand(mut st, pat, flags)
+        if st.err != V_OK {
+            return false
+        }
+        if !right.singular || right.set.refused {
+            // A range, a juxtaposition or an inexpressible escape beside a set operation.
+            st.err = if right.set.refused { V_UNSUP } else { V_SETOP }
+            return false
+        }
+        if acc.ranges.len() == 0u64 && acc.strings.len() == 0u64 {
+            // Already empty: still validate remaining operands, skip redundant work.
+        } else if cur_cid >= 0i64 && cur_cid == right.cache_id && acc.strings.len() == 0u64 && right.set.strings.len() == 0u64 {
+            if !and_op {
+                acc = bi_re_v_empty_set()
+                cur_cid = -1i64
+            }
+        } else if and_op {
+            acc = bi_re_v_inter_st(mut st, move acc, move right.set)
+            cur_cid = -1i64
+        } else {
+            acc = bi_re_v_sub_st(mut st, move acc, move right.set)
+            cur_cid = -1i64
+        }
+        if st.err != V_OK { return false }
+        if st.pos >= pat.len() {
+            st.err = V_UNTERM
+            return false
+        }
+        let nb: u8 = pat.byte(st.pos)
+        if nb == 93u8 {
+            st.pos = st.pos + 1u64
+            return true
+        }
+        if and_op && nb == 38u8 && st.pos + 1u64 < pat.len() && pat.byte(st.pos + 1u64) == 38u8 {
+            // same operator: the loop continues.
+        } else if !and_op && nb == 45u8 && st.pos + 1u64 < pat.len() && pat.byte(st.pos + 1u64) == 45u8 {
+            // same operator: the loop continues.
+        } else {
+            // Another operator kind is mixing; anything else is a juxtaposition the chain refuses.
+            st.err = V_SETOP
+            return false
+        }
+    }
+    false
+}
+
+// RegExp setup.
+priv fn bi_re_setup(mut vm: Vm) {
+    let current: u32 = vm.protos.regexp_proto
+    let rp: u32 = bi_web_proto_for(mut vm, current)
+    vm.protos.regexp_proto = rp
+    let object_proto: i32 = vm.protos.object_proto.to_i32()
+    vm.heap.objs[rp.to_u64()].proto = object_proto
+    let fp: i32 = vm.protos.function_proto.to_i32()
+    let ctor_name: u32 = str_intern(mut vm.strs, "RegExp")
+    let ctor: u32 = heap_alloc_native(mut vm.heap, fp, BI_RE_CTOR, ctor_name, 2u8, true, false, 0u32)
+    vm_native_props(mut vm, ctor, ctor_name, 2u8)
+    obj_define_prop(mut vm.heap, ctor, ATOM_PROTOTYPE, false, val_obj(rp), 0u8)
+    obj_define_prop(mut vm.heap, rp, ATOM_CONSTRUCTOR, false, val_obj(ctor), PROP_WRIT)
+    bi_core_def_species(mut vm, ctor)
+    vm_define_native_method(mut vm, ctor, "escape", BI_RE_ESCAPE, 0i64, 1u8)
+    vm_define_native_method(mut vm, rp, "exec", BI_RE_PROTO_EXEC, 0i64, 1u8)
+    vm_define_native_method(mut vm, rp, "test", BI_RE_PROTO_TEST, 0i64, 1u8)
+    vm_define_native_method(mut vm, rp, "toString", BI_RE_PROTO_STRING, 0i64, 0u8)
+    vm_define_native_getter(mut vm, rp, "source", BI_RE_GETTER, BI_RE_ID_SOURCE.to_i64(), 0u32, 0i64)
+    vm_define_native_getter(mut vm, rp, "flags", BI_RE_GETTER, BI_RE_ID_FLAGS.to_i64(), 0u32, 0i64)
+    vm_define_native_getter(mut vm, rp, "lastIndex", BI_RE_LAST_INDEX_GET, 0i64, BI_RE_LAST_INDEX_SET, 0i64)
+    vm_define_native_getter(mut vm, rp, "hasIndices", BI_RE_FLAG_GET, BI_RE_ID_HAS_INDICES.to_i64(), 0u32, 0i64)
+    vm_define_native_getter(mut vm, rp, "global", BI_RE_FLAG_GET, BI_RE_ID_GLOBAL.to_i64(), 0u32, 0i64)
+    vm_define_native_getter(mut vm, rp, "ignoreCase", BI_RE_FLAG_GET, BI_RE_ID_IGNORE_CASE.to_i64(), 0u32, 0i64)
+    vm_define_native_getter(mut vm, rp, "multiline", BI_RE_FLAG_GET, BI_RE_ID_MULTILINE.to_i64(), 0u32, 0i64)
+    vm_define_native_getter(mut vm, rp, "sticky", BI_RE_FLAG_GET, BI_RE_ID_STICKY.to_i64(), 0u32, 0i64)
+    vm_define_native_getter(mut vm, rp, "unicode", BI_RE_FLAG_GET, BI_RE_ID_UNICODE.to_i64(), 0u32, 0i64)
+    vm_define_native_getter(mut vm, rp, "unicodeSets", BI_RE_FLAG_GET, BI_RE_ID_UNICODE_SETS.to_i64(), 0u32, 0i64)
+    vm_define_native_getter(mut vm, rp, "dotAll", BI_RE_FLAG_GET, BI_RE_ID_DOT_ALL.to_i64(), 0u32, 0i64)
+    vm_define_global(mut vm, "RegExp", val_obj(ctor))
+}
+

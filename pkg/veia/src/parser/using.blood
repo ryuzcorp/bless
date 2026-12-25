@@ -1,0 +1,235 @@
+namespace ps
+
+// `using` and `await using`. A list of statements with such declarations becomes
+//
+//     const RES = <new list of resources>;
+//     try { ...statements, `using x = v` as `const x = <add v to RES>` }
+//     catch (ERR) { <keep ERR> }
+//     finally {
+//       while (<a resource is left>) try { <dispose of the last one> } catch (ERR) { <keep ERR> }
+//       <throw the error that was kept>
+//     }
+//
+// The steps in <> are EXPR_USING. The names RES and ERR have a space, so no program can write them; the RES of the
+// innermost list is the one in scope.
+priv const US_LIST: str = " using"
+priv const US_ERROR: str = " error"
+
+/// Whether a declaration starts here: `using name` or `await using name`, on one line.
+priv fn us_at_decl(mut p: Parser) -> bool { us_at_word(mut p, false) }
+
+priv fn us_at_word(mut p: Parser, awaited: bool) -> bool {
+    if ps_at(p, TOK_KW_AWAIT) {
+        if !p.in_async { return false }
+        let nxt: Token = ps_peek(mut p)
+        if nxt.kind != TOK_IDENT || nxt.had_newline || !nxt.str_val.eq("using") { return false }
+        let start: u64 = p.lex.cur.start.to_u64()
+        let newline: bool = p.lex.cur.had_newline
+        ps_skip(mut p)
+        let found: bool = us_at_word(mut p, true)
+        lex_rescan_at(mut p.lex, start)
+        p.lex.cur.had_newline = newline
+        return found
+    }
+    if !ps_word_is(p, "using") { return false }
+    let nxt: Token = ps_peek(mut p)
+    // `for (using of list)` is a loop over the variable `using`.
+    nxt.kind == TOK_IDENT && !nxt.had_newline && (awaited || !nxt.str_val.eq("of"))
+}
+
+/// The `using` or `await using` before the names. Notes it for the statement list around it.
+priv fn us_take_word(mut p: Parser) -> u8 {
+    let kind: u8 = if ps_at(p, TOK_KW_AWAIT) { USING_ASYNC } else { USING_SYNC }
+    if kind == USING_ASYNC { ps_skip(mut p) }
+    ps_skip(mut p)
+    if p.using < kind { p.using = kind }
+    kind
+}
+
+/// The names and values of a declaration, as those of a `const`.
+priv fn us_parse_names(mut p: Parser, kind: u8, pos: u32) -> u32 {
+    let (start, len) = ps_parse_var_declarators(mut p)
+    if p.has_err { return AST_NONE }
+    for i in start..start + len {
+        let init: u32 = p.arena.var_decls[i].init
+        if init == AST_NONE {
+            pe_error(mut p, "Missing initializer in using declaration", p.arena.var_decls[i].pos)
+            return AST_NONE
+        }
+        if p.arena.pats[p.arena.var_decls[i].pat].kind != PAT_IDENT {
+            pe_error(mut p, "A using declaration needs a name, not a pattern.", p.arena.var_decls[i].pos)
+            return AST_NONE
+        }
+        let added: u32 = us_step(mut p, kind, init, pos)
+        // What names an anonymous function.
+        p.arena.exprs[added].str_val = p.arena.pats[p.arena.var_decls[i].pat].str_val.clone()
+        p.arena.var_decls[i].init = added
+    }
+    us_const(mut p, start, len, pos)
+}
+
+priv fn us_parse_decl(mut p: Parser) -> u32 {
+    let pos: u32 = ps_pos(p)
+    let kind: u8 = us_take_word(mut p)
+    let decl: u32 = us_parse_names(mut p, kind, pos)
+    if !p.has_err { ps_eat_semi(mut p) }
+    decl
+}
+
+/// A `for` whose head has a declaration; the current token is the first of it.
+/// `for (using x of xs) body` is `for (const NEXT of xs) { using x = NEXT; body }`, and
+/// `for (using x = v; ...) body` is `{ using x = v; for (; ...) body }`.
+priv fn us_parse_for(mut p: Parser, pos: u32, is_await: bool) -> u32 {
+    let outer: u8 = p.using
+    p.using = 0u8
+    let kind: u8 = us_take_word(mut p)
+    if ps_peek(mut p).kind == TOK_IDENT {
+        let name_pos: u32 = ps_pos(p)
+        let name: u32 = pe_parse_pat(mut p, false)
+        if p.has_err { return AST_NONE }
+        if !ps_word_is(p, "of") {
+            pe_error(mut p, "Expected 'of'.", ps_pos(p))
+            return AST_NONE
+        }
+        ps_skip(mut p)
+        let right: u32 = pe_parse_expr(mut p)
+        if p.has_err { return AST_NONE }
+        if !ps_at(p, TOK_RPAREN) {
+            pe_error(mut p, "Expected ')'.", ps_pos(p))
+            return AST_NONE
+        }
+        ps_skip(mut p)
+        p.using = 0u8
+        let body: u32 = ps_loop_body(mut p)
+        p.using = outer
+        if p.has_err { return AST_NONE }
+        let taken: u32 = us_ident(mut p, US_ERROR, name_pos)
+        let init: u32 = us_step(mut p, kind, taken, name_pos)
+        let decl: u32 = us_const_one(mut p, name, init, name_pos)
+        let list: Vec<u32> = us_block(mut p, [decl, body], kind)
+        let each: u32 = us_pat(mut p, US_ERROR, name_pos)
+        let s: StmtNode = ps_stmt(STMT_FOR_OF, pos, ps_pos(p))
+        s.flag_a = is_await
+        s.c = right
+        s.d = us_const_one(mut p, each, AST_NONE, name_pos)
+        s.e = us_block_node(mut p, move list, pos)
+        return ps_add_stmt(mut p, move s)
+    }
+    let prev_allow_in: bool = p.allow_in
+    p.allow_in = false
+    let decl: u32 = us_parse_names(mut p, kind, pos)
+    p.allow_in = prev_allow_in
+    if p.has_err { return AST_NONE }
+    if is_await || !ps_at(p, TOK_SEMI) {
+        pe_error(mut p, "Expected ';'.", ps_pos(p))
+        return AST_NONE
+    }
+    p.using = 0u8
+    let rest: u32 = ps_parse_for_rest(mut p, pos, AST_NONE, false)
+    p.using = outer
+    if p.has_err { return AST_NONE }
+    let list: Vec<u32> = us_block(mut p, [decl, rest], kind)
+    us_block_node(mut p, move list, pos)
+}
+
+/// The statements that `ids`, a list with declarations up to `kind`, stands for.
+priv fn us_block(mut p: Parser, move ids: Vec<u32>, kind: u8) -> Vec<u32> {
+    let pos: u32 = ps_pos(p)
+    let fresh: u32 = us_expr(mut p, USING_NEW, AST_NONE, AST_NONE, pos)
+    let list: u32 = us_pat(mut p, US_LIST, pos)
+    let resources: u32 = us_const_one(mut p, list, fresh, pos)
+
+    let more: u32 = us_step(mut p, USING_MORE, AST_NONE, pos)
+    let dispose: u32 = us_step(mut p, USING_DISPOSE, AST_NONE, pos)
+    let one: u32 = if kind == USING_ASYNC {
+        let wait: ExprNode = ps_expr_node(EXPR_AWAIT, pos)
+        wait.a = us_step(mut p, USING_RESULT, AST_NONE, pos)
+        let waited: u32 = ps_add_expr(mut p, move wait)
+        let s: StmtNode = ps_stmt(STMT_IF, pos, pos)
+        s.a = dispose
+        s.b = us_run(mut p, waited, pos)
+        ps_add_stmt(mut p, move s)
+    } else {
+        us_run(mut p, dispose, pos)
+    }
+    let turn: StmtNode = ps_stmt(STMT_WHILE, pos, pos)
+    turn.a = more
+    turn.b = us_try(mut p, [one], AST_NONE, pos)
+    let loop_id: u32 = ps_add_stmt(mut p, move turn)
+    let end: u32 = us_step(mut p, USING_END, AST_NONE, pos)
+    let last: u32 = us_run(mut p, end, pos)
+    let finally: u32 = us_block_node(mut p, [loop_id, last], pos)
+    let guarded: u32 = us_try(mut p, move ids, finally, pos)
+    [resources, guarded]
+}
+
+/// `try { ids } catch (ERR) { <keep ERR> }`, with `finally` unless that is AST_NONE.
+priv fn us_try(mut p: Parser, move ids: Vec<u32>, finally: u32, pos: u32) -> u32 {
+    let (start, len) = ps_pool_push(mut p, move ids)
+    let error: u32 = us_ident(mut p, US_ERROR, pos)
+    let keep: u32 = us_step(mut p, USING_FAIL, error, pos)
+    let kept: u32 = us_run(mut p, keep, pos)
+    let s: StmtNode = ps_stmt(STMT_TRY, pos, pos)
+    s.flag_a = true
+    s.flag_b = finally != AST_NONE
+    s.a = start
+    s.b = len
+    s.c = us_block_node(mut p, [kept], pos)
+    s.d = us_pat(mut p, US_ERROR, pos)
+    s.e = finally
+    ps_add_stmt(mut p, move s)
+}
+
+/// Step `op` on the resources in scope, with `value` unless that is AST_NONE.
+priv fn us_step(mut p: Parser, op: u8, value: u32, pos: u32) -> u32 {
+    let list: u32 = us_ident(mut p, US_LIST, pos)
+    us_expr(mut p, op, list, value, pos)
+}
+
+priv fn us_expr(mut p: Parser, op: u8, a: u32, b: u32, pos: u32) -> u32 {
+    let n: ExprNode = ps_expr_node(EXPR_USING, pos)
+    n.op = op
+    n.a = a
+    n.b = b
+    ps_add_expr(mut p, move n)
+}
+
+priv fn us_ident(mut p: Parser, name: str, pos: u32) -> u32 {
+    let n: ExprNode = ps_expr_node(EXPR_IDENT, pos)
+    n.str_val = name.clone()
+    ps_add_expr(mut p, move n)
+}
+
+priv fn us_pat(mut p: Parser, name: str, pos: u32) -> u32 {
+    let n: PatNode = pe_pat_shell(PAT_IDENT, pos)
+    n.str_val = name.clone()
+    ast_push_pat(mut p.arena, move n)
+}
+
+priv fn us_run(mut p: Parser, expr: u32, pos: u32) -> u32 {
+    let s: StmtNode = ps_stmt(STMT_EXPR, pos, pos)
+    s.a = expr
+    ps_add_stmt(mut p, move s)
+}
+
+priv fn us_block_node(mut p: Parser, move ids: Vec<u32>, pos: u32) -> u32 {
+    let (start, len) = ps_pool_push(mut p, move ids)
+    let s: StmtNode = ps_stmt(STMT_BLOCK, pos, ps_pos(p))
+    s.a = start
+    s.b = len
+    ps_add_stmt(mut p, move s)
+}
+
+priv fn us_const_one(mut p: Parser, pat: u32, init: u32, pos: u32) -> u32 {
+    let start: u32 = p.arena.var_decls.len().to_u32()
+    p.arena.var_decls.push(VarDeclNode { pos: pos, pat: pat, init: init })
+    us_const(mut p, start, 1u32, pos)
+}
+
+priv fn us_const(mut p: Parser, start: u32, len: u32, pos: u32) -> u32 {
+    let s: StmtNode = ps_stmt(STMT_VAR, pos, ps_pos(p))
+    s.sub_kind = VAR_CONST
+    s.a = start
+    s.b = len
+    ps_add_stmt(mut p, move s)
+}

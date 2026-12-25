@@ -1,0 +1,176 @@
+/// `actx_tests.blood`: the async context natives, their propagation through every queuing path,
+/// the collector tracing them, and the snapshot carrying them.
+///
+/// The VM keeps one current context (`vm.async_ctx`) and stamps it onto every queued reaction.
+/// These tests drive that machinery through a small storage built on the two natives, shaped like
+/// `AsyncLocalStorage` (the real classes live in the runtime and are covered by its own suite).
+namespace ps
+
+/// A test-only storage over the two natives: `run` installs `[id, store]` pairs, `getStore`
+/// answers the innermost pair for its own id.
+priv fn tax_prelude() -> str {
+    """
+const __alsGet = __ps_async_ctx_get;
+const __alsSwap = __ps_async_ctx_swap;
+let __alsNext = 1;
+function __alsStorage() {
+  const id = __alsNext++;
+  return {
+    getStore: function () {
+      const ctx = __alsGet();
+      if (ctx === undefined) return undefined;
+      for (let i = ctx.length - 2; i >= 0; i -= 2) { if (ctx[i] === id) return ctx[i + 1]; }
+      return undefined;
+    },
+    run: function (store, fn) {
+      const args = Array.prototype.slice.call(arguments, 2);
+      const cur = __alsGet();
+      const next = cur === undefined ? [id, store] : cur.concat([id, store]);
+      const prev = __alsSwap(next);
+      try { return fn.apply(undefined, args); } finally { __alsSwap(prev); }
+    }
+  };
+}
+"""
+}
+
+test "actx: the two natives read and swap the current context" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, "typeof __ps_async_ctx_get") == "function"
+        assert tbi_text(mut rt, "typeof __ps_async_ctx_swap") == "function"
+        assert tbi_text(mut rt, "__ps_async_ctx_get() === undefined") == "true"
+        assert tbi_text(mut rt, "(()=>{const prev = __ps_async_ctx_swap([7, 's']); const cur = __ps_async_ctx_get(); const back = __ps_async_ctx_swap(prev); return (prev === undefined) + '|' + JSON.stringify(cur) + '|' + (back.length === 2) + '|' + (__ps_async_ctx_get() === undefined)})()") == "true|[7,\"s\"]|true|true"
+        assert tbi_text(mut rt, "(()=>{const prev = __ps_async_ctx_swap(); return (prev === undefined) + '|' + (__ps_async_ctx_get() === undefined)})()") == "true|true"
+    }
+}
+
+test "actx: await of plain values, promises and thenables keeps the installing context" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let pre: str = tax_prelude()
+        let src: str = "${pre}(()=>{const s = __alsStorage(); return s.run('a', async () => { const v = await 1; const w = await Promise.resolve(2); const t = await { then: function (res) { res(3); } }; return s.getStore() + '|' + v + '|' + w + '|' + t; })})()"
+        assert tbi_text(mut rt, src) == "a|1|2|3"
+    }
+}
+
+test "actx: then, catch and finally run with the registering context" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let pre: str = tax_prelude()
+        let src: str = "${pre}(()=>{const a = __alsStorage(); const b = __alsStorage(); const settledElsewhere = b.run('B', () => Promise.resolve(42)); return a.run('A', async () => { const sv = await settledElsewhere.then(() => a.getStore()); const t = await Promise.resolve(1).then((x) => a.getStore() + x); const c = await Promise.reject('boom').catch((e) => a.getStore() + e); let f = ''; await Promise.resolve(9).finally(() => { f = a.getStore(); }); return sv + '|' + t + '|' + c + '|' + f + '|' + a.getStore(); })})()"
+        assert tbi_text(mut rt, src) == "A|A1|Aboom|A|A"
+    }
+}
+
+test "actx: the combinators propagate the registering context" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let pre: str = tax_prelude()
+        let src: str = "${pre}(()=>{const a = __alsStorage(); const b = __alsStorage(); const one = b.run('B', () => Promise.resolve(1)); const two = b.run('B', () => Promise.resolve(2)); return a.run('A', async () => { const all = await Promise.all([one, two]).then((xs) => a.getStore() + xs.join(',')); const settled = await Promise.allSettled([one, Promise.reject('x')]).then((xs) => a.getStore() + xs.length); const raced = await Promise.race([one, two]).then((x) => a.getStore() + x); const anyed = await Promise.any([Promise.reject('x'), two]).then((x) => a.getStore() + x); return all + '|' + settled + '|' + raced + '|' + anyed; })})()"
+        assert tbi_text(mut rt, src) == "A1,2|A2|A1|A2"
+    }
+}
+
+test "actx: nested runs shadow and restore, and a throw does not leak the context" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let pre: str = tax_prelude()
+        let src: str = "${pre}(()=>{const s = __alsStorage(); const t = __alsStorage(); let out = []; out.push(s.getStore() === undefined); s.run('outer', () => { out.push(s.getStore()); s.run('inner', () => { out.push(s.getStore()); }); out.push(s.getStore()); t.run('other', () => { out.push(s.getStore() + '+' + t.getStore()); }); try { s.run('boom', () => { throw new Error('x'); }); } catch (e) { out.push(s.getStore()); } }); out.push(s.getStore() === undefined); return out.join('|')})()"
+        assert tbi_text(mut rt, src) == "true|outer|inner|outer|outer+other|outer|true"
+    }
+}
+
+test "actx: async generators and for-await keep the body context" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let pre: str = tax_prelude()
+        // The observations go through the console: an async generator resumed after the program
+        // body's own promise settles reports through `program_result`, where its resumer reads it,
+        // so a completion read after that resume sees the yield instead of the body's own value.
+        let src: str = "${pre}(()=>{const s = __alsStorage(); return s.run('g', async () => { async function* gen() { yield s.getStore(); await 'x'; yield s.getStore() + 2; } const seen = []; for await (const v of gen()) { seen.push(v); } async function* outer() { yield* gen(); } for await (const v of outer()) { seen.push(v); } console.log(seen.join(',')); })})()"
+        assert tbi_logs(mut rt, src) == "g,g2,g,g2"
+    }
+}
+
+test "actx: interleaved chains never see each other's store" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let pre: str = tax_prelude()
+        let src: str = "${pre}(()=>{const s = __alsStorage(); async function chain(tag, n) { return s.run(tag, async () => { for (let i = 0; i < n; i++) { await i; if (s.getStore() !== tag) return 'BAD-await:' + tag; await Promise.resolve(i).then((x) => { if (s.getStore() !== tag) throw new Error('BAD-then:' + tag); return x; }); await Promise.all([i, i + 1]).then(() => { if (s.getStore() !== tag) throw new Error('BAD-all:' + tag); }); } return 'ok:' + tag; }); } return chain('a', 15).then((ra) => chain('b', 15).then((rb) => chain('c', 15).then((rc) => ra + ',' + rb + ',' + rc)))})()"
+        assert tbi_text(mut rt, src) == "ok:a,ok:b,ok:c"
+    }
+}
+
+test "actx: the collector keeps a stored context and its pending reactions" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let pre: str = tax_prelude()
+        let body: str = """
+const s = __alsStorage();
+let seen = null;
+let release = null;
+let gate = new Promise((res) => { release = res; });
+s.run('kept', () => { gate.then((v) => { seen = s.getStore() + ':' + v; }); });
+let garbage = [];
+for (let i = 0; i < 5000; i++) { garbage.push({ i: i, pad: 'xxxxxxxxxx' }); }
+({ fire: function (v) { garbage = null; release(v); return gate.then(() => 'fired'); }, read: function () { return seen; } })
+"""
+        let rt: Runtime = tvm_session("${pre}${body}")
+        let big: u64 = rt_heap_bytes(rt)
+        assert big > 100000u64
+        let after: u64 = rt_gc_collect(mut rt)
+        assert after < big
+        let fired: OutcomeData = rt_session_call(mut rt, "fire", "[\"x\"]")
+        assert fired.ok
+        assert fired.value_json == "\"fired\""
+        let read: OutcomeData = rt_session_call(mut rt, "read", "[]")
+        assert read.ok
+        assert read.value_json == "\"kept:x\""
+    }
+}
+
+test "actx: a snapshot round-trips the context and its pending reactions" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let pre: str = tax_prelude()
+        let body: str = """
+const s = __alsStorage();
+let seen = null;
+let release = null;
+let gate = new Promise((res) => { release = res; });
+let held = null;
+s.run('snap', () => {
+  gate.then((v) => { seen = s.getStore() + ':' + v; });
+  const cap = __alsGet();
+  held = function () { const prev = __alsSwap(cap); try { return s.getStore(); } finally { __alsSwap(prev); } };
+});
+({ fire: function (v) { release(v); return gate.then(() => 'fired'); }, read: function () { return held(); }, seen: function () { return seen; } })
+"""
+        let rt: Runtime = tvm_session("${pre}${body}")
+        let bytes: Vec<u8> = trt_snapshot(rt)
+        let rt2: Runtime = rt_new()
+        trt_restore(mut rt2, bytes)
+        let read: OutcomeData = rt_session_call(mut rt2, "read", "[]")
+        assert read.ok
+        assert read.value_json == "\"snap\""
+        let fired: OutcomeData = rt_session_call(mut rt2, "fire", "[\"y\"]")
+        assert fired.ok
+        let seen: OutcomeData = rt_session_call(mut rt2, "seen", "[]")
+        assert seen.ok
+        assert seen.value_json == "\"snap:y\""
+    }
+}
+
+test "actx: a reaction without the context entry restores with the empty context" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let old: SnapReader = snap_r_new("[2,7,8,-1,0,0]")
+        let rx: Reaction = snap_r_reaction(mut old)
+        assert old.ok
+        assert rx.kind == 2u8
+        assert rx.on_fulfill.raw == 7u64
+        assert rx.ctx.raw == SLOT_UNDEF.raw
+        let cur: SnapReader = snap_r_new("[2,7,8,-1,0,0,9]")
+        let rx2: Reaction = snap_r_reaction(mut cur)
+        assert cur.ok
+        assert rx2.ctx.raw == 9u64
+    }
+}
