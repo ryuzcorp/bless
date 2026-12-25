@@ -23,7 +23,10 @@ priv const LINK_COUNT: u64 = 9
 priv const LINK_LISTENERS: u64 = 10
 /// The place in the list of the server.
 priv const LINK_PLACE: u64 = 11
-priv const LINK_FIELDS: u64 = 12
+/// How long the extensions of the chunks of a body are together.
+priv const LINK_EXTRA: u64 = 12
+priv const LINK_FAULT: u64 = 13
+priv const LINK_FIELDS: u64 = 14
 
 priv const LINK_HEAD: i32 = 0
 priv const LINK_LENGTH: i32 = 1
@@ -36,9 +39,13 @@ priv const LINK_UNTIL_CLOSE: i32 = 6
 priv const LINK_IDLE: i32 = 7
 /// The connection is closed, or somebody else's.
 priv const LINK_GIVEN: i32 = 8
+/// What came was no HTTP: neither is anything after it.
+priv const LINK_BROKEN: i32 = 9
 
 /// How long the line with the size of a chunk may be.
-priv const CHUNK_LINE_AT_MOST: u64 = 4096
+priv const CHUNK_LINE_AT_MOST: u64 = 16384
+/// How many fields count, unless the program says otherwise.
+priv const FIELDS_AT_MOST: f64 = 2000.0
 priv const HEAD_AT_MOST: f64 = 16384.0
 
 priv const HTTP_LINK_DATA: i64 = 40
@@ -68,6 +75,8 @@ priv fn link_new(mut vm: Vm, socket: Slot, server: Slot, request: Slot) -> Optio
         let _ = js_call_method(mut vm, socket, "on", [name, listener])?
     }
     js_set_field(mut vm, listener_at(vm, link), LINK_LISTENERS, js_array(mut vm, kept))
+    // Programs look whether there is one, to know if a socket is used for HTTP.
+    put_hidden(mut vm, socket, "parser", link)
     .Some(link)
 }
 
@@ -86,6 +95,7 @@ priv fn link_give_away(mut vm: Vm, link: Slot) -> bool needs { Js } {
         let _ = js_call_method(mut vm, socket, "removeListener", [array_item(vm, kept, i), array_item(vm, kept, i + 1)]) ?? return false
         i += 2
     }
+    put_hidden(mut vm, socket, "parser", SLOT_NULL)
     true
 }
 
@@ -106,12 +116,14 @@ priv fn parse_error(mut vm: Vm, fault: HttpFault, packet: Slot) -> Slot {
     let (code, why) = (js_text(mut vm, fault.code), js_text(mut vm, fault.why))
     lib_put(mut vm, id, "code", code)
     lib_put(mut vm, id, "reason", why)
-    if !val_is_undef(packet) { lib_put(mut vm, id, "rawPacket", packet) }
+    if !val_is_undef(packet) { lib_put(mut vm, id, "bytesParsed", val_int(0)); lib_put(mut vm, id, "rawPacket", packet) }
     val_obj(id)
 }
 
 priv fn link_fault(mut vm: Vm, link: Slot, fault: HttpFault, packet: Slot) -> bool needs { Js } {
-    link_set(mut vm, link, LINK_PHASE, val_int(LINK_GIVEN))
+    link_set(mut vm, link, LINK_PHASE, val_int(LINK_BROKEN))
+    let kept = js_text(mut vm, "${fault.code} ${fault.why}")
+    link_set(mut vm, link, LINK_FAULT, kept)
     let error = parse_error(mut vm, fault, packet)
     if !val_is_undef(link_get(vm, link, LINK_SERVER)) { server_client_error(mut vm, link, error) } else { client_parse_failed(mut vm, link, error) }
 }
@@ -142,6 +154,11 @@ priv fn link_feed(mut vm: Vm, link: Slot, given: Slot) -> bool needs { Js } {
         let phase = link_phase(vm, link)
         if phase == LINK_GIVEN { return true }
         if at >= length { return true }
+        if phase == LINK_BROKEN {
+            let said = lib_text(vm, link_get(vm, link, LINK_FAULT))
+            let code = said.split(" ")[0].clone()
+            return link_fault(mut vm, link, http_fault(code, said[code.len() + 1..said.len()].clone()), data)
+        }
         if phase == LINK_HEAD {
             // An empty line before a request says nothing.
             if buf_view(vm, range)[at] == 13u8 && at + 1 == length { return link_keep(mut vm, link, data, at) }
@@ -159,6 +176,7 @@ priv fn link_feed(mut vm: Vm, link: Slot, given: Slot) -> bool needs { Js } {
             let bytes = buf_view(vm, range)[at..at + end].to_vec()
             at += end
             if !link_head(mut vm, link, bytes, data, at) { return false }
+            if link_phase(vm, link) == LINK_BROKEN { return true }
             continue
         }
         if phase == LINK_LENGTH || phase == LINK_CHUNK || phase == LINK_UNTIL_CLOSE {
@@ -188,6 +206,9 @@ priv fn link_feed(mut vm: Vm, link: Slot, given: Slot) -> bool needs { Js } {
                 for i in at..length { if buf_view(vm, range)[i] == 10u8 { return link_fault(mut vm, link, http_fault("HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size"), data) } }
                 return link_keep(mut vm, link, data, at)
             }
+            let extra = val_as_num(link_get(vm, link, LINK_EXTRA)) + (end - at).to_f64()
+            link_set(mut vm, link, LINK_EXTRA, val_num(extra))
+            if extra > CHUNK_LINE_AT_MOST.to_f64() && http_has_extension(buf_view(vm, range)[at..end]) { return link_fault(mut vm, link, http_fault("HPE_CHUNK_EXTENSIONS_OVERFLOW", "Chunk extensions overflow"), data) }
             let size = try { http_chunk_size(buf_view(vm, range)[0..length], at, end)? } catch { fault => return link_fault(mut vm, link, fault, data) }
             at = end + 2
             link_set(mut vm, link, LINK_LEFT, val_num(size))
@@ -221,14 +242,27 @@ priv fn link_feed(mut vm: Vm, link: Slot, given: Slot) -> bool needs { Js } {
 priv fn link_is_hopeless(bytes: [u8], is_client: bool) -> Option<HttpFault> {
     if is_client {
         let wanted = std.bytes.of_str("HTTP/")
-        for i in 0..5 { if i < bytes.len() && bytes[i] != wanted[i] { return .Some(http_fault("HPE_INVALID_CONSTANT", "Expected HTTP/")) } }
+        for i in 0..5 { if i < bytes.len() && bytes[i] != wanted[i] { return .Some(http_fault("HPE_INVALID_CONSTANT", "Expected HTTP/, RTSP/ or ICE/")) } }
         return .None
     }
     for i in 0..bytes.len() {
         if bytes[i] == 32u8 { return if i == 0 { .Some(http_fault("HPE_INVALID_METHOD", "Invalid method encountered")) } else { .None } }
-        if !http_is_token(bytes[i]) || i > 32 { return .Some(http_fault("HPE_INVALID_METHOD", "Invalid method encountered")) }
+        if !http_is_token(bytes[i]) || !begins_method(bytes[0..i + 1]) { return .Some(http_fault("HPE_INVALID_METHOD", "Invalid method encountered")) }
     }
     .None
+}
+
+priv fn http_has_extension(line: [u8]) -> bool {
+    for byte in line { if byte == 59 { return true } }
+    false
+}
+
+priv fn begins_method(bytes: [u8]) -> bool {
+    for method in METHODS {
+        let known = std.bytes.of_str(method)
+        if bytes.len() <= known.len() && std.bytes.eq(bytes, known[0..bytes.len()]) { return true }
+    }
+    false
 }
 
 priv fn link_keep(mut vm: Vm, link: Slot, data: Slot, at: u64) -> bool needs { Js } {
@@ -243,7 +277,12 @@ priv fn link_begin(mut vm: Vm, link: Slot) needs { std.sys.Clock } { link_set(mu
 /// `bytes` is a head, `data` all that came with it, and `at` where it ends in that.
 priv fn link_head(mut vm: Vm, link: Slot, bytes: Vec<u8>, data: Slot, at: u64) -> bool needs { Js } {
     let is_server = !val_is_undef(link_get(vm, link, LINK_SERVER))
+    if is_server && link_is_hopeless(bytes, false) is .Some(fault) { return link_fault(mut vm, link, fault, data) }
     let head = try { http_head(bytes, is_server)? } catch { fault => return link_fault(mut vm, link, fault, data) }
+    // More than so many are as if they were not there.
+    let most = own(mut vm, link_get(vm, link, if is_server { LINK_SERVER } else { LINK_REQUEST }), "maxHeadersCount")
+    let limit = if val_is_num(most) { val_as_num(most) } else { FIELDS_AT_MOST }
+    if limit > 0.0 && head.names.len().to_f64() > limit { head.names.truncate(limit.to_u64()); head.values.truncate(limit.to_u64()) }
     if is_server { return server_head(mut vm, link, head, bytes, data, at) }
     client_head(mut vm, link, head, bytes, data, at)
 }
@@ -263,7 +302,7 @@ priv fn link_expect(mut vm: Vm, link: Slot, body: HttpBody) {
     match body {
         .Nothing => {}
         .Length { of } => { link_set(mut vm, link, LINK_PHASE, val_int(LINK_LENGTH)); link_set(mut vm, link, LINK_LEFT, val_num(of)) }
-        .Chunked => link_set(mut vm, link, LINK_PHASE, val_int(LINK_SIZE))
+        .Chunked => { link_set(mut vm, link, LINK_PHASE, val_int(LINK_SIZE)); link_set(mut vm, link, LINK_EXTRA, val_int(0)) }
         .UntilClose => link_set(mut vm, link, LINK_PHASE, val_int(LINK_UNTIL_CLOSE))
     }
 }

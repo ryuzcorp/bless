@@ -35,6 +35,7 @@ priv const NET_REJECTED: i64 = 31
 priv const NET_CLOSE_HANDLE: i64 = 32
 priv const NET_HANDLE_FD: i64 = 33
 priv const NET_ATTEMPT_OVER: i64 = 34
+priv const NET_DESTROY_NOW: i64 = 35
 
 /// How long one address has before the next is tried, unless the program says otherwise.
 priv const ATTEMPT_MS: f64 = 250.0
@@ -85,6 +86,7 @@ priv fn lib_net(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot
     if op == NET_TIMER { return handle_timer(mut vm, first) }
     if op == NET_FOUND { return net_found(mut vm, first, js_rest(args, 1)) }
     if op == NET_READ_ON { return net_ready(mut vm, first, true, false) }
+    if op == NET_DESTROY_NOW { return js_call_method(mut vm, first, "destroy", [bi_core_arg(args, 1)]) ?? SLOT_UNDEF }
     if op == NET_ATTEMPT_OVER {
         handle_set(mut vm, first, HANDLE_ATTEMPT, SLOT_UNDEF)
         if handle_phase(vm, first) != PHASE_CONNECTS { return SLOT_UNDEF }
@@ -118,11 +120,11 @@ priv fn lib_net(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot
     if op == NET_HOST_FOUND { return server_found(mut vm, args.slice(0, 6), js_rest(args, 6)) }
     if op == NET_CLOSE_ON { return js_call_method(mut vm, first, "close", []) ?? SLOT_UNDEF }
     if op == NET_CLOSED { return js_call(mut vm, bi_core_arg(args, 1), first, js_rest(args, 2)) ?? SLOT_UNDEF }
-    if op == NET_NEW { return socket_make(mut vm, CLASS_SOCKET, first) }
-    if op == NET_NEW_SERVER { return server_make(mut vm, CLASS_SERVER, args) }
+    if op == NET_NEW { let on = class_this(mut vm, CLASS_SOCKET, this_val, is_new); return socket_make(mut vm, CLASS_SOCKET, first, on) }
+    if op == NET_NEW_SERVER { let on = class_this(mut vm, CLASS_SERVER, this_val, is_new); return server_make(mut vm, CLASS_SERVER, args, on) }
     if op == NET_CONNECT && detail == 1 {
         let (options, _) = net_arguments(mut vm, args) ?? return SLOT_UNDEF
-        let made = socket_make(mut vm, CLASS_SOCKET, options)
+        let made = socket_make(mut vm, CLASS_SOCKET, options, SLOT_UNDEF)
         if vm.has_exception { return SLOT_UNDEF }
         vm_hold(mut vm, made)
         let ms = js_option(mut vm, options, "timeout") ?? return SLOT_UNDEF
@@ -259,11 +261,9 @@ priv fn net_own_address(mut vm: Vm, handle: Slot, is_server: bool) -> Slot needs
 // ---------------------------------------------------------------------------
 
 /// `new Socket(options)`, or of a class that extends it: `fd` in the options is a connection that is there already.
-priv fn socket_make(mut vm: Vm, class: u32, given: Slot) -> Slot needs { Js } {
-    let nt = ops_take_new_target(mut vm)
+priv fn socket_make(mut vm: Vm, class: u32, given: Slot, on: Slot) -> Slot needs { Js } {
     let host = js_kept(mut vm, "host")
-    let own = js_kept(mut vm, "class ${class}")
-    let target = if val_is_obj(nt) { nt } else { js_own(mut vm, own, "constructor") ?? SLOT_UNDEF }
+
     let options = js_object(mut vm)
     let fd = if val_is_num(given) { given } else { SLOT_UNDEF }
     if val_is_obj(given) {
@@ -278,8 +278,7 @@ priv fn socket_make(mut vm: Vm, class: u32, given: Slot) -> Slot needs { Js } {
     let half_open = ops_truthy(vm, js_own(mut vm, val_obj(options), "allowHalfOpen") ?? SLOT_UNDEF)
     for (name, value) in [("allowHalfOpen", half_open), ("emitClose", false), ("autoDestroy", true), ("decodeStrings", true)] { lib_put(mut vm, options, name, val_bool(value)) }
     let duplex = js_own(mut vm, host, "Duplex") ?? return SLOT_UNDEF
-    let made = vm_construct_as(mut vm, duplex, [val_obj(options)], target) ?? return SLOT_UNDEF
-    vm_hold(mut vm, made)
+    let made = class_make(mut vm, class, duplex, [val_obj(options)], on) ?? return SLOT_UNDEF
     let handle = net_give_handle(mut vm, made, fd) ?? return SLOT_UNDEF
     lib_put(mut vm, val_as_id(made), "connecting", SLOT_FALSE)
     let ended = bi_core_new_native(mut vm, "onReadableStreamEnd", BI_LIB, net_data(NET_ENDED, 0), 0u8, false)
@@ -292,6 +291,24 @@ priv fn socket_make(mut vm: Vm, class: u32, given: Slot) -> Slot needs { Js } {
         if !ops_truthy(vm, paused) && ops_truthy(vm, reads) && handle_phase(vm, handle) == PHASE_OPEN { let _ = js_call_method(mut vm, made, "read", [val_int(0)]) ?? return SLOT_UNDEF }
     }
     made
+}
+
+/// Makes an object of a class that extends one of the program's: `new`, or with `on` the old `Class.call(this)`, which fills an object.
+priv fn class_make(mut vm: Vm, class: u32, base: Slot, args: Vec<Slot>, on: Slot) -> Option<Slot> needs { Js } {
+    let nt = ops_take_new_target(mut vm)
+    if val_is_obj(on) {
+        let _ = js_call(mut vm, base, on, args)?
+        return .Some(on)
+    }
+    let made = vm_construct_as(mut vm, base, args, if val_is_obj(nt) { nt } else { http_class(mut vm, class) })?
+    vm_hold(mut vm, made)
+    .Some(made)
+}
+
+/// `this` of a constructor that was called without `new`, if it is one of the class.
+priv fn class_this(mut vm: Vm, class: u32, this_val: Slot, is_new: bool) -> Slot {
+    let proto = js_kept(mut vm, "class ${class}")
+    if !is_new && val_is_obj(this_val) && obj_is_below(vm, this_val, proto) { this_val } else { SLOT_UNDEF }
 }
 
 /// The options of a socket that Node refuses.
@@ -480,8 +497,10 @@ priv fn net_found(mut vm: Vm, handle: Slot, args: Vec<Slot>) -> Slot needs { Js 
     let connecting = js_own(mut vm, socket, "connecting") ?? SLOT_FALSE
     if handle_phase(vm, handle) == PHASE_LISTENS || connecting != SLOT_TRUE { return SLOT_UNDEF }
     if !val_is_nullish(error) {
+        // A lookup may answer at once, before anybody can listen.
         net_emit_soon(mut vm, "nextTick", socket, "lookup", [error])
-        return js_call_method(mut vm, socket, "destroy", [error]) ?? SLOT_UNDEF
+        let destroy = js_closure(mut vm, "", net_data(NET_DESTROY_NOW, 0), [socket, error], 0u8)
+        return js_host_call(mut vm, "nextTick", [destroy]) ?? SLOT_UNDEF
     }
     let targets: Vec<Slot> = []
     if bi_arr_is_array(vm, bi_core_arg(args, 1)) {
