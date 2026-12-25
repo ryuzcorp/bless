@@ -325,6 +325,14 @@ priv fn lex_is_ident_start(b: u8) -> bool {
 }
 
 @inline
+/// Whether a name or another digit starts right behind a number, which nothing allows.
+priv fn lex_continues_number(s: str, at: u64) -> bool {
+    let b: u8 = s.byte(at)
+    if b < 0x80u8 { return lex_is_ident_part(b) }
+    let cp: u32 = lex_decode_at(s, at).0
+    !lex_is_unicode_space(cp) && cp != 0x2028u32 && cp != 0x2029u32
+}
+
 priv fn lex_is_ident_part(b: u8) -> bool { lex_is_ident_start(b) || lex_is_digit(b) }
 
 /// A total UTF-8 decode: an ill-formed byte decodes to U+FFFD with width 1, never a trap.
@@ -1106,8 +1114,7 @@ priv fn lex_scan_radix(mut lex: Lexer, start: u64, radix: u8, digits_start: u64)
         return lex_bigint_tok(start, i + 1u64, move digits)
     }
     if i < n {
-        let b: u8 = lex.src.byte(i)
-        if lex_is_ident_start(b) || lex_is_digit(b) { bad = true }
+        if lex_continues_number(lex.src, i) { bad = true }
     }
     if bad { return lex_err_at(mut lex, start, i, "invalid numeric literal") }
     let v: f64 = lex_radix_value(lex.src, digits_start, i, radix.to_u64())
@@ -1168,8 +1175,7 @@ priv fn lex_scan_decimal(mut lex: Lexer, start: u64) -> Token {
         return lex_bigint_tok(start, i + 1u64, move digits_text)
     }
     if i < n {
-        let t: u8 = lex.src.byte(i)
-        if lex_is_ident_start(t) || lex_is_digit(t) { bad = true }
+        if lex_continues_number(lex.src, i) { bad = true }
     }
     if bad || digits == 0u64 {
         let at: u64 = if i > start { i } else { start + 1u64 }
@@ -1252,6 +1258,7 @@ priv fn lex_scan_string(mut lex: Lexer, start: u64) -> Token {
     let i: u64 = start + 1u64
     let closed: bool = false
     let bad_escape: bool = false
+    let has_octal: bool = false
     let broken_at: u64 = n
     while i < n {
         let b: u8 = lex.src.byte(i)
@@ -1261,6 +1268,12 @@ priv fn lex_scan_string(mut lex: Lexer, start: u64) -> Token {
             break
         }
         if b == LEX_BACKSLASH {
+            if lex_octal_escape(lex.src, i + 1u64, n) is .Some((value, end)) {
+                lex_acc_char(mut acc, value)
+                has_octal = true
+                i = end
+                continue
+            }
             let (ni, ok) = lex_escape(mut acc, lex.src, i, n)
             if !ok {
                 bad_escape = true
@@ -1282,7 +1295,26 @@ priv fn lex_scan_string(mut lex: Lexer, start: u64) -> Token {
     if !closed {
         return lex_err_at(mut lex, start, broken_at, "unterminated string literal")
     }
-    lex_acc_token(move acc, TOK_STR, start, i)
+    let tok: Token = lex_acc_token(move acc, TOK_STR, start, i)
+    tok.legacy_octal = has_octal
+    tok
+}
+
+/// The value and end of `\1`, `\012` or `\8`, which only a string outside strict mode may have. `at` is behind the
+/// backslash. `\0` alone is not one of them.
+priv fn lex_octal_escape(src: str, at: u64, n: u64) -> Option<(u32, u64)> {
+    if at >= n || !lex_is_digit(src.byte(at)) { return .None }
+    let first: u8 = src.byte(at)
+    if first == '0' && (at + 1u64 >= n || !lex_is_digit(src.byte(at + 1u64))) { return .None }
+    if first >= '8' { return .Some((first.to_u32(), at + 1u64)) }
+    let value: u32 = 0u32
+    let i: u64 = at
+    let most: u64 = if first <= '3' { 3u64 } else { 2u64 }
+    while i < n && i < at + most && src.byte(i) >= '0' && src.byte(i) <= '7' {
+        value = value * 8u32 + (src.byte(i) - '0').to_u32()
+        i = i + 1u64
+    }
+    .Some((value, i))
 }
 
 // ---------------------------------------------------------------------------

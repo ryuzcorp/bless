@@ -3,7 +3,8 @@
 namespace ps
 
 /// `__ps_compile(source, file, names)`: a function to call, and what to link. `names` are those around the body of a
-/// function, or nothing for a module.
+/// function, nothing for a module, and `0` for a script, whose own names are global and whose value is that of its last
+/// expression.
 priv const BI_UNIT_COMPILE: i64 = 0i64
 /// `__ps_cells(count)`: cells for a module that no JavaScript wrote, which are held as a unit holds its own.
 priv const BI_UNIT_CELLS: i64 = 1i64
@@ -15,7 +16,13 @@ priv const BI_UNIT_SET: i64 = 4i64
 /// Lets the programs of `rt` compile more code while they run. It is never given back.
 pub fn rt_allow_units(mut rt: Runtime) { rt.allows_units = true }
 
+/// What `data` says of a `Function` constructor, apart from `eval`, which is the same native function.
+priv const BI_FUNCTION_ASYNC: i64 = 1i64
+priv const BI_FUNCTION_GENERATOR: i64 = 2i64
+priv const BI_EVAL: i64 = 4i64
+
 priv fn bi_unit_install(mut vm: Vm) {
+    vm.allows_units = true
     for (name, op, length) in [("__ps_compile", BI_UNIT_COMPILE, 3u8), ("__ps_cells", BI_UNIT_CELLS, 1u8), ("__ps_bind", BI_UNIT_BIND, 4u8), ("__ps_cell_get", BI_UNIT_GET, 2u8), ("__ps_cell_set", BI_UNIT_SET, 3u8)] {
         vm_define_global(mut vm, name, bi_core_new_native(mut vm, name, BI_UNIT, op, length, false))
     }
@@ -74,33 +81,13 @@ priv fn bi_unit_compile(mut vm: Vm, args: Vec<Slot>) -> Slot {
     let file = str_get_utf8(vm.strs, val_as_id(args[1]))
     let given: Vec<str> = []
     let names = bi_core_arg(args, 2)
+    let is_script = !val_is_undef(names) && !val_is_obj(names)
     let is_function = val_is_obj(names) && vm_obj_kind(vm, val_as_id(names)) == KIND_ARRAY
     if is_function {
         for name in vm.heap.arrays[vm.heap.objs[val_as_id(names)].payload] { if val_is_str(name) { given.push(str_get_utf8(vm.strs, val_as_id(name))) } }
     }
-    let unit = match unit_compile(source, file, if is_function { UNIT_FUNCTION } else { UNIT_MODULE }, given, vm.limits.max_source_bytes, mut vm.strs) {
-        .Ok(unit) => unit,
-        .Err(why) => {
-            let shown = diag_format_parse_error(why, source, file).message.replace(". Code must be plain JavaScript written as a program body.", "")
-            vm_throw_syntax(mut vm, if shown.starts_with("SyntaxError: ") { shown[13..shown.len()].clone() } else { shown })
-            return SLOT_UNDEF
-        }
-    }
-    let json = unit_json(unit)
-    let Unit { program, names: cells, has_await, .. } = move unit
-    // The enclosing function that never runs is the first, and the unit itself the second.
-    let proto = vm_merge_module_program(mut vm, move program, file, source) + 1
-    let parent = if is_function { vm.protos.function_proto } else if has_await { vm.protos.async_gen_fn_proto } else { vm.protos.gen_fn_proto }
-    let id = heap_alloc_closure(mut vm.heap, parent.to_i32(), proto)
-    let at = vm.heap.objs[id].payload
-    for cell in cells {
-        let is_lexical = cell.kind == COMP_LK_CONST || cell.kind == COMP_LK_LET || cell.kind == COMP_LK_CLASS
-        vm.heap.closures[at].upvals.push(vm_new_cell(mut vm, if is_lexical { SLOT_UNINIT } else { SLOT_UNDEF }))
-    }
-    if !is_function {
-        let made = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, (if has_await { vm.protos.async_gen_proto } else { vm.protos.gen_proto }).to_i32(), 0u32)
-        obj_define_prop(mut vm.heap, id, ATOM_PROTOTYPE, false, val_obj(made), PROP_WRIT | PROP_FIXED)
-    }
+    let kind = if is_script { UNIT_SCRIPT } else if is_function { UNIT_FUNCTION } else { UNIT_MODULE }
+    let .Some((id, json)) = bi_unit_make(mut vm, source, file, kind, given) else { return SLOT_UNDEF }
     let mark = vm.stack.len()
     vm.stack.push(val_obj(id))
     let parts = rt_args_from_json(mut vm, json) ?? []
@@ -110,4 +97,58 @@ priv fn bi_unit_compile(mut vm: Vm, args: Vec<Slot>) -> Slot {
     for part in parts { vm.heap.arrays[list].push(part) }
     vm.stack.truncate(mark)
     val_obj(out)
+}
+
+/// The function of a unit, with new cells, and its links as JSON.
+priv fn bi_unit_make(mut vm: Vm, source: str, file: str, kind: u8, given: Vec<str>) -> Option<(u32, str)> {
+    let unit = match unit_compile(source, file, kind, given, vm.limits.max_source_bytes, mut vm.strs) {
+        .Ok(unit) => unit,
+        .Err(why) => {
+            // The hint is for programs that a host runs.
+            let shown = diag_format_parse_error(why, source, file).message.replace(". Code must be plain JavaScript written as a program body.", "")
+            vm_throw_syntax(mut vm, if shown.starts_with("SyntaxError: ") { shown[13..shown.len()].clone() } else { shown })
+            return .None
+        }
+    }
+    let json = unit_json(unit)
+    let Unit { program, names: cells, has_await, .. } = move unit
+    // The enclosing function that never runs is the first, and the unit itself the second.
+    let proto = vm_merge_module_program(mut vm, move program, file, source) + 1
+    let parent = if kind != UNIT_MODULE { vm.protos.function_proto } else if has_await { vm.protos.async_gen_fn_proto } else { vm.protos.gen_fn_proto }
+    let id = heap_alloc_closure(mut vm.heap, parent.to_i32(), proto)
+    let at = vm.heap.objs[id].payload
+    for cell in cells {
+        let is_lexical = cell.kind == COMP_LK_CONST || cell.kind == COMP_LK_LET || cell.kind == COMP_LK_CLASS
+        vm.heap.closures[at].upvals.push(vm_new_cell(mut vm, if is_lexical { SLOT_UNINIT } else { SLOT_UNDEF }))
+    }
+    if kind == UNIT_MODULE {
+        let made = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, (if has_await { vm.protos.async_gen_proto } else { vm.protos.gen_proto }).to_i32(), 0u32)
+        obj_define_prop(mut vm.heap, id, ATOM_PROTOTYPE, false, val_obj(made), PROP_WRIT | PROP_FIXED)
+    }
+    .Some((id, json))
+}
+
+/// `eval(source)`, which here never sees the names around the call: only the global ones.
+priv fn bi_unit_eval(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let source = bi_core_arg(args, 0)
+    if !val_is_str(source) { return source }
+    bi_unit_run(mut vm, str_get_utf8(vm.strs, val_as_id(source)), UNIT_EVAL)
+}
+
+/// `new Function(parameters..., body)`, and the constructors of the other kinds of function.
+priv fn bi_unit_function(mut vm: Vm, data: i64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let parameters = ""
+    let body = ""
+    for i in 0..args.len() {
+        let .Some(text) = ops_to_string(mut vm, args[i]) else { return SLOT_UNDEF }
+        if i + 1 == args.len() { body = str_get_utf8(vm.strs, text) } else { parameters = "${parameters}${if i == 0 { "" } else { "," }}${str_get_utf8(vm.strs, text)}" }
+    }
+    let kind = "${if data & BI_FUNCTION_ASYNC != 0 { "async " } else { "" }}function${if data & BI_FUNCTION_GENERATOR != 0 { "*" } else { "" }}"
+    // The line ends are the standard's: a comment at the end of either part ends there.
+    bi_unit_run(mut vm, "return (${kind} anonymous(${parameters}\n) {\n${body}\n})", UNIT_FUNCTION)
+}
+
+priv fn bi_unit_run(mut vm: Vm, source: str, kind: u8) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let .Some((id, _)) = bi_unit_make(mut vm, source, "<anonymous>", kind, []) else { return SLOT_UNDEF }
+    vm_call(mut vm, val_obj(id), if kind == UNIT_EVAL { val_obj(vm.global_obj) } else { SLOT_UNDEF }, []) ?? SLOT_UNDEF
 }

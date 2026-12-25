@@ -1,0 +1,97 @@
+/// `with (object) statement`: inside it, a name is first looked for in the object.
+///
+/// The object is a local that no name can refer to. `comp_find` does not find a name that is declared outside of a
+/// `with`, so all of the compiler's shortcuts leave it alone, and what it does for unresolved names ends up here.
+namespace ps
+
+/// What becomes of the name: its value, its `typeof`, a function to call with its `this`, or `delete`.
+priv const WITH_LOAD: u8 = 0u8
+priv const WITH_TYPEOF: u8 = 1u8
+priv const WITH_CALLEE: u8 = 2u8
+priv const WITH_DELETE: u8 = 3u8
+
+priv fn with_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
+    let pos: u32 = a.stmts[sid].pos
+    if c.fns[c.cur_fn].strict { comp_set_err(mut c, "Strict mode code may not include a with statement", pos) }
+    if c.unit.kind == UNIT_NONE {
+        comp_throw_unsupported(mut c, mut strs, "WithStatement", pos)
+        return
+    }
+    comp_expr(mut c, a, mut strs, a.stmts[sid].a)
+    comp_emit(mut c, OP_SLOPPY_THIS, 1u32, 0u32, pos)
+    comp_scope_push(mut c, COMP_SCOPE_BLOCK)
+    // Always a cell, for the functions inside.
+    let slot: u32 = comp_declare(mut c, str_intern(mut strs, "with ${c.unit.withs.len()}"), COMP_LK_WITH, false, false, true)
+    comp_emit(mut c, OP_SET_LOCAL, slot, 0u32, pos)
+    comp_emit(mut c, OP_NEW_CELL, slot, 0u32, pos)
+    c.unit.withs.push(RefHit { found: true, level: c.cur_fn, li: c.fns[c.cur_fn].locals.len().to_u32() - 1u32 })
+    comp_stmt(mut c, a, mut strs, a.stmts[sid].b)
+    c.unit.withs.truncate(c.unit.withs.len() - 1)
+    comp_scope_pop(mut c)
+}
+
+/// Whether the `with` number `at` is inside of where `hit` was declared, and outside of the code being compiled.
+priv fn with_is_between(c: Comp, hit: RefHit, at: u64) -> bool {
+    let with: RefHit = c.unit.withs[at]
+    !hit.found || hit.level < with.level || (hit.level == with.level && hit.li < with.li)
+}
+
+/// Loads the object of a `with` and jumps if it does not have the name. The answer is the jump to patch.
+priv fn with_test(mut c: Comp, at: u64, name: u32, pos: u32) -> u32 {
+    comp_load_hit(mut c, c.unit.withs[at], pos)
+    comp_emit(mut c, OP_WITH_HAS, name, 0u32, pos)
+    comp_jump(mut c, OP_JUMP_IF_FALSE, pos)
+}
+
+priv fn with_read(mut c: Comp, name: u32, what: u8, pos: u32) {
+    let hit: RefHit = comp_find_binding(c, name)
+    let ends: Vec<u32> = []
+    let at: u64 = c.unit.withs.len()
+    while at > 0 && with_is_between(c, hit, at - 1) {
+        at -= 1
+        let next: u32 = with_test(mut c, at, name, pos)
+        comp_load_hit(mut c, c.unit.withs[at], pos)
+        if what == WITH_CALLEE { comp_emit(mut c, OP_DUP, 0u32, 0u32, pos) }
+        comp_emit(mut c, if what == WITH_DELETE { OP_DEL_PROP } else { OP_GET_PROP }, name, 0u32, pos)
+        if what == WITH_TYPEOF { comp_emit(mut c, OP_TYPEOF, 0u32, 0u32, pos) }
+        ends.push(comp_jump(mut c, OP_JUMP, pos))
+        comp_patch_here(mut c, next)
+    }
+    if what == WITH_CALLEE { comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos) }
+    if what == WITH_DELETE {
+        comp_emit(mut c, if hit.found { OP_FALSE } else { OP_TRUE }, 0u32, 0u32, pos)
+    } else if hit.found {
+        comp_load_hit(mut c, hit, pos)
+        if what == WITH_TYPEOF { comp_emit(mut c, OP_TYPEOF, 0u32, 0u32, pos) }
+    } else {
+        comp_emit(mut c, if what == WITH_TYPEOF { OP_TYPEOF_GLOBAL } else { OP_GET_GLOBAL }, comp_global_index(mut c, name), 0u32, pos)
+    }
+    for end in ends { comp_patch_here(mut c, end) }
+}
+
+/// Assigns the top of the stack.
+priv fn with_write(mut c: Comp, mut strs: StrTable, text: str, pos: u32) {
+    let name: u32 = str_intern(mut strs, text)
+    let hit: RefHit = comp_find_binding(c, name)
+    let ends: Vec<u32> = []
+    let at: u64 = c.unit.withs.len()
+    while at > 0 && with_is_between(c, hit, at - 1) {
+        at -= 1
+        let next: u32 = with_test(mut c, at, name, pos)
+        comp_load_hit(mut c, c.unit.withs[at], pos)
+        comp_emit(mut c, OP_SWAP, 0u32, 0u32, pos)
+        comp_emit(mut c, OP_SET_PROP, name, 0u32, pos)
+        comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+        ends.push(comp_jump(mut c, OP_JUMP, pos))
+        comp_patch_here(mut c, next)
+    }
+    if !hit.found {
+        comp_store_unresolved(mut c, mut strs, text, pos)
+    } else {
+        let lv: LocalVar = c.fns[hit.level].locals[hit.li]
+        c.fns[hit.level].locals[hit.li].num_ok = false
+        c.fns[hit.level].locals[hit.li].has_const_num = false
+        if lv.is_const { comp_throw_const(mut c, mut strs, lv, pos) } else { comp_store_hit(mut c, hit, pos) }
+    }
+    for end in ends { comp_patch_here(mut c, end) }
+}

@@ -154,3 +154,9 @@ for (const [name, value] of Object.entries({
   __lookupGetter__(this: object, key: PropertyKey) { return _accessor(this, key, "get"); },
   __lookupSetter__(this: object, key: PropertyKey) { return _accessor(this, key, "set"); },
 })) Object.defineProperty(Object.prototype, name, { value, writable: true, configurable: true });
+
+// What `with` must not take from an array, because old programs have variables of these names.
+Object.defineProperty(Array.prototype, Symbol.unscopables, {
+  value: Object.assign(Object.create(null), Object.fromEntries(["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"].map((name) => [name, true]))),
+  configurable: true,
+});

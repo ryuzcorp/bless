@@ -370,6 +370,8 @@ priv struct Vm {
     blood_ns_cache: Map<str, Resolved>
     /// Object ID of `globalThis` (0xFFFFFFFF before init).
     global_obj: u32
+    /// See `rt_allow_units`.
+    allows_units: bool
     /// Bounded LRU cache of compiled PCRE matchers (transient; never serialized, cleared on GC).
     re_cache: Vec<ReCacheEntry>
     re_cache_bytes: u64
@@ -659,6 +661,7 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         module_cache: Map.new<str, Slot>()
         blood_ns_cache: Map.new<str, Resolved>()
         global_obj: 0xffff_ffffu32
+        allows_units: false
         re_cache: []
         re_cache_bytes: 0u64
     }
@@ -2902,6 +2905,24 @@ priv fn vm_do_return(mut vm: Vm, value: Slot) needs { ps.Host, ps.Secrets, ps.Os
     }
     vm_pop_frame(mut vm)
     vm.stack.push(value)
+}
+
+/// Whether code outside strict mode goes on although the write or `delete` that it just did was refused.
+priv fn vm_ignores_refusal(mut vm: Vm) -> bool {
+    let frame: u64 = vm.frames.len()
+    let was: bool = vm.refused_at == frame && vm.has_exception && !vm.has_fatal
+    vm.refused_at = NOT_REFUSED
+    if !was || frame == 0u64 { return false }
+    let f = vm.frames[frame - 1u64]
+    if !vm.program.protos[f.proto_id].sloppy { return false }
+    // The instruction that ran is the one before `pc`.
+    let op: u8 = vm.program.protos[f.proto_id].code[f.pc - 1u32].op
+    let is_delete: bool = op == OP_DEL_PROP || op == OP_DEL_ELEM
+    let is_write: bool = op == OP_SET_PROP || op == OP_SET_ELEM || op == OP_SET_ELEM_DROP || op == OP_SET_ELEM_K || op == OP_SET_ELEM_LOCAL_OFF || op == OP_SET_ELEM_SCALE_OFF || op == OP_SET_ELEM_STRIDE
+    if !is_delete && !is_write { return false }
+    vm.has_exception = false
+    if is_delete { vm.stack.push(val_bool(false)) }
+    true
 }
 
 /// Routes a pending exception to the innermost catch/finally, or out of an async frame, or off the
@@ -8597,6 +8618,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
         }
         // Any arm that did not `continue` reached a helper or a throw: nothing cached survives it.
         vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+        if vm.refused_at != NOT_REFUSED && vm_ignores_refusal(mut vm) { continue }
         if vm.has_exception {
             // An unwind can hand the exception to a handler in this same frame (which goes on
             // running), or out of the loop to a native frame: settle the batch first either way.
@@ -9472,6 +9494,9 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
             vm.frames[fi].args_obj = made
             vm.stack.push(val_obj(made.to_u32()))
         } else {
+            if vm.program.protos[vm.frames[fi].proto_id].sloppy {
+                obj_define_prop(mut vm.heap, args_obj.to_u32(), str_intern(mut vm.strs, "callee"), false, vm.frames[fi].callee_val, PROP_WRIT)
+            }
             vm.stack.push(val_obj(args_obj.to_u32()))
         }
     } else if op == OP_REST {
@@ -9694,6 +9719,24 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
         }
     } else if op == OP_PRIVATE_NAME {
         vm.stack.push(ops_private_name(mut vm, a))
+    } else if op == OP_SLOPPY_THIS {
+        let this_val: Slot = vm_pop(mut vm)
+        if val_is_nullish(this_val) && a == 1u32 {
+            vm_throw_type(mut vm, "Cannot convert undefined or null to object")
+        } else if val_is_nullish(this_val) {
+            vm.stack.push(val_obj(vm.global_obj))
+        } else if val_is_obj(this_val) || val_is_lbl(this_val) {
+            vm.stack.push(this_val)
+        } else if ops_to_object(mut vm, this_val) is .Some(boxed) {
+            vm.stack.push(val_obj(boxed))
+        }
+    } else if op == OP_WITH_HAS {
+        let obj: Slot = vm_pop(mut vm)
+        if ops_in(mut vm, val_str(a), obj) is .Some(has) {
+            let hidden: Slot = if has { ops_get_prop(mut vm, obj, SYM_UNSCOPABLES, true) ?? SLOT_UNDEF } else { SLOT_UNDEF }
+            let is_hidden: bool = val_is_obj(hidden) && ops_truthy(vm, ops_get_prop(mut vm, hidden, a, false) ?? SLOT_UNDEF)
+            if !vm.has_exception { vm.stack.push(val_bool(has && !is_hidden)) }
+        }
     } else if op == OP_USING {
         let value: Slot = if b == 1u32 { vm_pop(mut vm) } else { SLOT_UNDEF }
         let list: Slot = if a.to_u8() == USING_NEW { SLOT_UNDEF } else { vm_pop(mut vm) }

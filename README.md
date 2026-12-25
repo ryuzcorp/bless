@@ -26,10 +26,10 @@ interpreter.
 
 | | |
 |---|---|
-| [test262](https://github.com/tc39/test262), the language | 34,612 of 39,226 pass; `tests/test262/failing.txt` lists the rest |
+| [test262](https://github.com/tc39/test262), the language | 36,799 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
 | [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |
 
-About 15,000 files of test262 are not run: code outside strict mode, `Temporal`, shared memory and a few
+About 12,000 files of test262 are not run: `Temporal`, shared memory and a few
 proposals. `tests/test262/run.mjs` says which.
 
 ## Working on it

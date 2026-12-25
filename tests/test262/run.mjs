@@ -26,7 +26,7 @@ const update = args.includes("--update");
 const verbose = args.includes("--verbose");
 const prefixes = args.filter((a) => !a.startsWith("--"));
 
-// Not in V8 as Cloudflare ships it, so no Worker can count on it.
+// Not in V8 as Cloudflare and Node ship it, so no program can count on it.
 const proposals = new Set([
   "ShadowRealm", "decorators", "source-phase-imports", "source-phase-imports-module-source", "import-defer", "export-defer",
   "import-text", "import-bytes", "immutable-arraybuffer", "nonextensible-applies-to-private", "await-dictionary",
@@ -36,13 +36,12 @@ const proposals = new Set([
 // Veia has neither.
 const absent = new Set(["Temporal", "SharedArrayBuffer", "Atomics", "Atomics.waitAsync", "Atomics.pause", "tail-call-optimization"]);
 
-/** Why no Worker can be asked for this test, or undefined. */
+/** Why this test is not asked, or undefined. */
 const outOfScope = (path, meta, code) => {
-  if (meta.flags.has("noStrict") || meta.flags.has("raw")) return "sloppy mode: a Worker is a module";
   if (meta.flags.has("CanBlockIsTrue")) return "blocking";
   if (path.startsWith("intl402/") || path.startsWith("staging/")) return path.split("/")[0];
   if (meta.features.has("cross-realm") || /\$262\.(createRealm|evalScript|agent|AbstractModuleSource)|\$262\.IsHTMLDDA/.test(code)) return "a second realm";
-  if (path.includes("/eval-code/") || /\(0, eval\)/.test(code) || /\b(eval|Function|FunctionConstructor|GeneratorFunction|AsyncFunction|AsyncGeneratorFunction)\s*\(/.test(code)) return "code from strings, which Workers refuse";
+  if (path.includes("/eval-code/direct/")) return "eval that sees the names around it";
   for (const f of meta.features) {
     if (proposals.has(f)) return "proposals V8 does not ship";
     if (absent.has(f)) return f;
@@ -100,7 +99,7 @@ const imported = (path, found = new Map()) => {
   }
   return found;
 };
-/** A test that is a module or imports one: the same loader as in the command, on files that come along. */
+/** A test that is a module, imports one, or must be a script of its own: run by the command's loader, with the files it needs. */
 const moduleProgram = (path, meta) => {
   const parts = [include("assert.js"), failures, ...(meta.flags.has("async") ? [include("doneprintHandle.js")] : []), ...meta.includes.map(include)].join("\n");
   // Modules see only globals, and what the harness declares is none.
@@ -122,12 +121,12 @@ const _import = (from) => _dynamicImport((name, isJson) => _load(from)(name, isJ
 const _main = ${JSON.stringify(path)};
 ${meta.flags.has("module")
     ? `const _record = _load(_main)("./" + _main.split("/").at(-1), false); _link(_record); await _evaluate(_record);`
-    : `const [_unit] = __ps_compile(${JSON.stringify(meta.flags.has("raw") ? meta.code : `"use strict";${meta.code}`)}, _main, []); __ps_cell_set(_unit, 0, _import(_main)); _unit.call(globalThis);`}
+    : `const [_unit] = __ps_compile(${JSON.stringify(meta.flags.has("raw") || meta.flags.has("noStrict") ? meta.code : `"use strict";${meta.code}`)}, _main, 0); __ps_cell_set(_unit, 0, _import(_main)); _unit.call(globalThis);`}
 })();`, "void 0;",
   ].join("\n");
 };
 
-const program = (path, meta, text) => meta.flags.has("module") || meta.features.has("dynamic-import") ? moduleProgram(path, meta) : [
+const program = (path, meta, text) => meta.flags.has("module") || meta.flags.has("noStrict") || meta.features.has("dynamic-import") || /\beval\b/.test(meta.code) ? moduleProgram(path, meta) : [
   '"use strict";', `(() => {${language}${host}})();`,
   include("assert.js"), failures, ...(meta.flags.has("async") ? [include("doneprintHandle.js")] : []),
   // The last value of a program is handed to its host, which takes no functions.

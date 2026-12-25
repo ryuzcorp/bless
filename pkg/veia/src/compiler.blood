@@ -220,6 +220,10 @@ priv const COMP_LK_FUNC: u8     = 4u8
 priv const COMP_LK_CLASS: u8    = 5u8
 priv const COMP_LK_CATCH: u8    = 6u8
 priv const COMP_LK_IMPLICIT: u8 = 7u8
+/// The name of a function expression inside itself.
+priv const COMP_LK_SELF: u8     = 8u8
+/// The object of a `with`. No name can refer to it.
+priv const COMP_LK_WITH: u8     = 9u8
 
 /// Pattern binding modes.
 priv const COMP_BIND_DECL: u8   = 0u8
@@ -767,6 +771,12 @@ priv fn comp_is_hidden(c: Comp, lv: u32, li: u32) -> bool {
 
 /// Finds `name` from the innermost frame outwards.
 priv fn comp_find(c: Comp, name: u32) -> RefHit {
+    let hit: RefHit = comp_find_binding(c, name)
+    if c.unit.withs.len() > 0u64 && with_is_between(c, hit, c.unit.withs.len() - 1) { RefHit { found: false, level: 0u32, li: 0u32 } } else { hit }
+}
+
+/// The same, although a `with` in between may have the name.
+priv fn comp_find_binding(c: Comp, name: u32) -> RefHit {
     let level: u32 = c.cur_fn + 1u32
     while level > 0u32 {
         let lv: u32 = level - 1u32
@@ -830,6 +840,10 @@ priv fn comp_load_name(mut c: Comp, name: u32, pos: u32) {
     let hit: RefHit = comp_find(c, name)
     if hit.found {
         comp_load_hit(mut c, hit, pos)
+        return
+    }
+    if c.unit.withs.len() > 0u64 {
+        with_read(mut c, name, WITH_LOAD, pos)
         return
     }
     let i: u32 = 0u32
@@ -1167,6 +1181,11 @@ priv fn comp_scan_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u
         comp_scan_stmt(mut c, a, mut strs, a.stmts[sid].a, mut ns)
         return
     }
+    if k == STMT_WITH {
+        comp_scan_expr(mut c, a, mut strs, a.stmts[sid].a, mut ns)
+        comp_scan_stmt(mut c, a, mut strs, a.stmts[sid].b, mut ns)
+        return
+    }
 }
 
 /// Scans an `id_pool` range of expressions.
@@ -1357,6 +1376,7 @@ priv fn comp_fn_end(mut c: Comp) {
         }
     }
     c.prog.protos[pi].nlocals = c.fns[f].next_slot
+    c.prog.protos[pi].sloppy = unit_is_sloppy(c)
     c.cur_fn = c.fns[f].saved_fn
     c.cur_proto = c.fns[f].saved_proto
     c.fns.truncate(f.to_u64())
@@ -1386,20 +1406,32 @@ priv fn comp_throw_msg(mut c: Comp, mut strs: StrTable, op: u8, message: str, po
 }
 
 /// Throws "Assignment to constant variable." (the value on TOS is dropped).
-priv fn comp_throw_const(mut c: Comp, mut strs: StrTable, pos: u32) {
+priv fn comp_throw_const(mut c: Comp, mut strs: StrTable, name: LocalVar, pos: u32) {
     comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+    if name.kind == COMP_LK_SELF && unit_is_sloppy(c) { return }
     comp_throw_msg(mut c, mut strs, OP_THROW_CONST, "Assignment to constant variable.", pos)
 }
 
 /// Loads an unresolved name, or throws a ReferenceError if nothing has it.
 priv fn comp_load_global(mut c: Comp, mut strs: StrTable, name: str, pos: u32) {
+    if c.unit.withs.len() > 0u64 && name != GLOBAL_OBJECT {
+        with_read(mut c, str_intern(mut strs, name), WITH_LOAD, pos)
+        return
+    }
     comp_emit(mut c, OP_GET_GLOBAL, comp_global_index(mut c, str_intern(mut strs, name)), 0u32, pos)
 }
 
-/// Assigns the top of the stack to an unresolved name: a property of the global object, which must have it already.
+/// Assigns the top of the stack to an unresolved name: a property of the global object, which must have it already in
+/// strict code.
 priv fn comp_store_global(mut c: Comp, mut strs: StrTable, name: str, pos: u32) {
-    comp_load_global(mut c, mut strs, name, pos)
-    comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+    if c.unit.withs.len() > 0u64 { with_write(mut c, mut strs, name, pos) } else { comp_store_unresolved(mut c, mut strs, name, pos) }
+}
+
+priv fn comp_store_unresolved(mut c: Comp, mut strs: StrTable, name: str, pos: u32) {
+    if !unit_is_sloppy(c) {
+        comp_load_global(mut c, mut strs, name, pos)
+        comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+    }
     comp_load_global(mut c, mut strs, GLOBAL_OBJECT, pos)
     comp_emit(mut c, OP_SWAP, 0u32, 0u32, pos)
     comp_emit(mut c, OP_SET_PROP, str_intern(mut strs, name), 0u32, pos)
@@ -1494,7 +1526,7 @@ priv fn comp_bind_name(mut c: Comp, mut strs: StrTable, name: str, mode: u8, fre
     }
     let lv: LocalVar = c.fns[hit.level].locals[hit.li]
     if mode == COMP_BIND_ASSIGN && lv.is_const {
-        comp_throw_const(mut c, mut strs, pos)
+        comp_throw_const(mut c, mut strs, lv, pos)
         return
     }
     if mode == COMP_BIND_ASSIGN && lv.lexical && comp_chk_elided(c, hit) == false {
@@ -2171,6 +2203,8 @@ priv fn comp_call_core_body(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u
     if comp_direct_call_1(mut c, a, mut strs, eid) { return }
     if ck == EXPR_MEMBER || ck == EXPR_OPT_MEMBER {
         comp_chain(mut c, a, mut strs, callee, true)
+    } else if ck == EXPR_IDENT && c.unit.withs.len() > 0u64 {
+        with_read(mut c, str_intern(mut strs, a.exprs[callee].str_val), WITH_CALLEE, pos)
     } else {
         comp_expr(mut c, a, mut strs, callee)
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
@@ -2908,7 +2942,7 @@ priv fn comp_assign_ident(mut c: Comp, a: AstArena, mut strs: StrTable, pat: u32
     if op == TOK_EQ {
         comp_expr_named(mut c, a, mut strs, val, text)
         if lv.is_const {
-            comp_throw_const(mut c, mut strs, pos)
+            comp_throw_const(mut c, mut strs, lv, pos)
             comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
             return
         }
@@ -2926,7 +2960,7 @@ priv fn comp_assign_ident(mut c: Comp, a: AstArena, mut strs: StrTable, pat: u32
         let end: u32 = comp_jump(mut c, comp_logical_jump(op), pos)
         comp_expr_named(mut c, a, mut strs, val, text)
         if lv.is_const {
-            comp_throw_const(mut c, mut strs, pos)
+            comp_throw_const(mut c, mut strs, lv, pos)
             comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
             return
         }
@@ -2938,7 +2972,7 @@ priv fn comp_assign_ident(mut c: Comp, a: AstArena, mut strs: StrTable, pat: u32
     comp_expr(mut c, a, mut strs, val)
     comp_emit(mut c, comp_assign_binop(op), 0u32, 0u32, pos)
     if lv.is_const {
-        comp_throw_const(mut c, mut strs, pos)
+        comp_throw_const(mut c, mut strs, lv, pos)
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
         return
     }
@@ -3086,7 +3120,7 @@ priv fn comp_update(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
         let lv: LocalVar = c.fns[hit.level].locals[hit.li]
         if lv.is_const {
             comp_load_hit(mut c, hit, pos)
-            comp_throw_const(mut c, mut strs, pos)
+            comp_throw_const(mut c, mut strs, lv, pos)
             comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
             return
         }
@@ -3534,8 +3568,16 @@ priv fn comp_delete(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
         return
     }
     if k == EXPR_IDENT {
-        comp_throw_msg(mut c, mut strs, OP_THROW_TYPE, "Only data fields may be deleted.", pos)
-        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+        if !unit_is_sloppy(c) {
+            comp_set_err(mut c, "Delete of an unqualified identifier in strict mode", pos)
+        } else if c.unit.withs.len() > 0u64 {
+            with_read(mut c, str_intern(mut strs, a.exprs[arg].str_val), WITH_DELETE, pos)
+        } else if comp_find(c, str_intern(mut strs, a.exprs[arg].str_val)).found {
+            comp_emit(mut c, OP_FALSE, 0u32, 0u32, pos)
+        } else {
+            comp_load_global(mut c, mut strs, GLOBAL_OBJECT, pos)
+            comp_emit(mut c, OP_DEL_PROP, str_intern(mut strs, a.exprs[arg].str_val), 0u32, pos)
+        }
         return
     }
     comp_expr(mut c, a, mut strs, arg)
@@ -3613,6 +3655,10 @@ priv fn comp_unary(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
         if a.exprs[arg].kind == EXPR_IDENT {
             let nm: u32 = str_intern(mut strs, a.exprs[arg].str_val)
             let hit: RefHit = comp_find(c, nm)
+            if hit.found == false && c.unit.withs.len() > 0u64 {
+                with_read(mut c, nm, WITH_TYPEOF, pos)
+                return
+            }
             if hit.found == false {
                 let at: u32 = comp_global_index(mut c, nm)
                 comp_emit(mut c, OP_TYPEOF_GLOBAL, at, 0u32, pos)
@@ -3916,7 +3962,10 @@ priv fn comp_expr_inner(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) 
         comp_push_num(mut c, a.exprs[eid].num_val, pos)
     }
     else if k == EXPR_BIGINT { comp_bigint(mut c, a, mut strs, eid, pos) }
-    else if k == EXPR_STR { comp_string(mut c, a, mut strs, eid, pos) }
+    else if k == EXPR_STR {
+        if a.exprs[eid].flag_a && c.fns[c.cur_fn].strict { comp_set_err(mut c, "Octal escape sequences are not allowed in strict mode", pos) }
+        comp_string(mut c, a, mut strs, eid, pos)
+    }
     else if k == EXPR_BOOL {
         if a.exprs[eid].flag_a {
             comp_emit(mut c, OP_TRUE, 0u32, 0u32, pos)
@@ -3930,6 +3979,7 @@ priv fn comp_expr_inner(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) 
             comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
         } else {
             comp_emit(mut c, OP_THIS, 0u32, 0u32, pos)
+            if unit_is_sloppy(c) { comp_emit(mut c, OP_SLOPPY_THIS, 0u32, 0u32, pos) }
         }
     }
     else if k == EXPR_IDENT {
@@ -4738,22 +4788,26 @@ priv fn comp_check_name(mut c: Comp, name: str, is_target: bool, pos: u32) {
     }
 }
 
+/// Declares one `var` at function scope.
+priv fn comp_declare_var(mut c: Comp, mut strs: StrTable, name: str, pos: u32) {
+    comp_check_name(mut c, name, true, pos)
+    let nm: u32 = str_intern(mut strs, name)
+    if unit_owns(mut c, nm, false, pos) {
+        if unit_is_global(c) { unit_declare_global(mut c, mut strs, name, pos) }
+        return
+    }
+    let cell: bool = comp_is_captured(c, c.fns[c.cur_fn].key, nm)
+    let known: bool = comp_find_scope(c, 0u32, nm) != COMP_NONE
+    let slot: u32 = comp_declare_at(mut c, nm, COMP_LK_VAR, false, false, cell, 0u32)
+    if !known { comp_init_undef(mut c, slot, cell) }
+}
+
 /// Declares the `var` names bound by a pattern at function scope.
 priv fn comp_declare_var_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32) {
     if pid == AST_NONE { return }
-    let f: u32 = c.cur_fn
-    let key: u64 = c.fns[f].key
     let k: u8 = a.pats[pid].kind
     if k == PAT_IDENT {
-        comp_check_name(mut c, a.pats[pid].str_val, true, a.pats[pid].pos)
-        let nm: u32 = str_intern(mut strs, a.pats[pid].str_val)
-        if unit_owns(mut c, nm, false, a.pats[pid].pos) { return }
-        let cell: bool = comp_is_captured(c, key, nm)
-        let known: bool = comp_find_scope(c, 0u32, nm) != COMP_NONE
-        let slot: u32 = comp_declare_at(mut c, nm, COMP_LK_VAR, false, false, cell, 0u32)
-        if known == false {
-            comp_init_undef(mut c, slot, cell)
-        }
+        comp_declare_var(mut c, mut strs, a.pats[pid].str_val, a.pats[pid].pos)
         return
     }
     if k == PAT_ARRAY {
@@ -4800,6 +4854,10 @@ priv fn comp_hoist_vars(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) 
         }
         return
     }
+    if k == STMT_FUNC && !a.stmts[sid].flag_a && !a.stmts[sid].flag_b && unit_is_sloppy(c) {
+        comp_declare_var(mut c, mut strs, a.stmts[sid].str_val, a.stmts[sid].pos)
+        return
+    }
     if k == STMT_IF {
         comp_hoist_vars(mut c, a, mut strs, a.stmts[sid].b)
         comp_hoist_vars(mut c, a, mut strs, a.stmts[sid].c)
@@ -4815,6 +4873,10 @@ priv fn comp_hoist_vars(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) 
     }
     if k == STMT_LABELED {
         comp_hoist_vars(mut c, a, mut strs, a.stmts[sid].a)
+        return
+    }
+    if k == STMT_WITH {
+        comp_hoist_vars(mut c, a, mut strs, a.stmts[sid].b)
         return
     }
     if k == STMT_FOR {
@@ -4899,7 +4961,10 @@ priv fn comp_func_declare(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32
     let nm: u32 = str_intern(mut strs, name)
     comp_check_name(mut c, name, true, a.stmts[sid].pos)
     comp_check_undeclared(mut c, nm, name, a.stmts[sid].pos)
-    if c.fns[f].scopes.len() == 2u64 && unit_owns(mut c, nm, false, a.stmts[sid].pos) { return }
+    if c.fns[f].scopes.len() == 2u64 && unit_owns(mut c, nm, false, a.stmts[sid].pos) {
+        if unit_is_global(c) { unit_declare_global(mut c, mut strs, name, a.stmts[sid].pos) }
+        return
+    }
     let cell: bool = comp_is_captured(c, key, nm)
     let existed: bool = comp_find_scope(c, comp_scope_start(c), nm) != COMP_NONE
     let slot: u32 = comp_declare(mut c, nm, COMP_LK_FUNC, false, false, cell)
@@ -4922,6 +4987,7 @@ priv fn comp_func_decl(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     comp_emit(mut c, OP_CLOSURE, proto, 0u32, a.stmts[sid].pos)
     if name.len() > 0u64 {
         comp_bind_name(mut c, mut strs, name, COMP_BIND_DECL, false, a.stmts[sid].pos)
+        if !a.stmts[sid].flag_a && !a.stmts[sid].flag_b { unit_share_function(mut c, mut strs, name, a.stmts[sid].pos) }
     } else {
         comp_emit(mut c, OP_POP, 0u32, 0u32, a.stmts[sid].pos)
     }
@@ -5010,7 +5076,7 @@ priv fn comp_self_bind(mut c: Comp, sid: u32, pos: u32) {
     // A parameter of the same name shadows the function's own name.
     if comp_find_scope(c, comp_scope_start(c), sid) != COMP_NONE { return }
     let cell: bool = comp_is_captured(c, key, sid)
-    let slot: u32 = comp_declare(mut c, sid, COMP_LK_CONST, false, true, cell)
+    let slot: u32 = comp_declare(mut c, sid, COMP_LK_SELF, false, true, cell)
     comp_emit(mut c, OP_CALLEE, 0u32, 0u32, pos)
     comp_emit(mut c, OP_SET_LOCAL, slot, 0u32, pos)
     if cell {
@@ -6313,11 +6379,9 @@ priv fn comp_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
             comp_import_stmt(mut c, a, mut strs, sid)
             comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
         }
+    } else if k == STMT_WITH {
+        with_stmt(mut c, a, mut strs, sid)
     } else if k == STMT_UNSUPPORTED {
-        if a.stmts[sid].str_val == "WithStatement" && c.fns[c.cur_fn].strict {
-            comp_set_err(mut c, "'with' in strict mode", pos)
-            return
-        }
         comp_throw_unsupported(mut c, mut strs, a.stmts[sid].str_val, pos)
     } else {
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)

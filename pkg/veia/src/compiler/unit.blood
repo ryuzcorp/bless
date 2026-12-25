@@ -12,6 +12,12 @@ namespace ps
 priv const UNIT_NONE: u8 = 0u8
 priv const UNIT_FUNCTION: u8 = 1u8
 priv const UNIT_MODULE: u8 = 2u8
+priv const UNIT_SCRIPT: u8 = 3u8
+/// A script given to `eval`: it keeps its names to itself in strict mode.
+priv const UNIT_EVAL: u8 = 4u8
+
+/// Whether the names that a unit declares are properties of the global object, and not its own.
+priv fn unit_is_global(c: Comp) -> bool { c.unit.kind == UNIT_SCRIPT || (c.unit.kind == UNIT_EVAL && !c.fns[1].strict) }
 
 /// Names that no program can write.
 priv const UNIT_IMPORT: str = "import()"
@@ -35,9 +41,11 @@ priv struct UnitName {
 priv struct UnitState {
     kind: u8
     names: Vec<UnitName>
+    /// The `with` statements that the compiler is in, see `compiler/with.blood`.
+    withs: Vec<RefHit>
 }
 
-priv fn unit_none() -> UnitState { UnitState { kind: UNIT_NONE, names: [] } }
+priv fn unit_none() -> UnitState { UnitState { kind: UNIT_NONE, names: [], withs: [] } }
 
 priv struct UnitImport { request: u64, name: str, cell: u64 }
 priv struct UnitExport { name: str, cell: u64 }
@@ -69,6 +77,8 @@ priv fn unit_owns(mut c: Comp, id: u32, lexical: bool, pos: u32) -> bool {
     if c.unit.kind == UNIT_NONE || c.cur_fn != 1u32 { return false }
     // A lexical name of an inner block is another one.
     if lexical && c.fns[1].scopes.len() != 2u64 { return false }
+    // It has none of its own: they are properties of the global object.
+    if !lexical && unit_is_global(c) { return true }
     for i in 0..c.unit.names.len() {
         if c.unit.names[i].id != id { continue }
         let twice = c.unit.names[i].declared && (lexical || c.unit.names[i].kind != COMP_LK_VAR && c.unit.names[i].kind != COMP_LK_FUNC)
@@ -85,6 +95,41 @@ priv fn unit_owns(mut c: Comp, id: u32, lexical: bool, pos: u32) -> bool {
 priv fn unit_may_await(mut c: Comp) -> bool {
     if c.unit.kind == UNIT_MODULE && c.cur_fn == 1u32 { c.prog.protos[c.cur_proto].is_async = true }
     c.prog.protos[c.cur_proto].is_async
+}
+
+/// Whether the function being compiled is outside strict mode and must be as JavaScript was before there was one. The
+/// programs that a host runs are stricter than the standard asks for.
+priv fn unit_is_sloppy(c: Comp) -> bool { c.unit.kind != UNIT_NONE && !c.fns[c.cur_fn].strict }
+
+/// A function in a block, outside strict mode: once it is made, the function around the block has a variable for it too.
+priv fn unit_share_function(mut c: Comp, mut strs: StrTable, text: str, pos: u32) {
+    let name: u32 = str_intern(mut strs, text)
+    if !unit_is_sloppy(c) || c.fns[c.cur_fn].scopes.len() <= 2u64 { return }
+    let inner: RefHit = comp_find(c, name)
+    if !inner.found || inner.level != c.cur_fn { return }
+    for i in 0u32..c.fns[c.cur_fn].scopes[1].start {
+        let outer: LocalVar = c.fns[c.cur_fn].locals[i]
+        if outer.name != name || outer.kind != COMP_LK_VAR || i == inner.li { continue }
+        comp_load_hit(mut c, inner, pos)
+        comp_store_slot(mut c, outer.slot, outer.is_cell, pos)
+        return
+    }
+    if unit_is_global(c) && c.cur_fn == 1u32 {
+        comp_load_hit(mut c, inner, pos)
+        comp_store_unresolved(mut c, mut strs, text, pos)
+    }
+}
+
+/// The `var` of a script: a property of the global object, which is `undefined` unless there is one.
+priv fn unit_declare_global(mut c: Comp, mut strs: StrTable, name: str, pos: u32) {
+    comp_load_global(mut c, mut strs, GLOBAL_OBJECT, pos)
+    comp_emit(mut c, OP_WITH_HAS, str_intern(mut strs, name), 0u32, pos)
+    let has: u32 = comp_jump(mut c, OP_JUMP_IF_TRUE, pos)
+    comp_load_global(mut c, mut strs, GLOBAL_OBJECT, pos)
+    comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+    comp_emit(mut c, OP_SET_PROP, str_intern(mut strs, name), 0u32, pos)
+    comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+    comp_patch_here(mut c, has)
 }
 
 /// `import(...)`: a call of what the loader gave.
@@ -121,6 +166,7 @@ priv fn unit_bind_default(mut c: Comp, a: AstArena, mut strs: StrTable, value: u
 priv fn unit_body(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len: u32) {
     if c.unit.kind == UNIT_MODULE || comp_body_has_use_strict(c, a, start, len) { c.fns[c.cur_fn].strict = true }
     if c.unit.kind == UNIT_FUNCTION { comp_arguments_local(mut c, mut strs) }
+    let has_value = c.unit.kind == UNIT_SCRIPT || c.unit.kind == UNIT_EVAL
     comp_hoist_vars_list(mut c, a, mut strs, start, len)
     comp_block_enter(mut c, a, mut strs, start, len)
     if c.unit.kind == UNIT_MODULE {
@@ -130,8 +176,8 @@ priv fn unit_body(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len:
         }
         comp_emit(mut c, OP_GEN_START, 0u32, 0u32, 0u32)
     }
-    comp_stmt_list(mut c, a, mut strs, start, len, false)
-    comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32)
+    comp_stmt_list(mut c, a, mut strs, start, len, has_value)
+    if !has_value { comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32) }
     comp_emit(mut c, OP_RETURN, 0u32, 0u32, 0u32)
     comp_scope_pop(mut c)
 }
@@ -254,7 +300,7 @@ priv fn unit_compile(src: str, file: str, kind: u8, given: Vec<str>, max_source_
     for i in 0..names.len() { names[i].id = str_intern(mut strs, names[i].name) }
 
     let c: Comp = comp_empty(src, file, false, MAX_LOCALS, [])
-    c.unit = UnitState { kind, names }
+    c.unit = UnitState { kind, names, withs: [] }
     comp_scan_program(mut c, arena, mut strs, body_start, body_len)
     let name_id: u32 = str_intern(mut strs, file)
     let _ = comp_fn_begin(mut c, UNIT_OUTER_KEY, name_id, false, false, false, CLASS_NONE, false, 0u32, 0u32)
