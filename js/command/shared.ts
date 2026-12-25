@@ -1,3 +1,9 @@
+/// For js/command/node/internal/threads.ts.
+const _ports = {
+  stateOf: _portState, newState: _noState, newPort: _newPort, pass: _pass, prototype: MessagePort.prototype,
+  setTurn: (inTurn: (run: () => void) => void): void => { _inTurn = inTurn; },
+};
+
 // ---------------------------------------------------------------------------
 // `SharedArrayBuffer` and `Atomics`
 //

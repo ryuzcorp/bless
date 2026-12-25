@@ -33,7 +33,15 @@ declare module "node:internal/command" {
       child: (pid: number, run: (code: number, signal: number) => void) => void;
     };
     cwd: () => string;
-    encode: (value: unknown) => string;
-    decode: (text: string) => unknown;
+    encode: (value: unknown, special?: (v: object) => { $: string } | undefined) => string;
+    decode: (text: string, special?: (node: { $?: unknown }) => unknown) => unknown;
+    ports: {
+      stateOf: (port: object) => PortState;
+      newState: () => PortState;
+      newPort: (state: PortState) => MessagePort;
+      pass: (to: PortState, message: Message) => void;
+      prototype: MessagePort;
+      setTurn: (inTurn: (run: () => void) => void) => void;
+    };
   };
 }

@@ -25,6 +25,8 @@ let _process: CommandProcess;
 let _capture: ((e: unknown) => void) | null = null;
 /// Timers that ran since the last `beforeExit`, which is heard once for every time that everything is done.
 let _wasIdle = false;
+/// js/command/node/internal/threads.ts, if this process is a worker.
+let _threads: { begin: (fd: number) => { file: string; code?: string; argv: string[]; pid: number }; fail: (error: unknown) => void } | null = null;
 let _main: Promise<unknown> | undefined, _isMainDone = false, _isModuleMain = false;
 
 const _write = (fd: 1 | 2, text: string): void => {
@@ -55,6 +57,11 @@ const _uncaught = (error: unknown, origin = "uncaughtException"): void => {
     _process.emit("uncaughtExceptionMonitor", error, origin);
     if (_process.emit("uncaughtException", error, origin)) return;
   } catch (e) { error = e; }
+  if (_threads) {
+    _threads.fail(error);
+    _process.exitCode = 1;
+    _exit();
+  }
   const { inspect } = _builtinExports("util") as { inspect: (v: unknown) => string };
   let text: string;
   try {
@@ -73,6 +80,7 @@ const _where = (error: Error): string => {
     return text.length > 500 ? `${file}:${line}\n` : `${file}:${line}\n${text}\n${text.slice(0, Number(column) - 1).replace(/\S/g, " ")}^\n\n`;
   } catch { return ""; }
 };
+_listenerFailed = (error) => { _nextTick(() => { throw error; }); };
 const _guarded = (run: () => void): void => { try { run(); } catch (e) { _uncaught(e); } };
 
 // ---------------------------------------------------------------------------
@@ -236,6 +244,20 @@ const _prepare = ({ env, execPath, pid }: Started): void => {
     setTimeout: timers.setTimeout, setInterval: timers.setInterval, setImmediate: timers.setImmediate,
     clearTimeout: timers.clearTimeout, clearInterval: timers.clearInterval, clearImmediate: timers.clearImmediate,
   });
+  // Loading it gives the ports what they have in Node.
+  for (const name of ["MessageChannel", "MessagePort", "BroadcastChannel"]) {
+    const plain = _globalThis[name];
+    Object.defineProperty(_globalThis, name, {
+      get() {
+        const value = plain ?? (_builtinExports("internal/threads") as Record<string, unknown>)[name];
+        Object.defineProperty(_globalThis, name, { value, writable: true, enumerable: false, configurable: true });
+        _builtinExports("internal/threads");
+        return value;
+      },
+      set(value: unknown) { Object.defineProperty(_globalThis, name, { value, writable: true, enumerable: false, configurable: true }); },
+      enumerable: false, configurable: true,
+    });
+  }
 };
 const _startedAt = (__bless_system("clock") as [number])[0];
 
@@ -263,6 +285,7 @@ const _runCode = (code: string, isPrinted: boolean, inputType: string): Promise<
 interface Console { log: (...values: unknown[]) => void }
 
 const _runFile = (name: string): Promise<unknown> | undefined => {
+  if (name.startsWith("data:")) return _dynamicImport(_importedFrom(`${_cwd}/_`))(name);
   _mainPath = _Module._resolveFilename(name.startsWith("/") ? name : `./${name}`, null, true);
   let text: string | undefined;
   const code = (): string => text ??= _codeOf(_mainPath);
@@ -283,6 +306,18 @@ const _start = (started: Started): void => {
   _guarded(() => {
     _prepare(started);
     (_builtinExports("internal/path") as { where: { cwd: () => string } }).where.cwd = () => _cwd;
+    const { NODE_CHANNEL_FD: channel, NODE_CHANNEL_SERIALIZATION_MODE: mode, BLESS_WORKER: link } = started.env;
+    if (link !== undefined) {
+      delete (_process.env as Record<string, string>).BLESS_WORKER;
+      _threads = _builtinExports("internal/threads") as NonNullable<typeof _threads>;
+      const { file, code, argv, pid } = _threads.begin(Number(link));
+      options.code = code;
+      options.rest = [file, ...argv];
+      const refuse = (name: string) => (): never => {
+        throw Object.assign(new TypeError(`process.${name}() is not supported in workers`), { code: "ERR_WORKER_UNSUPPORTED_OPERATION" });
+      };
+      Object.assign(_process, { pid, chdir: refuse("chdir"), abort: refuse("abort") });
+    }
     // Without a file, and for `-`, the program is what comes in.
     if (options.code === undefined && (options.rest[0] === "-" || options.rest.length === 0 && __bless_file(null, "isTerminal", 0) !== true)) {
       options.rest.shift();
@@ -291,10 +326,9 @@ const _start = (started: Started): void => {
     const [file, ...args] = options.rest;
     _process.execArgv = options.own;
     if (options.code === undefined && file === undefined) { _write(2, _HELP); __bless_system("exit", 9); }
-    _process.argv = [started.execPath, ...(options.code === undefined ? [file.startsWith("/") ? file : _normalized(`${_cwd}/${file}`), ...args] : options.rest)];
+    _process.argv = [started.execPath, ...(options.code === undefined ? [file.startsWith("/") || file.startsWith("data:") ? file : _normalized(`${_cwd}/${file}`), ...args] : options.rest)];
     _listenForSignals();
     // This is a child of `fork`, which has a channel to it.
-    const { NODE_CHANNEL_FD: channel, NODE_CHANNEL_SERIALIZATION_MODE: mode } = started.env;
     if (channel !== undefined) {
       const env = _process.env as Record<string, string>;
       delete env.NODE_CHANNEL_FD;

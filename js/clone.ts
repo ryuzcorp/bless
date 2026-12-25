@@ -20,7 +20,8 @@ const _errorDetails = (e: Error): string[] => {
 };
 const _isPlain = (v: object): boolean => { const p = Object.getPrototypeOf(v); return p === Object.prototype || p === null; };
 
-const _encode = (value: unknown): string => {
+/// `special` may say how to write an object that is none of these.
+const _encode = (value: unknown, special?: (v: object) => { $: string } | undefined): string => {
   if (typeof value === "string") return JSON.stringify(value);
   // Whether an object is referred to more than once. Those get a number for the others to name.
   const shared = new Map<object, boolean>();
@@ -69,7 +70,7 @@ const _encode = (value: unknown): string => {
     if (ArrayBuffer.isView(v)) return { $: _classOf(v), v: _view(v).toBase64() };
     if (v instanceof DOMException) return { $: "DOMException", v: [v.name, v.message] };
     if (v instanceof Error) return { $: "Error", v: [String(v.name), String(v.message), entries(v, _errorDetails(v))] };
-    if (!_isPlain(v)) return refuse("a " + (((v as { constructor?: unknown }).constructor as { name?: unknown } | undefined)?.name || _classOf(v)));
+    if (!_isPlain(v)) return special?.(v) ?? refuse("a " + (((v as { constructor?: unknown }).constructor as { name?: unknown } | undefined)?.name || _classOf(v)));
     const out = entries(v, Object.keys(v));
     return Object.hasOwn(v, "$") ? { $: "object", v: out } : out;
   };
@@ -80,7 +81,7 @@ const _encode = (value: unknown): string => {
 
 // `text` may be anything a program wrote where only the runtime should: it can make this throw,
 // or give the program a strange value of its own.
-const _decode = (text: string): unknown => {
+const _decode = (text: string, special?: (node: { $?: unknown }) => unknown): unknown => {
   const defs = new Map<unknown, unknown>();
   const bytes = (v: string): ArrayBuffer => Uint8Array.fromBase64(v).slice().buffer;
   // `keep` runs as soon as the value exists, before what it contains: it may contain itself.
@@ -108,7 +109,7 @@ const _decode = (text: string): unknown => {
       : kind === "ArrayBuffer" ? bytes(v as string)
       : kind === "DOMException" ? new DOMException((v as [string, string])[1], (v as [string, string])[0])
       : kind === "Error" ? _makeError((v as [string, string])[0], (v as [string, string])[1])
-      : Object.hasOwn(_viewClasses, kind as string) ? new _viewClasses[kind as string](bytes(v as string)) : undefined;
+      : Object.hasOwn(_viewClasses, kind as string) ? new _viewClasses[kind as string](bytes(v as string)) : special?.(node);
     if (made === undefined) throw new TypeError("Malformed structured clone data");
     keep(made);
     if (kind === "Map") for (const [k, x] of v as [unknown, unknown][]) (made as Map<unknown, unknown>).set(decode(k), decode(x));

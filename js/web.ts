@@ -239,6 +239,8 @@ const _etMap = (target: EventTarget): Map<string, EventListenerEntry[]> => {
   }
   return map;
 };
+/// What becomes of an error in a listener. Whoever dispatched the event does not hear of it.
+let _listenerFailed = (error: unknown): void => { console.error("Uncaught in an event listener", error); };
 class EventTarget {
   declare [Symbol.toStringTag]: string;
   constructor() {
@@ -353,7 +355,7 @@ class EventTarget {
       event._phase = 0;
       event._dispatching = false;
     }
-    for (const err of errors) console.error("Uncaught in an event listener", err);
+    for (const err of errors) _listenerFailed(err);
     return !event._defaultPrevented;
   }
 }

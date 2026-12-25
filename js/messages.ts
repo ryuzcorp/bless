@@ -6,9 +6,12 @@ interface PortState {
   peer: PortState | null;
   port: MessagePort | null;
   /// What came before anyone listened.
-  waiting: { data: unknown; ports: MessagePort[] }[];
+  waiting: Message[];
   started: boolean;
+  /// Set for an end that stands for one in another process: takes what comes, and brings it there.
+  send?: (message: Message) => void;
 }
+interface Message { data: unknown; ports: MessagePort[] }
 const _portStates = new WeakMap<MessagePort, PortState>();
 const _portState = (port: MessagePort): PortState => {
   const state = _portStates.get(port);
@@ -29,12 +32,22 @@ const _movePort = (from: MessagePort, to: MessagePort): void => {
   _portStates.set(to, state);
   _portStates.set(from, _noState());
 };
+/// How the next message gets its turn.
+let _inTurn = (run: () => void): void => { setTimeout(run, 0); };
 const _deliver = (state: PortState): void => {
-  setTimeout(() => {
+  _inTurn(() => {
     if (!state.started || state.port === null) return;
     const next = state.waiting.shift();
-    if (next !== undefined) state.port.dispatchEvent(new MessageEvent("message", next));
-  }, 0);
+    if (next === undefined) return;
+    const event = new MessageEvent("message", next);
+    event._data = next.data; // A program cannot make an event with `undefined`, but it can send that.
+    state.port.dispatchEvent(event);
+  });
+};
+const _pass = (to: PortState, message: Message): void => {
+  if (to.send) return to.send(message);
+  to.waiting.push(message);
+  if (to.started) _deliver(to);
 };
 
 class MessagePort extends EventTarget {
@@ -60,9 +73,7 @@ class MessagePort extends EventTarget {
     const { peer } = _portState(this);
     const given = options === undefined || options === null ? [] : Symbol.iterator in options ? options : options.transfer ?? [];
     const { value, ports } = _cloneFor(message, [...given], this);
-    if (peer === null) return;
-    peer.waiting.push({ data: value, ports });
-    if (peer.started) _deliver(peer);
+    if (peer !== null) _pass(peer, { data: value, ports });
   }
   start(): void {
     const state = _portState(this);
