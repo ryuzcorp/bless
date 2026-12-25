@@ -22,9 +22,12 @@ bin/bless app.js
 ```
 
 A program is made of ES modules, and needs no `"type": "module"` to say so. CommonJS is for the packages in `node_modules`,
-for files that end with `.cjs`, and for a package.json that asks for it. There are Node's timers, streams, events, files, child processes, exit codes and messages. It starts in about 10 ms.
-A worker thread is a process of its own, so messages go between them, and no shared memory. What it does not have yet:
-sockets, watching files, `node:vm` and `node:test`. It compiles nothing to machine code, so work that keeps the processor
+for files that end with `.cjs`, and for a package.json that asks for it. There are Node's timers, streams, events, files,
+sockets, TLS, DNS, HTTP servers and clients, `fetch`, child processes, exit codes and messages. Hono, Express, Fastify, Koa,
+Socket.IO and Axios run as they are. It starts in about 10 ms.
+
+TLS is version 1.3 only and always checks certificates. A worker thread is a process of its own, so messages go between
+them, and no shared memory. What it does not have yet: HTTP/2, UDP sockets, watching files, `node:vm` and `node:test`. It compiles nothing to machine code, so work that keeps the processor
 busy is many times slower than in Node.
 
 It runs TypeScript and JSX as they are, enums and namespaces too, and checks no types. Of the nearest tsconfig.json it
@@ -65,8 +68,8 @@ It takes about twice as long for a program as `bin/bless` does.
 
 | | |
 |---|---|
-| [test262](https://github.com/tc39/test262), the language | 37,742 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
-| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), for the modules that Bless has | 640 of 1,249 pass; `tests/node/passing.txt` lists them |
+| [test262](https://github.com/tc39/test262), the language | 37,748 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
+| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), for the modules that Bless has | 1,073 of 1,879 pass; `tests/node/passing.txt` lists them |
 | [TypeScript's own tests](https://github.com/microsoft/TypeScript/tree/v5.9.3/tests/cases), for its compiler | 11,856 of 12,068 files become what TypeScript makes of them; most of the others are no valid programs |
 | [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |
 
@@ -98,7 +101,7 @@ npm ci && npm run check     # types of js/
 | `pkg/intl` | What `Intl` knows, in packed tables, with sort keys and text segmentation |
 | `pkg/crypto`, `pkg/rsa` | The arithmetic of `crypto.subtle` |
 | `pkg/compress` | gzip and deflate in pieces |
-| `pkg/command`, `pkg/embed` | `bless`: files, timers and the loop. `embed` puts `js/` into it, compiled |
+| `pkg/command`, `pkg/embed` | `bless`: files, timers, sockets, TLS and the loop. `embed` puts `js/` into it, compiled |
 | `pkg/guest` | The same engine as a WebAssembly library, without files, modules of Node and `Intl` |
 | `js/` | The runtime. `command/` is what only `bless` has, such as the module loader; `guest/` belongs to the WebAssembly library; `node/` has the `node:` modules, `intl/` the classes of `Intl`, `lib/` two finished libraries, and `host.d.ts` the functions that whoever embeds Bless provides |
 | `scripts/upstream.sh` | Merges what is new in PsychoScript |
