@@ -4148,6 +4148,34 @@ priv fn vm_str_slice_checked(mut vm: Vm, id: u32, lo: u64, hi: u64) -> Option<u3
     .Some(str_slice_utf16(mut vm.strs, id, lo, end))
 }
 
+/// Checks whether concatenating `ia` and `ib` fits inside `max_heap_bytes` (1 byte/unit for
+/// ASCII pairs, 2 bytes/unit otherwise). Sums past `MAX_STRING_LEN` are clamped by `str_concat`.
+@inline
+priv fn vm_str_len_ok(vm: Vm, ia: u32, ib: u32) -> bool {
+    if !vm.limits.has_max_heap_bytes { return true }
+    let la: u64 = str_len_utf16(vm.strs, ia)
+    let lb: u64 = str_len_utf16(vm.strs, ib)
+    let sum: u64 = la + lb
+    if sum > MAX_STRING_LEN { return true }
+    let unit_bytes: u64 = if str_entry_ascii(vm.strs, ia) && str_entry_ascii(vm.strs, ib) { 1u64 } else { 2u64 }
+    sum * unit_bytes <= vm.limits.max_heap_bytes
+}
+
+/// Charges the real incremental bytes allocated by the most recent concat helper. If collection
+/// is due, `id` is pushed onto `vm.stack` first so it cannot be swept before the caller stores it.
+@inline
+priv fn vm_str_charge_rooted(mut vm: Vm, id: u32) -> bool {
+    if !vm.limits.has_max_heap_bytes { return true }
+    let cost: u64 = str_last_alloc_bytes(vm.strs)
+    if cost == 0u64 { return true }
+    if !gc_meter_charge(mut vm.meter, cost) { return true }
+    let mark: u64 = vm.stack.len()
+    vm.stack.push(val_str(id))
+    vm_gc_if_needed(mut vm)
+    vm.stack.truncate(mark)
+    !vm.has_fatal
+}
+
 /// Concatenates `a` and `b` with `MAX_STRING_LEN`, `max_strings`, and `max_heap_bytes` checks.
 priv fn vm_str_concat_checked(mut vm: Vm, a: u32, b: u32) -> Option<u32> {
     let la: u64 = str_len_utf16(vm.strs, a)
@@ -4158,11 +4186,14 @@ priv fn vm_str_concat_checked(mut vm: Vm, a: u32, b: u32) -> Option<u32> {
     }
     if la == 0u64 { return .Some(b) }
     if lb == 0u64 { return .Some(a) }
-    if !vm_check_str_limit(mut vm) { return .None }
-    if vm.limits.has_max_heap_bytes {
-        gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb)
+    if !vm_str_len_ok(vm, a, b) {
+        vm_set_heap_fatal(mut vm)
+        return .None
     }
-    .Some(str_concat(mut vm.strs, a, b))
+    if !vm_check_str_limit(mut vm) { return .None }
+    let joined: u32 = str_concat(mut vm.strs, a, b)
+    if !vm_str_charge_rooted(mut vm, joined) { return .None }
+    .Some(joined)
 }
 
 /// Collects when the meter says the heap grew enough to be worth a walk.
@@ -5706,20 +5737,43 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                     vm.stack.truncate(n - 1u64)
                     continue
                 }
-                if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(lhs) {
+                if !vm.limits.has_max_strings && val_is_str(lhs) {
                     if val_is_str(rhs) {
-                        let joined: u32 = str_concat(mut vm.strs, val_as_id(lhs), val_as_id(rhs))
-                        vm.stack[n - 2u64] = val_str(joined)
-                        vm.stack.truncate(n - 1u64)
-                        continue
-                    }
-                    if vm_val_is_num(rhs) {
-                        let x: f64 = vm_val_as_num(rhs)
-                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
-                            let joined: u32 = str_concat_str_i64(mut vm.strs, val_as_id(lhs), x.to_i64())
+                        let ia: u32 = val_as_id(lhs)
+                        let ib: u32 = val_as_id(rhs)
+                        if vm_str_len_ok(vm, ia, ib) {
+                            let joined: u32 = str_concat(mut vm.strs, ia, ib)
                             vm.stack[n - 2u64] = val_str(joined)
                             vm.stack.truncate(n - 1u64)
+                            if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, str_last_alloc_bytes(vm.strs)) {
+                                vm.frames[fi].pc = pc.to_u32()
+                                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                                vm_gc_if_needed(mut vm)
+                                if vm.has_fatal {
+                                    break
+                                }
+                            }
                             continue
+                        }
+                    } else if vm_val_is_num(rhs) {
+                        let x: f64 = vm_val_as_num(rhs)
+                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
+                            let ia: u32 = val_as_id(lhs)
+                            let unit_bytes: u64 = if str_entry_ascii(vm.strs, ia) { 1u64 } else { 2u64 }
+                            if !vm.limits.has_max_heap_bytes || (str_len_utf16(vm.strs, ia) + 12u64) * unit_bytes <= vm.limits.max_heap_bytes {
+                                let joined: u32 = str_concat_str_i64(mut vm.strs, ia, x.to_i64())
+                                vm.stack[n - 2u64] = val_str(joined)
+                                vm.stack.truncate(n - 1u64)
+                                if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, str_last_alloc_bytes(vm.strs)) {
+                                    vm.frames[fi].pc = pc.to_u32()
+                                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                                    vm_gc_if_needed(mut vm)
+                                    if vm.has_fatal {
+                                        break
+                                    }
+                                }
+                                continue
+                            }
                         }
                     }
                 }
@@ -5865,26 +5919,49 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
             }
             95u8 => { // OP_CONCAT
                 let n: u64 = vm.stack.len()
-                if n >= 2u64 && !vm.limits.has_max_heap_bytes {
+                if n >= 2u64 && !vm.limits.has_max_strings {
                     let lhs: Slot = vm.stack[n - 2u64]
                     let rhs: Slot = vm.stack[n - 1u64]
                     // The two shapes a string builder spends its time in: two strings joined, and a
                     // string joined with an integer, whose decimal spelling is written straight into
-                    // the grow arena instead of being formed and then copied. Bounded heaps take the
-                    // cold path so the heap meter accounts for every concatenated grow buffer.
-                    if !vm.limits.has_max_strings && val_is_str(lhs) && val_is_str(rhs) {
-                        let joined: u32 = str_concat(mut vm.strs, val_as_id(lhs), val_as_id(rhs))
-                        vm.stack[n - 2u64] = val_str(joined)
-                        vm.stack.truncate(n - 1u64)
-                        continue
-                    }
-                    if !vm.limits.has_max_strings && val_is_str(lhs) && vm_val_is_num(rhs) {
-                        let x: f64 = vm_val_as_num(rhs)
-                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
-                            let joined: u32 = str_concat_str_i64(mut vm.strs, val_as_id(lhs), x.to_i64())
+                    // the grow arena instead of being formed and then copied.
+                    if val_is_str(lhs) && val_is_str(rhs) {
+                        let ia: u32 = val_as_id(lhs)
+                        let ib: u32 = val_as_id(rhs)
+                        if str_len_utf16(vm.strs, ia) + str_len_utf16(vm.strs, ib) <= MAX_STRING_LEN && vm_str_len_ok(vm, ia, ib) {
+                            let joined: u32 = str_concat(mut vm.strs, ia, ib)
                             vm.stack[n - 2u64] = val_str(joined)
                             vm.stack.truncate(n - 1u64)
+                            if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, str_last_alloc_bytes(vm.strs)) {
+                                vm.frames[fi].pc = pc.to_u32()
+                                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                                vm_gc_if_needed(mut vm)
+                                if vm.has_fatal {
+                                    break
+                                }
+                            }
                             continue
+                        }
+                    } else if val_is_str(lhs) && vm_val_is_num(rhs) {
+                        let x: f64 = vm_val_as_num(rhs)
+                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
+                            let ia: u32 = val_as_id(lhs)
+                            let la: u64 = str_len_utf16(vm.strs, ia)
+                            let unit_bytes: u64 = if str_entry_ascii(vm.strs, ia) { 1u64 } else { 2u64 }
+                            if la + 12u64 <= MAX_STRING_LEN && (!vm.limits.has_max_heap_bytes || (la + 12u64) * unit_bytes <= vm.limits.max_heap_bytes) {
+                                let joined: u32 = str_concat_str_i64(mut vm.strs, ia, x.to_i64())
+                                vm.stack[n - 2u64] = val_str(joined)
+                                vm.stack.truncate(n - 1u64)
+                                if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, str_last_alloc_bytes(vm.strs)) {
+                                    vm.frames[fi].pc = pc.to_u32()
+                                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                                    vm_gc_if_needed(mut vm)
+                                    if vm.has_fatal {
+                                        break
+                                    }
+                                }
+                                continue
+                            }
                         }
                     }
                 }
@@ -6402,16 +6479,39 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                     vm.stack[slot] = vm_val_num(vm_val_as_num(cur) + vm_val_as_num(rhs))
                     continue
                 }
-                if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(cur) {
+                if !vm.limits.has_max_strings && val_is_str(cur) {
                     if val_is_str(rhs) {
-                        vm.stack[slot] = val_str(str_concat(mut vm.strs, val_as_id(cur), val_as_id(rhs)))
-                        continue
-                    }
-                    if vm_val_is_num(rhs) {
+                        let ia: u32 = val_as_id(cur)
+                        let ib: u32 = val_as_id(rhs)
+                        if vm_str_len_ok(vm, ia, ib) {
+                            vm.stack[slot] = val_str(str_concat(mut vm.strs, ia, ib))
+                            if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, str_last_alloc_bytes(vm.strs)) {
+                                vm.frames[fi].pc = pc.to_u32()
+                                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                                vm_gc_if_needed(mut vm)
+                                if vm.has_fatal {
+                                    break
+                                }
+                            }
+                            continue
+                        }
+                    } else if vm_val_is_num(rhs) {
                         let x: f64 = vm_val_as_num(rhs)
                         if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
-                            vm.stack[slot] = val_str(str_concat_str_i64(mut vm.strs, val_as_id(cur), x.to_i64()))
-                            continue
+                            let ia: u32 = val_as_id(cur)
+                            let unit_bytes: u64 = if str_entry_ascii(vm.strs, ia) { 1u64 } else { 2u64 }
+                            if !vm.limits.has_max_heap_bytes || (str_len_utf16(vm.strs, ia) + 12u64) * unit_bytes <= vm.limits.max_heap_bytes {
+                                vm.stack[slot] = val_str(str_concat_str_i64(mut vm.strs, ia, x.to_i64()))
+                                if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, str_last_alloc_bytes(vm.strs)) {
+                                    vm.frames[fi].pc = pc.to_u32()
+                                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                                    vm_gc_if_needed(mut vm)
+                                    if vm.has_fatal {
+                                        break
+                                    }
+                                }
+                                continue
+                            }
                         }
                     }
                 }
@@ -6810,23 +6910,46 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                         vm.stack.truncate(n - 1u64)
                         continue
                     }
-                    if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(cur) && val_is_str(rhs) {
-                        let joined: u32 = if b == 1u32 {
-                            str_concat_sole(mut vm.strs, val_as_id(cur), val_as_id(rhs))
-                        } else {
-                            str_concat(mut vm.strs, val_as_id(cur), val_as_id(rhs))
-                        }
-                        vm.stack[slot] = val_str(joined)
-                        vm.stack.truncate(n - 1u64)
-                        continue
-                    }
-                    if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(cur) && vm_val_is_num(rhs) {
-                        let x: f64 = vm_val_as_num(rhs)
-                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
-                            let joined: u32 = str_concat_str_i64(mut vm.strs, val_as_id(cur), x.to_i64())
+                    if !vm.limits.has_max_strings && val_is_str(cur) && val_is_str(rhs) {
+                        let ia: u32 = val_as_id(cur)
+                        let ib: u32 = val_as_id(rhs)
+                        if vm_str_len_ok(vm, ia, ib) {
+                            let joined: u32 = if b == 1u32 {
+                                str_concat_sole(mut vm.strs, ia, ib)
+                            } else {
+                                str_concat(mut vm.strs, ia, ib)
+                            }
                             vm.stack[slot] = val_str(joined)
                             vm.stack.truncate(n - 1u64)
+                            if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, str_last_alloc_bytes(vm.strs)) {
+                                vm.frames[fi].pc = pc.to_u32()
+                                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                                vm_gc_if_needed(mut vm)
+                                if vm.has_fatal {
+                                    break
+                                }
+                            }
                             continue
+                        }
+                    } else if !vm.limits.has_max_strings && val_is_str(cur) && vm_val_is_num(rhs) {
+                        let x: f64 = vm_val_as_num(rhs)
+                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
+                            let ia: u32 = val_as_id(cur)
+                            let unit_bytes: u64 = if str_entry_ascii(vm.strs, ia) { 1u64 } else { 2u64 }
+                            if !vm.limits.has_max_heap_bytes || (str_len_utf16(vm.strs, ia) + 12u64) * unit_bytes <= vm.limits.max_heap_bytes {
+                                let joined: u32 = str_concat_str_i64(mut vm.strs, ia, x.to_i64())
+                                vm.stack[slot] = val_str(joined)
+                                vm.stack.truncate(n - 1u64)
+                                if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, str_last_alloc_bytes(vm.strs)) {
+                                    vm.frames[fi].pc = pc.to_u32()
+                                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                                    vm_gc_if_needed(mut vm)
+                                    if vm.has_fatal {
+                                        break
+                                    }
+                                }
+                                continue
+                            }
                         }
                     }
                 }
