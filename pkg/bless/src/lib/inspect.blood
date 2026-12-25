@@ -1,0 +1,910 @@
+/// `node:internal/inspect` (`util.inspect`, `util.format`) and `node:internal/types` on VM values.
+namespace ps
+
+priv const INSPECT_OP_INSPECT: i64 = 0
+priv const INSPECT_OP_FORMAT: i64 = 1
+priv const INSPECT_OP_FORMAT_OPTS: i64 = 2
+priv const INSPECT_OP_STR_WIDTH: i64 = 3
+priv const INSPECT_OP_STRIP_VT: i64 = 4
+priv const INSPECT_OP_FMT_PROP: i64 = 5
+priv const INSPECT_OP_IDENT_SEQ: i64 = 6
+priv const INSPECT_OP_OWN_NAMED: i64 = 7
+priv const INSPECT_OP_DEF_OPTS_GET: i64 = 8
+priv const INSPECT_OP_DEF_OPTS_SET: i64 = 9
+priv const INSPECT_OP_COLOR_ALIAS: i64 = 10
+priv const INSPECT_OP_CROSS_STYLIZE: i64 = 11
+priv const INSPECT_OP_TYPES: i64 = 12
+priv const INSPECT_OP_LOOK: i64 = 13
+priv const INSPECT_OP_STYLIZE_PLAIN: i64 = 14
+priv const INSPECT_OP_STYLIZE_COLOR: i64 = 15
+
+priv const INSPECT_BUDGET_MAX: u64 = 134_217_728u64 // 2 ** 27
+
+priv struct InspectCtx {
+    show_hidden: bool,
+    depth: f64,
+    depth_inf: bool,
+    use_colors: bool,
+    custom_inspect: bool,
+    show_proxy: bool,
+    max_array_length: f64,
+    max_string_length: f64,
+    break_length: f64,
+    compact: f64,
+    compact_true: bool,
+    sorted_on: bool,
+    sorted_fn: Slot,
+    getters_mode: i32, // 0=false, 1=true, 2='get', 3='set'
+    numeric_separator: bool,
+    stylize_fn: Slot,
+    has_stylize_fn: bool,
+    user_options: Slot,
+    has_user_options: bool,
+    indent: u64,
+    current_depth: i64,
+    seen: Vec<Slot>,
+    circ_objs: Vec<u32>,
+    circ_ids: Vec<u64>,
+    budget_keys: Vec<u64>,
+    budget_vals: Vec<u64>,
+    is_like_workerd: bool,
+    custom_sym: u32,
+    styles_obj: Slot,
+    colors_obj: Slot,
+}
+
+priv fn inspect_data(op: i64, detail: i64) -> i64 { lib_data(LIB_INSPECT, op, detail) }
+
+priv fn inspect_make_defaults(mut vm: Vm) -> u32 {
+    let o = js_object(mut vm)
+    let defs: Vec<(str, Slot)> = [
+        ("showHidden", SLOT_FALSE), ("depth", val_int(2)), ("colors", SLOT_FALSE),
+        ("customInspect", SLOT_TRUE), ("showProxy", SLOT_FALSE), ("maxArrayLength", val_int(100)),
+        ("maxStringLength", val_int(10000)), ("breakLength", val_int(80)), ("compact", val_int(3)),
+        ("sorted", SLOT_FALSE), ("getters", SLOT_FALSE), ("numericSeparator", SLOT_FALSE),
+    ]
+    for (k, v) in defs { obj_define_prop(mut vm.heap, o, str_intern(mut vm.strs, k), false, v, PROP_DEFAULT) }
+    vm.heap.objs[o.to_u64()].flags = vm.heap.objs[o.to_u64()].flags | OBJ_NON_EXTENSIBLE | OBJ_SEALED
+    for i in 0..vm.heap.objs[o.to_u64()].props.len() {
+        vm.heap.objs[o.to_u64()].props[i].flags = vm.heap.objs[o.to_u64()].props[i].flags | PROP_FIXED
+    }
+    o
+}
+
+priv fn inspect_make_colors(mut vm: Vm) -> u32 {
+    let c = bi_core_new_object(mut vm, -1i32)
+    let table: Vec<(str, i32, i32)> = [
+        ("reset", 0, 0), ("bold", 1, 22), ("dim", 2, 22), ("italic", 3, 23), ("underline", 4, 24),
+        ("blink", 5, 25), ("inverse", 7, 27), ("hidden", 8, 28), ("strikethrough", 9, 29), ("doubleunderline", 21, 24),
+        ("black", 30, 39), ("red", 31, 39), ("green", 32, 39), ("yellow", 33, 39), ("blue", 34, 39),
+        ("magenta", 35, 39), ("cyan", 36, 39), ("white", 37, 39),
+        ("bgBlack", 40, 49), ("bgRed", 41, 49), ("bgGreen", 42, 49), ("bgYellow", 43, 49),
+        ("bgBlue", 44, 49), ("bgMagenta", 45, 49), ("bgCyan", 46, 49), ("bgWhite", 47, 49),
+        ("framed", 51, 54), ("overlined", 53, 55),
+        ("gray", 90, 39), ("redBright", 91, 39), ("greenBright", 92, 39), ("yellowBright", 93, 39),
+        ("blueBright", 94, 39), ("magentaBright", 95, 39), ("cyanBright", 96, 39), ("whiteBright", 97, 39),
+        ("bgGray", 100, 49), ("bgRedBright", 101, 49), ("bgGreenBright", 102, 49), ("bgYellowBright", 103, 49),
+        ("bgBlueBright", 104, 49), ("bgMagentaBright", 105, 49), ("bgCyanBright", 106, 49), ("bgWhiteBright", 107, 49),
+    ]
+    for (name, on, off) in table {
+        let pair = js_array(mut vm, [val_int(on), val_int(off)])
+        obj_define_prop(mut vm.heap, c, str_intern(mut vm.strs, name), false, pair, PROP_DEFAULT)
+    }
+    let aliases: Vec<(str, str)> = [
+        ("gray", "grey"), ("gray", "blackBright"), ("bgGray", "bgGrey"), ("bgGray", "bgBlackBright"),
+        ("dim", "faint"), ("strikethrough", "crossedout"), ("strikethrough", "strikeThrough"), ("strikethrough", "crossedOut"),
+        ("hidden", "conceal"), ("inverse", "swapColors"), ("inverse", "swapcolors"), ("doubleunderline", "doubleUnderline"),
+    ]
+    for i in 0..aliases.len() {
+        let (_, alias) = aliases[i]
+        let det = i.to_i64()
+        let getter = bi_core_new_native(mut vm, "get", BI_LIB, inspect_data(INSPECT_OP_COLOR_ALIAS, det << 1), 0u8, false)
+        let setter = bi_core_new_native(mut vm, "set", BI_LIB, inspect_data(INSPECT_OP_COLOR_ALIAS, det << 1 | 1), 1u8, false)
+        let pair = heap_alloc_accessor(mut vm.heap, getter, setter)
+        obj_define_prop(mut vm.heap, c, str_intern(mut vm.strs, alias), false, Slot { raw: pair.to_u64() }, PROP_ACCESSOR)
+    }
+    c
+}
+
+priv fn inspect_alias_target(idx: i64) -> str {
+    match idx {
+        0 => "gray", 1 => "gray", 2 => "bgGray", 3 => "bgGray", 4 => "dim",
+        5 => "strikethrough", 6 => "strikethrough", 7 => "strikethrough", 8 => "hidden",
+        9 => "inverse", 10 => "inverse", 11 => "doubleunderline", _ => "gray"
+    }
+}
+
+priv fn inspect_make_styles(mut vm: Vm) -> u32 {
+    let s = bi_core_new_object(mut vm, -1i32)
+    let table: Vec<(str, str)> = [
+        ("special", "cyan"), ("number", "yellow"), ("bigint", "yellow"), ("boolean", "yellow"),
+        ("undefined", "grey"), ("null", "bold"), ("string", "green"), ("symbol", "green"),
+        ("date", "magenta"), ("regexp", "red"), ("module", "underline"),
+    ]
+    for (k, v) in table {
+        obj_define_prop(mut vm.heap, s, str_intern(mut vm.strs, k), false, js_text(mut vm, v), PROP_DEFAULT)
+    }
+    s
+}
+
+priv fn inspect_custom_symbol(mut vm: Vm) -> u32 needs { Js } {
+    let s = bi_core_symbol_for(mut vm, [js_text(mut vm, "nodejs.util.inspect.custom")])
+    val_as_id(s)
+}
+
+priv fn lib_inspect_open(mut vm: Vm, workerd: Slot) -> Slot needs { Js } {
+    let is_w = ops_truthy(vm, workerd)
+    js_keep(mut vm, "inspect workerd", val_bool(is_w))
+    let defs = inspect_make_defaults(mut vm)
+    let colors = inspect_make_colors(mut vm)
+    let styles = inspect_make_styles(mut vm)
+    let csym = inspect_custom_symbol(mut vm)
+    js_keep(mut vm, "inspect defaults", val_obj(defs))
+    js_keep(mut vm, "inspect colors", val_obj(colors))
+    js_keep(mut vm, "inspect styles", val_obj(styles))
+    js_keep(mut vm, "inspect custom", val_sym(csym))
+    let sp = bi_core_new_native(mut vm, "stylizeNoColor", BI_LIB, inspect_data(INSPECT_OP_STYLIZE_PLAIN, 0), 1u8, false)
+    let sc = bi_core_new_native(mut vm, "stylizeWithColor", BI_LIB, inspect_data(INSPECT_OP_STYLIZE_COLOR, 0), 2u8, false)
+    js_keep(mut vm, "inspect stylize plain", sp)
+    js_keep(mut vm, "inspect stylize color", sc)
+
+    let inspect_fn = bi_core_new_native(mut vm, "inspect", BI_LIB, inspect_data(INSPECT_OP_INSPECT, 0), 2u8, false)
+    let fid = val_as_id(inspect_fn)
+    js_keep(mut vm, "inspect fn", inspect_fn)
+    obj_define_prop(mut vm.heap, fid, str_intern(mut vm.strs, "custom"), false, val_sym(csym), PROP_DEFAULT)
+    let dg = bi_core_new_native(mut vm, "get", BI_LIB, inspect_data(INSPECT_OP_DEF_OPTS_GET, 0), 0u8, false)
+    let ds = bi_core_new_native(mut vm, "set", BI_LIB, inspect_data(INSPECT_OP_DEF_OPTS_SET, 0), 1u8, false)
+    let dpair = heap_alloc_accessor(mut vm.heap, dg, ds)
+    obj_define_prop(mut vm.heap, fid, str_intern(mut vm.strs, "defaultOptions"), false, Slot { raw: dpair.to_u64() }, PROP_ACCESSOR)
+    obj_define_prop(mut vm.heap, fid, str_intern(mut vm.strs, "colors"), false, val_obj(colors), PROP_DEFAULT)
+    obj_define_prop(mut vm.heap, fid, str_intern(mut vm.strs, "styles"), false, val_obj(styles), PROP_DEFAULT)
+
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "inspect", inspect_fn)
+    lib_put_function(mut vm, out, "format", inspect_data(INSPECT_OP_FORMAT, 0), 0u8)
+    lib_put_function(mut vm, out, "formatWithOptions", inspect_data(INSPECT_OP_FORMAT_OPTS, 0), 1u8)
+    lib_put_function(mut vm, out, "getStringWidth", inspect_data(INSPECT_OP_STR_WIDTH, 0), 1u8)
+    lib_put(mut vm, out, "inspectDefaultOptions", val_obj(defs))
+    lib_put_function(mut vm, out, "stripVTControlCharacters", inspect_data(INSPECT_OP_STRIP_VT, 0), 1u8)
+    lib_put_function(mut vm, out, "formatProperty", inspect_data(INSPECT_OP_FMT_PROP, 0), 6u8)
+    lib_put(mut vm, out, "kObjectType", val_int(INSPECT_OBJ_TYPE))
+    lib_put_function(mut vm, out, "identicalSequenceRange", inspect_data(INSPECT_OP_IDENT_SEQ, 0), 2u8)
+    lib_put_function(mut vm, out, "ownNamedProperties", inspect_data(INSPECT_OP_OWN_NAMED, 0), 2u8)
+    val_obj(out)
+}
+
+priv fn lib_types_open(mut vm: Vm) -> Slot {
+    let types = js_object(mut vm)
+    let names: Vec<(str, i64)> = [
+        ("isExternal", 0), ("isDate", 1), ("isArgumentsObject", 2),
+        ("isBigIntObject", 3), ("isBooleanObject", 4), ("isNumberObject", 5),
+        ("isStringObject", 6), ("isSymbolObject", 7), ("isBoxedPrimitive", 8),
+        ("isNativeError", 9), ("isRegExp", 10), ("isAsyncFunction", 11),
+        ("isGeneratorFunction", 12), ("isGeneratorObject", 13), ("isPromise", 14),
+        ("isMap", 15), ("isSet", 16), ("isMapIterator", 17), ("isSetIterator", 18),
+        ("isWeakMap", 19), ("isWeakSet", 20), ("isArrayBuffer", 21),
+        ("isSharedArrayBuffer", 22), ("isDataView", 23), ("isAnyArrayBuffer", 24),
+        ("isProxy", 25), ("isModuleNamespaceObject", 26), ("isArrayBufferView", 27),
+        ("isTypedArray", 28), ("isUint8Array", 29), ("isUint8ClampedArray", 30),
+        ("isUint16Array", 31), ("isUint32Array", 32), ("isInt8Array", 33),
+        ("isInt16Array", 34), ("isInt32Array", 35), ("isFloat16Array", 36),
+        ("isFloat32Array", 37), ("isFloat64Array", 38), ("isBigInt64Array", 39),
+        ("isBigUint64Array", 40), ("isKeyObject", 41), ("isCryptoKey", 42),
+    ]
+    for (nm, op) in names { lib_put_function(mut vm, types, nm, inspect_data(INSPECT_OP_TYPES, op), 1u8) }
+    let out = js_object(mut vm)
+    lib_put_function(mut vm, out, "look", inspect_data(INSPECT_OP_LOOK, 0), 1u8)
+    lib_put(mut vm, out, "types", val_obj(types))
+    val_obj(out)
+}
+
+priv fn lib_inspect(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    if op == INSPECT_OP_INSPECT {
+        let id = inspect_value_entry(mut vm, args) ?? return SLOT_UNDEF
+        return val_str(id)
+    }
+    if op == INSPECT_OP_FORMAT {
+        return inspect_format_args(mut vm, SLOT_UNDEF, args) ?? SLOT_UNDEF
+    }
+    if op == INSPECT_OP_FORMAT_OPTS {
+        let opts = bi_core_arg(args, 0)
+        if !val_is_obj(opts) { return lib_wrong_type(mut vm, "inspectOptions", "of type object", opts) }
+        let rest: Vec<Slot> = []
+        for i in 1..args.len() { rest.push(args[i]) }
+        return inspect_format_args(mut vm, opts, rest) ?? SLOT_UNDEF
+    }
+    if op == INSPECT_OP_STR_WIDTH {
+        let s = bi_core_arg(args, 0)
+        let rm = if args.len() > 1 { ops_truthy(vm, args[1]) } else { true }
+        if rm && !val_is_str(s) { return lib_wrong_type(mut vm, "str", "string", s) }
+        let sid = if val_is_str(s) { val_as_id(s) } else { ops_to_string(mut vm, s) ?? return SLOT_UNDEF }
+        return val_num(inspect_string_width_id(mut vm, sid, rm).to_f64())
+    }
+    if op == INSPECT_OP_STRIP_VT {
+        let s = bi_core_arg(args, 0)
+        if !val_is_str(s) { return lib_wrong_type(mut vm, "str", "string", s) }
+        return val_str(inspect_strip_ansi_id(mut vm, val_as_id(s)))
+    }
+    if op == INSPECT_OP_OWN_NAMED {
+        let v = bi_core_arg(args, 0)
+        if !val_is_obj(v) { return js_array(mut vm, []) }
+        let hidden = ops_truthy(vm, bi_core_arg(args, 1))
+        let keys = inspect_own_non_index_keys(mut vm, val_as_id(v), hidden)
+        let items: Vec<Slot> = []
+        for pk in keys { items.push(if pk.is_sym { val_sym(pk.key) } else { val_str(pk.key) }) }
+        return js_array(mut vm, items)
+    }
+    if op == INSPECT_OP_DEF_OPTS_GET { return js_kept(mut vm, "inspect defaults") }
+    if op == INSPECT_OP_DEF_OPTS_SET {
+        let opts = bi_core_arg(args, 0)
+        if !val_is_obj(opts) { return lib_wrong_type(mut vm, "options", "of type object", opts) }
+        let defs = js_kept(mut vm, "inspect defaults")
+        let keys = ops_own_keys_full(mut vm, val_as_id(opts), false, true) ?? return SLOT_UNDEF
+        for pk in keys {
+            let v = js_get_key(mut vm, opts, pk.key, pk.is_sym) ?? return SLOT_UNDEF
+            if !ops_set_prop(mut vm, defs, pk.key, pk.is_sym, v) { return SLOT_UNDEF }
+        }
+        return defs
+    }
+    if op == INSPECT_OP_COLOR_ALIAS {
+        let target = inspect_alias_target(detail >> 1)
+        if (detail & 1) == 0 { return js_get(mut vm, this_val, target) ?? SLOT_UNDEF }
+        let _ = js_set(mut vm, this_val, target, bi_core_arg(args, 0))
+        return SLOT_UNDEF
+    }
+    if op == INSPECT_OP_CROSS_STYLIZE {
+        let styl = bi_core_arg(args, 0)
+        let val = bi_core_arg(args, 1)
+        let flv = bi_core_arg(args, 2)
+        if !js_is_function(vm, styl) { return val }
+        let res = js_call(mut vm, styl, SLOT_UNDEF, [val, flv])
+        if res is .Some(r) {
+            if val_is_str(r) { return r }
+            let s = ops_to_string(mut vm, r)
+            if s is .Some(id) { return val_str(id) }
+            let _ = js_catch(mut vm)
+        } else { let _ = js_catch(mut vm) }
+        return val
+    }
+    if op == INSPECT_OP_TYPES { return val_bool(inspect_type_check(vm, detail, bi_core_arg(args, 0))) }
+    if op == INSPECT_OP_LOOK { return bi_unit_look(mut vm, bi_core_arg(args, 0)) }
+    if op == INSPECT_OP_STYLIZE_PLAIN { return bi_core_arg(args, 0) }
+    if op == INSPECT_OP_STYLIZE_COLOR {
+        let s = bi_core_arg(args, 0)
+        let style = bi_core_arg(args, 1)
+        if !val_is_str(s) || !val_is_str(style) { return s }
+        let ctx = inspect_load_ctx(mut vm, [SLOT_UNDEF, SLOT_UNDEF]) ?? return SLOT_UNDEF
+        ctx.use_colors = true
+        ctx.has_stylize_fn = false
+        let res = inspect_stylize(mut vm, ctx, str_get_utf8(vm.strs, val_as_id(s)), str_get_utf8(vm.strs, val_as_id(style))) ?? return SLOT_UNDEF
+        return js_text(mut vm, res)
+    }
+    if op == INSPECT_OP_IDENT_SEQ {
+        let a_arr = js_list(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
+        let b_arr = js_list(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF
+        let sa: Vec<str> = []
+        let sb: Vec<str> = []
+        for s in a_arr { let t = js_to_text(mut vm, s) ?? return SLOT_UNDEF; sa.push(move t) }
+        for s in b_arr { let t = js_to_text(mut vm, s) ?? return SLOT_UNDEF; sb.push(move t) }
+        let (len, off) = inspect_identical_seq_range(sa, sb)
+        return js_array(mut vm, [val_u32(len.to_u32()), val_u32(off.to_u32())])
+    }
+    if op == INSPECT_OP_FMT_PROP {
+        let ctx_obj = bi_core_arg(args, 0)
+        let target = bi_core_arg(args, 1)
+        let rec = if val_is_num(bi_core_arg(args, 2)) { val_as_num(args[2]).to_i64() } else { 0 }
+        let key_s = bi_core_arg(args, 3)
+        let pk = if val_is_sym(key_s) { PropKey { key: val_as_id(key_s), is_sym: true } } else { PropKey { key: ops_to_string(mut vm, key_s) ?? return SLOT_UNDEF, is_sym: false } }
+        let ptype = if val_is_num(bi_core_arg(args, 4)) { val_as_num(args[4]).to_i32() } else { INSPECT_OBJ_TYPE }
+        let ctx = inspect_load_ctx(mut vm, [SLOT_UNDEF, ctx_obj]) ?? return SLOT_UNDEF
+        let res = inspect_format_property(mut vm, mut ctx, val_as_id(target), rec, pk, ptype, .None, target) ?? return SLOT_UNDEF
+        return js_text(mut vm, res)
+    }
+    SLOT_UNDEF
+}
+
+priv fn inspect_apply_option(mut vm: Vm, mut ctx: InspectCtx, key: str, val: Slot) {
+    if key == "showHidden" { ctx.show_hidden = ops_truthy(vm, val) }
+    else if key == "depth" {
+        if val_is_null(val) { ctx.depth_inf = true; ctx.depth = 0.0 }
+        else if val_is_num(val) { ctx.depth_inf = false; ctx.depth = val_as_num(val) }
+        else { ctx.depth_inf = false; ctx.depth = if ops_truthy(vm, val) { 2.0 } else { 0.0 } }
+    } else if key == "colors" { ctx.use_colors = ops_truthy(vm, val) }
+    else if key == "customInspect" { ctx.custom_inspect = ops_truthy(vm, val) }
+    else if key == "showProxy" { ctx.show_proxy = ops_truthy(vm, val) }
+    else if key == "maxArrayLength" {
+        if val_is_null(val) { ctx.max_array_length = 1.0e18 }
+        else if val_is_num(val) { ctx.max_array_length = val_as_num(val) }
+    } else if key == "maxStringLength" {
+        if val_is_null(val) { ctx.max_string_length = 1.0e18 }
+        else if val_is_num(val) { ctx.max_string_length = val_as_num(val) }
+    } else if key == "breakLength" {
+        if val_is_num(val) { ctx.break_length = val_as_num(val) }
+    } else if key == "compact" {
+        if val_is_bool(val) {
+            ctx.compact_true = val == SLOT_TRUE
+            ctx.compact = if ctx.compact_true { 3.0 } else { 0.0 }
+        } else if val_is_num(val) {
+            ctx.compact_true = false
+            ctx.compact = val_as_num(val)
+        }
+    } else if key == "sorted" {
+        if js_is_function(vm, val) { ctx.sorted_on = true; ctx.sorted_fn = val }
+        else { ctx.sorted_on = ops_truthy(vm, val); ctx.sorted_fn = SLOT_UNDEF }
+    } else if key == "getters" {
+        if val == SLOT_TRUE { ctx.getters_mode = 1 }
+        else if val_is_str(val) {
+            let s = str_get_utf8(vm.strs, val_as_id(val))
+            ctx.getters_mode = if s == "get" { 2 } else if s == "set" { 3 } else { 0 }
+        } else { ctx.getters_mode = 0 }
+    } else if key == "numericSeparator" { ctx.numeric_separator = ops_truthy(vm, val) }
+    else if key == "stylize" {
+        if js_is_function(vm, val) { ctx.has_stylize_fn = true; ctx.stylize_fn = val }
+    }
+}
+
+priv fn inspect_load_ctx(mut vm: Vm, args: Vec<Slot>) -> Option<InspectCtx> needs { Js } {
+    let ctx = InspectCtx {
+        show_hidden: false, depth: 2.0, depth_inf: false, use_colors: false,
+        custom_inspect: true, show_proxy: false, max_array_length: 100.0,
+        max_string_length: 10000.0, break_length: 80.0, compact: 3.0, compact_true: false,
+        sorted_on: false, sorted_fn: SLOT_UNDEF, getters_mode: 0, numeric_separator: false,
+        stylize_fn: SLOT_UNDEF, has_stylize_fn: false, user_options: SLOT_UNDEF, has_user_options: false,
+        indent: 0, current_depth: 0, seen: [], circ_objs: [], circ_ids: [],
+        budget_keys: [], budget_vals: [],
+        is_like_workerd: ops_truthy(vm, js_kept(mut vm, "inspect workerd")),
+        custom_sym: {
+            let cs = js_kept(mut vm, "inspect custom")
+            if val_is_sym(cs) { val_as_id(cs) } else { inspect_custom_symbol(mut vm) }
+        },
+        styles_obj: js_kept(mut vm, "inspect styles"),
+        colors_obj: js_kept(mut vm, "inspect colors"),
+    }
+    let defs = js_kept(mut vm, "inspect defaults")
+    if val_is_obj(defs) {
+        let did = val_as_id(defs)
+        let n = vm.heap.objs[did.to_u64()].props.len()
+        for i in 0..n {
+            let p = vm.heap.objs[did.to_u64()].props[i]
+            if !p.is_sym && (p.flags & PROP_ACCESSOR) == 0u8 {
+                inspect_apply_option(mut vm, mut ctx, str_get_utf8(vm.strs, p.key), p.val)
+            }
+        }
+    }
+    if args.len() > 1 {
+        if args.len() > 2 {
+            if !val_is_undef(args[2]) { inspect_apply_option(mut vm, mut ctx, "depth", args[2]) }
+            if args.len() > 3 && !val_is_undef(args[3]) { inspect_apply_option(mut vm, mut ctx, "colors", args[3]) }
+        }
+        let opts = args[1]
+        if val_is_bool(opts) {
+            ctx.show_hidden = opts == SLOT_TRUE
+        } else if val_is_obj(opts) {
+            let oid = val_as_id(opts)
+            let keys = ops_own_keys_full(mut vm, oid, false, false) ?? return .None
+            for pk in keys {
+                let k = str_get_utf8(vm.strs, pk.key)
+                let v = js_get_key(mut vm, opts, pk.key, false) ?? return .None
+                if inspect_is_default_key(k) {
+                    inspect_apply_option(mut vm, mut ctx, k, v)
+                } else if !ctx.has_user_options {
+                    ctx.has_user_options = true
+                    ctx.user_options = opts
+                }
+            }
+        }
+    }
+    .Some(ctx)
+}
+
+priv fn inspect_is_default_key(k: str) -> bool {
+    k == "showHidden" || k == "depth" || k == "colors" || k == "customInspect"
+        || k == "showProxy" || k == "maxArrayLength" || k == "maxStringLength"
+        || k == "breakLength" || k == "compact" || k == "sorted" || k == "getters"
+        || k == "numericSeparator" || k == "stylize"
+}
+
+priv fn inspect_value_entry(mut vm: Vm, args: Vec<Slot>) -> Option<u32> needs { Js } {
+    let ctx = inspect_load_ctx(mut vm, args) ?? return .None
+    let val = bi_core_arg(args, 0)
+    let out = inspect_format_value(mut vm, mut ctx, val, 0, false) ?? return .None
+    .Some(str_alloc(mut vm.strs, out))
+}
+
+priv fn inspect_stylize(mut vm: Vm, ctx: InspectCtx, text: str, style: str) -> Option<str> needs { Js } {
+    if ctx.has_stylize_fn {
+        let t = js_text(mut vm, text)
+        let s = js_text(mut vm, style)
+        let res = js_call(mut vm, ctx.stylize_fn, SLOT_UNDEF, [t, s]) ?? return .None
+        return .Some(if val_is_str(res) { str_get_utf8(vm.strs, val_as_id(res)) } else { text.clone() })
+    }
+    if !ctx.use_colors || !val_is_obj(ctx.styles_obj) || !val_is_obj(ctx.colors_obj) { return .Some(text.clone()) }
+    let sk = str_intern(mut vm.strs, style)
+    let style_name = inspect_get_data_prop(vm, val_as_id(ctx.styles_obj), sk, false) ?? return .Some(text.clone())
+    if !val_is_str(style_name) { return .Some(text.clone()) }
+    let cname = str_intern_id(mut vm.strs, val_as_id(style_name))
+    let pair_opt = js_get_key(mut vm, ctx.colors_obj, cname, false) ?? return .None
+    if !val_is_obj(pair_opt) || vm_obj_kind(vm, val_as_id(pair_opt)) != KIND_ARRAY { return .Some(text.clone()) }
+    let at = vm.heap.objs[val_as_id(pair_opt).to_u64()].payload.to_u64()
+    if vm.heap.arrays[at].len() < 2 { return .Some(text.clone()) }
+    let on = vm.heap.arrays[at][0]
+    let off = vm.heap.arrays[at][1]
+    let on_s = if val_is_num(on) { val_f64_to_str(val_as_num(on)) } else { return .Some(text.clone()) }
+    let off_s = if val_is_num(off) { val_f64_to_str(val_as_num(off)) } else { return .Some(text.clone()) }
+    .Some("\x1b[${on_s}m${text}\x1b[${off_s}m")
+}
+
+priv fn inspect_format_number(mut vm: Vm, ctx: InspectCtx, x: f64, sep: bool) -> Option<str> needs { Js } {
+    inspect_stylize(mut vm, ctx, inspect_format_num_plain(x, sep), "number")
+}
+
+priv fn inspect_format_bigint(mut vm: Vm, ctx: InspectCtx, b: Slot) -> Option<str> needs { Js } {
+    inspect_stylize(mut vm, ctx, inspect_format_big_plain(vm, b, ctx.numeric_separator), "bigint")
+}
+
+priv fn inspect_format_primitive_raw(mut vm: Vm, ctx: InspectCtx, val: Slot, with_style: bool) -> str needs { Js } {
+    if val_is_str(val) {
+        let id = val_as_id(val)
+        let len = str_len_utf16(vm.strs, id)
+        let trailer = ""
+        let target = id
+        if len.to_f64() > ctx.max_string_length {
+            let max_u = if ctx.max_string_length < 0.0 { 0 } else { ctx.max_string_length.to_u64() }
+            let rem = len - max_u
+            target = str_slice_utf16(mut vm.strs, id, 0, max_u)
+            trailer = "... ${rem} more character${if rem > 1 { "s" } else { "" }}"
+        }
+        let esc = inspect_escape_str_id(vm.strs, target)
+        let styled = if with_style { inspect_stylize(mut vm, ctx, esc, "string") ?? esc } else { esc }
+        return "${styled}${trailer}"
+    }
+    if val_is_num(val) {
+        let plain = inspect_format_num_plain(val_as_num(val), ctx.numeric_separator)
+        return if with_style { inspect_stylize(mut vm, ctx, plain, "number") ?? plain } else { plain }
+    }
+    if val_is_big(val) {
+        let plain = inspect_format_big_plain(vm, val, ctx.numeric_separator)
+        return if with_style { inspect_stylize(mut vm, ctx, plain, "bigint") ?? plain } else { plain }
+    }
+    if val_is_bool(val) {
+        let plain = if val == SLOT_TRUE { "true" } else { "false" }
+        return if with_style { inspect_stylize(mut vm, ctx, plain, "boolean") ?? plain } else { plain }
+    }
+    if val_is_undef(val) {
+        return if with_style { inspect_stylize(mut vm, ctx, "undefined", "undefined") ?? "undefined" } else { "undefined" }
+    }
+    let sym_s = vm_sym_text(vm, val_as_id(val))
+    if with_style { inspect_stylize(mut vm, ctx, sym_s, "symbol") ?? sym_s } else { sym_s }
+}
+
+priv fn inspect_format_primitive(mut vm: Vm, ctx: InspectCtx, val: Slot) -> Option<str> needs { Js } {
+    if val_is_str(val) {
+        let id = val_as_id(val)
+        let len = str_len_utf16(vm.strs, id)
+        let trailer = ""
+        let target = id
+        let eff_len = len
+        if len.to_f64() > ctx.max_string_length {
+            let max_u = if ctx.max_string_length < 0.0 { 0 } else { ctx.max_string_length.to_u64() }
+            let rem = len - max_u
+            target = str_slice_utf16(mut vm.strs, id, 0, max_u)
+            eff_len = max_u
+            trailer = "... ${rem} more character${if rem > 1 { "s" } else { "" }}"
+        }
+        if !ctx.compact_true && eff_len > INSPECT_MIN_LINE_LEN && eff_len.to_f64() > ctx.break_length - ctx.indent.to_f64() - 4.0 {
+            let units = str_to_utf16(vm.strs, target)
+            let parts: Vec<str> = []
+            let start: u64 = 0
+            for i in 0..units.len() {
+                if units[i] == 10u16 {
+                    let seg = inspect_escape_units(units.view_of()[start..i + 1])
+                    parts.push(inspect_stylize(mut vm, ctx, seg, "string") ?? return .None)
+                    start = i + 1
+                }
+            }
+            if start < units.len() {
+                let seg = inspect_escape_units(units.view_of()[start..units.len()])
+                parts.push(inspect_stylize(mut vm, ctx, seg, "string") ?? return .None)
+            }
+            return .Some("${inspect_join(parts, " +\n${inspect_spaces(ctx.indent + 2)}")}${trailer}")
+        }
+        let esc = inspect_escape_str_id(vm.strs, target)
+        let styled = inspect_stylize(mut vm, ctx, esc, "string") ?? return .None
+        return .Some("${styled}${trailer}")
+    }
+    .Some(inspect_format_primitive_raw(mut vm, ctx, val, true))
+}
+
+priv fn inspect_circ_get(ctx: InspectCtx, id: u32) -> Option<u64> {
+    for i in 0..ctx.circ_objs.len() {
+        if ctx.circ_objs[i] == id { return .Some(ctx.circ_ids[i]) }
+    }
+    .None
+}
+
+priv fn inspect_circ_add(mut ctx: InspectCtx, id: u32) -> u64 {
+    if inspect_circ_get(ctx, id) is .Some(n) { return n }
+    let next = ctx.circ_objs.len() + 1
+    ctx.circ_objs.push(id)
+    ctx.circ_ids.push(next)
+    next
+}
+
+priv fn inspect_budget_add(mut ctx: InspectCtx, level: u64, added: u64) {
+    for i in 0..ctx.budget_keys.len() {
+        if ctx.budget_keys[i] == level {
+            let total = ctx.budget_vals[i] + added
+            ctx.budget_vals[i] = total
+            if total > INSPECT_BUDGET_MAX { ctx.depth_inf = false; ctx.depth = -1.0 }
+            return
+        }
+    }
+    ctx.budget_keys.push(level)
+    ctx.budget_vals.push(added)
+    if added > INSPECT_BUDGET_MAX { ctx.depth_inf = false; ctx.depth = -1.0 }
+}
+
+priv fn inspect_user_options(mut vm: Vm, ctx: InspectCtx, is_cross: bool) -> Option<Slot> needs { Js } {
+    let ret = js_object(mut vm)
+    vm_hold(mut vm, val_obj(ret))
+    let depth_slot = if ctx.depth_inf { SLOT_NULL } else { val_num(ctx.depth) }
+    let compact_slot = if ctx.compact_true { SLOT_TRUE } else { val_num(ctx.compact) }
+    let getters_slot = match ctx.getters_mode { 1 => SLOT_TRUE, 2 => js_text(mut vm, "get"), 3 => js_text(mut vm, "set"), _ => SLOT_FALSE }
+    let sorted_slot = if js_is_function(vm, ctx.sorted_fn) { ctx.sorted_fn } else { val_bool(ctx.sorted_on) }
+    let stylize_slot = if ctx.has_stylize_fn { ctx.stylize_fn } else if ctx.use_colors { js_kept(mut vm, "inspect stylize color") } else { js_kept(mut vm, "inspect stylize plain") }
+    let fields: Vec<(str, Slot)> = [
+        ("stylize", stylize_slot), ("showHidden", val_bool(ctx.show_hidden)), ("depth", depth_slot),
+        ("colors", val_bool(ctx.use_colors)), ("customInspect", val_bool(ctx.custom_inspect)),
+        ("showProxy", val_bool(ctx.show_proxy)), ("maxArrayLength", val_num(ctx.max_array_length)),
+        ("maxStringLength", val_num(ctx.max_string_length)), ("breakLength", val_num(ctx.break_length)),
+        ("compact", compact_slot), ("sorted", sorted_slot), ("getters", getters_slot),
+        ("numericSeparator", val_bool(ctx.numeric_separator)),
+    ]
+    for (k, v) in fields { obj_define_prop(mut vm.heap, ret, str_intern(mut vm.strs, k), false, v, PROP_DEFAULT) }
+    if ctx.has_user_options && val_is_obj(ctx.user_options) {
+        let ukeys = ops_own_keys_full(mut vm, val_as_id(ctx.user_options), false, false) ?? return .None
+        for pk in ukeys {
+            let v = js_get_key(mut vm, ctx.user_options, pk.key, false) ?? return .None
+            obj_define_prop(mut vm.heap, ret, pk.key, false, v, PROP_DEFAULT)
+        }
+    }
+    if is_cross {
+        vm.heap.objs[ret.to_u64()].proto = -1i32
+        let kept: Vec<Prop> = []
+        for p in vm.heap.objs[ret.to_u64()].props {
+            if val_is_obj(p.val) && !val_is_null(p.val) { continue }
+            kept.push(p)
+        }
+        vm.heap.objs[ret.to_u64()].props = kept
+        let wrapped = js_closure(mut vm, "", inspect_data(INSPECT_OP_CROSS_STYLIZE, 0), [stylize_slot], 2u8)
+        vm.heap.objs[val_as_id(wrapped).to_u64()].proto = -1i32
+        obj_define_prop(mut vm.heap, ret, str_intern(mut vm.strs, "stylize"), false, wrapped, PROP_DEFAULT)
+    }
+    .Some(val_obj(ret))
+}
+
+priv fn inspect_format_value(mut vm: Vm, mut ctx: InspectCtx, value_in: Slot, recurse_times: i64, typed_arr: bool) -> Option<str> needs { Js } {
+    let value = value_in
+    if !val_is_obj(value) {
+        if val_is_null(value) { return inspect_stylize(mut vm, ctx, "null", "null") }
+        return inspect_format_primitive(mut vm, ctx, value)
+    }
+    let context = value
+    let was_proxy = false
+    if inspect_is_proxy(vm, value) {
+        was_proxy = true
+        let at = vm.heap.objs[val_as_id(value).to_u64()].payload.to_u64()
+        if vm.heap.proxies[at].revoked { return inspect_stylize(mut vm, ctx, "<Revoked Proxy>", "special") }
+        if ctx.show_proxy {
+            return inspect_format_proxy(mut vm, mut ctx, vm.heap.proxies[at].target, vm.heap.proxies[at].handler, recurse_times)
+        }
+        value = vm.heap.proxies[at].target
+        if !val_is_obj(value) {
+            if val_is_null(value) { return inspect_stylize(mut vm, ctx, "null", "null") }
+            return inspect_format_primitive(mut vm, ctx, value)
+        }
+    }
+    if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return .None
+    }
+    vm.native_depth += 1u32
+    let ans = inspect_format_value_inner(mut vm, mut ctx, context, value, was_proxy, recurse_times, typed_arr)
+    vm.native_depth -= 1u32
+    ans
+}
+
+priv fn inspect_format_value_inner(mut vm: Vm, mut ctx: InspectCtx, context: Slot, value: Slot, was_proxy: bool, recurse_times: i64, typed_arr: bool) -> Option<str> needs { Js } {
+    let vid = val_as_id(value)
+    if ctx.custom_inspect {
+        let custom_fn = inspect_get_data_prop(vm, vid, ctx.custom_sym, true) ?? SLOT_UNDEF
+        let inspect_fn = js_kept(mut vm, "inspect fn")
+        if js_is_function(vm, custom_fn) && custom_fn != inspect_fn {
+            let is_proto = false
+            if obj_get_own(vm.heap, vid, ATOM_CONSTRUCTOR, false) is .Some(cp) {
+                if (cp.flags & PROP_ACCESSOR) == 0u8 && val_is_obj(cp.val) {
+                    if inspect_get_data_prop(vm, val_as_id(cp.val), ATOM_PROTOTYPE, false) is .Some(pr) {
+                        is_proto = pr == value
+                    }
+                }
+            }
+            if !is_proto {
+                let d_arg = if ctx.depth_inf { SLOT_NULL } else { val_num((ctx.depth - recurse_times.to_f64())) }
+                let is_cross = was_proxy || !inspect_proto_has(vm, val_as_id(context), vm.protos.object_proto)
+                let uopts = inspect_user_options(mut vm, ctx, is_cross) ?? return .None
+                let ret = js_call(mut vm, custom_fn, context, [d_arg, uopts, inspect_fn]) ?? return .None
+                if ret != context {
+                    if !val_is_str(ret) { return inspect_format_value(mut vm, mut ctx, ret, recurse_times, false) }
+                    let s = str_get_utf8(vm.strs, val_as_id(ret))
+                    return .Some(if ctx.indent == 0 { s } else { inspect_str_replace_all(s, "\n", "\n${inspect_spaces(ctx.indent)}") })
+                }
+            }
+        }
+    }
+    for s in ctx.seen {
+        if s == value {
+            let idx = inspect_circ_add(mut ctx, vid)
+            return inspect_stylize(mut vm, ctx, "[Circular *${idx}]", "special")
+        }
+    }
+    inspect_format_raw(mut vm, mut ctx, vid, recurse_times, typed_arr)
+}
+
+priv fn inspect_format_raw(mut vm: Vm, mut ctx: InspectCtx, id: u32, recurse_times: i64, typed_arr_in: bool) -> Option<str> needs { Js } {
+    let typed_arr = typed_arr_in
+    let want_proto = ctx.show_hidden && (ctx.depth_inf || recurse_times.to_f64() <= ctx.depth)
+    let proto_props: Vec<str> = []
+    let (ctor, has_ctor) = inspect_get_ctor_name(mut vm, mut ctx, id, recurse_times, want_proto, mut proto_props) ?? return .None
+    let tag = ""
+    if inspect_get_data_prop(vm, id, SYM_TO_STRING_TAG, true) is .Some(tv) {
+        if val_is_str(tv) {
+            let s = str_get_utf8(vm.strs, val_as_id(tv))
+            let own_vis = if ctx.show_hidden { inspect_has_own(vm, id, SYM_TO_STRING_TAG, true) } else { inspect_is_enum(vm, id, SYM_TO_STRING_TAG, true) }
+            if !s.is_empty() && !own_vis { tag = s }
+        }
+    }
+    let kind = vm_obj_kind(vm, id)
+    if kind == KIND_RECORD && lib_record_has_inspect(vm.heap.records[vm.heap.objs[id.to_u64()].payload.to_u64()].class) {
+        return inspect_format_record(mut vm, mut ctx, id, recurse_times, ctor, has_ctor, tag)
+    }
+    let base = ""
+    let b_open = "{"
+    let b_close = "}"
+    let extras_type = INSPECT_OBJ_TYPE
+    let keys: Vec<PropKey> = []
+    let extra_keys: Vec<str> = []
+    let fmt_kind: i32 = 0 // 0=empty, 1=array, 2=set, 3=map, 4=typed, 5=iter, 6=arraybuf, 7=promise, 8=weakset, 9=weakmap, 10=ns
+    if kind == KIND_ARRAY {
+        let len_s = "(${ops_arr_len(vm, id)})"
+        let prefix = if !has_ctor || ctor != "Array" || !tag.is_empty() { inspect_get_prefix(ctor, has_ctor, tag, "Array", len_s) } else { "" }
+        keys = inspect_own_non_index_keys(mut vm, id, ctx.show_hidden)
+        b_open = "${prefix}["
+        b_close = "]"
+        if ops_arr_len(vm, id) == 0 && keys.is_empty() && proto_props.is_empty() { return .Some("${b_open}]") }
+        extras_type = INSPECT_ARR_EXTRAS_TYPE
+        fmt_kind = 1
+    } else if kind == KIND_SET {
+        let sz = vm.heap.maps[vm.heap.objs[id.to_u64()].payload.to_u64()].live_count
+        let prefix = inspect_get_prefix(ctor, has_ctor, tag, "Set", "(${sz})")
+        keys = inspect_get_keys_split(mut vm, id, ctx.show_hidden) ?? return .None
+        if sz == 0 && keys.is_empty() && proto_props.is_empty() { return .Some("${prefix}{}") }
+        b_open = "${prefix}{"
+        fmt_kind = 2
+    } else if kind == KIND_MAP {
+        let sz = vm.heap.maps[vm.heap.objs[id.to_u64()].payload.to_u64()].live_count
+        let prefix = inspect_get_prefix(ctor, has_ctor, tag, "Map", "(${sz})")
+        keys = inspect_get_keys_split(mut vm, id, ctx.show_hidden) ?? return .None
+        if sz == 0 && keys.is_empty() && proto_props.is_empty() { return .Some("${prefix}{}") }
+        b_open = "${prefix}{"
+        fmt_kind = 3
+    } else if inspect_is_typed_array(vm, id) {
+        let v = bi_typed_view_of(vm, id) ?? return .Some("{}")
+        keys = inspect_own_non_index_keys(mut vm, id, ctx.show_hidden)
+        let fb = if !has_ctor { bi_typed_kind_name(v.elem_kind) } else { "" }
+        let prefix = inspect_get_prefix(ctor, has_ctor, tag, fb, "(${v.elem_len})")
+        b_open = "${prefix}["
+        b_close = "]"
+        if v.elem_len == 0 && keys.is_empty() && !ctx.show_hidden { return .Some("${b_open}]") }
+        extras_type = INSPECT_ARR_EXTRAS_TYPE
+        fmt_kind = 4
+        if ctx.show_hidden { extra_keys = ["BYTES_PER_ELEMENT", "length", "byteLength", "byteOffset", "buffer"]; typed_arr = true }
+    } else if kind == KIND_ITER && (vm.heap.iters[vm.heap.objs[id.to_u64()].payload.to_u64()].kind == ITER_MAP || vm.heap.iters[vm.heap.objs[id.to_u64()].payload.to_u64()].kind == ITER_SET) {
+        let it_kind = vm.heap.iters[vm.heap.objs[id.to_u64()].payload.to_u64()].kind
+        let it_name = if it_kind == ITER_MAP { "Map" } else { "Set" }
+        keys = inspect_get_keys_split(mut vm, id, ctx.show_hidden) ?? return .None
+        let tg = if tag == "${it_name} Iterator" { tag } else if !tag.is_empty() { "${tag}] [${it_name} Iterator" } else { "${it_name} Iterator" }
+        b_open = "[${tg}] {"
+        fmt_kind = 5
+    } else {
+        keys = inspect_get_keys_split(mut vm, id, ctx.show_hidden) ?? return .None
+        if ops_is_callable_kind(kind) {
+            base = inspect_format_fn_base(mut vm, mut ctx, id, ctor, has_ctor, tag) ?? return .None
+            if keys.is_empty() && proto_props.is_empty() { return inspect_stylize(mut vm, ctx, base, "special") }
+        } else if has_ctor && ctor == "Object" {
+            if kind == KIND_ARGUMENTS { b_open = "[Arguments] {" }
+            else if !tag.is_empty() { b_open = "${inspect_get_prefix(ctor, has_ctor, tag, "Object", "")}{" }
+            if keys.is_empty() && proto_props.is_empty() { return .Some("${b_open}}") }
+        } else if kind == KIND_REGEXP {
+            let re = vm.heap.regexps[vm.heap.objs[id.to_u64()].payload.to_u64()]
+            base = "/${bi_re_source_text(str_get_utf8(vm.strs, re.pattern))}/${bi_re_flags_text(re.flags)}"
+            let pref = inspect_get_prefix(ctor, has_ctor, tag, "RegExp", "")
+            if pref != "RegExp " { base = "${pref}${base}" }
+            if (keys.is_empty() && proto_props.is_empty()) || (!ctx.depth_inf && recurse_times.to_f64() > ctx.depth) {
+                return inspect_stylize(mut vm, ctx, base, "regexp")
+            }
+        } else if kind == KIND_DATE {
+            let t = vm.heap.dates[vm.heap.objs[id.to_u64()].payload.to_u64()]
+            base = if std.f64.is_nan(t) { "Invalid Date" } else { bi_date_iso_string(t) }
+            let pref = inspect_get_prefix(ctor, has_ctor, tag, "Date", "")
+            if pref != "Date " { base = "${pref}${base}" }
+            if keys.is_empty() && proto_props.is_empty() { return inspect_stylize(mut vm, ctx, base, "date") }
+        } else if kind == KIND_ERROR || inspect_proto_has(vm, id, vm.protos.error_proto) {
+            let (eb, ek) = inspect_format_error(mut vm, mut ctx, id, ctor, has_ctor, tag, keys) ?? return .None
+            base = eb
+            keys = ek
+            if keys.is_empty() && proto_props.is_empty() { return .Some(base) }
+        } else if inspect_is_array_buffer(vm, id) {
+            let pref = inspect_get_prefix(ctor, has_ctor, tag, "ArrayBuffer", "")
+            if !typed_arr { fmt_kind = 6 }
+            else if keys.is_empty() && proto_props.is_empty() {
+                let bl = vm.heap.storages[vm.heap.objs[id.to_u64()].payload.to_u64()].data.len()
+                let fn_s = inspect_format_number(mut vm, ctx, bl.to_f64(), false) ?? return .None
+                return .Some("${pref}{ [byteLength]: ${fn_s} }")
+            }
+            b_open = "${pref}{"
+            extra_keys = ["byteLength"]
+        } else if inspect_is_data_view(vm, id) {
+            b_open = "${inspect_get_prefix(ctor, has_ctor, tag, "DataView", "")}{"
+            extra_keys = ["byteLength", "byteOffset", "buffer"]
+        } else if kind == KIND_PROMISE {
+            b_open = "${inspect_get_prefix(ctor, has_ctor, tag, "Promise", "")}{"
+            fmt_kind = 7
+        } else if kind == KIND_WEAKSET {
+            b_open = "${inspect_get_prefix(ctor, has_ctor, tag, "WeakSet", "")}{"
+            fmt_kind = 8
+        } else if kind == KIND_WEAKMAP {
+            b_open = "${inspect_get_prefix(ctor, has_ctor, tag, "WeakMap", "")}{"
+            fmt_kind = 9
+        } else if inspect_is_module_ns(vm, id) {
+            b_open = "${inspect_get_prefix(ctor, has_ctor, tag, "Module", "")}{"
+            fmt_kind = 10
+        } else if inspect_is_boxed(vm, id) {
+            base = inspect_format_boxed_base(mut vm, ctx, id, keys.clone(), ctor, has_ctor, tag) ?? return .None
+            if val_is_str(ops_boxed_inner(vm, id)) {
+                let slen = str_len_utf16(vm.strs, val_as_id(ops_boxed_inner(vm, id)))
+                let drop = if slen < keys.len() { slen } else { keys.len() }
+                let kept: Vec<PropKey> = []
+                for i in drop..keys.len() { kept.push(keys[i]) }
+                keys = kept
+            }
+            if keys.is_empty() && proto_props.is_empty() { return .Some(base) }
+        } else if (kind == KIND_URL || inspect_is_js_url(vm, id)) && (ctx.depth_inf || recurse_times.to_f64() <= ctx.depth) {
+            base = if kind == KIND_URL {
+                vm.heap.urls[vm.heap.objs[id.to_u64()].payload.to_u64()].href.clone()
+            } else {
+                let hk = str_intern(mut vm.strs, "href")
+                let hv = js_get_key(mut vm, val_obj(id), hk, false) ?? return .None
+                if val_is_str(hv) { str_get_utf8(vm.strs, val_as_id(hv)) } else { "" }
+            }
+            if keys.is_empty() && proto_props.is_empty() { return .Some(base) }
+        } else {
+            let pref = inspect_ctx_style(vm, id, ctor, has_ctor, tag)
+            if keys.is_empty() && proto_props.is_empty() { return .Some("${pref}{}") }
+            b_open = "${pref}{"
+        }
+    }
+    if !ctx.depth_inf && recurse_times.to_f64() > ctx.depth {
+        let pref = inspect_ctx_style(vm, id, ctor, has_ctor, tag)
+        let nm = if pref.len() > 0 { pref[0..pref.len() - 1].clone() } else { "Object" }
+        return inspect_stylize(mut vm, ctx, if has_ctor { "[${nm}]" } else { nm }, "special")
+    }
+    let r = recurse_times + 1
+    ctx.seen.push(val_obj(id))
+    ctx.current_depth = r
+    let saved_indent = ctx.indent
+    let output_opt: Option<Vec<str>> = if fmt_kind == 1 { inspect_format_array(mut vm, mut ctx, id, r) }
+        else if fmt_kind == 2 { inspect_format_set(mut vm, mut ctx, id, r) }
+        else if fmt_kind == 3 { inspect_format_map(mut vm, mut ctx, id, r) }
+        else if fmt_kind == 4 {
+            let v = bi_typed_view_of(vm, id)
+            inspect_format_typed_array(mut vm, ctx, id, if v is .Some(tv) { tv.elem_len } else { 0 })
+        } else if fmt_kind == 5 {
+            match inspect_format_iterator(mut vm, mut ctx, id, r, mut b_open) {
+                .Some((o, nb)) => { b_open = nb; .Some(o) }
+                .None => .None
+            }
+        } else if fmt_kind == 6 { inspect_format_array_buffer(mut vm, ctx, id) }
+        else if fmt_kind == 7 { inspect_format_promise(mut vm, mut ctx, id, r) }
+        else if fmt_kind == 8 { inspect_format_weak(mut vm, mut ctx, id, r, false) }
+        else if fmt_kind == 9 { inspect_format_weak(mut vm, mut ctx, id, r, true) }
+        else if fmt_kind == 10 {
+            let res = inspect_format_namespace(mut vm, mut ctx, id, r, keys)
+            keys = []
+            res
+        } else { .Some([]) }
+    let output: Vec<str> = match output_opt {
+        .Some(o) => o
+        .None => {
+            if js_catch(mut vm) is .Some(err) {
+                if inspect_is_stack_overflow(mut vm, err) {
+                    if !ctx.seen.is_empty() { ctx.seen.truncate(ctx.seen.len() - 1) }
+                    ctx.indent = saved_indent
+                    let pref = inspect_ctx_style(vm, id, ctor, has_ctor, tag)
+                    let nm = if pref.len() > 0 { pref[0..pref.len() - 1].clone() } else { "Object" }
+                    return inspect_stylize(mut vm, ctx, "[${nm}: Inspection interrupted prematurely. Maximum call stack size exceeded.]", "special")
+                }
+                vm_throw(mut vm, err)
+            }
+            if !ctx.seen.is_empty() { ctx.seen.truncate(ctx.seen.len() - 1) }
+            return .None
+        }
+    }
+    for ek in extra_keys {
+        if inspect_format_extra_prop(mut vm, mut ctx, id, r, ek, typed_arr) is .Some(ef) { output.push(ef) }
+        else { if !ctx.seen.is_empty() { ctx.seen.truncate(ctx.seen.len() - 1) }; return .None }
+    }
+    for pk in keys {
+        match inspect_format_property(mut vm, mut ctx, id, r, pk, extras_type, .None, val_obj(id)) {
+            .Some(s) => output.push(s)
+            .None => {
+                if js_catch(mut vm) is .Some(err) {
+                    if inspect_is_stack_overflow(mut vm, err) {
+                        if !ctx.seen.is_empty() { ctx.seen.truncate(ctx.seen.len() - 1) }
+                        ctx.indent = saved_indent
+                        let pref = inspect_ctx_style(vm, id, ctor, has_ctor, tag)
+                        let nm = if pref.len() > 0 { pref[0..pref.len() - 1].clone() } else { "Object" }
+                        return inspect_stylize(mut vm, ctx, "[${nm}: Inspection interrupted prematurely. Maximum call stack size exceeded.]", "special")
+                    }
+                    vm_throw(mut vm, err)
+                }
+                if !ctx.seen.is_empty() { ctx.seen.truncate(ctx.seen.len() - 1) }
+                return .None
+            }
+        }
+    }
+    for pp in proto_props { output.push(pp.clone()) }
+    if inspect_circ_get(ctx, id) is .Some(cidx) {
+        let ref_s = inspect_stylize(mut vm, ctx, "<ref *${cidx}>", "special") ?? { if !ctx.seen.is_empty() { ctx.seen.truncate(ctx.seen.len() - 1) }; return .None }
+        if !ctx.compact_true { base = if base.is_empty() { ref_s } else { "${ref_s} ${base}" } }
+        else { b_open = "${ref_s} ${b_open}" }
+    }
+    if !ctx.seen.is_empty() { ctx.seen.truncate(ctx.seen.len() - 1) }
+    if ctx.sorted_on {
+        if extras_type == INSPECT_OBJ_TYPE {
+            if !inspect_sort_strings(mut vm, ctx, mut output) { return .None }
+        } else if keys.len() > 1 && output.len() >= keys.len() {
+            let start = output.len() - keys.len()
+            let tail: Vec<str> = []
+            for i in start..output.len() { tail.push(output[i].clone()) }
+            if !inspect_sort_strings(mut vm, ctx, mut tail) { return .None }
+            for i in 0..tail.len() { output[start + i] = tail[i].clone() }
+        }
+    }
+    let res = inspect_reduce(mut vm, ctx, output, base, b_open, b_close, extras_type, r, val_obj(id))
+    inspect_budget_add(mut ctx, ctx.indent, res.len())
+    .Some(res)
+}
+
+priv fn inspect_sort_strings(mut vm: Vm, ctx: InspectCtx, mut items: Vec<str>) -> bool needs { Js } {
+    if !js_is_function(vm, ctx.sorted_fn) {
+        items.sort()
+        return true
+    }
+    // Insertion sort is stable and avoids storing a closure comparator.
+    let i: u64 = 1
+    while i < items.len() {
+        let cur = items[i].clone()
+        let j = i
+        while j > 0 {
+            let a = js_text(mut vm, items[j - 1])
+            let b = js_text(mut vm, cur)
+            let cmp_opt = js_call(mut vm, ctx.sorted_fn, SLOT_UNDEF, [a, b])
+            let .Some(cmp) = cmp_opt else { return false }
+            let n = if val_is_num(cmp) { val_as_num(cmp) } else { ops_to_number(mut vm, cmp) ?? return false }
+            if n > 0.0 { items[j] = items[j - 1].clone(); j -= 1 } else { break }
+        }
+        items[j] = cur
+        i += 1
+    }
+    true
+}

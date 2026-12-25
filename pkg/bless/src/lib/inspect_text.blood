@@ -1,0 +1,865 @@
+/// String escaping, styling, ANSI stripping, layout, and `util.format` helpers for `node:internal/inspect`.
+namespace ps
+
+priv const INSPECT_OBJ_TYPE: i32 = 0
+priv const INSPECT_ARR_TYPE: i32 = 1
+priv const INSPECT_ARR_EXTRAS_TYPE: i32 = 2
+priv const INSPECT_MIN_LINE_LEN: u64 = 16
+
+/// Escape table for code units 0x00..=0x9F matching Node's `meta` table.
+priv fn inspect_meta(c: u32) -> str {
+    match c {
+        0 => "\\x00", 1 => "\\x01", 2 => "\\x02", 3 => "\\x03", 4 => "\\x04", 5 => "\\x05", 6 => "\\x06", 7 => "\\x07",
+        8 => "\\b", 9 => "\\t", 10 => "\\n", 11 => "\\x0B", 12 => "\\f", 13 => "\\r", 14 => "\\x0E", 15 => "\\x0F",
+        16 => "\\x10", 17 => "\\x11", 18 => "\\x12", 19 => "\\x13", 20 => "\\x14", 21 => "\\x15", 22 => "\\x16", 23 => "\\x17",
+        24 => "\\x18", 25 => "\\x19", 26 => "\\x1A", 27 => "\\x1B", 28 => "\\x1C", 29 => "\\x1D", 30 => "\\x1E", 31 => "\\x1F",
+        39 => "\\'", 92 => "\\\\", 127 => "\\x7F",
+        128 => "\\x80", 129 => "\\x81", 130 => "\\x82", 131 => "\\x83", 132 => "\\x84", 133 => "\\x85", 134 => "\\x86", 135 => "\\x87",
+        136 => "\\x88", 137 => "\\x89", 138 => "\\x8A", 139 => "\\x8B", 140 => "\\x8C", 141 => "\\x8D", 142 => "\\x8E", 143 => "\\x8F",
+        144 => "\\x90", 145 => "\\x91", 146 => "\\x92", 147 => "\\x93", 148 => "\\x94", 149 => "\\x95", 150 => "\\x96", 151 => "\\x97",
+        152 => "\\x98", 153 => "\\x99", 154 => "\\x9A", 155 => "\\x9B", 156 => "\\x9C", 157 => "\\x9D", 158 => "\\x9E", 159 => "\\x9F",
+        _ => ""
+    }
+}
+
+priv fn inspect_hex_u16(c: u16) -> str {
+    let digits = "0123456789abcdef"
+    let out = "\\u"
+    for shift in [12u32, 8u32, 4u32, 0u32] {
+        out.push_byte(digits.byte(((c.to_u32() >> shift) & 15u32).to_u64()))
+    }
+    out
+}
+
+priv fn inspect_push_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn inspect_push_bytes_str(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() { out.push(s.byte(i)) }
+}
+
+priv fn inspect_escape_ascii(bytes: [u8]) -> str {
+    let has_single = false
+    let has_double = false
+    let has_tick = false
+    let has_interp = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 39u8 { has_single = true }
+        else if b == 34u8 { has_double = true }
+        else if b == 96u8 { has_tick = true }
+        else if b == 36u8 && i + 1 < bytes.len() && bytes[i + 1] == 123u8 { has_interp = true }
+    }
+    let quote: u8 = 39u8
+    let esc_single = true
+    if has_single {
+        if !has_double { quote = 34u8; esc_single = false }
+        else if !has_tick && !has_interp { quote = 96u8; esc_single = false }
+    }
+    let out = ""
+    out.push_byte(quote)
+    let last: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if (esc_single && b == 39u8) || b == 92u8 || b < 32u8 || b == 127u8 {
+            for j in last..i { out.push_byte(bytes[j]) }
+            out.push(inspect_meta(b.to_u32()))
+            last = i + 1
+        }
+    }
+    for j in last..bytes.len() { out.push_byte(bytes[j]) }
+    out.push_byte(quote)
+    out
+}
+
+priv fn inspect_escape_units(units: [u16]) -> str {
+    let has_single = false
+    let has_double = false
+    let has_tick = false
+    let has_interp = false
+    for i in 0..units.len() {
+        let u = units[i]
+        if u == 39u16 { has_single = true }
+        else if u == 34u16 { has_double = true }
+        else if u == 96u16 { has_tick = true }
+        else if u == 36u16 && i + 1 < units.len() && units[i + 1] == 123u16 { has_interp = true }
+    }
+    let quote: u8 = 39u8
+    let esc_single = true
+    if has_single {
+        if !has_double { quote = 34u8; esc_single = false }
+        else if !has_tick && !has_interp { quote = 96u8; esc_single = false }
+    }
+    let out: Vec<u8> = []
+    out.push(quote)
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        if (esc_single && u == 39u16) || u == 92u16 || u < 32u16 || (u > 126u16 && u < 160u16) {
+            inspect_push_bytes_str(mut out, inspect_meta(u.to_u32()))
+        } else if u >= 0xD800u16 && u <= 0xDFFFu16 {
+            if u <= 0xDBFFu16 && i + 1 < units.len() {
+                let lo = units[i + 1]
+                if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                    let cp = 0x10000u32 + ((u.to_u32() - 0xD800u32) << 10u32) + (lo.to_u32() - 0xDC00u32)
+                    inspect_push_utf8_cp(mut out, cp)
+                    i += 2
+                    continue
+                }
+            }
+            inspect_push_bytes_str(mut out, inspect_hex_u16(u))
+        } else {
+            inspect_push_utf8_cp(mut out, u.to_u32())
+        }
+        i += 1
+    }
+    out.push(quote)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn inspect_escape_str_id(strs: StrTable, id: u32) -> str {
+    if str_ascii_bytes(strs, id) is .Some(bytes) { return inspect_escape_ascii(bytes) }
+    let units = str_to_utf16(strs, id)
+    inspect_escape_units(units.view_of())
+}
+
+/// Escapes control characters, single quote, backslash, and lone surrogates inside a key or symbol.
+priv fn inspect_escape_key_id(strs: StrTable, id: u32) -> str {
+    if str_ascii_bytes(strs, id) is .Some(bytes) {
+        let dirty = false
+        for b in bytes {
+            if b == 39u8 || b == 92u8 || b < 32u8 || b == 127u8 { dirty = true; break }
+        }
+        if !dirty { return str_get_utf8(strs, id) }
+        let out = ""
+        for b in bytes {
+            if b == 39u8 || b == 92u8 || b < 32u8 || b == 127u8 { out.push(inspect_meta(b.to_u32())) }
+            else { out.push_byte(b) }
+        }
+        return out
+    }
+    inspect_escape_key_units(str_to_utf16(strs, id).view_of())
+}
+
+priv fn inspect_escape_key_str(s: str) -> str {
+    let dirty = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 39u8 || b == 92u8 || b < 32u8 || b >= 127u8 { dirty = true; break }
+    }
+    if !dirty { return s.clone() }
+    inspect_escape_key_units(str_utf8_to_utf16(s).view_of())
+}
+
+priv fn inspect_escape_key_units(units: [u16]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        if u == 39u16 || u == 92u16 || u < 32u16 || (u > 126u16 && u < 160u16) {
+            inspect_push_bytes_str(mut out, inspect_meta(u.to_u32()))
+        } else if u >= 0xD800u16 && u <= 0xDFFFu16 {
+            if u <= 0xDBFFu16 && i + 1 < units.len() {
+                let lo = units[i + 1]
+                if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                    let cp = 0x10000u32 + ((u.to_u32() - 0xD800u32) << 10u32) + (lo.to_u32() - 0xDC00u32)
+                    inspect_push_utf8_cp(mut out, cp)
+                    i += 2
+                    continue
+                }
+            }
+            inspect_push_bytes_str(mut out, inspect_hex_u16(u))
+        } else {
+            inspect_push_utf8_cp(mut out, u.to_u32())
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn inspect_is_ident_key(strs: StrTable, id: u32) -> bool {
+    let .Some(bytes) = str_ascii_bytes(strs, id) else { return false }
+    if bytes.is_empty() { return false }
+    let first = bytes[0]
+    if !((first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8) { return false }
+    for i in 1..bytes.len() {
+        let b = bytes[i]
+        if !((b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8) { return false }
+    }
+    true
+}
+
+priv fn inspect_num_sep(s: str) -> str {
+        let n = s.len()
+    if n == 0 { return s.clone() }
+    let start: u64 = if s.byte(0) == 45u8 { 1 } else { 0 }
+    if n - start < 4 { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    if start == 1 { out.push_byte(45u8); i = 1 }
+    let lead = (n - start) % 3
+    if lead == 0 { lead = 3 }
+    for _ in 0..lead { out.push_byte(s.byte(i)); i += 1 }
+    while i < n {
+        out.push_byte(95u8)
+        for _ in 0..3 { out.push_byte(s.byte(i)); i += 1 }
+    }
+    out
+}
+
+priv fn inspect_num_sep_frac(s: str) -> str {
+    let n = s.len()
+    if n <= 3 { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i + 3 < n {
+        for _ in 0..3 { out.push_byte(s.byte(i)); i += 1 }
+        out.push_byte(95u8)
+    }
+    while i < n { out.push_byte(s.byte(i)); i += 1 }
+    out
+}
+
+priv fn inspect_is_ansi_param(c: u16) -> bool {
+    c == 91u16 || c == 93u16 || c == 40u16 || c == 41u16 || c == 35u16 || c == 59u16 || c == 63u16
+}
+
+priv fn inspect_is_csi_final(c: u16) -> bool {
+    (c >= 48u16 && c <= 57u16) || (c >= 65u16 && c <= 80u16) || (c >= 82u16 && c <= 84u16)
+        || c == 90u16 || c == 99u16 || (c >= 102u16 && c <= 110u16) || (c >= 113u16 && c <= 117u16)
+        || c == 121u16 || c == 61u16 || c == 62u16 || c == 60u16 || c == 126u16
+}
+
+priv fn inspect_is_osc_char(c: u16) -> bool {
+    (c >= 48u16 && c <= 57u16) || (c >= 65u16 && c <= 90u16) || (c >= 97u16 && c <= 122u16)
+        || c == 45u16 || c == 47u16 || c == 92u16 || c == 35u16 || c == 38u16
+        || c == 46u16 || c == 58u16 || c == 61u16 || c == 63u16 || c == 37u16
+        || c == 64u16 || c == 126u16 || c == 95u16 || c == 59u16
+}
+
+/// Length of an ANSI escape sequence starting at `pos`, or 0 if none matches.
+priv fn inspect_ansi_len(units: [u16], pos: u64) -> u64 {
+    let n = units.len()
+    let c = units[pos]
+    if c != 0x1Bu16 && c != 0x9Bu16 { return 0 }
+    let i = pos + 1
+    while i < n && inspect_is_ansi_param(units[i]) { i += 1 }
+    // Try OSC / ST-terminated branch first: (?:;param* | alnum param*)* (BEL | ESC \ | 0x9C)
+    let j = i
+    let matched_osc = false
+    if j < n && (units[j] == 59u16 || (units[j] >= 48u16 && units[j] <= 57u16) || (units[j] >= 65u16 && units[j] <= 90u16) || (units[j] >= 97u16 && units[j] <= 122u16)) {
+        while j < n && inspect_is_osc_char(units[j]) { j += 1 }
+        if j < n && (units[j] == 0x07u16 || units[j] == 0x9Cu16) { return j + 1 - pos }
+        if j + 1 < n && units[j] == 0x1Bu16 && units[j + 1] == 0x5Cu16 { return j + 2 - pos }
+        matched_osc = false
+    } else if j < n && (units[j] == 0x07u16 || units[j] == 0x9Cu16) {
+        return j + 1 - pos
+    } else if j + 1 < n && units[j] == 0x1Bu16 && units[j + 1] == 0x5Cu16 {
+        return j + 2 - pos
+    }
+    if matched_osc { return 0 }
+    // CSI branch: (?:\d{1,4}(?:;\d{0,4})*)? final
+    let k = i
+    let d: u64 = 0
+    while k < n && d < 4 && units[k] >= 48u16 && units[k] <= 57u16 { k += 1; d += 1 }
+    if d > 0 {
+        while k < n && units[k] == 59u16 {
+            k += 1
+            let sd: u64 = 0
+            while k < n && sd < 4 && units[k] >= 48u16 && units[k] <= 57u16 { k += 1; sd += 1 }
+        }
+    }
+    if k < n && inspect_is_csi_final(units[k]) { return k + 1 - pos }
+    0
+}
+
+priv fn inspect_strip_ansi_str(s: str) -> str {
+    let has_esc = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0x1Bu8 || b == 0xC2u8 { has_esc = true; break }
+    }
+    if !has_esc { return s.clone() }
+    let units = str_utf8_to_utf16(s)
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < units.len() {
+        let skip = inspect_ansi_len(units.view_of(), i)
+        if skip > 0 { i += skip } else { out.push(units[i]); i += 1 }
+    }
+    let tmp = str_utf16_to_utf8(out.view_of())
+    tmp
+}
+
+priv fn inspect_strip_ansi_id(mut vm: Vm, id: u32) -> u32 {
+    if str_ascii_bytes(vm.strs, id) is .Some(bytes) {
+        let has_esc = false
+        for b in bytes { if b == 0x1Bu8 { has_esc = true; break } }
+        if !has_esc { return id }
+    }
+    let units = str_to_utf16(vm.strs, id)
+    let out: Vec<u16> = []
+    let changed = false
+    let i: u64 = 0
+    while i < units.len() {
+        let skip = inspect_ansi_len(units.view_of(), i)
+        if skip > 0 { changed = true; i += skip } else { out.push(units[i]); i += 1 }
+    }
+    if !changed { return id }
+    str_alloc_utf16(mut vm.strs, move out)
+}
+
+priv fn inspect_is_zero_width(code: u32) -> bool {
+    code <= 0x1Fu32 || (code >= 0x7Fu32 && code <= 0x9Fu32)
+        || (code >= 0x300u32 && code <= 0x36Fu32) || (code >= 0x200Bu32 && code <= 0x200Fu32)
+        || (code >= 0x20D0u32 && code <= 0x20FFu32) || (code >= 0xFE00u32 && code <= 0xFE0Fu32)
+        || (code >= 0xFE20u32 && code <= 0xFE2Fu32) || (code >= 0xE0100u32 && code <= 0xE01EFu32)
+}
+
+priv fn inspect_is_full_width(code: u32) -> bool {
+    if code < 0x1100u32 { return false }
+    code <= 0x115Fu32 || code == 0x2329u32 || code == 0x232Au32
+        || (code >= 0x2E80u32 && code <= 0x3247u32 && code != 0x303Fu32)
+        || (code >= 0x3250u32 && code <= 0x4DBFu32) || (code >= 0x4E00u32 && code <= 0xA4C6u32)
+        || (code >= 0xA960u32 && code <= 0xA97Cu32) || (code >= 0xAC00u32 && code <= 0xD7A3u32)
+        || (code >= 0xF900u32 && code <= 0xFAFFu32) || (code >= 0xFE10u32 && code <= 0xFE19u32)
+        || (code >= 0xFE30u32 && code <= 0xFE6Bu32) || (code >= 0xFF01u32 && code <= 0xFF60u32)
+        || (code >= 0xFFE0u32 && code <= 0xFFE6u32) || (code >= 0x1B000u32 && code <= 0x1B001u32)
+        || (code >= 0x1F200u32 && code <= 0x1F251u32) || (code >= 0x1F300u32 && code <= 0x1F64Fu32)
+        || (code >= 0x20000u32 && code <= 0x3FFFDu32)
+}
+
+priv fn inspect_string_width_id(mut vm: Vm, id: u32, remove_ctrl: bool) -> u64 needs { std.sys.Clock } {
+    let target = if remove_ctrl { inspect_strip_ansi_id(mut vm, id) } else { id }
+    if str_ascii_bytes(vm.strs, target) is .Some(bytes) {
+        let w: u64 = 0
+        for b in bytes { if b >= 32u8 && b != 127u8 { w += 1 } }
+        return w
+    }
+    let norm = bi_str_normalize_id(mut vm, target, 0u8) ?? target
+    let units = str_to_utf16(vm.strs, norm)
+    let w: u64 = 0
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        let cp = u.to_u32()
+        if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1 < units.len() {
+            let lo = units[i + 1]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                cp = 0x10000u32 + ((u.to_u32() - 0xD800u32) << 10u32) + (lo.to_u32() - 0xDC00u32)
+                i += 1
+            }
+        }
+        if inspect_is_full_width(cp) { w += 2 } else if !inspect_is_zero_width(cp) { w += 1 }
+        i += 1
+    }
+    w
+}
+
+priv fn inspect_string_width_str(mut vm: Vm, s: str, remove_ctrl: bool) -> u64 needs { std.sys.Clock } {
+    let cleaned = if remove_ctrl { inspect_strip_ansi_str(s) } else { s }
+    let all_ascii = true
+    for i in 0..cleaned.len() { if cleaned.byte(i) >= 128u8 { all_ascii = false; break } }
+    if all_ascii {
+        let w: u64 = 0
+        for i in 0..cleaned.len() {
+            let b = cleaned.byte(i)
+            if b >= 32u8 && b != 127u8 { w += 1 }
+        }
+        return w
+    }
+    let id = str_alloc(mut vm.strs, cleaned)
+    inspect_string_width_id(mut vm, id, false)
+}
+
+/// Removes `\u001b[\d\d?m` SGR sequences (Node's `removeColors`).
+priv fn inspect_remove_colors(s: str) -> str {
+    let has_esc = false
+    for i in 0..s.len() { if s.byte(i) == 0x1Bu8 { has_esc = true; break } }
+    if !has_esc { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == 0x1Bu8 && i + 3 < n && s.byte(i + 1) == 91u8 {
+            let d1 = s.byte(i + 2)
+            if d1 >= 48u8 && d1 <= 57u8 {
+                if s.byte(i + 3) == 109u8 { i += 4; continue }
+                if i + 4 < n && s.byte(i + 3) >= 48u8 && s.byte(i + 3) <= 57u8 && s.byte(i + 4) == 109u8 {
+                    i += 5
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out
+}
+
+priv fn inspect_spaces(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push_byte(32u8) }
+    out
+}
+
+priv fn inspect_remaining_text(remaining: u64) -> str {
+    if remaining > 1 { "... ${remaining} more items" } else { "... 1 more item" }
+}
+
+priv fn inspect_str_index_of(hay: str, needle: str, from: u64) -> i64 {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0 { return from.to_i64() }
+    if from + nlen > hlen { return -1 }
+    let i = from
+    let limit = hlen - nlen
+    while i <= limit {
+        let match_ok = true
+        for j in 0..nlen {
+            if hay.byte(i + j) != needle.byte(j) { match_ok = false; break }
+        }
+        if match_ok { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+priv fn inspect_str_last_index_of_byte(s: str, ch: u8) -> i64 {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == ch { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn inspect_str_replace_all(s: str, needle: str, rep: str) -> str {
+    if needle.is_empty() { return s.clone() }
+    let pos = inspect_str_index_of(s, needle, 0)
+    if pos < 0 { return s.clone() }
+    let out = ""
+    let last: u64 = 0
+    while pos >= 0 {
+        let p = pos.to_u64()
+        for i in last..p { out.push_byte(s.byte(i)) }
+        out.push(rep)
+        last = p + needle.len()
+        pos = inspect_str_index_of(s, needle, last)
+    }
+    for i in last..s.len() { out.push_byte(s.byte(i)) }
+    out
+}
+
+priv fn inspect_split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 10u8 {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+priv fn inspect_join(parts: Vec<str>, sep: str) -> str {
+    if parts.is_empty() { return "" }
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        out.push(sep)
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn inspect_is_below_break(ctx: InspectCtx, output: Vec<str>, start: i64, base: str) -> bool {
+    let total = output.len().to_i64() + start
+    if (total + output.len().to_i64()).to_f64() > ctx.break_length { return false }
+    for item in output {
+        let w = if ctx.use_colors { inspect_remove_colors(item).len() } else { item.len() }
+        total += w.to_i64()
+        if total.to_f64() > ctx.break_length { return false }
+    }
+    base.is_empty() || !base.contains("\n")
+}
+
+priv fn inspect_is_num_or_big_elems(vm: Vm, value: Slot, count: u64) -> bool {
+    if !val_is_obj(value) { return false }
+    let id = val_as_id(value)
+    let kind = vm_obj_kind(vm, id)
+    if kind == KIND_TYPED_VIEW { return true }
+    if kind == KIND_ARRAY {
+        let at = vm.heap.objs[id].payload.to_u64()
+        let arr = vm.heap.arrays[at]
+        for i in 0..count {
+            if i >= arr.len() { return false }
+            let e = arr[i]
+            if !val_is_num(e) && !val_is_big(e) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn inspect_group_array(mut vm: Vm, ctx: InspectCtx, output: Vec<str>, value: Slot) -> Vec<str> needs { std.sys.Clock } {
+    let out_len = output.len()
+    let has_more = ctx.max_array_length < out_len.to_f64()
+    if has_more { out_len -= 1 }
+    let sep_space: u64 = 2
+    let data_len: Vec<u64> = []
+    let total_len: u64 = 0
+    let max_len: u64 = 0
+    for i in 0..out_len {
+        let w = inspect_string_width_str(mut vm, output[i], ctx.use_colors)
+        data_len.push(w)
+        total_len += w + sep_space
+        if max_len < w { max_len = w }
+    }
+    let actual_max = max_len + sep_space
+    if actual_max.to_f64() * 3.0 + ctx.indent.to_f64() >= ctx.break_length { return output.clone() }
+    if (total_len.to_f64() / actual_max.to_f64()) <= 5.0 && max_len > 6 { return output.clone() }
+    let avg_bias = std.f64.sqrt(actual_max.to_f64() - total_len.to_f64() / output.len().to_f64())
+    let biased_max = actual_max.to_f64() - 3.0 - avg_bias
+    if biased_max < 1.0 { biased_max = 1.0 }
+    let c1 = (std.f64.sqrt(2.5 * biased_max * out_len.to_f64()) / biased_max).round()
+    let c2 = ((ctx.break_length - ctx.indent.to_f64()) / actual_max.to_f64()).floor()
+    let c3 = ctx.compact * 4.0
+    let cols_f = c1
+    if c2 < cols_f { cols_f = c2 }
+    if c3 < cols_f { cols_f = c3 }
+    if 15.0 < cols_f { cols_f = 15.0 }
+    if cols_f <= 1.0 || std.f64.is_nan(cols_f) { return output.clone() }
+    let cols = cols_f.to_u64()
+    let col_max: Vec<u64> = []
+    for c in 0..cols {
+        let lm: u64 = 0
+        let j = c
+        while j < output.len() {
+            if j < data_len.len() && data_len[j] > lm { lm = data_len[j] }
+            j += cols
+        }
+        col_max.push(lm + sep_space)
+    }
+    let pad_start = inspect_is_num_or_big_elems(vm, value, output.len())
+    let tmp: Vec<str> = []
+    let i: u64 = 0
+    while i < out_len {
+        let limit = i + cols
+        if limit > out_len { limit = out_len }
+        let line = ""
+        let j = i
+        while j + 1 < limit {
+            let item = output[j].clone()
+            let want = col_max[j - i] + item.len() - data_len[j]
+            let cell = "${item}, "
+            let pad = if want > cell.len() { want - cell.len() } else { 0 }
+            if pad_start { line.push(inspect_spaces(pad)); line.push(cell) }
+            else { line.push(cell); line.push(inspect_spaces(pad)) }
+            j += 1
+        }
+        let last_item = output[j].clone()
+        if pad_start {
+            let want = col_max[j - i] + last_item.len() - data_len[j] - sep_space
+            let pad = if want > last_item.len() { want - last_item.len() } else { 0 }
+            line.push(inspect_spaces(pad))
+        }
+        line.push(last_item)
+        tmp.push(line)
+        i += cols
+    }
+    if has_more { tmp.push(output[out_len].clone()) }
+    tmp
+}
+
+priv fn inspect_reduce(mut vm: Vm, ctx: InspectCtx, output: Vec<str>, base: str, b_open: str, b_close: str, extras_type: i32, recurse_times: i64, value: Slot) -> str needs { std.sys.Clock } {
+    if !ctx.compact_true {
+        if ctx.compact >= 1.0 {
+            let entries = output.len()
+            let grouped = if extras_type == INSPECT_ARR_EXTRAS_TYPE && entries > 6 { inspect_group_array(mut vm, ctx, output, value) } else { output }
+            if (ctx.current_depth - recurse_times).to_f64() < ctx.compact && entries == grouped.len() {
+                let start = grouped.len().to_i64() + ctx.indent.to_i64() + b_open.len().to_i64() + base.len().to_i64() + 10
+                if inspect_is_below_break(ctx, grouped, start, base) {
+                    let joined = inspect_join(grouped, ", ")
+                    if !joined.contains("\n") {
+                        return if base.is_empty() { "${b_open} ${joined} ${b_close}" } else { "${base} ${b_open} ${joined} ${b_close}" }
+                    }
+                }
+            }
+            let ind = "\n${inspect_spaces(ctx.indent)}"
+            let body = inspect_join(grouped, ",${ind}  ")
+            return if base.is_empty() { "${b_open}${ind}  ${body}${ind}${b_close}" } else { "${base} ${b_open}${ind}  ${body}${ind}${b_close}" }
+        }
+        let ind = "\n${inspect_spaces(ctx.indent)}"
+        let body = inspect_join(output, ",${ind}  ")
+        return if base.is_empty() { "${b_open}${ind}  ${body}${ind}${b_close}" } else { "${base} ${b_open}${ind}  ${body}${ind}${b_close}" }
+    }
+    if inspect_is_below_break(ctx, output, 0, base) {
+        let mid = if base.is_empty() { "" } else { " ${base}" }
+        return "${b_open}${mid} ${inspect_join(output, ", ")} ${b_close}"
+    }
+    let ind = inspect_spaces(ctx.indent)
+    let ln = if base.is_empty() && b_open.len() == 1 { " " } else { "${if base.is_empty() { "" } else { " ${base}" }}\n${ind}  " }
+    "${b_open}${ln}${inspect_join(output, ",\n${ind}  ")} ${b_close}"
+}
+
+priv fn str_utf16_to_utf8(units: [u16]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1 < units.len() {
+            let lo = units[i + 1]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                let cp = 0x10000u32 + ((u.to_u32() - 0xD800u32) << 10u32) + (lo.to_u32() - 0xDC00u32)
+                inspect_push_utf8_cp(mut out, cp)
+                i += 2
+                continue
+            }
+        }
+        if u >= 0xD800u16 && u <= 0xDFFFu16 {
+            inspect_push_utf8_cp(mut out, 0xFFFDu32)
+        } else {
+            inspect_push_utf8_cp(mut out, u.to_u32())
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn inspect_push_str_units(mut out: Vec<u16>, s: str) {
+    let all_ascii = true
+    for i in 0..s.len() { if s.byte(i) >= 128u8 { all_ascii = false; break } }
+    if all_ascii {
+        for i in 0..s.len() { out.push(s.byte(i).to_u16()) }
+        return
+    }
+    for u in str_utf8_to_utf16(s) { out.push(u) }
+}
+
+priv fn inspect_push_slot_units(mut vm: Vm, mut out: Vec<u16>, s: Slot) {
+    if val_is_str(s) {
+        str_append_units_fast(vm.strs, val_as_id(s), mut out)
+    }
+}
+
+priv fn inspect_format_num_plain(x: f64, sep: bool) -> str {
+    if !sep {
+        if x.to_bits() == 0x8000_0000_0000_0000u64 { return "-0" }
+        return val_f64_to_str(x)
+    }
+    let s = if x.to_bits() == 0x8000_0000_0000_0000u64 { "-0" } else { val_f64_to_str(x) }
+    if !std.f64.is_finite(x) || std.f64.is_nan(x) { return s }
+    if x.trunc() == x {
+        if s.contains("e") { return s }
+        return inspect_num_sep(s)
+    }
+    let dot = inspect_str_index_of(s, ".", 0)
+    if dot < 0 { return s }
+    let d = dot.to_u64()
+    "${inspect_num_sep(s[0..d].clone())}.${inspect_num_sep_frac(s[d + 1..s.len()].clone())}"
+}
+
+priv fn inspect_format_big_plain(vm: Vm, b: Slot, sep: bool) -> str {
+    let raw = big_to_str(vm.heap.bigints[val_as_id(b).to_u64()].clone(), 10u32)
+    if sep { "${inspect_num_sep(raw)}n" } else { "${raw}n" }
+}
+
+priv fn inspect_opt_num_sep(mut vm: Vm, opts: Slot) -> Option<bool> needs { Js } {
+    if val_is_obj(opts) {
+        let v = js_get(mut vm, opts, "numericSeparator") ?? return .None
+        if !val_is_nullish(v) { return .Some(ops_truthy(vm, v)) }
+    }
+    let defs = js_kept(mut vm, "inspect defaults")
+    if val_is_obj(defs) {
+        let v = js_get(mut vm, defs, "numericSeparator") ?? return .None
+        return .Some(ops_truthy(vm, v))
+    }
+    .Some(false)
+}
+
+priv fn inspect_try_stringify(mut vm: Vm, arg: Slot) -> Option<u32> needs { Js } {
+    let props: Vec<u32> = []
+    let made = bi_json_stringify_value(mut vm, arg, SLOT_UNDEF, false, props, false, "", 1000u32, true)
+    if made is .Some(id) { return .Some(id) }
+    let err = js_catch(mut vm) ?? return .None
+    if val_is_obj(err) && vm_obj_kind(vm, val_as_id(err)) == KIND_ERROR {
+        let name = js_get(mut vm, err, "name") ?? return .None
+        let msg = js_get(mut vm, err, "message") ?? return .None
+        let is_type = val_is_str(name) && str_get_utf8(vm.strs, val_as_id(name)) == "TypeError"
+        let msg_str = if val_is_str(msg) { str_get_utf8(vm.strs, val_as_id(msg)) } else { "" }
+        let line = inspect_split_lines(msg_str)[0].clone()
+        if is_type && (line.contains("circular") || line.contains("Converting circular")) {
+            return .Some(str_intern(mut vm.strs, "[Circular]"))
+        }
+    }
+    vm_throw(mut vm, err)
+    .None
+}
+
+priv fn inspect_parse_int_arg(mut vm: Vm, arg: Slot) -> Option<f64> needs { Js } {
+    if val_is_sym(arg) { return .Some(std.f64.NAN) }
+    let s = ops_to_string(mut vm, arg) ?? return .None
+    let parsed = bi_core_parse_int_text(str_get_utf8(vm.strs, s), .None)
+    .Some(val_as_num(parsed))
+}
+
+priv fn inspect_parse_float_arg(mut vm: Vm, arg: Slot) -> Option<f64> needs { Js } {
+    if val_is_sym(arg) { return .Some(std.f64.NAN) }
+    let s = ops_to_string(mut vm, arg) ?? return .None
+    let parsed = bi_core_parse_float_text(str_get_utf8(vm.strs, s))
+    .Some(val_as_num(parsed))
+}
+
+priv fn inspect_clone_opts_with(mut vm: Vm, base: Slot, extra: Vec<(str, Slot)>) -> Option<Slot> needs { Js } {
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    if val_is_obj(base) {
+        let keys = ops_own_keys_full(mut vm, val_as_id(base), false, false) ?? return .None
+        for pk in keys {
+            let v = js_get_key(mut vm, base, pk.key, pk.is_sym) ?? return .None
+            obj_define_prop(mut vm.heap, out, pk.key, pk.is_sym, v, PROP_DEFAULT)
+        }
+    }
+    for (k, v) in extra {
+        obj_define_prop(mut vm.heap, out, str_intern(mut vm.strs, k), false, v, PROP_DEFAULT)
+    }
+    .Some(val_obj(out))
+}
+
+priv fn inspect_format_specifier(mut vm: Vm, code: u16, arg: Slot, opts: Slot) -> Option<Option<u32>> needs { Js } {
+    if code == 115u16 { // 's'
+        if val_is_num(arg) {
+            let sep = inspect_opt_num_sep(mut vm, opts) ?? return .None
+            return .Some(.Some(str_alloc(mut vm.strs, inspect_format_num_plain(val_as_num(arg), sep))))
+        }
+        if val_is_big(arg) {
+            let sep = inspect_opt_num_sep(mut vm, opts) ?? return .None
+            return .Some(.Some(str_alloc(mut vm.strs, inspect_format_big_plain(vm, arg, sep))))
+        }
+        if !val_is_obj(arg) || !inspect_has_builtin_to_string(mut vm, arg) {
+            let id = if val_is_sym(arg) { str_alloc(mut vm.strs, vm_sym_text(vm, val_as_id(arg))) } else { ops_to_string(mut vm, arg) ?? return .None }
+            return .Some(.Some(id))
+        }
+        let s_opts = inspect_clone_opts_with(mut vm, opts, [("compact", val_int(3)), ("colors", SLOT_FALSE), ("depth", val_int(0))]) ?? return .None
+        let res = inspect_value_entry(mut vm, [arg, s_opts]) ?? return .None
+        return .Some(.Some(res))
+    }
+    if code == 106u16 { // 'j'
+        let res = inspect_try_stringify(mut vm, arg) ?? return .None
+        return .Some(.Some(res))
+    }
+    if code == 100u16 { // 'd'
+        if val_is_big(arg) {
+            let sep = inspect_opt_num_sep(mut vm, opts) ?? return .None
+            return .Some(.Some(str_alloc(mut vm.strs, inspect_format_big_plain(vm, arg, sep))))
+        }
+        let n = if val_is_sym(arg) { std.f64.NAN } else { ops_to_number(mut vm, arg) ?? return .None }
+        let sep = inspect_opt_num_sep(mut vm, opts) ?? return .None
+        return .Some(.Some(str_alloc(mut vm.strs, inspect_format_num_plain(n, sep))))
+    }
+    if code == 105u16 { // 'i'
+        if val_is_big(arg) {
+            let sep = inspect_opt_num_sep(mut vm, opts) ?? return .None
+            return .Some(.Some(str_alloc(mut vm.strs, inspect_format_big_plain(vm, arg, sep))))
+        }
+        let n = inspect_parse_int_arg(mut vm, arg) ?? return .None
+        let sep = inspect_opt_num_sep(mut vm, opts) ?? return .None
+        return .Some(.Some(str_alloc(mut vm.strs, inspect_format_num_plain(n, sep))))
+    }
+    if code == 102u16 { // 'f'
+        let n = inspect_parse_float_arg(mut vm, arg) ?? return .None
+        let sep = inspect_opt_num_sep(mut vm, opts) ?? return .None
+        return .Some(.Some(str_alloc(mut vm.strs, inspect_format_num_plain(n, sep))))
+    }
+    if code == 79u16 { // 'O'
+        let res = inspect_value_entry(mut vm, [arg, opts]) ?? return .None
+        return .Some(.Some(res))
+    }
+    if code == 111u16 { // 'o'
+        let o_opts = inspect_clone_opts_with(mut vm, opts, [("showHidden", SLOT_TRUE), ("showProxy", SLOT_TRUE), ("depth", val_int(4))]) ?? return .None
+        let res = inspect_value_entry(mut vm, [arg, o_opts]) ?? return .None
+        return .Some(.Some(res))
+    }
+    if code == 99u16 { return .Some(.Some(ATOM_EMPTY)) } // 'c'
+    .Some(.None)
+}
+
+priv fn inspect_format_args(mut vm: Vm, opts: Slot, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    if args.is_empty() { return .Some(val_str(ATOM_EMPTY)) }
+    let first = args[0]
+    let a: u64 = 0
+    let out: Vec<u16> = []
+    let join_space = false
+    if val_is_str(first) {
+        if args.len() == 1 { return .Some(first) }
+        let fid = val_as_id(first)
+        let funits = str_to_utf16(vm.strs, fid)
+        let last_pos: u64 = 0
+        let i: u64 = 0
+        while i + 1 < funits.len() {
+            if funits[i] == 37u16 {
+                let next_c = funits[i + 1]
+                if a + 1 < args.len() {
+                    if next_c == 37u16 {
+                        for k in last_pos..i + 1 { out.push(funits[k]) }
+                        last_pos = i + 2
+                        i += 2
+                        continue
+                    }
+                    let handled = inspect_format_specifier(mut vm, next_c, args[a + 1], opts) ?? return .None
+                    if handled is .Some(res_id) {
+                        a += 1
+                        for k in last_pos..i { out.push(funits[k]) }
+                        str_append_units_fast(vm.strs, res_id, mut out)
+                        last_pos = i + 2
+                        i += 2
+                        continue
+                    }
+                } else if next_c == 37u16 {
+                    for k in last_pos..i + 1 { out.push(funits[k]) }
+                    last_pos = i + 2
+                    i += 2
+                    continue
+                }
+                i += 2
+                continue
+            }
+            i += 1
+        }
+        if last_pos != 0 {
+            a += 1
+            join_space = true
+            for k in last_pos..funits.len() { out.push(funits[k]) }
+        }
+    }
+    while a < args.len() {
+        let v = args[a]
+        if join_space { out.push(32u16) }
+        if val_is_str(v) {
+            str_append_units_fast(vm.strs, val_as_id(v), mut out)
+        } else {
+            let formatted = inspect_value_entry(mut vm, [v, opts]) ?? return .None
+            str_append_units_fast(vm.strs, formatted, mut out)
+        }
+        join_space = true
+        a += 1
+    }
+    .Some(val_str(str_alloc_utf16(mut vm.strs, move out)))
+}

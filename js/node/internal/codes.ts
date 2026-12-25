@@ -1,5 +1,4 @@
 // Node's errors and the checks that throw them, in Blood: pkg/bless/src/lib/errors.blood.
-import { inspect } from "node:internal/inspect";
 
 interface NodeError extends Error { code: string }
 type ErrorClass = new (...args: unknown[]) => NodeError;
@@ -22,7 +21,7 @@ interface Native {
 export const {
   errorClass, fail, coded, determineSpecificType, AbortError, ErrnoException, convertToValidSignal, isInt32, isUint32, normalizeEncoding, validateString, validateNumber,
   validateInteger, validateInt32, validateUint32, validateBoolean, validateFunction, validateObject, validateArray, validateOneOf, validateBuffer, validateAbortSignal,
-}: Native = __ps_lib("errors", undefined, (value: unknown, options: object) => inspect(value, options)) as Native;
+}: Native = __ps_lib("errors") as Native;
 
 /// Every error that something here throws, by its code: a function that makes one, of the class that the code has.
 export const codes = new Proxy({} as Record<string, ErrorClass>, { get: (made, code: string) => made[code] ??= errorClass(code) });
