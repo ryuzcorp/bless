@@ -51,7 +51,7 @@ interpreter.
 
 ## In a browser, a worker or another engine
 
-`./scripts/wasm.sh` builds Bless as one WebAssembly file (2.4 MB compressed). A program in it reaches only what it is given:
+`./scripts/wasm.sh` builds Bless as one WebAssembly file (2.9 MB compressed). A program in it reaches only what it is given:
 
 ```js
 import { Bless } from './js/guest/bless.mjs';
