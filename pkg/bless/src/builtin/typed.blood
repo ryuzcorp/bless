@@ -237,6 +237,12 @@ priv fn bi_typed_alloc_view(mut vm: Vm, proto: u32, store_id: u32, kind: u8, ele
     heap_alloc_typed(mut vm.heap, proto.to_i32(), store_id, kind, elem_len, byte_offset, byte_len, buffer_obj)
 }
 
+/// Lets a view without a length of its own follow the end of its buffer, if that can be resized.
+priv fn bi_typed_track(mut vm: Vm, id: u32) {
+    let at: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    vm.heap.typed_views[at].tracks = vm.heap.storages[vm.heap.typed_views[at].store_id.to_u64()].max_len != NOT_RESIZABLE
+}
+
 /// A typed array of `elem_len` zeroed elements of `kind`, with its own ArrayBuffer.
 @overflow(wrap)
 priv fn bi_typed_new_ta(mut vm: Vm, kind: u8, elem_len: u64, proto: u32) -> Option<u32> {
@@ -891,6 +897,13 @@ priv fn bi_typed_dv_method_name(t: u32, is_set: bool) -> str {
     "${p}BigUint64"
 }
 
+/// Whether a view has lost its bytes, which the program is told.
+priv fn bi_typed_dv_gone(mut vm: Vm, view: TypedViewObj, t: u32, is_set: bool) -> bool {
+    if bi_typed_view_fits(vm, view) { return false }
+    vm_throw_type(mut vm, "Cannot perform DataView.prototype.${bi_typed_dv_method_name(t, is_set)} on a detached ArrayBuffer")
+    true
+}
+
 /// One `DataView.prototype.get*`.
 priv fn bi_typed_dv_get(mut vm: Vm, t: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let id: Option<u32> = bi_typed_dv_of(vm, this_val)
@@ -902,7 +915,8 @@ priv fn bi_typed_dv_get(mut vm: Vm, t: u32, this_val: Slot, args: Vec<Slot>) -> 
                 let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, view_id)
                 if view_opt is .Some(view) {
                     let width: u64 = bi_typed_dv_width(t)
-                    if at0 + width > view.byte_len || !bi_typed_view_fits(vm, view) {
+                    if bi_typed_dv_gone(mut vm, view, t, false) { return SLOT_UNDEF }
+                    if at0 + width > view.byte_len {
                         vm_throw_range(mut vm, "Offset is outside the bounds of the DataView")
                         return SLOT_UNDEF
                     }
@@ -936,7 +950,8 @@ priv fn bi_typed_dv_set(mut vm: Vm, t: u32, this_val: Slot, args: Vec<Slot>) -> 
                     let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, view_id)
                     if view_opt is .Some(view) {
                         let width: u64 = bi_typed_dv_width(t)
-                        if at0 + width > view.byte_len || !bi_typed_view_fits(vm, view) {
+                        if bi_typed_dv_gone(mut vm, view, t, true) { return SLOT_UNDEF }
+                        if at0 + width > view.byte_len {
                             vm_throw_range(mut vm, "Offset is outside the bounds of the DataView")
                             return SLOT_UNDEF
                         }
@@ -985,6 +1000,16 @@ priv fn bi_typed_dv_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slo
             let offset: u64 = off.to_u64()
             let li: Option<(bool, f64)> = bi_typed_arg_integer(mut vm, args, 2u64)
             if li is .Some(lp) {
+                // `new.target` may have changed the buffer when it was asked for its prototype.
+                avail = vm.heap.storages[sid.to_u64()].data.len()
+                if vm.heap.storages[sid.to_u64()].detached {
+                    vm_throw_type(mut vm, "Cannot perform DataView on a detached ArrayBuffer")
+                    return SLOT_UNDEF
+                }
+                if offset > avail {
+                    vm_throw_range(mut vm, "Start offset ${val_f64_to_str(off)} is outside the bounds of the buffer")
+                    return SLOT_UNDEF
+                }
                 let len: f64 = if lp.0 { lp.1 } else { (avail - offset).to_f64() }
                 if len < 0.0f64 || offset.to_f64() + len > avail.to_f64() {
                     let bad: str = "Invalid DataView length ${val_f64_to_str(len)}"
@@ -993,6 +1018,7 @@ priv fn bi_typed_dv_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slo
                 }
                 let blen: u64 = len.to_u64()
                 let vid: u32 = bi_typed_alloc_view(mut vm, dv_proto, sid, ELEM_DATA_VIEW, blen, offset, blen, bobj.to_i32())
+                if !lp.0 { bi_typed_track(mut vm, vid) }
                 return val_obj(vid)
             }
             return SLOT_UNDEF
@@ -1016,11 +1042,19 @@ priv fn bi_typed_ab_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slo
         let want: f64 = if np.0 { np.1 } else { 0.0f64 }
         let idx: Option<u64> = bi_typed_to_index(mut vm, want, "array buffer length")
         if idx is .Some(len) {
+            let nt: Slot = ops_take_new_target(mut vm)
+            let most: u64 = bi_typed_max_option(mut vm, args) ?? return SLOT_UNDEF
+            if most < len {
+                vm_throw_range(mut vm, "Invalid array buffer max length")
+                return SLOT_UNDEF
+            }
+            vm.pending_new_target = nt
             let ab_sub: Option<u32> = ops_take_new_target_proto(mut vm, vm.protos.array_buffer_proto)
             if ab_sub is .None { return SLOT_UNDEF }
             let ab_proto: u32 = if ab_sub is .Some(id) { id } else { vm.protos.array_buffer_proto }
             let made: Option<(u32, u32)> = bi_typed_alloc_buffer(mut vm, len)
             if made is .Some(pair) {
+                vm.heap.storages[pair.0.to_u64()].max_len = most
                 if ab_proto != vm.protos.array_buffer_proto {
                     vm.heap.objs[pair.1.to_u64()].proto = ab_proto.to_i32()
                 }
@@ -1030,6 +1064,50 @@ priv fn bi_typed_ab_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slo
         }
         return SLOT_UNDEF
     }
+    SLOT_UNDEF
+}
+
+/// `maxByteLength` of the options of `new ArrayBuffer`, or `NOT_RESIZABLE`.
+priv fn bi_typed_max_option(mut vm: Vm, args: Vec<Slot>) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if args.len() < 2u64 || !val_is_obj(args[1]) { return .Some(NOT_RESIZABLE) }
+    let given: Slot = js_get(mut vm, args[1], "maxByteLength") ?? return .None
+    if val_is_undef(given) { return .Some(NOT_RESIZABLE) }
+    let most: u64 = bi_typed_to_index(mut vm, ops_to_number(mut vm, given) ?? return .None, "array buffer max length") ?? return .None
+    if most > vm.limits.max_array_length {
+        vm_throw_range(mut vm, "Array buffer allocation failed")
+        return .None
+    }
+    .Some(most)
+}
+
+/// The bytes of `this`, which must be a buffer.
+priv fn bi_typed_ab_of(mut vm: Vm, this_val: Slot, name: str) -> Option<u64> {
+    if bi_typed_array_buffer_of(vm, this_val) is .Some(id) { return .Some(vm.heap.objs[id.to_u64()].payload.to_u64()) }
+    vm_throw_type(mut vm, "Method ArrayBuffer.prototype.${name} called on incompatible receiver ${ops_describe(vm, this_val)}")
+    .None
+}
+
+/// `ArrayBuffer.prototype.resize(length)`.
+priv fn bi_typed_ab_resize(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let at: u64 = bi_typed_ab_of(mut vm, this_val, "resize") ?? return SLOT_UNDEF
+    let most: u64 = vm.heap.storages[at].max_len
+    if most == NOT_RESIZABLE {
+        vm_throw_type(mut vm, "Method ArrayBuffer.prototype.resize called on incompatible receiver ${ops_describe(vm, this_val)}")
+        return SLOT_UNDEF
+    }
+    let wanted: (bool, f64) = bi_typed_arg_number(mut vm, args, 0u64) ?? return SLOT_UNDEF
+    let len: u64 = bi_typed_to_index(mut vm, if wanted.0 { wanted.1 } else { 0.0 }, "array buffer length") ?? return SLOT_UNDEF
+    if vm.heap.storages[at].detached {
+        vm_throw_type(mut vm, "Cannot perform ArrayBuffer.prototype.resize on a detached ArrayBuffer")
+        return SLOT_UNDEF
+    }
+    if len > most {
+        vm_throw_range(mut vm, "ArrayBuffer.prototype.resize: Invalid length parameter")
+        return SLOT_UNDEF
+    }
+    let had: u64 = vm.heap.storages[at].data.len()
+    if len > had && !bi_typed_charge(mut vm, len - had) { return SLOT_UNDEF }
+    heap_resize_storage(mut vm.heap, at.to_u32(), len)
     SLOT_UNDEF
 }
 
@@ -1111,19 +1189,27 @@ priv fn bi_typed_ab_transfer(mut vm: Vm, this_val: Slot, args: Vec<Slot>, name: 
         return SLOT_UNDEF
     }
     if len > had && !bi_typed_charge(mut vm, len - had) { return SLOT_UNDEF }
+    let most: u64 = if name == "transfer" { vm.heap.storages[at].max_len } else { NOT_RESIZABLE }
+    if len > most {
+        vm_throw_range(mut vm, "Invalid array buffer length")
+        return SLOT_UNDEF
+    }
     let bytes: Vec<u8> = std.mem.replace(mut vm.heap.storages[at].data, [])
     vm.heap.storages[at].detached = true
     bytes.resize_u8(len, 0u8)
-    val_obj(bi_typed_new_buffer(mut vm, move bytes).1)
+    let made: (u32, u32) = bi_typed_new_buffer(mut vm, move bytes)
+    vm.heap.storages[made.0.to_u64()].max_len = most
+    val_obj(made.1)
 }
 
-/// `ArrayBuffer.prototype.detached`.
-priv fn bi_typed_ab_detached(mut vm: Vm, this_val: Slot) -> Slot {
-    if bi_typed_array_buffer_of(vm, this_val) is .Some(id) {
-        return val_bool(vm.heap.storages[vm.heap.objs[id.to_u64()].payload.to_u64()].detached)
-    }
-    vm_throw_type(mut vm, "Method ArrayBuffer.prototype.detached called on incompatible receiver ${ops_describe(vm, this_val)}")
-    SLOT_UNDEF
+/// `detached`, `maxByteLength` and `resizable` of `ArrayBuffer.prototype`.
+priv fn bi_typed_ab_state(mut vm: Vm, which: i64, this_val: Slot) -> Slot {
+    let at: u64 = bi_typed_ab_of(mut vm, this_val, if which == 0 { "detached" } else if which == 1 { "maxByteLength" } else { "resizable" }) ?? return SLOT_UNDEF
+    let most: u64 = vm.heap.storages[at].max_len
+    let gone: bool = vm.heap.storages[at].detached
+    if which == 0 { return val_bool(gone) }
+    if which == 2 { return val_bool(most != NOT_RESIZABLE) }
+    if gone { val_int(0) } else { val_num((if most == NOT_RESIZABLE { vm.heap.storages[at].data.len() } else { most }).to_f64()) }
 }
 
 /// The `[Symbol.toStringTag]` getter: its implementation word is the tag's StrId.
@@ -1338,7 +1424,13 @@ priv fn bi_typed_ta_over_buffer(mut vm: Vm, kind: u8, proto: u32, bobj: u32, arg
                 }
                 e
             } else {
-                if avail % esz != 0u64 {
+                avail = vm.heap.storages[sid.to_u64()].data.len()
+                if offset > avail {
+                    vm_throw_range(mut vm, "Start offset ${val_f64_to_str(off)} is outside the bounds of the buffer")
+                    return SLOT_UNDEF
+                }
+                avail -= offset
+                if avail % esz != 0u64 && vm.heap.storages[sid.to_u64()].max_len == NOT_RESIZABLE {
                     let badm: str = "byte length of ${bi_typed_kind_name(kind)} should be a multiple of $esz"
                     vm_throw_range(mut vm, badm)
                     return SLOT_UNDEF
@@ -1346,6 +1438,7 @@ priv fn bi_typed_ta_over_buffer(mut vm: Vm, kind: u8, proto: u32, bobj: u32, arg
                 avail / esz
             }
             let vid: u32 = bi_typed_alloc_view(mut vm, proto, sid, kind, elem_len, offset, elem_len * esz, bobj.to_i32())
+            if !lp.0 { bi_typed_track(mut vm, vid) }
             return val_obj(vid)
         }
         return SLOT_UNDEF
@@ -1452,15 +1545,15 @@ priv fn bi_typed_ta_getter(mut vm: Vm, which: u32, this_val: Slot) -> Slot {
                 return val_obj(view.buffer_obj.to_u64().to_u32())
             }
             if which == 1u32 {
-                if vm.heap.storages[view.store_id.to_u64()].detached { return val_num(0.0f64) }
+                if !bi_typed_view_fits(vm, view) { return val_num(0.0f64) }
                 return val_num(view.byte_len.to_f64())
             }
             if which == 2u32 {
-                if vm.heap.storages[view.store_id.to_u64()].detached { return val_num(0.0f64) }
+                if !bi_typed_view_fits(vm, view) { return val_num(0.0f64) }
                 return val_num(view.byte_offset.to_f64())
             }
             if which == 3u32 {
-                if vm.heap.storages[view.store_id.to_u64()].detached { return val_num(0.0f64) }
+                if !bi_typed_view_fits(vm, view) { return val_num(0.0f64) }
                 return val_num(view.elem_len.to_f64())
             }
             return val_str(str_intern(mut vm.strs, bi_typed_kind_name(view.elem_kind)))
@@ -1814,10 +1907,10 @@ priv fn bi_typed_ta_method(mut vm: Vm, op: u32, this_val: Slot, args: Vec<Slot>)
     if found is .Some(id) {
         let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
         if view_opt is .Some(view) {
-            if !bi_typed_attached(mut vm, view, bi_typed_method_name(op)) { return SLOT_UNDEF }
+            if op != 2u32 && !bi_typed_attached(mut vm, view, bi_typed_method_name(op)) { return SLOT_UNDEF }
             let out: Slot = bi_typed_ta_method_view(mut vm, op, this_val, id, view, args)
-            // Reading the arguments of `slice`, `fill` and `copyWithin` may have detached it.
-            if (op == 1u32 || op == 4u32 || op == 10u32) && !vm.has_exception && !bi_typed_attached(mut vm, view, bi_typed_method_name(op)) { return SLOT_UNDEF }
+            // Reading the arguments of `fill` may have detached it.
+            if op == 4u32 && !vm.has_exception && !bi_typed_attached(mut vm, bi_typed_view_of(vm, id) ?? view, bi_typed_method_name(op)) { return SLOT_UNDEF }
             return out
         }
     }
@@ -1826,7 +1919,7 @@ priv fn bi_typed_ta_method(mut vm: Vm, op: u32, this_val: Slot, args: Vec<Slot>)
 
 /// Whether the buffer of `view` still has its bytes, or a TypeError.
 priv fn bi_typed_attached(mut vm: Vm, view: TypedViewObj, name: str) -> bool {
-    if !vm.heap.storages[view.store_id.to_u64()].detached { return true }
+    if bi_typed_view_fits(vm, view) { return true }
     vm_throw_type(mut vm, "Cannot perform %TypedArray%.prototype.${name} on a detached ArrayBuffer")
     false
 }
@@ -1854,7 +1947,19 @@ priv fn bi_typed_ta_method_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, vi
         if r is .Some(rp) {
             let first: u64 = rp.0
             let last: u64 = if rp.1 > first { rp.1 } else { first }
-            return bi_typed_ta_slice_copy(mut vm, id, view, first, last - first)
+            // The arguments may have changed the buffer: what is still there is copied, and the rest is zero.
+            let now: TypedViewObj = bi_typed_view_of(vm, id) ?? view
+            if last > first && !bi_typed_attached(mut vm, now, "slice") { return SLOT_UNDEF }
+            let made: Option<u32> = bi_typed_new_like(mut vm, id, kind, last - first)
+            if made is .Some(dest) {
+                let end: u64 = if last < now.elem_len { last } else { now.elem_len }
+                if end > first {
+                    let dv: TypedViewObj = bi_typed_view_of(vm, dest) ?? return SLOT_UNDEF
+                    bi_typed_copy_bytes(mut vm, dv.store_id.to_u64(), dv.byte_offset, now.store_id.to_u64(), now.byte_offset + first * esz, (end - first) * esz)
+                }
+                return val_obj(dest)
+            }
+            return SLOT_UNDEF
         }
         return SLOT_UNDEF
     }
@@ -1865,7 +1970,21 @@ priv fn bi_typed_ta_method_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, vi
             let last2: u64 = if rp2.1 > first2 { rp2.1 } else { first2 }
             let count: u64 = last2 - first2
             let proto2: u32 = vm.heap.objs[id.to_u64()].proto.to_u32()
-            let vid: u32 = bi_typed_alloc_view(mut vm, proto2, view.store_id, kind, count, view.byte_offset + first2 * esz, count * esz, view.buffer_obj)
+            // As the constructor does it over the buffer as it is now.
+            let room: u64 = vm.heap.storages[sid].data.len()
+            let from_byte: u64 = view.byte_offset + first2 * esz
+            if vm.heap.storages[sid].detached {
+                vm_throw_type(mut vm, "Cannot perform %TypedArray%.prototype.subarray on a detached ArrayBuffer")
+                return SLOT_UNDEF
+            }
+            let follows: bool = view.tracks && (args.len() < 2u64 || val_is_undef(args[1]))
+            if from_byte > room || !follows && count * esz > room - from_byte {
+                vm_throw_range(mut vm, "Invalid typed array length: ${count}")
+                return SLOT_UNDEF
+            }
+            if follows { count = (room - from_byte) / esz }
+            let vid: u32 = bi_typed_alloc_view(mut vm, proto2, view.store_id, kind, count, from_byte, count * esz, view.buffer_obj)
+            if follows { bi_typed_track(mut vm, vid) }
             bi_typed_flag_like(mut vm, id, vid)
             return val_obj(vid)
         }
@@ -2035,20 +2154,26 @@ priv fn bi_typed_ta_method_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, vi
             let val2: Slot = if args.len() > 1u64 { args[1] } else { SLOT_UNDEF }
             let bits2: Option<u64> = bi_typed_slot_to_bits(mut vm, kind, val2)
             if bits2 is .Some(b2) {
-                if !std.f64.is_finite(act_idx) || act_idx < 0.0f64 || act_idx >= n.to_f64() {
+                // The index counts for the array as it is after the arguments, which may have changed its buffer.
+                let now: TypedViewObj = bi_typed_view_of(vm, id) ?? view
+                let live: u64 = if bi_typed_view_fits(vm, now) { now.elem_len } else { 0u64 }
+                if !std.f64.is_finite(act_idx) || act_idx < 0.0f64 || act_idx >= live.to_f64() {
                     vm_throw_range(mut vm, "Invalid typed array index")
                     return SLOT_UNDEF
                 }
                 let idx: u64 = act_idx.to_u64()
-                let copy3: Slot = bi_typed_ta_slice_copy(mut vm, id, view, 0u64, n)
-                if val_is_obj(copy3) {
-                    let cid3: u32 = val_as_id(copy3)
-                    let copt3: Option<TypedViewObj> = bi_typed_view_of(vm, cid3)
-                    if copt3 is .Some(cv3) {
-                        bi_typed_store_bits(mut vm, cv3.store_id.to_u64(), cv3.byte_offset + idx * esz, kind, b2)
-                        return copy3
-                    }
+                let made3: u32 = bi_typed_new_like(mut vm, id, kind, n) ?? return SLOT_UNDEF
+                let cv3: TypedViewObj = bi_typed_view_of(vm, made3) ?? return SLOT_UNDEF
+                let k: u64 = 0u64
+                while k < n {
+                    if k == idx {
+                        bi_typed_store_bits(mut vm, cv3.store_id.to_u64(), cv3.byte_offset + k * esz, kind, b2)
+                    } else if k < live {
+                        bi_typed_copy_bytes(mut vm, cv3.store_id.to_u64(), cv3.byte_offset + k * esz, sid, now.byte_offset + k * esz, esz)
+                    } else if !bi_typed_set_elem(mut vm, made3, k, SLOT_UNDEF) { return SLOT_UNDEF }
+                    k += 1u64
                 }
+                return val_obj(made3)
             }
         }
         return SLOT_UNDEF
@@ -2062,6 +2187,12 @@ priv fn bi_typed_ta_method_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, vi
             let count: u64 = if end > start { end - start } else { 0u64 }
             let room: u64 = n - target
             let take: u64 = if count < room { count } else { room }
+            // The arguments may have changed the buffer: the copy stays within what is there now.
+            let now: TypedViewObj = bi_typed_view_of(vm, id) ?? view
+            if take > 0u64 && !bi_typed_attached(mut vm, now, "copyWithin") { return SLOT_UNDEF }
+            let live: u64 = now.elem_len
+            if target + take > live { take = if live > target { live - target } else { 0u64 } }
+            if start + take > live { take = if live > start { live - start } else { 0u64 } }
             if take > 0u64 {
                 bi_typed_copy_within_store(mut vm, sid, view.byte_offset + target * esz, view.byte_offset + start * esz, take * esz)
             }
@@ -2093,7 +2224,9 @@ priv fn bi_typed_ta_method_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, vi
             }
             let start: u64 = if from < 0.0f64 { bi_typed_relative(true, from, n, 0u64) } else { from.to_u64() }
             let same_zero: bool = op == 13u32
+            if same_zero && val_is_undef(needle) && start < n && bi_typed_ta_len(vm, id) < n { return val_bool(true) }
             let hit: i64 = bi_typed_index_of_from(mut vm, id, kind, needle, start, same_zero)
+            if hit >= n.to_i64() { hit = -1i64 }
             if op == 13u32 { return val_bool(hit >= 0i64) }
             return val_num(hit.to_f64())
         }
@@ -2174,8 +2307,8 @@ priv fn bi_typed_reduce(mut vm: Vm, id: u32, this_val: Slot, args: Vec<Slot>, ri
             i -= 1u64
             vm_release(mut vm, held)
             vm_hold(mut vm, acc)
-            let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
-            if e is .Some(v) {
+            let v: Slot = bi_typed_get_elem_default(mut vm, id, i)
+            {
                 argv[0] = acc
                 argv[1] = v
                 argv[2] = val_num(i.to_f64())
@@ -2192,8 +2325,8 @@ priv fn bi_typed_reduce(mut vm: Vm, id: u32, this_val: Slot, args: Vec<Slot>, ri
     while i2 < n {
         vm_release(mut vm, held)
         vm_hold(mut vm, acc)
-        let e2: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i2)
-        if e2 is .Some(v2) {
+        let v2: Slot = bi_typed_get_elem_default(mut vm, id, i2)
+        {
             argv[0] = acc
             argv[1] = v2
             argv[2] = val_num(i2.to_f64())
@@ -2230,8 +2363,8 @@ priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, 
     if op == 2u32 {
         let i: u64 = 0
         while i < n {
-            let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
-            if e is .Some(v) {
+            let v: Slot = bi_typed_get_elem_default(mut vm, id, i)
+            {
                 argv[0] = v
                 argv[1] = val_num(i.to_f64())
                 let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)
@@ -2249,8 +2382,8 @@ priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, 
         if made is .Some(dest) {
             let i: u64 = 0
             while i < n {
-                let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
-                if e is .Some(v) {
+                let v: Slot = bi_typed_get_elem_default(mut vm, id, i)
+                {
                     argv[0] = v
                     argv[1] = val_num(i.to_f64())
                     let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)
@@ -2273,8 +2406,8 @@ priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, 
         let kept: Vec<Slot> = []
         let i: u64 = 0
         while i < n {
-            let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
-            if e is .Some(v) {
+            let v: Slot = bi_typed_get_elem_default(mut vm, id, i)
+            {
                 argv[0] = v
                 argv[1] = val_num(i.to_f64())
                 let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)
@@ -2298,8 +2431,8 @@ priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, 
     if op == 3u32 {
         let i: u64 = 0
         while i < n {
-            let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
-            if e is .Some(v) {
+            let v: Slot = bi_typed_get_elem_default(mut vm, id, i)
+            {
                 argv[0] = v
                 argv[1] = val_num(i.to_f64())
                 let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)
@@ -2319,8 +2452,8 @@ priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, 
     if op == 4u32 {
         let i: u64 = 0
         while i < n {
-            let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
-            if e is .Some(v) {
+            let v: Slot = bi_typed_get_elem_default(mut vm, id, i)
+            {
                 argv[0] = v
                 argv[1] = val_num(i.to_f64())
                 let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)
@@ -2340,8 +2473,8 @@ priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, 
     if op == 5u32 || op == 6u32 {
         let i: u64 = 0
         while i < n {
-            let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
-            if e is .Some(v) {
+            let v: Slot = bi_typed_get_elem_default(mut vm, id, i)
+            {
                 argv[0] = v
                 argv[1] = val_num(i.to_f64())
                 let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)
@@ -2366,8 +2499,8 @@ priv fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, 
         let i: u64 = n
         while i > 0u64 {
             i -= 1u64
-            let e: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, i)
-            if e is .Some(v) {
+            let v: Slot = bi_typed_get_elem_default(mut vm, id, i)
+            {
                 argv[0] = v
                 argv[1] = val_num(i.to_f64())
                 let res: Option<Slot> = vm_call(mut vm, cb, this_arg, argv)
@@ -4809,13 +4942,15 @@ priv fn bi_typed_dv_getter(mut vm: Vm, which: u32, this_val: Slot) -> Slot {
                 return val_obj(view.buffer_obj.to_u64().to_u32())
             }
             if which == 1u32 {
-                if vm.heap.storages[view.store_id.to_u64()].detached {
+                if !bi_typed_view_fits(vm, view) && !vm.heap.storages[view.store_id.to_u64()].detached { return val_int(0) }
+                if !bi_typed_view_fits(vm, view) {
                     vm_throw_type(mut vm, "Cannot perform DataView.prototype.byteLength on a detached ArrayBuffer")
                     return SLOT_UNDEF
                 }
                 return val_num(view.byte_len.to_f64())
             }
-            if vm.heap.storages[view.store_id.to_u64()].detached {
+            if !bi_typed_view_fits(vm, view) && !vm.heap.storages[view.store_id.to_u64()].detached { return val_int(0) }
+            if !bi_typed_view_fits(vm, view) {
                 vm_throw_type(mut vm, "Cannot perform DataView.prototype.byteOffset on a detached ArrayBuffer")
                 return SLOT_UNDEF
             }
@@ -4841,6 +4976,9 @@ priv fn bi_typed_setup_array_buffer(mut vm: Vm) {
     bi_typed_method(mut vm, proto, "transfer", BI_TYPED_AB_TRANSFER, 0i64, 0u8)
     bi_typed_method(mut vm, proto, "transferToFixedLength", BI_TYPED_AB_TRANSFER, 1i64, 0u8)
     bi_typed_getter(mut vm, proto, "detached", BI_TYPED_AB_DETACHED, 0i64)
+    bi_typed_getter(mut vm, proto, "maxByteLength", BI_TYPED_AB_DETACHED, 1i64)
+    bi_typed_getter(mut vm, proto, "resizable", BI_TYPED_AB_DETACHED, 2i64)
+    bi_typed_method(mut vm, proto, "resize", BI_TYPED_AB_TRANSFER, 2i64, 1u8)
     bi_typed_tag(mut vm, proto, "ArrayBuffer")
     let nm: u32 = bi_typed_name(mut vm, "ArrayBuffer")
     let ctor: u32 = bi_typed_new_native(mut vm, fp, BI_TYPED_AB_CTOR, nm, 1u8, true, 0i64)
@@ -5159,10 +5297,11 @@ priv fn bi_typed_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot,
             return bi_typed_ab_byte_length(mut vm, this_val)
         }
         if native_id == BI_TYPED_AB_TRANSFER {
+            if data == 2i64 { return bi_typed_ab_resize(mut vm, this_val, args) }
             return bi_typed_ab_transfer(mut vm, this_val, args, if data == 0i64 { "transfer" } else { "transferToFixedLength" })
         }
         if native_id == BI_TYPED_AB_DETACHED {
-            return bi_typed_ab_detached(mut vm, this_val)
+            return bi_typed_ab_state(mut vm, data, this_val)
         }
         if native_id == BI_TYPED_AB_SLICE {
             return bi_typed_ab_slice(mut vm, this_val, args)

@@ -40,7 +40,12 @@ const _cloneAny = (root: unknown, known: Map<object, object>): unknown => {
     if (v instanceof Date) return keep(new Date(v.getTime()));
     if (v instanceof RegExp) return keep(new RegExp(v.source, v.flags));
     if (v instanceof Number || v instanceof String || v instanceof Boolean || v instanceof BigInt) return keep(Object((v as object).valueOf()));
-    if (v instanceof ArrayBuffer) return v.detached ? _refuseClone(v) : keep(v.slice(0));
+    if (v instanceof ArrayBuffer) {
+      if (v.detached) return _refuseClone(v);
+      const made = keep(v.resizable ? new ArrayBuffer(v.byteLength, { maxByteLength: v.maxByteLength }) : v.slice(0));
+      if (v.resizable) new Uint8Array(made).set(new Uint8Array(v));
+      return made;
+    }
     if (ArrayBuffer.isView(v)) {
       const buffer = clone(v.buffer) as ArrayBuffer, kind = _viewClasses[_classOf(v)];
       return keep(new (kind as new (b: ArrayBuffer, at: number, n: number) => ArrayBufferView)(buffer, v.byteOffset, v instanceof DataView ? v.byteLength : (v as Uint8Array).length));

@@ -10,10 +10,14 @@ const _ports = {
 // There is one thread, so a buffer that is shared is an ordinary one, and everything is atomic.
 // ---------------------------------------------------------------------------
 
-const _SharedArrayBuffer = class SharedArrayBuffer extends (ArrayBuffer as unknown as new (length: number) => object) {
+const _SharedArrayBuffer = class SharedArrayBuffer extends (ArrayBuffer as unknown as new (length: number, options?: { maxByteLength?: number }) => object) {
   get byteLength(): number { return _bytesIn.call(this) as number; }
-  get growable(): boolean { return false; }
-  get maxByteLength(): number { return this.byteLength; }
+  get growable(): boolean { return _canGrow.call(this) as boolean; }
+  get maxByteLength(): number { return _mostBytes.call(this) as number; }
+  grow(length?: number): void {
+    if (this.growable && Number(length) < this.byteLength) throw new RangeError("SharedArrayBuffer.prototype.grow: Invalid length parameter");
+    _resize.call(this as never, length as number);
+  }
   slice(from?: number, to?: number): SharedArrayBuffer {
     const part = _slice.call(this as never, from as number, to as number);
     const out = new SharedArrayBuffer(part.byteLength);
@@ -22,16 +26,9 @@ const _SharedArrayBuffer = class SharedArrayBuffer extends (ArrayBuffer as unkno
   }
   get [Symbol.toStringTag](): string { return "SharedArrayBuffer"; }
 };
-const _bytesIn = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")!.get!;
-const _slice = ArrayBuffer.prototype.slice;
+const [_bytesIn, _canGrow, _mostBytes] = ["byteLength", "resizable", "maxByteLength"].map((name) => Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, name)!.get!);
+const _slice = ArrayBuffer.prototype.slice, _resize = ArrayBuffer.prototype.resize;
 Object.setPrototypeOf(_SharedArrayBuffer.prototype, Object.prototype);
-
-// No buffer changes its size.
-Object.defineProperties(ArrayBuffer.prototype, {
-  resizable: { get(this: ArrayBuffer) { _bytesIn.call(this); return false; }, configurable: true },
-  maxByteLength: { get(this: ArrayBuffer) { return _bytesIn.call(this) as number; }, configurable: true },
-  resize: { value: function resize() { throw new TypeError("Method ArrayBuffer.prototype.resize called on a buffer that is not resizable"); }, writable: true, configurable: true },
-});
 
 type Whole = Int32Array;
 const _wholeOf = (view: unknown, at: unknown): number => {

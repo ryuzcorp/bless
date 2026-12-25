@@ -392,7 +392,11 @@ priv struct BytesStorage {
     data: Vec<u8>,
     detached: bool,
     buffer_obj: i32,
+    /// What `resize` may go up to, or `NOT_RESIZABLE`.
+    max_len: u64,
 }
+
+priv const NOT_RESIZABLE: u64 = 0xffff_ffff_ffff_ffffu64
 
 /// A TypedArray / DataView view over `BytesStorage` `store_id`.
 @derive(Copy)
@@ -402,6 +406,8 @@ priv struct TypedViewObj {
     byte_len: u64,
     elem_len: u64,
     elem_kind: u8,
+    /// Whether it goes to the end of its buffer, wherever that is.
+    tracks: bool,
     buffer_obj: i32,
 }
 
@@ -1133,8 +1139,24 @@ priv fn heap_alloc_storage(mut heap: Heap, proto: i32, move data: Vec<u8>) -> u3
         data: data,
         detached: false,
         buffer_obj: -1i32,
+        max_len: NOT_RESIZABLE,
     })
     heap_alloc_obj(mut heap, KIND_STORAGE, proto, idx)
+}
+
+/// Makes a buffer shorter or longer, and tells its views: they have their length at hand, so that nothing else has to
+/// think of this. One that is out of its buffer has no elements, and `bi_typed_view_fits` says no; it may come back.
+priv fn heap_resize_storage(mut heap: Heap, store: u32, len: u64) {
+    heap.storages[store.to_u64()].data.resize_u8(len, 0u8)
+    for i in 0..heap.typed_views.len() {
+        let view = heap.typed_views[i]
+        if view.store_id != store { continue }
+        let width = obj_elem_size(view.elem_kind)
+        if view.tracks { view.byte_len = if view.byte_offset > len { 0 } else { (len - view.byte_offset) / width * width } }
+        let is_inside = view.byte_offset <= len && view.byte_len <= len - view.byte_offset
+        view.elem_len = if is_inside { view.byte_len / width } else { 0 }
+        heap.typed_views[i] = view
+    }
 }
 
 /// A TypedArray/Buffer/DataView object viewing
@@ -1146,6 +1168,7 @@ priv fn heap_alloc_typed(mut heap: Heap, proto: i32, store_id: u32, elem_kind: u
         byte_len: byte_len,
         elem_len: elem_len,
         elem_kind: elem_kind,
+        tracks: false,
         buffer_obj: buffer_obj,
     })
     heap_alloc_obj(mut heap, KIND_TYPED_VIEW, proto, idx)

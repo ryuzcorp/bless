@@ -1,0 +1,44 @@
+/// `ArrayBuffer`s that change their length, and the views of them.
+namespace ps
+
+test "resizable: views follow their buffer, are out of it, and come back" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, """
+(() => {
+  const out = [], said = (run) => { try { return run() ?? 'fine'; } catch (e) { return e.name; } };
+  const buffer = new ArrayBuffer(8, { maxByteLength: 16 });
+  const all = new Uint8Array(buffer), tail = new Uint16Array(buffer, 2), four = new Uint8Array(buffer, 4, 4), view = new DataView(buffer, 4), sub = all.subarray(6);
+  const show = () => out.push([all.length, tail.length, four.length, four.byteOffset, view.byteLength, sub.length].join('/'));
+  all.fill(7);
+  show(); buffer.resize(13); show(); out.push(all[7], all[12]);
+  buffer.resize(5); show(); out.push(four[0], said(() => four.fill(1)), said(() => view.getInt8(1)), said(() => [...four]));
+  buffer.resize(8); show(); out.push(four[0], four[3]);
+  out.push(buffer.resizable, buffer.maxByteLength, said(() => buffer.resize(17)), said(() => new ArrayBuffer(2).resize(1)), said(() => new ArrayBuffer(3, { maxByteLength: 2 })));
+  const moved = buffer.transfer(3); out.push(moved.resizable, moved.byteLength, buffer.maxByteLength, moved.transferToFixedLength().resizable, all.length);
+  return out.join();
+})()
+""") == "8/3/4/4/4/2,13/5/4/4/9/7,7,0,5/1/0/0/1/0,,TypeError,RangeError,TypeError,8/3/4/4/4/2,7,0,true,16,RangeError,TypeError,RangeError,true,3,0,false,0"
+    }
+}
+
+test "resizable: a snapshot knows how long a buffer may get, and which views follow it" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("""
+const buffer = new ArrayBuffer(8, { maxByteLength: 16 }), all = new Uint8Array(buffer).fill(1), last = new Uint8Array(buffer, 6, 2);
+buffer.resize(4);
+({ grow: function (n) { buffer.resize(n); return [all.length, last.length, all[3], all[4]].join(); } })
+""")
+        let bytes: Vec<u8> = trt_snapshot(rt)
+        let restored: Runtime = rt_new()
+        trt_restore(mut restored, bytes)
+        assert rt_session_call(mut restored, "grow", "[5]").value_json == "\"5,0,1,0\""
+        assert rt_session_call(mut restored, "grow", "[9]").value_json == "\"9,2,1,0\""
+        // One that is longer than it may get is refused.
+        let text = std.text.from_utf8_lossy(bytes)
+        let forged = text.replace(",\"max\":16", ",\"max\":1")
+        assert forged != text
+        let other: Runtime = rt_new()
+        assert rt_snapshot_from_bytes(mut other, std.bytes.of_str(forged)) is .Some(_)
+    }
+}
