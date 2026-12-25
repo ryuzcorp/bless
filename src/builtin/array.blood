@@ -129,6 +129,7 @@ priv fn bi_arr_setup(mut vm: Vm) {
     if obj_get_own(vm.heap, arr_proto, values_name, false) is .Some(entry) {
         obj_define_prop(mut vm.heap, arr_proto, SYM_ITERATOR, true, entry.val, PROP_WRIT)
     }
+    bi_core_def_species(mut vm, ctor_id)
     vm_define_global(mut vm, "Array", ctor)
 }
 
@@ -184,11 +185,11 @@ priv fn bi_arr_dispatch(mut vm: Vm, native_id: u32, _data: i64, this_val: Slot, 
     if native_id == BI_ARR_CTOR { return bi_arr_construct(mut vm, args) }
     if native_id == BI_ARR_FROM_ASYNC { return bi_arr_static_from_async(mut vm, args) }
     if native_id == BI_ARR_TO_STRING { return bi_arr_to_string(mut vm, this_val, args) }
-    let ok_recv: bool = bi_arr_is_array(vm, this_val) || ((native_id == BI_ARR_VALUES || native_id == BI_ARR_KEYS || native_id == BI_ARR_ENTRIES) && val_is_obj(this_val) && ops_obj_kind(vm, val_as_id(this_val)) == KIND_ARGUMENTS)
-    if !ok_recv {
-        let mname: str = bi_arr_method_name(native_id)
-        let desc: str = ops_describe(vm, this_val)
-        vm_throw_type(mut vm, "Array.prototype.${mname} called on incompatible receiver ${desc}.")
+    // Every prototype method is generic: the receiver may be any array-like, a string, or a
+    // primitive, and each method reads it through LengthOfArrayLike and property access. Only
+    // `null` and `undefined` have no object wrapper, exactly as `ToObject` refuses them.
+    if val_is_nullish(this_val) {
+        vm_throw_type(mut vm, "Cannot convert undefined or null to object.")
         return SLOT_UNDEF
     }
     // Hottest methods first, so a call costs one or two compares instead of walking the table.
@@ -255,10 +256,28 @@ priv fn bi_arr_charge(mut vm: Vm, bytes: u64) -> bool {
     vm_check_heap_limit(mut vm)
 }
 
-/// Whether a slot holds an array of either storage shape: the answer `Array.isArray` reports.
+/// Whether a slot holds an array of either storage shape: the answer `Array.isArray` reports. A
+/// proxy counts when its target chain ends at an array, which is how table aliases and wrapped
+/// collections keep working.
 priv fn bi_arr_is_array(vm: Vm, s: Slot) -> bool {
-    if !val_is_obj(s) { return false }
-    vm.heap.objs[val_as_id(s).to_u64()].kind == KIND_ARRAY
+    let cur: Slot = s
+    let depth: u32 = 0u32
+    while val_is_obj(cur) {
+        let id: u32 = val_as_id(cur)
+        if id.to_u64() >= vm.heap.objs.len() { return false }
+        if !vm.heap.objs[id.to_u64()].alive { return false }
+        let kind: u8 = vm.heap.objs[id.to_u64()].kind
+        if kind == KIND_PROXY {
+            if depth >= OPS_PROXY_MAX_DEPTH { return false }
+            depth += 1u32
+            let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+            if p >= vm.heap.proxies.len() { return false }
+            cur = vm.heap.proxies[p].target
+            continue
+        }
+        return kind == KIND_ARRAY
+    }
+    false
 }
 
 /// Whether a slot holds an array that keeps its elements in `heap.arrays`. A sparse array is still
@@ -696,10 +715,14 @@ priv fn bi_arr_plain_length_only(vm: Vm, s: Slot) -> bool {
 // -- Array(...) and its statics -----------------------------------------------------------
 
 /// `Array(n)` is `n` holes, `Array(a, b, ...)` a dense list, and `Array(x)` for a non-number a
-/// one-element list.
-priv fn bi_arr_construct(mut vm: Vm, args: Vec<Slot>) -> Slot {
+/// one-element list. A `super()` call stages its derived class in the VM, so the instance of
+/// a subclass is a real array over the subclass prototype.
+priv fn bi_arr_construct(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let sub: Option<u32> = ops_take_new_target_proto(mut vm, vm.protos.array_proto)
+    if sub is .None { return SLOT_UNDEF }
+    let proto: u32 = if sub is .Some(id) { id } else { vm.protos.array_proto }
     let n: u64 = args.len()
-    if n == 0u64 { return val_obj(bi_arr_new(mut vm)) }
+    if n == 0u64 { return bi_arr_constructed(mut vm, bi_arr_new(mut vm), proto) }
     if n == 1u64 {
         let first: Slot = args[0u64]
         if val_is_num(first) {
@@ -707,7 +730,7 @@ priv fn bi_arr_construct(mut vm: Vm, args: Vec<Slot>) -> Slot {
             let whole: bool = !std.f64.is_nan(x) && std.f64.fract(x) == 0.0
             if whole && x >= 0.0 && x <= vm.limits.max_array_length.to_f64() {
                 let made: Option<u32> = bi_arr_new_len(mut vm, x.to_u64())
-                if made is .Some(id) { return val_obj(id) }
+                if made is .Some(id) { return bi_arr_constructed(mut vm, id, proto) }
                 return SLOT_UNDEF
             }
             vm_throw_range(mut vm, "Invalid array length")
@@ -722,7 +745,15 @@ priv fn bi_arr_construct(mut vm: Vm, args: Vec<Slot>) -> Slot {
         vm.heap.arrays[p].push(args[i])
         i += 1u64
     }
-    val_obj(out)
+    bi_arr_constructed(mut vm, out, proto)
+}
+
+/// An array fresh from `bi_arr_construct`, over `proto` instead of `Array.prototype`.
+priv fn bi_arr_constructed(mut vm: Vm, id: u32, proto: u32) -> Slot {
+    if proto != vm.protos.array_proto {
+        vm.heap.objs[id.to_u64()].proto = proto.to_i32()
+    }
+    val_obj(id)
 }
 
 /// `Array.isArray(x)`.
@@ -1148,13 +1179,6 @@ priv fn bi_arr_push(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
             vm_throw_range(mut vm, "Invalid array length")
             return SLOT_UNDEF
         }
-        let ci: u64 = 0u64
-        while ci < n {
-            if val_is_obj(args[ci]) && ops_check_cycle(mut vm, this_val, args[ci], "Array.push result") {
-                return SLOT_UNDEF
-            }
-            ci += 1u64
-        }
         if !bi_arr_charge(mut vm, bi_arr_bytes(n)) { return SLOT_UNDEF }
         vm.heap.arrays[p].reserve(n)
         let i: u64 = 0
@@ -1294,14 +1318,6 @@ priv fn bi_arr_unshift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
         bi_arr_drop(mut vm, this_val, keep_recv)
         return val_num(len.to_f64())
     }
-    let uci: u64 = 0u64
-    while uci < n {
-        if val_is_obj(args[uci]) && ops_check_cycle(mut vm, this_val, args[uci], "Array.unshift result") {
-            bi_arr_drop(mut vm, this_val, keep_recv)
-            return SLOT_UNDEF
-        }
-        uci += 1u64
-    }
     let new_len: u64 = len + n
     if new_len > vm.limits.max_array_length {
         vm_throw_range(mut vm, "Invalid array length")
@@ -1395,15 +1411,6 @@ priv fn bi_arr_splice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
     let avail: u64 = len - from
     let del: u64 = bi_arr_delete_count(mut vm, args, avail)
     let ins: u64 = if args.len() > 2u64 { args.len() - 2u64 } else { 0u64 }
-    let sci: u64 = 0u64
-    while sci < ins {
-        let sv: Slot = args[2u64 + sci]
-        if val_is_obj(sv) && ops_check_cycle(mut vm, this_val, sv, "Array.splice result") {
-            bi_arr_drop(mut vm, this_val, keep_recv)
-            return SLOT_UNDEF
-        }
-        sci += 1u64
-    }
     let delta_sp: i64 = ins.to_i64() - del.to_i64()
     if bi_arr_check_writable(mut vm, this_val, true, delta_sp) {
         bi_arr_drop(mut vm, this_val, keep_recv)
@@ -1616,10 +1623,6 @@ priv fn bi_arr_fill(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
     }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
     let value: Slot = bi_arr_arg(args, 0u64)
-    if val_is_obj(value) && ops_check_cycle(mut vm, this_val, value, "Array.fill result") {
-        bi_arr_drop(mut vm, this_val, keep_recv)
-        return SLOT_UNDEF
-    }
     let from_x: f64 = bi_arr_to_int(mut vm, bi_arr_arg(args, 1u64))
     let from: u64 = bi_arr_rel_index(from_x, len)
     let final: u64 = len
@@ -1815,6 +1818,15 @@ priv fn bi_arr_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs 
     }
     let out: u32 = bi_arr_new(mut vm)
     bi_arr_pin(mut vm, out)
+    let sub_s: Option<u32> = ops_species_proto(mut vm, this_val, vm.protos.array_proto)
+    if sub_s is .Some(sps) {
+        if sps != vm.protos.array_proto {
+            vm.heap.objs[out.to_u64()].proto = sps.to_i32()
+        }
+    } else {
+        bi_arr_unpin(mut vm, out)
+        return SLOT_UNDEF
+    }
     let op: u64 = bi_arr_payload(vm, val_obj(out))
     if from < final {
         let n: u64 = final - from
@@ -1869,40 +1881,61 @@ priv fn bi_arr_concat_into(mut vm: Vm, src: Slot, spread: bool, op: u64) -> bool
     bi_arr_push_from(mut vm, src, len, op)
 }
 
-/// `concat(...items)`: spreads arrays (and only arrays), appending everything else as one value.
+/// Whether `v` spreads in `concat`: an explicit `Symbol.isConcatSpreadable`, else arrays only.
+priv fn bi_arr_spreadable(mut vm: Vm, v: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_obj(v) {
+        let pin: u8 = bi_arr_hold(mut vm, v)
+        let got: Option<Slot> = ops_get_prop(mut vm, v, SYM_IS_CONCAT_SPREADABLE, true)
+        if got is .None {
+            bi_arr_drop(mut vm, v, pin)
+            return .None
+        }
+        let flag: Slot = if got is .Some(x) { x } else { SLOT_UNDEF }
+        bi_arr_drop(mut vm, v, pin)
+        if !val_is_undef(flag) {
+            return .Some(ops_truthy(vm, flag))
+        }
+    }
+    .Some(bi_arr_is_array(vm, v))
+}
+
+/// `concat(...items)`: spreads arrays and the objects that opt in with
+/// `Symbol.isConcatSpreadable`, appending everything else as one value.
 priv fn bi_arr_concat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: u32 = bi_arr_new(mut vm)
     bi_arr_pin(mut vm, out)
     let op: u64 = bi_arr_payload(vm, val_obj(out))
-    let self_spread: bool = bi_arr_is_array(vm, this_val)
-    // Every spread source is a dense array here, so the combined length is known up front and
-    // the result is reserved once instead of growing in the middle of the copy.
-    let total_opt: Option<u64> = bi_arr_concat_len(vm, this_val, self_spread, args)
-    if !(total_opt is .Some(_)) {
-        // The summed length is past what any array may hold: throw the RangeError the length
-        // setter and `push` throw, rather than quietly building a short result.
+    // The spread decision runs a getter per item in order, so the length cannot be known up
+    // front the way it was when only arrays spread; each source is still copied in one pass.
+    let self_opt: Option<bool> = bi_arr_spreadable(mut vm, this_val)
+    if self_opt is .None {
         bi_arr_unpin(mut vm, out)
-        vm_throw_range(mut vm, "Invalid array length")
         return SLOT_UNDEF
     }
-    let total: u64 = if total_opt is .Some(x) { x } else { 0u64 }
-    if total > 0u64 {
-        if !bi_arr_reserve_ok(mut vm, total) {
-            bi_arr_unpin(mut vm, out)
-            return SLOT_UNDEF
-        }
-        vm.heap.arrays[op].reserve(total)
-    }
-    if !bi_arr_concat_into(mut vm, this_val, self_spread, op) {
+    if !bi_arr_concat_into(mut vm, this_val, if self_opt is .Some(x) { x } else { false }, op) {
         bi_arr_unpin(mut vm, out)
+        return SLOT_UNDEF
+    }
+    if vm.heap.arrays[op].len() > vm.limits.max_array_length {
+        bi_arr_unpin(mut vm, out)
+        vm_throw_range(mut vm, "Invalid array length")
         return SLOT_UNDEF
     }
     let i: u64 = 0
     while i < args.len() {
         let item: Slot = args[i]
-        let spread: bool = bi_arr_is_array(vm, item)
-        if !bi_arr_concat_into(mut vm, item, spread, op) {
+        let spread_opt: Option<bool> = bi_arr_spreadable(mut vm, item)
+        if spread_opt is .None {
             bi_arr_unpin(mut vm, out)
+            return SLOT_UNDEF
+        }
+        if !bi_arr_concat_into(mut vm, item, if spread_opt is .Some(x) { x } else { false }, op) {
+            bi_arr_unpin(mut vm, out)
+            return SLOT_UNDEF
+        }
+        if vm.heap.arrays[op].len() > vm.limits.max_array_length {
+            bi_arr_unpin(mut vm, out)
+            vm_throw_range(mut vm, "Invalid array length")
             return SLOT_UNDEF
         }
         i += 1u64
@@ -1913,30 +1946,6 @@ priv fn bi_arr_concat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
     }
     bi_arr_unpin(mut vm, out)
     val_obj(out)
-}
-
-/// The element count a concat produces: arrays contribute their length, anything else one.
-/// `.None` when that count is past the array length limit, since no result array may have it.
-priv fn bi_arr_concat_len(vm: Vm, this_val: Slot, self_spread: bool, args: Vec<Slot>) -> Option<u64> {
-    let total: u64 = 0u64
-    if self_spread {
-        // `ops_arr_len` is the length of a sparse array too, whose element list is empty.
-        total += ops_arr_len(vm, val_as_id(this_val))
-    } else {
-        total += 1u64
-    }
-    let i: u64 = 0
-    while i < args.len() {
-        let item: Slot = args[i]
-        if bi_arr_is_array(vm, item) {
-            total += ops_arr_len(vm, val_as_id(item))
-        } else {
-            total += 1u64
-        }
-        i += 1u64
-    }
-    if total > vm.limits.max_array_length { return Option.None }
-    Option.Some(total)
 }
 
 /// `flat(depth)`: a new array with nested arrays flattened up to `depth`, holes removed.
@@ -2180,7 +2189,9 @@ priv fn bi_arr_with(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
     let idx_x: f64 = bi_arr_to_int(mut vm, bi_arr_arg(args, 0u64))
     let resolved: Option<u64> = bi_arr_at_index(idx_x, len)
     if !(resolved is .Some(_)) {
-        vm_throw_range(mut vm, "Array.with index is out of range.")
+        // V8 names the value after `ToInteger`, sign included.
+        let shown: str = if idx_x < 0.0 { "-${bi_arr_dec((0.0 - idx_x).to_u64())}" } else { bi_arr_dec(idx_x.to_u64()) }
+        vm_throw_range(mut vm, "Invalid index : ${shown}")
         return SLOT_UNDEF
     }
     let at: u64 = if resolved is .Some(x) { x } else { 0u64 }
@@ -2313,11 +2324,6 @@ priv fn bi_arr_last_index_of(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slo
 
 /// `join(separator)`: elements as text between separators, holes and nullish as `""`.
 priv fn bi_arr_join(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if !bi_arr_is_array(vm, this_val) {
-        let desc: str = ops_describe(vm, this_val)
-        vm_throw_type(mut vm, "Array.prototype.join called on incompatible receiver ${desc}.")
-        return SLOT_UNDEF
-    }
     let keep_recv: u8 = bi_arr_hold(mut vm, this_val)
     let sep_slot: Slot = bi_arr_arg(args, 0u64)
     let has_sep: bool = !val_is_undef(sep_slot)
@@ -2531,7 +2537,7 @@ priv fn bi_arr_join_int_ok(x: f64) -> bool {
 /// `toString()`: `join()` for an array, the receiver's own `join` for anything else.
 priv fn bi_arr_to_string(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_nullish(this_val) || (val_is_obj(this_val) && ops_obj_kind(vm, val_as_id(this_val)) == KIND_NAMESPACE) {
-        vm_throw_type(mut vm, "Array.prototype.toString called on null or undefined.")
+        vm_throw_type(mut vm, "Cannot convert undefined or null to object.")
         return SLOT_UNDEF
     }
     let join_name: u32 = str_intern(mut vm.strs, "join")
@@ -2688,6 +2694,15 @@ priv fn bi_arr_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { 
     if made is .None { return SLOT_UNDEF }
     let out: u32 = if made is .Some(id) { id } else { 0u32 }
     bi_arr_pin(mut vm, out)
+    let sub_proto: Option<u32> = ops_species_proto(mut vm, this_val, vm.protos.array_proto)
+    if sub_proto is .Some(sp) {
+        if sp != vm.protos.array_proto {
+            vm.heap.objs[out.to_u64()].proto = sp.to_i32()
+        }
+    } else {
+        bi_arr_unpin(mut vm, out)
+        return SLOT_UNDEF
+    }
     let op: u64 = bi_arr_payload(vm, val_obj(out))
     let dense: bool = bi_arr_is_dense(vm, this_val)
     let p: u64 = if dense { bi_arr_payload(vm, this_val) } else { 0u64 }
@@ -2747,6 +2762,15 @@ priv fn bi_arr_filter(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
     let out: u32 = bi_arr_new(mut vm)
     bi_arr_pin(mut vm, out)
+    let sub_f: Option<u32> = ops_species_proto(mut vm, this_val, vm.protos.array_proto)
+    if sub_f is .Some(spf) {
+        if spf != vm.protos.array_proto {
+            vm.heap.objs[out.to_u64()].proto = spf.to_i32()
+        }
+    } else {
+        bi_arr_unpin(mut vm, out)
+        return SLOT_UNDEF
+    }
     let op: u64 = bi_arr_payload(vm, val_obj(out))
     // At most len elements survive: reserving a slice of the input up front removes the repeated
     // grow of a push-per-kept-element loop, and every kept element is charged as it is stored.
@@ -2840,7 +2864,7 @@ priv fn bi_arr_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>, right: bool) 
         }
         if !found {
             bi_arr_drop(mut vm, this_val, keep_recv)
-            vm_throw_type(mut vm, "${label} of an empty array with no initial value.")
+            vm_throw_type(mut vm, "Reduce of empty array with no initial value.")
             return SLOT_UNDEF
         }
     }

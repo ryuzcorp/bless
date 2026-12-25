@@ -1904,6 +1904,7 @@ priv fn bi_json_to_json_free(vm: Vm, id: u32, plain_obj: bool, plain_arr: bool) 
     while guard < 64u32 {
         if at >= vm.heap.objs.len() { return false }
         if !vm.heap.objs[at].alive { return false }
+        if vm.heap.objs[at].kind == KIND_PROXY { return false }
         if bi_json_own_to_json(vm, at.to_u32()) { return false }
         let proto: i32 = vm.heap.objs[at].proto
         if proto < 0i32 { return true }
@@ -1958,6 +1959,7 @@ priv fn bi_json_resume_after(vm: Vm, id: u32, key: u32, from: u64) -> u64 {
 /// Whether reading `key` from `holder` runs user code, because the property it answers is an
 /// accessor somewhere on the chain. Such a read is observable exactly like a `toJSON` call.
 priv fn bi_json_read_runs_user(vm: Vm, holder: Slot, key: u32) -> bool {
+    if ops_is_proxy(vm, holder) { return true }
     let cur: i32 = -1i32
     if val_is_obj(holder) {
         let id: u32 = val_as_id(holder)
@@ -2191,21 +2193,54 @@ priv fn bi_json_quote(mut out: std.bytes.Bytes, tbl: StrTable, id: u32) -> bool 
     true
 }
 
+/// Whether `id` serializes as an array: a true array, or a proxy whose target chain ends at one,
+/// which is how `JSON.stringify` honours `IsArray` through a membrane.
+priv fn bi_json_is_array(vm: Vm, id: u32) -> bool {
+    if id.to_u64() >= vm.heap.objs.len() { return false }
+    let kind: u8 = vm.heap.objs[id.to_u64()].kind
+    if kind == KIND_ARRAY { return true }
+    if kind == KIND_PROXY {
+        let final_target: Slot = ops_proxy_final_target(vm, val_obj(id))
+        if val_is_obj(final_target) {
+            let tid: u32 = val_as_id(final_target)
+            if tid.to_u64() < vm.heap.objs.len() && vm.heap.objs[tid.to_u64()].alive {
+                return vm.heap.objs[tid.to_u64()].kind == KIND_ARRAY
+            }
+        }
+    }
+    false
+}
+
+/// The length a JSON array walk iterates: the element list for a true array, the generic
+/// `length` read for a proxy, so a `length` trap runs exactly as a read would.
+priv fn bi_json_array_len(mut vm: Vm, id: u32) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.heap.objs[id.to_u64()].kind == KIND_ARRAY {
+        return .Some(bi_str_array_len(vm, id))
+    }
+    let got: Option<Slot> = ops_get_prop(mut vm, val_obj(id), ATOM_LENGTH, false)
+    if got is .None { return .None }
+    let n: Option<f64> = ops_to_number(mut vm, if got is .Some(x) { x } else { SLOT_UNDEF })
+    if n is .None { return .None }
+    .Some(val_to_length(if n is .Some(x) { x } else { 0.0 }))
+}
+
 /// The keys a JSON walk writes: an Error's name and message first, then its own enumerable keys.
-priv fn bi_json_obj_keys(mut vm: Vm, id: u32) -> Vec<u32> {
+priv fn bi_json_obj_keys(mut vm: Vm, id: u32) -> Option<Vec<u32>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Vec<u32> = Vec.new<u32>()
-    if id.to_u64() >= vm.heap.objs.len() { return out }
+    if id.to_u64() >= vm.heap.objs.len() { return .Some(out) }
     let is_err: bool = vm.heap.objs[id.to_u64()].kind == KIND_ERROR
     if is_err {
         out.push(ATOM_NAME)
         out.push(ATOM_MESSAGE)
     }
-    let keys: Vec<PropKey> = ops_own_keys_full(mut vm, id, false, false)
+    let keys_opt: Option<Vec<PropKey>> = ops_own_keys_full(mut vm, id, false, false)
+    if keys_opt is .None { return .None }
+    let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
     for k in keys {
         if is_err && (k.key == ATOM_NAME || k.key == ATOM_MESSAGE) { continue }
         out.push(k.key)
     }
-    out
+    .Some(out)
 }
 
 /// Reads the value at key, then prepares it like every other member.
@@ -2255,6 +2290,7 @@ priv fn bi_json_prepare_value(mut vm: Vm, mut st: BiJsonEmitState, holder: Slot,
     }
     if val_is_undef(cur) { return .Some(SLOT_UNDEF) }
     if val_is_uninit(cur) { return .Some(SLOT_UNDEF) }
+    if val_is_sym(cur) { return .Some(SLOT_UNDEF) }
     if val_is_obj(cur) && ops_is_callable(vm, cur) { return .Some(SLOT_UNDEF) }
     .Some(cur)
 }
@@ -2301,6 +2337,7 @@ priv fn bi_json_elem_keyless(vm: Vm, plain_obj: bool, plain_arr: bool, v: Slot) 
 priv fn bi_json_resolve_member(mut vm: Vm, mut st: BiJsonEmitState, v: Slot, key: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_undef(v) { return .Some(SLOT_UNDEF) }
     if val_is_uninit(v) { return .Some(SLOT_UNDEF) }
+    if val_is_sym(v) { return .Some(SLOT_UNDEF) }
     if val_is_num(v) || val_is_str(v) || val_is_bool(v) || val_is_null(v) { return .Some(v) }
     if val_is_big(v) { return bi_json_prepare_value(mut vm, mut st, SLOT_UNDEF, v, key) }
     if !val_is_obj(v) { return .Some(v) }
@@ -2328,8 +2365,10 @@ priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u
         st.out.push_str("null")
         return .Some(true)
     }
+    // A raw symbol reaches the writer only down the direct array path (everywhere else a symbol
+    // already resolved to `undefined`): an array keeps it as `null`, like `undefined`.
     if val_is_sym(value) {
-        st.out.push_str("{}")
+        st.out.push_str("null")
         return .Some(true)
     }
     if val_is_bool(value) {
@@ -2375,9 +2414,13 @@ priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u
     }
     st.ancestors.push(id)
     let last: u64 = st.ancestors.len()
-    if kind == KIND_ARRAY {
-        let n: u64 = bi_str_array_len(vm, id)
-        let direct: bool = st.fast_mode && st.plain_arr_no_tojson
+    if bi_json_is_array(vm, id) {
+        let n_opt: Option<u64> = bi_json_array_len(mut vm, id)
+        if n_opt is .None { return .None }
+        let n: u64 = if n_opt is .Some(x) { x } else { 0u64 }
+        // Only a true array takes the direct element reads below; a proxy of one answers every
+        // member through the generic prepare, so traps and holes behave as a read would.
+        let direct: bool = kind == KIND_ARRAY && st.fast_mode && st.plain_arr_no_tojson
             && vm.heap.objs[id.to_u64()].proto == vm.protos.array_proto.to_i32()
             && (vm.heap.objs[id.to_u64()].flags & OBJ_SPARSE) == 0u8
             && !bi_json_own_to_json(vm, id)
@@ -2435,6 +2478,7 @@ priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u
             let p: Prop = vm.heap.objs[id.to_u64()].props[pi]
             pi = pi + 1u64
             if (p.flags & PROP_ENUM) == 0u8 { continue }
+            if p.is_sym { continue }
             let v: Slot = p.val
             if depth + 1u32 > st.max_depth {
                 let dt: str = val_f64_to_str(st.max_depth.to_f64())
@@ -2465,7 +2509,9 @@ priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u
         st.ancestors.truncate(last - 1u64)
         return .Some(true)
     }
-    let keys: Vec<u32> = if st.has_props { st.props.clone() } else { bi_json_obj_keys(mut vm, id) }
+    let jkeys: Option<Vec<u32>> = if st.has_props { .Some(st.props.clone()) } else { bi_json_obj_keys(mut vm, id) }
+    if jkeys is .None { return .None }
+    let keys: Vec<u32> = if jkeys is .Some(x) { x } else { Vec.new<u32>() }
     st.out.push_byte(0x7bu8)
     let first: bool = true
     for key in keys {
@@ -2687,6 +2733,7 @@ priv fn bi_json_write_fast(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, dep
             let p: Prop = vm.heap.objs[at].props[pi]
             pi = pi + 1u64
             if (p.flags & PROP_ENUM) == 0u8 { continue }
+            if p.is_sym { continue }
             let raw: Slot = p.val
             if depth + 1u32 > st.max_depth {
                 let dt: str = val_f64_to_str(st.max_depth.to_f64())

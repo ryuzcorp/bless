@@ -369,24 +369,7 @@ priv fn bi_str_arg_text(mut vm: Vm, args: Vec<Slot>, i: u64) -> Option<u32> need
 
 /// The text of a Symbol value, "Symbol(description)" or "Symbol(Symbol.iterator)".
 priv fn bi_str_symbol_str(mut vm: Vm, sym_id: u32) -> u32 {
-    if sym_id < SYM_COUNT {
-        if sym_id == SYM_ITERATOR { return str_intern(mut vm.strs, "Symbol(Symbol.iterator)") }
-        if sym_id == SYM_ASYNC_ITERATOR { return str_intern(mut vm.strs, "Symbol(Symbol.asyncIterator)") }
-        if sym_id == SYM_TO_PRIMITIVE { return str_intern(mut vm.strs, "Symbol(Symbol.toPrimitive)") }
-        return str_intern(mut vm.strs, "Symbol(Symbol.toStringTag)")
-    }
-    if sym_id.to_u64() < vm.heap.objs.len() {
-        if vm.heap.objs[sym_id.to_u64()].alive {
-            let got: Option<Prop> = obj_get_own(vm.heap, sym_id, ATOM_DESCRIPTION, false)
-            if got is .Some(p) {
-                if val_is_str(p.val) {
-                    let desc: str = str_get_utf8(vm.strs, val_as_id(p.val))
-                    return str_intern(mut vm.strs, "Symbol($desc)")
-                }
-            }
-        }
-    }
-    str_intern(mut vm.strs, "Symbol()")
+    str_intern(mut vm.strs, vm_sym_text(vm, sym_id))
 }
 
 /// String(value) and new String(value): a Symbol becomes its text, and new boxes the primitive.
@@ -1352,6 +1335,16 @@ priv fn bi_str_m_split(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
     let root_mark: u64 = vm.stack.len()
     vm.stack.push(val_str(this_id))
     let sep: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
+    let splitter_opt: Option<Slot> = bi_str_sym_method(mut vm, sep, SYM_SPLIT, "Symbol.split")
+    if splitter_opt is .None { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+    let splitter: Slot = if splitter_opt is .Some(v) { v } else { SLOT_UNDEF }
+    if !val_is_undef(splitter) {
+        let lim: Slot = if args.len() > 1u64 { args[1] } else { SLOT_UNDEF }
+        vm.stack.push(sep)
+        let cut: Option<Slot> = vm_call(mut vm, splitter, sep, [val_str(this_id), lim])
+        vm.stack.truncate(root_mark)
+        if cut is .Some(v) { return v } else { return SLOT_UNDEF }
+    }
     if !val_is_undef(sep) && !bi_str_is_regexp(vm, sep) {
         if !bi_str_check_data(mut vm, sep, "split", 1u64) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
     }
@@ -1610,6 +1603,19 @@ priv fn bi_str_m_replace(mut vm: Vm, this_val: Slot, args: Vec<Slot>, all: bool)
     vm.stack.push(val_str(this_id))
     let search: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
     let repl: Slot = if args.len() > 1u64 { args[1] } else { SLOT_UNDEF }
+    let replacer_opt: Option<Slot> = bi_str_sym_method(mut vm, search, SYM_REPLACE, "Symbol.replace")
+    if replacer_opt is .None { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+    let replacer: Slot = if replacer_opt is .Some(v) { v } else { SLOT_UNDEF }
+    if !val_is_undef(replacer) {
+        vm.stack.push(search)
+        vm.stack.push(repl)
+        let done: Option<Slot> = vm_call(mut vm, replacer, search, [val_str(this_id), repl])
+        if done is .None { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+        let t: Option<u32> = ops_to_string(mut vm, if done is .Some(v) { v } else { SLOT_UNDEF })
+        vm.stack.truncate(root_mark)
+        if t is .None { return SLOT_UNDEF }
+        return val_str(if t is .Some(v) { v } else { ATOM_EMPTY })
+    }
     if !bi_str_is_regexp(vm, search) {
         if !bi_str_check_data(mut vm, search, name, 1u64) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
     }
@@ -1645,6 +1651,31 @@ priv fn bi_str_m_replace(mut vm: Vm, this_val: Slot, args: Vec<Slot>, all: bool)
     match res { .Some(v) => val_str(v), .None => SLOT_UNDEF }
 }
 
+/// The value text of a GetMethod failure: strings in double quotes, anything else as shown.
+priv fn bi_str_method_value(mut vm: Vm, v: Slot) -> str {
+    if val_is_str(v) {
+        let text: str = str_get_utf8(vm.strs, val_as_id(v))
+        return "\"${text}\""
+    }
+    ops_show(mut vm, v)
+}
+
+/// GetMethod for the string builtins: `None` when the lookup threw, otherwise the callable at
+/// `obj[sym]`, or `undefined` when `obj` is no object or the entry is nullish.
+priv fn bi_str_sym_method(mut vm: Vm, obj: Slot, sym: u32, desc: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(obj) { return .Some(SLOT_UNDEF) }
+    let got: Option<Slot> = ops_get_prop(mut vm, obj, sym, true)
+    if got is .None { return .None }
+    let f: Slot = if got is .Some(x) { x } else { SLOT_UNDEF }
+    if val_is_nullish(f) { return .Some(SLOT_UNDEF) }
+    if !ops_is_callable(vm, f) {
+        let shown: str = bi_str_method_value(mut vm, f)
+        vm_throw_type(mut vm, "'${shown}' returned for property '${desc}' is not a function")
+        return .None
+    }
+    .Some(f)
+}
+
 /// The RegExp for a match/search/split argument: one built from its text when it is not one.
 priv fn bi_str_to_regexp(mut vm: Vm, arg: Slot, flags: u8) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if bi_str_is_regexp(vm, arg) { return .Some(arg) }
@@ -1663,6 +1694,16 @@ priv fn bi_str_m_match(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
     let root_mark: u64 = vm.stack.len()
     vm.stack.push(val_str(this_id))
     let arg: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
+    // An object with its own matcher decides: `str.match(rx)` calls `rx[Symbol.match](str)`.
+    let matcher_opt: Option<Slot> = bi_str_sym_method(mut vm, arg, SYM_MATCH, "Symbol.match")
+    if matcher_opt is .None { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+    let matcher: Slot = if matcher_opt is .Some(v) { v } else { SLOT_UNDEF }
+    if !val_is_undef(matcher) {
+        vm.stack.push(arg)
+        let called: Option<Slot> = vm_call(mut vm, matcher, arg, [val_str(this_id)])
+        vm.stack.truncate(root_mark)
+        if called is .Some(v) { return v } else { return SLOT_UNDEF }
+    }
     let re_opt: Option<Slot> = bi_str_to_regexp(mut vm, arg, 0u8)
     let re: Slot = match re_opt { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return SLOT_UNDEF } }
     let re_id: u32 = val_as_id(re)
@@ -1766,6 +1807,16 @@ priv fn bi_str_m_match_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
 
 priv fn bi_str_m_match_all_inner(mut vm: Vm, this_id: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let arg: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
+    let all_matcher_opt: Option<Slot> = bi_str_sym_method(mut vm, arg, SYM_MATCH_ALL, "Symbol.matchAll")
+    if all_matcher_opt is .None { return SLOT_UNDEF }
+    let all_matcher: Slot = if all_matcher_opt is .Some(v) { v } else { SLOT_UNDEF }
+    if !val_is_undef(all_matcher) {
+        let root_all: u64 = vm.stack.len()
+        vm.stack.push(arg)
+        let called: Option<Slot> = vm_call(mut vm, all_matcher, arg, [val_str(this_id)])
+        vm.stack.truncate(root_all)
+        if called is .Some(v) { return v } else { return SLOT_UNDEF }
+    }
     let re_opt: Option<Slot> = bi_str_to_regexp(mut vm, arg, 1u8)
     let re: Slot = match re_opt { .Some(v) => v, .None => return SLOT_UNDEF }
     let re_id: u32 = val_as_id(re)
@@ -1814,6 +1865,18 @@ priv fn bi_str_m_search(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
     let arg: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
     let re_root: u64 = vm.stack.len()
     vm.stack.push(val_str(this_id))
+    let searcher_opt: Option<Slot> = bi_str_sym_method(mut vm, arg, SYM_SEARCH, "Symbol.search")
+    if searcher_opt is .None { vm.stack.truncate(re_root); return SLOT_UNDEF }
+    let searcher: Slot = if searcher_opt is .Some(v) { v } else { SLOT_UNDEF }
+    if !val_is_undef(searcher) {
+        vm.stack.push(arg)
+        let found: Option<Slot> = vm_call(mut vm, searcher, arg, [val_str(this_id)])
+        if found is .None { vm.stack.truncate(re_root); return SLOT_UNDEF }
+        let n: Option<f64> = ops_to_number(mut vm, if found is .Some(v) { v } else { SLOT_UNDEF })
+        vm.stack.truncate(re_root)
+        if n is .None { return SLOT_UNDEF }
+        return val_num(val_to_length(if n is .Some(x) { x } else { 0.0 }).to_f64())
+    }
     let re_opt: Option<Slot> = bi_str_to_regexp(mut vm, arg, 0u8)
     let re: Slot = match re_opt { .Some(v) => v, .None => { vm.stack.truncate(re_root); return SLOT_UNDEF } }
     let re_id: u32 = val_as_id(re)

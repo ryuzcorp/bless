@@ -923,14 +923,17 @@ priv fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secr
     let depth: u64 = 0u64
     let walking: bool = true
     while walking {
-        let keys: Vec<PropKey> = ops_own_keys_full(mut vm, id, false, false)
+        let keys_opt: Option<Vec<PropKey>> = ops_own_keys_full(mut vm, id, false, false)
+        if keys_opt is .None { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+        let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
         if vm.has_fatal {
             vm.stack.truncate(root_mark)
             return SLOT_UNDEF
         }
         for k in keys {
             if k.is_sym { continue }
-            if iter_seen_has(vm, seen, k.key) { continue }
+            // One object has no key twice: only a prototype can repeat what was seen before it.
+            if depth > 0u64 && iter_seen_has(vm, seen, k.key) { continue }
             seen.push(k.key)
             out.push(k.key)
         }
@@ -938,8 +941,10 @@ priv fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secr
         if depth > ITER_CHAIN_MAX {
             walking = false
         } else {
-            let nxt: i32 = vm.heap.objs[id.to_u64()].proto
-            if nxt < 0i32 { walking = false } else { id = nxt.to_u32() }
+            let nxt: Option<i32> = ops_next_proto(mut vm, id)
+            if nxt is .None { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+            let link: i32 = if nxt is .Some(x) { x } else { -1i32 }
+            if link < 0i32 { walking = false } else { id = link.to_u32() }
         }
     }
     vm.heap.iters[p].extra_keys = out
@@ -1072,14 +1077,10 @@ priv fn iter_yield_item(mut vm: Vm, sub: u8, key: Slot, val: Slot) -> Slot {
 /// list, and a hole (`SLOT_UNINIT`) takes the same read so the hole marker never leaks as a value.
 priv fn iter_step_array(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let target: Slot = vm.heap.iters[p].target
-    if !val_is_obj(target) {
-        vm.heap.iters[p].done = true
-        return .Some((SLOT_UNDEF, true))
-    }
-    let oid: u32 = val_as_id(target)
     let i: u64 = vm.heap.iters[p].index
-    if ops_obj_kind(vm, oid) == KIND_ARGUMENTS {
-        let akeys: Vec<PropKey> = ops_own_keys_full(mut vm, oid, false, false)
+    if val_is_obj(target) && ops_obj_kind(vm, val_as_id(target)) == KIND_ARGUMENTS {
+        let oid: u32 = val_as_id(target)
+        let akeys: Vec<PropKey> = ops_own_keys_full(mut vm, oid, false, false) ?? return .None
         if i >= akeys.len() {
             vm.heap.iters[p].done = true
             return .Some((SLOT_UNDEF, true))
@@ -1092,6 +1093,27 @@ priv fn iter_step_array(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { ps.H
         let out_arg: Slot = iter_yield_item(mut vm, vm.heap.iters[p].sub_kind, val_num(i.to_f64()), v_arg)
         return .Some((out_arg, false))
     }
+    if !val_is_obj(target) || ops_obj_kind(vm, val_as_id(target)) != KIND_ARRAY {
+        // An array-like or primitive receiver: the length is re-read on every step and each
+        // element goes through the ordinary property path, so getters run, holes read as
+        // `undefined`, and a hostile length simply walks until fuel or the timeout ends it.
+        // A nullish target throws in `ops_get_prop`, so only real values reach here.
+        let len_raw: Slot = if ops_get_prop(mut vm, target, ATOM_LENGTH, false) is .Some(v) { v } else { return .None }
+        let ln: f64 = if ops_to_number(mut vm, len_raw) is .Some(x) { x } else { return .None }
+        let n: u64 = val_to_length(ln)
+        if i >= n {
+            vm.heap.iters[p].done = true
+            return .Some((SLOT_UNDEF, true))
+        }
+        vm.heap.iters[p].index = i + 1u64
+        let got: Option<Slot> = ops_get_elem(mut vm, target, val_num(i.to_f64()))
+        if got is .None { return .None }
+        let gv: Slot = if got is .Some(x) { x } else { SLOT_UNDEF }
+        if val_is_uninit(gv) { gv = SLOT_UNDEF }
+        let gout: Slot = iter_yield_item(mut vm, vm.heap.iters[p].sub_kind, val_num(i.to_f64()), gv)
+        return .Some((gout, false))
+    }
+    let oid: u32 = val_as_id(target)
     let sparse: bool = (vm.heap.objs[oid.to_u64()].flags & OBJ_SPARSE) != 0u8
     let n: u64 = if sparse { ops_arr_len(vm, oid) } else { iter_array_len(vm, oid) }
     if i >= n {

@@ -414,14 +414,18 @@ priv fn gc_mark_str(mut gc: GcState, id: u32) {
     if at < gc.str_marked.len() { gc.str_marked[at] = GC_BLACK }
 }
 
-/// Mark whatever a `Slot` refers to: an object, a string, or a bigint whose limbs must be counted.
-/// Numbers, symbols, booleans, `undefined`, `null`, and tokens refer to nothing.
+/// Mark whatever a `Slot` refers to: an object, a string, a user symbol's backing object, or a
+/// bigint whose limbs must be counted. Numbers, well-known symbols, booleans, `undefined`,
+/// `null`, and tokens refer to nothing.
 @inline
 priv fn gc_mark_slot(mut gc: GcState, mut grey: Vec<u32>, mut big_marks: Vec<u8>, big_count: u64, s: Slot) {
     if val_is_obj(s) || val_is_lbl(s) {
         gc_mark_obj(mut gc, mut grey, val_as_id(s))
     } else if val_is_str(s) {
         gc_mark_str(mut gc, val_as_id(s))
+    } else if val_is_sym(s) {
+        let id: u32 = val_as_id(s)
+        if id >= SYM_COUNT { gc_mark_obj(mut gc, mut grey, id) }
     } else if val_is_big(s) {
         let at: u64 = val_as_id(s).to_u64()
         if at < big_count { big_marks[at] = 1u8 }
@@ -448,6 +452,16 @@ priv fn gc_mark_slot_changed(mut gc: GcState, mut grey: Vec<u32>, mut big_marks:
         if at >= gc.str_marked.len() { return false }
         if gc.str_marked[at] == GC_BLACK { return false }
         gc.str_marked[at] = GC_BLACK
+        return true
+    }
+    if val_is_sym(s) {
+        let id: u32 = val_as_id(s)
+        if id < SYM_COUNT { return false }
+        let at: u64 = id.to_u64()
+        if at >= gc.colors.len() { return false }
+        if gc.colors[at] != GC_WHITE { return false }
+        gc.colors[at] = GC_GREY
+        grey.push(id)
         return true
     }
     if val_is_big(s) {
@@ -516,7 +530,13 @@ priv fn gc_trace_obj(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_ma
     let nprops: u64 = heap.objs[at].props.len()
     for k in 0..nprops {
         let prop: Prop = heap.objs[at].props[k]
-        if !prop.is_sym { gc_mark_str(mut gc, prop.key) }
+        // A symbol key names its backing object, which must stay alive exactly like a value the
+        // property holds; a well-known id is not an object and marks nothing.
+        if prop.is_sym {
+            if prop.key >= SYM_COUNT { gc_mark_obj(mut gc, mut grey, prop.key) }
+        } else {
+            gc_mark_str(mut gc, prop.key)
+        }
         if (prop.flags & PROP_ACCESSOR) != 0u8 {
             gc_mark_accessor(mut gc, heap, mut grey, mut big_marks, big_count, prop.val)
         } else {
@@ -558,6 +578,8 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
             }
             let bound_this: Slot = heap.closures[p].bound_this
             if !val_is_uninit(bound_this) { gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, bound_this) }
+            let bound_nt: Slot = heap.closures[p].bound_nt
+            if !val_is_undef(bound_nt) { gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, bound_nt) }
             let this_cell: i32 = heap.closures[p].bound_this_cell
             if this_cell >= 0i32 { gc_mark_cell(mut gc, mut grey, mut big_marks, big_count, cells, this_cell.to_u32()) }
             let home: Slot = heap.closures[p].home
@@ -773,6 +795,30 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
         }
         return
     }
+    if kind == KIND_PROXY {
+        if p < heap.proxies.len() {
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, heap.proxies[p].target)
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, heap.proxies[p].handler)
+        }
+        return
+    }
+    if kind == KIND_FINREG {
+        // The registrations' held values and tokens stay reachable through the registry; the
+        // targets are raw ids and deliberately never marked, or the registry would keep them.
+        if p < heap.finregs.len() {
+            let ne: u64 = heap.finregs[p].len()
+            for j in 0..ne {
+                if !heap.finregs[p][j].alive { continue }
+                let held: Slot = heap.finregs[p][j].held
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, held)
+                let token: Slot = heap.finregs[p][j].token
+                if !val_is_undef(token) { gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, token) }
+            }
+        }
+        return
+    }
+    // `KIND_WEAKREF` has no branch: its target must not be marked, or the reference would keep
+    // it, and everything else about it (prototype, properties) is traced by `gc_trace_obj`.
 }
 
 /// Keeps the async generator a reaction resumes alive: nothing else may refer to it while it waits.
@@ -863,12 +909,21 @@ priv fn gc_slot_live(gc: GcState, big_marks: Vec<u8>, big_count: u64, s: Slot) -
     }
 }
 
+/// Whether the heap owns a `WeakRef` or a `FinalizationRegistry` whose targets the sweeper must
+/// revisit. Both arenas only grow while such an object is alive, so empty arenas prove there is
+/// nothing to clear without scanning for the objects themselves.
+priv fn gc_has_weak_refs(heap: Heap) -> bool {
+    heap.finregs.len() > 0u64 || heap.weak_ids.len() > 0u64
+}
+
 /// Drop every `WeakMap`/`WeakSet` entry whose key object did not survive. Dead entries are
 /// tombstoned rather than compacted, because callers may hold entry indexes.
 ///
 /// With no `OrderedMapObj` in the heap there is no weak container either, so the whole scan is
 /// skipped; see `gc_ephemerons` for why `maps.len()` settles the question.
 priv fn gc_weak_sweep(mut heap: Heap, gc: GcState) {
+    if !gc_has_weak_containers(heap) && !gc_has_weak_refs(heap) { return }
+    gc_weak_sweep_refs(mut heap, gc)
     if !gc_has_weak_containers(heap) { return }
     let n: u64 = heap.objs.len()
     for oid in 0..n {
@@ -888,6 +943,29 @@ priv fn gc_weak_sweep(mut heap: Heap, gc: GcState) {
             if color == GC_GREY || color == GC_BLACK { continue }
             heap.maps[p].entries[j].alive = false
             if heap.maps[p].live_count > 0u64 { heap.maps[p].live_count -= 1u64 }
+        }
+    }
+}
+
+/// Whether the collector is about to free what a `WeakRef` or a registration names: an object id,
+/// with the top bit set for a symbol's.
+priv fn gc_target_dies(gc: GcState, target: u32) -> bool {
+    let id: u32 = target & 0x7fff_ffffu32
+    if target != id && id < SYM_COUNT { return false }
+    let at: u64 = id.to_u64()
+    target != WEAKREF_DEAD && at < gc.colors.len() && gc.colors[at] == GC_WHITE
+}
+
+/// Clears every `WeakRef` and retires every registration whose target did not survive. It runs
+/// before the dead objects are freed, because a later object can get the id of one.
+priv fn gc_weak_sweep_refs(mut heap: Heap, gc: GcState) {
+    for ref in heap.weak_ids {
+        let id: u64 = ref.to_u64()
+        if gc_target_dies(gc, heap.objs[id].payload) { heap.objs[id].payload = WEAKREF_DEAD }
+    }
+    for f in 0..heap.finregs.len() {
+        for j in 0..heap.finregs[f].len() {
+            if heap.finregs[f][j].alive && gc_target_dies(gc, heap.finregs[f][j].target) { heap.finregs[f][j].alive = false }
         }
     }
 }
@@ -967,6 +1045,7 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
         if p < heap.closures.len() {
             heap.closures[p].upvals = Vec.new<u32>()
             heap.closures[p].bound_this = SLOT_UNINIT
+            heap.closures[p].bound_nt = SLOT_UNDEF
             heap.closures[p].home = SLOT_UNINIT
             heap.closures[p].fields_proto = -1i32
             heap.closures[p].class_parent = -1i32
@@ -1048,6 +1127,14 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
         }
         return
     }
+    if kind == KIND_FINREG {
+        // A fresh owner (rather than `.clear()`) is what actually returns the buffer, exactly as
+        // the map branch above does for a dead map.
+        if p < heap.finregs.len() { heap.finregs[p] = Vec.new<FinRegRec>() }
+        return
+    }
+    // `KIND_WEAKREF` has no branch: its payload is a raw object id, not a side-arena index, so
+    // there is nothing to hand back.
 }
 
 /// Recycle unmarked strings. Base atoms and interned atoms stay alive forever: `str_intern` can hand

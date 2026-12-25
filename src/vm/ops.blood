@@ -36,10 +36,6 @@ priv const OPS_MAX_ARRAY_INDEX: u64 = 4_294_967_294u64
 /// hole range, so `a[50_000_000] = 1` stays cheap.
 priv const OPS_SPARSE_GAP: u64 = 1_024u64
 
-/// How deep the structural cycle check walks before giving up: a value nested deeper than this is
-/// treated as not containing the container, which matches the reference's depth-bounded copy.
-priv const OPS_CYCLE_DEPTH: u32 = 512u32
-
 /// A kind byte for "no such object".
 priv const OPS_KIND_NONE: u8 = 255u8
 
@@ -54,12 +50,23 @@ priv const OPS_MOD_EXACT_MAX: f64 = 9007199254740991.0f64
 
 // -- value description --------------------------------------------------------------------
 
-/// The display form of a well-known symbol: the only symbols a program can make are these four.
+/// The display form of a well-known symbol, or `Symbol()` for any other id.
 priv fn ops_sym_name(id: u32) -> str {
     if id == SYM_ITERATOR { return "Symbol.iterator" }
     if id == SYM_ASYNC_ITERATOR { return "Symbol.asyncIterator" }
     if id == SYM_TO_PRIMITIVE { return "Symbol.toPrimitive" }
     if id == SYM_TO_STRING_TAG { return "Symbol.toStringTag" }
+    if id == SYM_HAS_INSTANCE { return "Symbol.hasInstance" }
+    if id == SYM_SPECIES { return "Symbol.species" }
+    if id == SYM_IS_CONCAT_SPREADABLE { return "Symbol.isConcatSpreadable" }
+    if id == SYM_MATCH { return "Symbol.match" }
+    if id == SYM_MATCH_ALL { return "Symbol.matchAll" }
+    if id == SYM_REPLACE { return "Symbol.replace" }
+    if id == SYM_SEARCH { return "Symbol.search" }
+    if id == SYM_SPLIT { return "Symbol.split" }
+    if id == SYM_UNSCOPABLES { return "Symbol.unscopables" }
+    if id == SYM_DISPOSE { return "Symbol.dispose" }
+    if id == SYM_ASYNC_DISPOSE { return "Symbol.asyncDispose" }
     "Symbol()"
 }
 
@@ -68,9 +75,58 @@ priv fn ops_sym_display(id: u32) -> str {
     "Symbol(${ops_sym_name(id)})"
 }
 
+/// Whether `id` names a live user symbol's backing object.
+priv fn ops_sym_user_live(vm: Vm, id: u32) -> bool {
+    let at: u64 = id.to_u64()
+    at < vm.heap.objs.len() && vm.heap.objs[at].alive
+}
+
+/// The description of symbol `id`: the well-known text, the backing object's `description`
+/// property, or `None` for a symbol made without one.
+priv fn vm_sym_desc(vm: Vm, id: u32) -> Option<str> {
+    if id < SYM_COUNT {
+        if id == SYM_ITERATOR { return .Some("Symbol.iterator") }
+        if id == SYM_ASYNC_ITERATOR { return .Some("Symbol.asyncIterator") }
+        if id == SYM_TO_PRIMITIVE { return .Some("Symbol.toPrimitive") }
+        if id == SYM_HAS_INSTANCE { return .Some("Symbol.hasInstance") }
+        if id == SYM_SPECIES { return .Some("Symbol.species") }
+        if id == SYM_IS_CONCAT_SPREADABLE { return .Some("Symbol.isConcatSpreadable") }
+        if id == SYM_MATCH { return .Some("Symbol.match") }
+        if id == SYM_MATCH_ALL { return .Some("Symbol.matchAll") }
+        if id == SYM_REPLACE { return .Some("Symbol.replace") }
+        if id == SYM_SEARCH { return .Some("Symbol.search") }
+        if id == SYM_SPLIT { return .Some("Symbol.split") }
+        if id == SYM_UNSCOPABLES { return .Some("Symbol.unscopables") }
+        if id == SYM_DISPOSE { return .Some("Symbol.dispose") }
+        if id == SYM_ASYNC_DISPOSE { return .Some("Symbol.asyncDispose") }
+        return .Some("Symbol.toStringTag")
+    }
+    if !ops_sym_user_live(vm, id) { return .None }
+    let got: Option<Prop> = obj_get_own(vm.heap, id, ATOM_DESCRIPTION, false)
+    if got is .Some(p) {
+        if val_is_str(p.val) { return .Some(str_get_utf8(vm.strs, val_as_id(p.val))) }
+    }
+    .None
+}
+
+/// The text `String(sym)` and `sym.toString()` show: `Symbol(description)`, or `Symbol()`.
+priv fn vm_sym_text(vm: Vm, id: u32) -> str {
+    if id < SYM_COUNT { return ops_sym_display(id) }
+    let d: Option<str> = vm_sym_desc(vm, id)
+    if d is .Some(text) { return "Symbol(${text})" }
+    "Symbol()"
+}
+
+/// The function-name base of a symbol key: `[description]`, or empty without one.
+priv fn vm_sym_fn_name(vm: Vm, id: u32) -> str {
+    let d: Option<str> = vm_sym_desc(vm, id)
+    if d is .Some(text) { return "[${text}]" }
+    ""
+}
+
 /// A property key as text, for a failure message: a symbol shows its description.
 priv fn ops_key_text(vm: Vm, key: u32, is_sym: bool) -> str {
-    if is_sym { return ops_sym_display(key) }
+    if is_sym { return vm_sym_text(vm, key) }
     str_get_utf8(vm.strs, key)
 }
 
@@ -140,12 +196,24 @@ priv fn ops_typed_tag(elem_kind: u8) -> str {
 
 /// The `[object Tag]` word of an object kind, as Object.prototype.toString would name it.
 priv fn ops_kind_tag(vm: Vm, kind: u8, id: u32) -> str {
+    if kind == KIND_PROXY {
+        let final_target: Slot = ops_proxy_final_target(vm, val_obj(id))
+        if val_is_obj(final_target) {
+            let tid: u32 = val_as_id(final_target)
+            if tid != id && tid.to_u64() < vm.heap.objs.len() && vm.heap.objs[tid.to_u64()].alive {
+                return ops_kind_tag(vm, vm.heap.objs[tid.to_u64()].kind, tid)
+            }
+        }
+        return "Object"
+    }
     if kind == KIND_ARRAY { return "Array" }
     if kind == KIND_ARGUMENTS { return "Arguments" }
     if kind == KIND_MAP { return "Map" }
     if kind == KIND_SET { return "Set" }
     if kind == KIND_WEAKMAP { return "WeakMap" }
     if kind == KIND_WEAKSET { return "WeakSet" }
+    if kind == KIND_WEAKREF { return "WeakRef" }
+    if kind == KIND_FINREG { return "FinalizationRegistry" }
     if kind == KIND_PROMISE || kind == KIND_COMBINATOR { return "Promise" }
     if kind == KIND_GENERATOR { return "Generator" }
     if kind == KIND_ASYNC_GENERATOR { return "AsyncGenerator" }
@@ -504,6 +572,9 @@ priv fn ops_get_from(mut vm: Vm, start: i32, recv: Slot, key: u32, is_sym: bool)
     while cur >= 0i32 {
         let cid: u32 = cur.to_u32()
         if !ops_obj_live(vm, cid) { return .Some(SLOT_UNDEF) }
+        if ops_is_proxy_id(vm, cid) {
+            return ops_proxy_get(mut vm, val_obj(cid), cid, key, is_sym, recv)
+        }
         let kind: u8 = vm.heap.objs[cid.to_u64()].kind
         if kind == KIND_HOST_ITEMS && host_items_oid < 0i32 {
             host_items_oid = cur
@@ -557,11 +628,17 @@ priv fn ops_get_from(mut vm: Vm, start: i32, recv: Slot, key: u32, is_sym: bool)
 /// [[Get]] for a property key. Reading a property of null or undefined is a TypeError that names
 /// the key, and a promise refuses a name it does not have so a forgotten await cannot hide.
 priv fn ops_get_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    ops_get_prop_recv(mut vm, obj, key, is_sym, obj)
+}
+
+/// [[Get]] for a property key with an explicit receiver: `Reflect.get` hands over the receiver
+/// the trap must see, and every other caller passes the object itself.
+priv fn ops_get_prop_recv(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, recv: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(obj) {
         let pair: (Slot, u32) = lbl_unlabel(vm, obj)
         let inner: Slot = pair.0
         let set: u32 = pair.1
-        let got: Option<Slot> = ops_get_prop(mut vm, inner, key, is_sym)
+        let got: Option<Slot> = ops_get_prop_recv(mut vm, inner, key, is_sym, recv)
         if got is .None { return .None }
         let r: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
         if val_is_str(inner) && !is_sym && (key == ATOM_LENGTH || str_parse_array_index(vm.strs, key) is .Some(_)) {
@@ -590,14 +667,17 @@ priv fn ops_get_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<Sl
             }
         }
         let sproto: i32 = vm.protos.string_proto.to_i32()
-        return ops_get_from(mut vm, sproto, obj, key, is_sym)
+        return ops_get_from(mut vm, sproto, recv, key, is_sym)
     }
     if !val_is_obj(obj) {
         let proto: i32 = ops_prim_proto(vm, obj)
-        return ops_get_from(mut vm, proto, obj, key, is_sym)
+        return ops_get_from(mut vm, proto, recv, key, is_sym)
     }
     let id: u32 = val_as_id(obj)
     if !ops_obj_live(vm, id) { return .Some(SLOT_UNDEF) }
+    if ops_is_proxy_id(vm, id) {
+        return ops_proxy_get(mut vm, obj, id, key, is_sym, recv)
+    }
     let kind: u8 = vm.heap.objs[id.to_u64()].kind
     if kind == KIND_PROMISE {
         if !ops_has_key(vm, id, key, is_sym) {
@@ -605,6 +685,14 @@ priv fn ops_get_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<Sl
             return .None
         }
         return ops_get_from(mut vm, id.to_i32(), obj, key, is_sym)
+    }
+    // A constructible function's `prototype` is made on first read, so `F.prototype`,
+    // `F.prototype.g = ...` and `instanceof F` all see the same object `new` uses.
+    if kind == KIND_CLOSURE && !is_sym && key == ATOM_PROTOTYPE {
+        if ops_ensure_fn_prototype(mut vm, id) is .Some(made) {
+            return .Some(val_obj(made))
+        }
+        if vm.has_exception || vm.has_fatal { return .None }
     }
     ops_get_from(mut vm, id.to_i32(), obj, key, is_sym)
 }
@@ -644,6 +732,12 @@ priv fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { p
     if val_is_nullish(obj) {
         ops_throw_nullish_read(mut vm, obj, key)
         return .None
+    }
+    if val_is_obj(obj) && ops_is_proxy(vm, obj) {
+        let pkx: Option<PropKey> = ops_to_prop_key(mut vm, key)
+        if pkx is .None { return .None }
+        let kx: PropKey = if pkx is .Some(x) { x } else { return .None }
+        return ops_proxy_get(mut vm, obj, val_as_id(obj), kx.key, kx.is_sym, obj)
     }
     if val_is_obj(obj) && ops_obj_kind(vm, val_as_id(obj)) == KIND_NAMESPACE {
         if val_is_num(key) || val_is_sym(key) {
@@ -805,7 +899,7 @@ priv fn ops_try_prop_ic(mut vm: Vm, target: Slot, key: u32, site: u32) -> Option
     // out of a property table.
     let take_proto: bool = kind == KIND_ORDINARY || kind == KIND_MAP || kind == KIND_SET
         || kind == KIND_WEAKMAP || kind == KIND_WEAKSET || kind == KIND_PROMISE
-        || kind == KIND_DATE || kind == KIND_REGEXP
+        || kind == KIND_DATE || kind == KIND_REGEXP || kind == KIND_WEAKREF || kind == KIND_FINREG
     if !take_proto {
         if kind == KIND_ARRAY || kind == KIND_TYPED_VIEW {
             if key == ATOM_LENGTH { return .None }
@@ -962,7 +1056,7 @@ priv fn ops_show(mut vm: Vm, s: Slot) -> str {
     if val_is_bool(s) { return if val_as_bool(s) { "true" } else { "false" } }
     if val_is_null(s) { return "null" }
     if val_is_undef(s) { return "undefined" }
-    if val_is_sym(s) { return ops_sym_display(val_as_id(s)) }
+    if val_is_sym(s) { return vm_sym_text(vm, val_as_id(s)) }
     if val_is_big(s) {
         let b: BigIntVal = vm.heap.bigints[val_as_id(s).to_u64()].clone()
         return big_to_str(b, 10u32)
@@ -1025,7 +1119,8 @@ priv fn ops_fn_text(vm: Vm, s: Slot) -> str {
     "function ${ops_fn_name(vm, s)}() { [native code] }"
 }
 
-/// ToString. A symbol shows its description, as `String(sym)` does; a function shows its source.
+/// ToString. A symbol throws, as implicit conversion must; explicit `String(sym)` and
+/// `sym.toString()` have their own paths. A function shows its source.
 priv fn ops_to_string(mut vm: Vm, s: Slot) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(s) { return ops_to_string(mut vm, lbl_see_through(vm, s)) }
     if val_is_str(s) { return .Some(val_as_id(s)) }
@@ -1048,7 +1143,10 @@ priv fn ops_to_string(mut vm: Vm, s: Slot) -> Option<u32> needs { ps.Host, ps.Se
     }
     if val_is_null(s) { return .Some(str_intern(mut vm.strs, "null")) }
     if val_is_undef(s) { return .Some(str_intern(mut vm.strs, "undefined")) }
-    if val_is_sym(s) { return vm_intern_key(mut vm, ops_sym_display(val_as_id(s))) }
+    if val_is_sym(s) {
+        vm_throw_type(mut vm, "Cannot convert a Symbol value to a string")
+        return .None
+    }
     if val_is_big(s) {
         let b: BigIntVal = vm.heap.bigints[val_as_id(s).to_u64()].clone()
         let text: str = big_to_str(b, 10u32)
@@ -1090,7 +1188,7 @@ priv fn ops_to_number(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, ps.Se
         return .None
     }
     if val_is_sym(s) {
-        vm_throw_type(mut vm, "Cannot convert a symbol to a number.")
+        vm_throw_type(mut vm, "Cannot convert a Symbol value to a number")
         return .None
     }
     if val_is_obj(s) {
@@ -1194,6 +1292,12 @@ priv fn ops_truthy(vm: Vm, s: Slot) -> bool {
 /// `typeof`: a string id for the operator's word.
 priv fn ops_typeof(mut vm: Vm, s: Slot) -> u32 {
     if val_is_lbl(s) { return ops_typeof(mut vm, lbl_see_through(vm, s)) }
+    if ops_is_proxy(vm, s) {
+        if ops_proxy_callable(vm, s) {
+            return str_intern(mut vm.strs, "function")
+        }
+        return str_intern(mut vm.strs, "object")
+    }
     if val_is_obj(s) {
         // A namespace reference reports "function": the host hands one out where the reference
         // has a callable, and calling it is a host lookup ("No function at tools.git.status."),
@@ -1212,6 +1316,7 @@ priv fn ops_is_callable(vm: Vm, s: Slot) -> bool {
     if !val_is_obj(s) { return false }
     let id: u32 = val_as_id(s)
     let kind: u8 = ops_obj_kind(vm, id)
+    if kind == KIND_PROXY { return ops_proxy_callable(vm, s) }
     if ops_is_callable_kind(kind) { return true }
     if kind == KIND_NAMESPACE {
         if host_ns_is_blood_obj(vm, id) { return true }
@@ -1468,8 +1573,8 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
     }
     let text: bool = val_is_str(x) || val_is_str(y)
     if val_is_sym(x) || val_is_sym(y) {
-        if text { vm_throw_type(mut vm, "Cannot convert a symbol to a string") }
-        else { vm_throw_type(mut vm, "Cannot convert a symbol to a number") }
+        if text { vm_throw_type(mut vm, "Cannot convert a Symbol value to a string") }
+        else { vm_throw_type(mut vm, "Cannot convert a Symbol value to a number") }
         return .None
     }
     if text {
@@ -1696,6 +1801,13 @@ priv fn ops_throw_readonly(mut vm: Vm, key: u32, is_sym: bool) {
     vm_throw_type(mut vm, "Cannot assign to read only property '${name}'.")
 }
 
+/// `delete` answered false. Only a proxy's trap does that without throwing, but strict code throws.
+priv fn ops_throw_undeleted(mut vm: Vm, obj: Slot, key: Slot) {
+    if !ops_is_proxy(vm, lbl_see_through(vm, obj)) { return }
+    let name: str = ops_show(mut vm, lbl_see_through(vm, key))
+    vm_throw_type(mut vm, "'deleteProperty' on proxy: trap returned falsish for property '${name}'")
+}
+
 /// The TypeError for a write that reached a getter-only accessor.
 priv fn ops_throw_getter_only(mut vm: Vm, key: u32, is_sym: bool, recv: Slot) {
     let name: str = ops_key_text(vm, key, is_sym)
@@ -1787,7 +1899,7 @@ priv fn ops_builtin_number(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, 
     if val_is_bool(s) { return .Some(if val_as_bool(s) { 1.0 } else { 0.0 }) }
     if val_is_str(s) { return .Some(val_str_to_f64(str_get_utf8(vm.strs, val_as_id(s)))) }
     if val_is_sym(s) {
-        vm_throw_type(mut vm, "Cannot convert a symbol to a number.")
+        vm_throw_type(mut vm, "Cannot convert a Symbol value to a number")
         return .None
     }
     if val_is_big(s) {
@@ -1868,9 +1980,6 @@ priv fn ops_set_exotic(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_s
                     ops_throw_readonly(mut vm, key, is_sym)
                     return OPS_SET_BAD
                 }
-                if val_is_obj(val) {
-                    if ops_check_cycle(mut vm, recv, val, "Array assignment result") { return OPS_SET_BAD }
-                }
                 let now_sparse: bool = sparse || (idx >= len && idx - len > OPS_SPARSE_GAP)
                 if now_sparse && !sparse {
                     if !ops_arr_make_sparse(mut vm, id) { return OPS_SET_BAD }
@@ -1894,9 +2003,6 @@ priv fn ops_set_exotic(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_s
                     if (flags & OBJ_FROZEN) != 0u8 {
                         ops_throw_readonly(mut vm, key, is_sym)
                         return OPS_SET_BAD
-                    }
-                    if val_is_obj(val) {
-                        if ops_check_cycle(mut vm, recv, val, "Object assignment result") { return OPS_SET_BAD }
                     }
                     if !ops_dense_write(mut vm, id, x.to_u64(), val) { return OPS_SET_BAD }
                     return OPS_SET_OK
@@ -1962,9 +2068,6 @@ priv fn ops_set_own(mut vm: Vm, id: u32, recv: Slot, key: u32, is_sym: bool, val
             ops_throw_readonly(mut vm, key, is_sym)
             return false
         }
-        if val_is_obj(val) {
-            if ops_check_cycle(mut vm, recv, val, "Object assignment result") { return false }
-        }
         let r: i32 = obj_set_prop_val(mut vm.heap, id, key, is_sym, val)
         if r < 0 {
             ops_throw_readonly(mut vm, key, is_sym)
@@ -1983,16 +2086,49 @@ priv fn ops_set_own(mut vm: Vm, id: u32, recv: Slot, key: u32, is_sym: bool, val
         ops_throw_readonly(mut vm, key, is_sym)
         return false
     }
-    if val_is_obj(val) {
-        if ops_check_cycle(mut vm, recv, val, "Object assignment result") { return false }
-    }
     obj_define_prop(mut vm.heap, id, key, is_sym, val, PROP_DEFAULT)
     true
+}
+
+/// Defines the new writable data property `[[Set]]` creates: on the receiver when it names a
+/// different live object than `id` (a `Reflect.set` with an explicit receiver runs its
+/// `defineProperty` trap or stores there), on `id` otherwise.
+priv fn ops_set_new_own(mut vm: Vm, id: u32, recv: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_obj(recv) {
+        let rid: u32 = val_as_id(recv)
+        if rid != id && ops_obj_live(vm, rid) {
+            let dd: ProxyDesc = ProxyDesc {
+                present: true,
+                is_accessor: false,
+                value: val,
+                writable: true,
+                get: SLOT_UNDEF,
+                set: SLOT_UNDEF,
+                enumerable: true,
+                configurable: true,
+            }
+            let r: Option<bool> = ops_define_own(mut vm, recv, key, is_sym, dd)
+            if r is .Some(ok) {
+                if !ok {
+                    let name: str = ops_key_text(vm, key, is_sym)
+                    vm_throw_type(mut vm, "Cannot assign to read-only property '${name}'.")
+                }
+                return ok
+            }
+            return false
+        }
+    }
+    ops_set_own(mut vm, id, recv, key, is_sym, val)
 }
 
 /// [[Set]] with the receiver already validated as an object.
 priv fn ops_set_on(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !ops_obj_live(vm, id) { return false }
+    if ops_is_proxy_id(vm, id) {
+        let pr: Option<bool> = ops_proxy_set(mut vm, val_obj(id), id, key, is_sym, val, recv)
+        if pr is .Some(ok) { return ok }
+        return false
+    }
     if !is_sym && ops_is_callable_kind(kind) && (key == ATOM_NAME || key == ATOM_LENGTH) {
         ops_throw_readonly(mut vm, key, false)
         return false
@@ -2013,9 +2149,6 @@ priv fn ops_set_on(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: 
             ops_throw_readonly(mut vm, key, is_sym)
             return false
         }
-        if val_is_obj(val) {
-            if ops_check_cycle(mut vm, recv, val, "Object assignment result") { return false }
-        }
         let r: i32 = obj_set_prop_val(mut vm.heap, id, key, is_sym, val)
         if r < 0 {
             ops_throw_readonly(mut vm, key, is_sym)
@@ -2033,6 +2166,30 @@ priv fn ops_set_on(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: 
     while mut_at >= 0i32 {
         let cid: u32 = mut_at.to_u32()
         if !ops_obj_live(vm, cid) { break }
+        if ops_is_proxy_id(vm, cid) {
+            let pd: Option<Option<ProxyDesc>> = ops_get_own_desc(mut vm, val_obj(cid), key, is_sym)
+            if pd is .None { return false }
+            let dd: Option<ProxyDesc> = if pd is .Some(d) { d } else { .None }
+            if dd is .Some(d) {
+                if d.is_accessor {
+                    let aid: u32 = heap_alloc_accessor(mut vm.heap, d.get, d.set)
+                    let sp: Prop = Prop {
+                        key: key,
+                        is_sym: is_sym,
+                        flags: PROP_ACCESSOR,
+                        val: Slot { raw: aid.to_u64() },
+                    }
+                    return ops_run_setter(mut vm, sp, recv, val, key, is_sym)
+                }
+                if !d.writable {
+                    ops_throw_readonly(mut vm, key, is_sym)
+                    return false
+                }
+                return ops_set_own(mut vm, id, recv, key, is_sym, val)
+            }
+            mut_at = vm.heap.objs[cid.to_u64()].proto
+            continue
+        }
         let pp: Option<Prop> = obj_get_own(vm.heap, cid, key, is_sym)
         if pp is .Some(prop) {
             if (prop.flags & PROP_ACCESSOR) != 0u8 {
@@ -2042,11 +2199,11 @@ priv fn ops_set_on(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: 
                 ops_throw_readonly(mut vm, key, is_sym)
                 return false
             }
-            return ops_set_own(mut vm, id, recv, key, is_sym, val)
+            return ops_set_new_own(mut vm, id, recv, key, is_sym, val)
         }
         mut_at = vm.heap.objs[cid.to_u64()].proto
     }
-    ops_set_own(mut vm, id, recv, key, is_sym, val)
+    ops_set_new_own(mut vm, id, recv, key, is_sym, val)
 }
 
 /// A write whose receiver is a primitive: only an inherited accessor with a setter can take it,
@@ -2080,18 +2237,37 @@ priv fn ops_prim_set(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -
 /// TypeError unless an inherited setter takes it; a namespace is never data; a promise refuses a
 /// name it does not have.
 priv fn ops_set_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if val_is_lbl(obj) { return ops_set_prop(mut vm, lbl_see_through(vm, obj), key, is_sym, val) }
+    let r: Option<bool> = ops_set_prop_recv(mut vm, obj, key, is_sym, val, obj)
+    if r is .Some(ok) {
+        // A refused write throws on the ordinary path, so a falsy proxy `set` trap does too.
+        // `Reflect.set` calls the receiver version directly and reports the false instead.
+        if !ok && ops_is_proxy(vm, obj) {
+            let name: str = ops_key_text(vm, key, is_sym)
+            vm_throw_type(mut vm, "'set' on proxy: trap returned falsish for property '${name}'.")
+        }
+        return ok
+    }
+    false
+}
+
+/// [[Set]] for a property key with an explicit receiver: `Reflect.set` hands over the receiver
+/// the trap must see, and every other caller passes the object itself.
+priv fn ops_set_prop_recv(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot, recv: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_lbl(obj) { return ops_set_prop_recv(mut vm, lbl_see_through(vm, obj), key, is_sym, val, recv) }
     if val_is_nullish(obj) {
         let what: str = if val_is_null(obj) { "null" } else { "undefined" }
         let name: str = ops_key_text(vm, key, is_sym)
         vm_throw_type(mut vm, "Cannot read properties of ${what} (reading '${name}').")
-        return false
+        return .None
     }
     if !val_is_obj(obj) {
-        return ops_prim_set(mut vm, obj, key, is_sym, val)
+        return .Some(ops_prim_set(mut vm, obj, key, is_sym, val))
     }
     let id: u32 = val_as_id(obj)
-    if !ops_obj_live(vm, id) { return false }
+    if !ops_obj_live(vm, id) { return .Some(false) }
+    if ops_is_proxy_id(vm, id) {
+        return ops_proxy_set(mut vm, obj, id, key, is_sym, val, recv)
+    }
     let kind: u8 = ops_obj_kind(vm, id)
     if kind == KIND_NAMESPACE {
         if is_sym {
@@ -2100,20 +2276,20 @@ priv fn ops_set_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -
         } else {
             vm_throw_type(mut vm, "Only data fields may be assigned.")
         }
-        return false
+        return .Some(false)
     }
     if kind == KIND_PROMISE {
         if !ops_has_key(vm, id, key, is_sym) {
             vm_throw_type(mut vm, "This value is an un-awaited Promise; await it first - e.g. `const result = await load(...)`.")
-            return false
+            return .Some(false)
         }
     }
-    let ok: bool = ops_set_on(mut vm, id, kind, obj, key, is_sym, val)
+    let ok: bool = ops_set_on(mut vm, id, kind, recv, key, is_sym, val)
     if ok && id == vm.global_obj && !is_sym {
         vm.globals.insert(key, val)
         vm.glob_cache_idx = 0xffff_ffffu32
     }
-    ok
+    .Some(ok)
 }
 
 /// [[Set]] for a named property through the site's inline cache: an existing own writable data
@@ -2146,9 +2322,6 @@ priv fn ops_set_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val: S
                     if (p.flags & (PROP_WRIT | PROP_ACCESSOR)) != PROP_WRIT {
                         return ops_set_prop(mut vm, target, key, is_sym, val)
                     }
-                    if val_is_obj(val) {
-                        if ops_check_cycle(mut vm, target, val, "Object assignment result") { return false }
-                    }
                     vm.heap.objs[at].props[h] = Prop {
                         key: p.key,
                         is_sym: p.is_sym,
@@ -2165,9 +2338,6 @@ priv fn ops_set_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val: S
             let pi: u64 = idx.to_u64()
             let p: Prop = vm.heap.objs[at].props[pi]
             if (p.flags & (PROP_WRIT | PROP_ACCESSOR)) == PROP_WRIT {
-                if val_is_obj(val) {
-                    if ops_check_cycle(mut vm, target, val, "Object assignment result") { return false }
-                }
                 vm.ic[s] = pi.to_u32()
                 vm.heap.objs[at].props[pi] = Prop {
                     key: p.key,
@@ -2189,6 +2359,20 @@ priv fn ops_set_elem(mut vm: Vm, obj: Slot, key: Slot, val: Slot) -> bool needs 
         ops_throw_nullish_read(mut vm, obj, key)
         return false
     }
+    if val_is_obj(obj) && ops_is_proxy(vm, obj) {
+        let pkx: Option<PropKey> = ops_to_prop_key(mut vm, key)
+        if pkx is .None { return false }
+        let kx: PropKey = if pkx is .Some(x) { x } else { return false }
+        let r: Option<bool> = ops_proxy_set(mut vm, obj, val_as_id(obj), kx.key, kx.is_sym, val, obj)
+        if r is .Some(ok) {
+            if !ok {
+                let name: str = ops_key_text(vm, kx.key, kx.is_sym)
+                vm_throw_type(mut vm, "'set' on proxy: trap returned falsish for property '${name}'.")
+            }
+            return ok
+        }
+        return false
+    }
     if val_is_obj(obj) && ops_obj_kind(vm, val_as_id(obj)) == KIND_NAMESPACE {
         if val_is_num(key) || val_is_sym(key) {
             ops_throw_ns_key(mut vm, val_as_id(obj))
@@ -2201,9 +2385,9 @@ priv fn ops_set_elem(mut vm: Vm, obj: Slot, key: Slot, val: Slot) -> bool needs 
     ops_set_prop(mut vm, obj, k.key, k.is_sym, val)
 }
 
-/// [[Delete]] for a property key. A non-configurable property refuses, and so does every delete on
-/// a primitive or a namespace.
-priv fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bool> {
+/// [[Delete]] for a property key. A proxy runs its `deleteProperty` trap; a non-configurable
+/// property refuses, and so does every delete on a primitive or a namespace.
+priv fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(obj) { return ops_del_prop(mut vm, lbl_see_through(vm, obj), key, is_sym) }
     if val_is_nullish(obj) {
         let what: str = if val_is_null(obj) { "null" } else { "undefined" }
@@ -2217,6 +2401,9 @@ priv fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bo
     }
     let id: u32 = val_as_id(obj)
     if !ops_obj_live(vm, id) { return .Some(true) }
+    if ops_is_proxy_id(vm, id) {
+        return ops_proxy_delete(mut vm, obj, id, key, is_sym)
+    }
     let kind: u8 = ops_obj_kind(vm, id)
     if kind == KIND_NAMESPACE {
         vm_throw_type(mut vm, "Only data fields may be deleted.")
@@ -2351,6 +2538,13 @@ priv fn ops_get_super(mut vm: Vm, home: Slot, recv: Slot, key: Slot) -> Option<S
     while cur >= 0i32 {
         let cid: u32 = cur.to_u32()
         if !ops_obj_live(vm, cid) { break }
+        if ops_is_proxy_id(vm, cid) {
+            let r: Option<Slot> = ops_proxy_get(mut vm, val_obj(cid), cid, k.key, k.is_sym, recv)
+            if r is .None { return .None }
+            let v: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+            let hk: u32 = lbl_union(mut vm, hset, kset)
+            return .Some(if hk != 0u32 { lbl_relabel(mut vm, v, hk) } else { v })
+        }
         let kind: u8 = vm.heap.objs[cid.to_u64()].kind
         let exotic: Option<Slot> = ops_exotic_get(mut vm, cid, kind, k.key, k.is_sym)
         if exotic is .Some(v) {
@@ -2415,6 +2609,30 @@ priv fn ops_set_super(mut vm: Vm, home: Slot, recv: Slot, key: Slot, val: Slot) 
     while mut_at >= 0i32 {
         let cid: u32 = mut_at.to_u32()
         if !ops_obj_live(vm, cid) { break }
+        if ops_is_proxy_id(vm, cid) {
+            let pd: Option<Option<ProxyDesc>> = ops_get_own_desc(mut vm, val_obj(cid), k.key, k.is_sym)
+            if pd is .None { return false }
+            let dd: Option<ProxyDesc> = if pd is .Some(d) { d } else { .None }
+            if dd is .Some(d) {
+                if d.is_accessor {
+                    let aid: u32 = heap_alloc_accessor(mut vm.heap, d.get, d.set)
+                    let sp: Prop = Prop {
+                        key: k.key,
+                        is_sym: k.is_sym,
+                        flags: PROP_ACCESSOR,
+                        val: Slot { raw: aid.to_u64() },
+                    }
+                    return ops_run_setter(mut vm, sp, recv, val, k.key, k.is_sym)
+                }
+                if !d.writable {
+                    ops_throw_readonly(mut vm, k.key, k.is_sym)
+                    return false
+                }
+                break
+            }
+            mut_at = vm.heap.objs[cid.to_u64()].proto
+            continue
+        }
         let pp: Option<Prop> = obj_get_own(vm.heap, cid, k.key, k.is_sym)
         if pp is .Some(prop) {
             if (prop.flags & PROP_ACCESSOR) != 0u8 {
@@ -2441,6 +2659,22 @@ priv fn ops_set_super(mut vm: Vm, home: Slot, recv: Slot, key: Slot, val: Slot) 
         vm_throw_type(mut vm, "Cannot set property ${kn} of ${d}.")
         return false
     }
+    if at < 0i32 {
+        let kn: str = ops_key_text(vm, k.key, k.is_sym)
+        vm_throw_type(mut vm, "Cannot set property ${kn} of null.")
+        return false
+    }
+    if ops_is_proxy(vm, recv_inner) {
+        let sr: Option<bool> = ops_proxy_set(mut vm, recv_inner, val_as_id(recv_inner), k.key, k.is_sym, val, recv_inner)
+        if sr is .Some(ok) {
+            if !ok {
+                let name: str = ops_key_text(vm, k.key, k.is_sym)
+                vm_throw_type(mut vm, "'set' on proxy: trap returned falsish for property '${name}'.")
+            }
+            return ok
+        }
+        return false
+    }
     ops_set_own(mut vm, val_as_id(recv_inner), recv_inner, k.key, k.is_sym, val)
 }
 
@@ -2464,46 +2698,19 @@ priv fn ops_own_keys_canonical(vm: Vm, obj_id: u32, include_non_enum: bool, incl
     let kind: u8 = ops_obj_kind(vm, obj_id)
     let push_length: bool = include_non_enum && kind == KIND_ARRAY
     let nprops: u64 = vm.heap.objs[obj_id.to_u64()].props.len()
-    let keys: Vec<u32> = Vec.new<u32>()
-    let vals: Vec<u32> = Vec.new<u32>()
+    let indices: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
     let i: u64 = 0u64
     while i < nprops {
         let p: Prop = vm.heap.objs[obj_id.to_u64()].props[i]
         if !p.is_sym {
-            let at: Option<u32> = str_parse_array_index(vm.strs, p.key)
-            if at is .Some(x) {
-                if !vals.contains(x) {
-                    keys.push(p.key)
-                    vals.push(x)
-                }
-            }
+            if str_parse_array_index(vm.strs, p.key) is .Some(at) { indices.push((at, p.key)) }
         }
         i += 1u64
     }
-    let a: u64 = 1u64
-    while a < keys.len() {
-        let kv: u32 = keys[a]
-        let iv: u32 = vals[a]
-        let b: u64 = a
-        let going: bool = true
-        while going && b > 0u64 {
-            if vals[b - 1u64] > iv {
-                keys[b] = keys[b - 1u64]
-                vals[b] = vals[b - 1u64]
-                b -= 1u64
-            } else {
-                going = false
-            }
-        }
-        keys[b] = kv
-        vals[b] = iv
-        a += 1u64
-    }
-    let j: u64 = 0u64
-    while j < keys.len() {
-        out.push(PropKey { key: keys[j], is_sym: false })
-        j += 1u64
-    }
+    indices.sort_by(|a: (u32, u32), b: (u32, u32)| -> std.Ordering {
+        if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    for index in indices { out.push(PropKey { key: index.1, is_sym: false }) }
     if push_length {
         out.push(PropKey { key: ATOM_LENGTH, is_sym: false })
     }
@@ -2525,10 +2732,14 @@ priv fn ops_own_keys_canonical(vm: Vm, obj_id: u32, include_non_enum: bool, incl
 
 /// [[OwnPropertyKeys]] including the element indices that a dense array, an arguments object, a
 /// typed array or a boxed string holds without string names. Naming those indices adds to the
-/// string table, so this variant takes the VM mutably.
-priv fn ops_own_keys_full(mut vm: Vm, obj_id: u32, include_non_enum: bool, include_syms: bool) -> Vec<PropKey> {
+/// string table, so this variant takes the VM mutably. A proxy runs its `ownKeys` trap, in trap
+/// order and filtered to enumerable keys when `include_non_enum` is false.
+priv fn ops_own_keys_full(mut vm: Vm, obj_id: u32, include_non_enum: bool, include_syms: bool) -> Option<Vec<PropKey>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ops_is_proxy_id(vm, obj_id) {
+        return ops_proxy_own_keys(mut vm, val_obj(obj_id), obj_id, include_non_enum, include_syms)
+    }
     let out: Vec<PropKey> = Vec.new<PropKey>()
-    if !ops_obj_live(vm, obj_id) { return out }
+    if !ops_obj_live(vm, obj_id) { return .Some(out) }
     let kind: u8 = ops_obj_kind(vm, obj_id)
     let idxs: Vec<u32> = Vec.new<u32>()
     let push_length: bool = include_non_enum && kind == KIND_ARRAY
@@ -2575,7 +2786,7 @@ priv fn ops_own_keys_full(mut vm: Vm, obj_id: u32, include_non_enum: bool, inclu
         if !p.is_sym {
             let at: Option<u32> = str_parse_array_index(vm.strs, p.key)
             if at is .Some(x) {
-                if !idxs.contains(x) { idxs.push(x) }
+                idxs.push(x)
             }
         }
         i += 1u64
@@ -2583,6 +2794,7 @@ priv fn ops_own_keys_full(mut vm: Vm, obj_id: u32, include_non_enum: bool, inclu
     idxs.sort_by(|a: u32, b: u32| -> std.Ordering {
         if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
     })
+    idxs.dedup()
     let root_mark: u64 = vm.stack.len()
     vm.stack.push(val_obj(obj_id))
     let j: u64 = 0u64
@@ -2591,13 +2803,13 @@ priv fn ops_own_keys_full(mut vm: Vm, obj_id: u32, include_non_enum: bool, inclu
             vm_gc_if_needed(mut vm)
             if vm.has_fatal {
                 vm.stack.truncate(root_mark)
-                return out
+                return .None
             }
         }
         let k_opt: Option<u32> = vm_intern_u32_key(mut vm, idxs[j])
         if k_opt is .None {
             vm.stack.truncate(root_mark)
-            return out
+            return .None
         }
         let k: u32 = if k_opt is .Some(v) { v } else { ATOM_EMPTY }
         vm.stack.push(val_str(k))
@@ -2610,11 +2822,15 @@ priv fn ops_own_keys_full(mut vm: Vm, obj_id: u32, include_non_enum: bool, inclu
     if with_length {
         out.push(PropKey { key: ATOM_LENGTH, is_sym: false })
     }
+    // String keys first, in insertion order, then symbol keys in insertion order: the second pass
+    // only runs when the first saw a symbol, so objects without one cost exactly the old walk.
+    // An enumerable-only walk (spread, assign) skips a non-enumerable key of either kind.
+    let saw_sym: bool = false
     let k: u64 = 0u64
     while k < nprops {
         let p: Prop = vm.heap.objs[obj_id.to_u64()].props[k]
         if p.is_sym {
-            if include_syms { out.push(PropKey { key: p.key, is_sym: true }) }
+            saw_sym = true
         } else if !ops_key_is_index(vm, p.key, false) && !(with_length && p.key == ATOM_LENGTH) {
             let enumerable: bool = (p.flags & PROP_ENUM) != 0u8
             if include_non_enum || enumerable {
@@ -2623,7 +2839,18 @@ priv fn ops_own_keys_full(mut vm: Vm, obj_id: u32, include_non_enum: bool, inclu
         }
         k += 1u64
     }
-    out
+    if saw_sym {
+        let m: u64 = 0u64
+        while m < nprops {
+            let q: Prop = vm.heap.objs[obj_id.to_u64()].props[m]
+            if q.is_sym {
+                let enumerable: bool = (q.flags & PROP_ENUM) != 0u8
+                if include_syms && (include_non_enum || enumerable) { out.push(PropKey { key: q.key, is_sym: true }) }
+            }
+            m += 1u64
+        }
+    }
+    .Some(out)
 }
 
 /// The own keys of a namespace reference: the host lists the names under its path, in the order
@@ -2854,7 +3081,7 @@ priv fn ops_relational(mut vm: Vm, a: Slot, b: Slot) -> Option<i32> needs { ps.H
         return .None
     }
     if val_is_sym(x) || val_is_sym(y) {
-        vm_throw_type(mut vm, "Cannot convert a symbol to a number.")
+        vm_throw_type(mut vm, "Cannot convert a Symbol value to a number")
         return .None
     }
     if val_is_str(x) && val_is_str(y) {
@@ -2915,6 +3142,12 @@ priv fn ops_le(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps
 /// the key is looked up on the object and its prototypes.
 priv fn ops_in(mut vm: Vm, key: Slot, obj: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(obj) { return ops_in(mut vm, key, lbl_see_through(vm, obj)) }
+    if ops_is_proxy(vm, obj) {
+        let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
+        if pk is .None { return .None }
+        let k: PropKey = if pk is .Some(x) { x } else { return .None }
+        return ops_proxy_has(mut vm, obj, val_as_id(obj), k.key, k.is_sym)
+    }
     if !val_is_obj(obj) {
         vm_throw_type(mut vm, "The 'in' operator requires a data object on the right-hand side.")
         return .None
@@ -2931,6 +3164,10 @@ priv fn ops_in(mut vm: Vm, key: Slot, obj: Slot) -> Option<bool> needs { ps.Host
     let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
     if pk is .None { return .None }
     let k: PropKey = if pk is .Some(x) { x } else { return .None }
+    if !k.is_sym && k.key == ATOM_PROTOTYPE && ops_closure_constructible(vm, oid) {
+        let _ = ops_ensure_fn_prototype(mut vm, oid);
+        if vm.has_exception || vm.has_fatal { return .None }
+    }
     if !k.is_sym && ops_obj_kind(vm, oid) == KIND_ARRAY {
         let ix: Option<u32> = str_parse_array_index(vm.strs, k.key)
         if ix is .Some(x) {
@@ -2940,7 +3177,7 @@ priv fn ops_in(mut vm: Vm, key: Slot, obj: Slot) -> Option<bool> needs { ps.Host
             return .Some(ops_dense_has(vm, oid, x.to_u64()))
         }
     }
-    .Some(ops_has_key(vm, oid, k.key, k.is_sym))
+    ops_has_proxied(mut vm, obj, k.key, k.is_sym)
 }
 
 /// The regular function a bound function wraps, unwrapping nested binds.
@@ -2953,7 +3190,8 @@ priv fn ops_unwrap_bound(vm: Vm, s: Slot) -> Slot {
     ops_unwrap_bound(vm, vm.heap.bounds[p].target)
 }
 
-/// OrdinaryHasInstance: walk the left value's prototype chain looking for `rhs.prototype`.
+/// Instanceof: while no `Symbol.hasInstance` property was ever defined, exactly the old
+/// prototype-chain walk; the hook lookup and call live in `ops_instanceof_custom`.
 priv fn ops_instanceof(mut vm: Vm, lhs: Slot, rhs: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(lhs) || val_is_lbl(rhs) {
         return ops_instanceof(mut vm, lbl_see_through(vm, lhs), lbl_see_through(vm, rhs))
@@ -2962,24 +3200,84 @@ priv fn ops_instanceof(mut vm: Vm, lhs: Slot, rhs: Slot) -> Option<bool> needs {
         vm_throw_type(mut vm, "The right-hand side of 'instanceof' is not callable.")
         return .None
     }
+    if !vm.heap.has_instance_custom {
+        return ops_ordinary_has_instance(mut vm, lhs, rhs)
+    }
+    ops_instanceof_custom(mut vm, lhs, rhs)
+}
+
+/// Whether `hook` is the built-in default `Function.prototype[Symbol.hasInstance]`: a native
+/// with its id and data, which a program cannot forge.
+priv fn ops_is_default_has_instance(vm: Vm, hook: Slot) -> bool {
+    if !val_is_obj(hook) { return false }
+    let id: u32 = val_as_id(hook)
+    if !ops_obj_live(vm, id) { return false }
+    if vm.heap.objs[id.to_u64()].kind != KIND_NATIVE { return false }
+    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if p >= vm.heap.natives.len() { return false }
+    vm.heap.natives[p].native_id == BI_FUNCTION_PROTO && vm.heap.natives[p].data == BI_FP_HAS_INSTANCE.to_i64()
+}
+
+/// Instanceof once a `Symbol.hasInstance` key exists somewhere: `rhs[Symbol.hasInstance](lhs)`,
+/// the old walk for a missing hook or the built-in default.
+priv fn ops_instanceof_custom(mut vm: Vm, lhs: Slot, rhs: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let hook_opt: Option<Slot> = ops_get_prop(mut vm, rhs, SYM_HAS_INSTANCE, true)
+    if hook_opt is .None { return .None }
+    let hook: Slot = if hook_opt is .Some(x) { x } else { SLOT_UNDEF }
+    if val_is_nullish(hook) { return ops_ordinary_has_instance(mut vm, lhs, rhs) }
+    if ops_is_default_has_instance(vm, hook) { return ops_ordinary_has_instance(mut vm, lhs, rhs) }
+    if !ops_is_callable(vm, hook) {
+        vm_throw_type(mut vm, ops_not_callable_text(mut vm, hook))
+        return .None
+    }
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(lhs)
+    vm.stack.push(rhs)
+    let r: Option<Slot> = vm_call(mut vm, hook, rhs, [lhs])
+    if r is .None {
+        vm.stack.truncate(root_mark)
+        return .None
+    }
+    let v: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+    vm.stack.truncate(root_mark)
+    .Some(ops_truthy(vm, v))
+}
+
+/// The wording when a value that must be callable is not: `string "x" is not a function`.
+priv fn ops_not_callable_text(mut vm: Vm, v: Slot) -> str {
+    let word: str = ops_type_word(vm, v)
+    if val_is_str(v) {
+        let text: str = str_get_utf8(vm.strs, val_as_id(v))
+        return "${word} \"${text}\" is not a function"
+    }
+    "${word} ${ops_show(mut vm, v)} is not a function"
+}
+
+/// OrdinaryHasInstance: walk the left value's prototype chain looking for `rhs.prototype`.
+priv fn ops_ordinary_has_instance(mut vm: Vm, lhs: Slot, rhs: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let target: Slot = ops_unwrap_bound(vm, rhs)
     let proto_opt: Option<Slot> = ops_get_prop(mut vm, target, ATOM_PROTOTYPE, false)
     if proto_opt is .None { return .None }
     let proto: Slot = if proto_opt is .Some(x) { x } else { SLOT_UNDEF }
+    if !val_is_obj(lhs) { return .Some(false) }
     if !val_is_obj(proto) {
-        vm_throw_type(mut vm, "The right-hand side of 'instanceof' has no 'prototype' object.")
+        vm_throw_type(mut vm, "Function has non-object prototype '${ops_show(mut vm, proto)}' in instanceof check")
         return .None
     }
-    if !val_is_obj(lhs) { return .Some(false) }
     if ops_obj_kind(vm, val_as_id(lhs)) == KIND_NAMESPACE { return .Some(false) }
     let wanted: i32 = val_as_id(proto).to_i32()
     let at: i32 = val_as_id(lhs).to_i32()
     let mut_at: i32 = at
+    let guard: u32 = 0u32
     while mut_at >= 0i32 {
         if mut_at == wanted { return .Some(true) }
+        if guard > OPS_PROTO_HOPS { return .Some(false) }
+        guard += 1u32
         let cid: u32 = mut_at.to_u32()
         if !ops_obj_live(vm, cid) { return .Some(false) }
-        mut_at = vm.heap.objs[cid.to_u64()].proto
+        let nxt: Option<i32> = ops_next_proto(mut vm, cid)
+        if nxt is .None { return .None }
+        mut_at = if nxt is .Some(x) { x } else { -1i32 }
     }
     .Some(false)
 }
@@ -2994,11 +3292,12 @@ priv fn ops_name_function(mut vm: Vm, fn_slot: Slot, key: PropKey) {
 priv fn ops_name_function_mode(mut vm: Vm, fn_slot: Slot, key: PropKey, mode: u8) {
     let fn_inner: Slot = lbl_see_through(vm, fn_slot)
     if !val_is_obj(fn_inner) { return }
+    if ops_is_proxy(vm, fn_inner) { return }
     if !ops_is_callable(vm, fn_inner) { return }
     let fid: u32 = val_as_id(fn_inner)
     let len: u64 = ops_fn_length(vm, fn_inner)
     obj_define_prop(mut vm.heap, fid, ATOM_LENGTH, false, val_num(len.to_f64()), 0u8)
-    let base: str = if key.is_sym { "[${ops_sym_name(key.key)}]" } else { str_get_utf8(vm.strs, key.key) }
+    let base: str = if key.is_sym { vm_sym_fn_name(vm, key.key) } else { str_get_utf8(vm.strs, key.key) }
     let text: str = if mode == 1u8 { "get ${base}" } else if mode == 2u8 { "set ${base}" } else { base }
     let sid: u32 = str_intern(mut vm.strs, text)
     obj_define_prop(mut vm.heap, fid, ATOM_NAME, false, val_str(sid), 0u8)
@@ -3061,6 +3360,116 @@ priv fn ops_has_proto_object(vm: Vm, s: Slot) -> bool {
     false
 }
 
+/// Whether closure `cid` is an ordinary constructible function: a plain `function`
+/// declaration or expression, so neither a class, a method, an arrow, an async function
+/// nor a generator. Only these own a lazily-made `prototype` and answer `new`.
+priv fn ops_closure_constructible(vm: Vm, cid: u32) -> bool {
+    if !ops_obj_live(vm, cid) { return false }
+    if vm.heap.objs[cid.to_u64()].kind != KIND_CLOSURE { return false }
+    let payload: u64 = vm.heap.objs[cid.to_u64()].payload.to_u64()
+    if payload >= vm.heap.closures.len() { return false }
+    let proto_id: u64 = vm.heap.closures[payload].proto_id.to_u64()
+    if proto_id >= vm.program.protos.len() { return false }
+    if vm.program.protos[proto_id].class_kind != CLASS_NONE { return false }
+    if vm.program.protos[proto_id].is_arrow { return false }
+    if vm.program.protos[proto_id].is_async { return false }
+    if vm.program.protos[proto_id].is_generator { return false }
+    if vm.program.protos[proto_id].is_method { return false }
+    true
+}
+
+/// The own `prototype` object of constructible closure `cid`, made on first ask so plain
+/// functions stay one heap object until something treats them as a constructor. Matches the
+/// shape `vm_new_instance` always built: `constructor` back at the function, writable and
+/// neither enumerable nor fixed.
+priv fn ops_ensure_fn_prototype(mut vm: Vm, cid: u32) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_closure_constructible(vm, cid) { return .None }
+    if obj_get_own(vm.heap, cid, ATOM_PROTOTYPE, false) is .Some(p) {
+        if (p.flags & PROP_ACCESSOR) == 0u8 && val_is_obj(p.val) {
+            return .Some(val_as_id(p.val))
+        }
+        return .None
+    }
+    if !vm_check_obj_limit(mut vm) { return .None }
+    let made: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    obj_define_prop(mut vm.heap, made, ATOM_CONSTRUCTOR, false, val_obj(cid), PROP_WRIT | PROP_FIXED)
+    obj_define_prop(mut vm.heap, cid, ATOM_PROTOTYPE, false, val_obj(made), PROP_WRIT)
+    .Some(made)
+}
+
+/// Whether `class C extends B` accepts the built-in constructor with native id `nid`: the
+/// built-ins whose instances this VM can make over a subclass prototype (`Array`'s length,
+/// `Map`'s slots and friends). Everything else, including `Function`, stays refused.
+priv fn ops_native_extensible(nid: u32) -> bool {
+    if nid == BI_OBJECT_CTOR { return true }
+    if nid == BI_ERROR_CTOR { return true }
+    if nid == BI_ARR_CTOR { return true }
+    if nid == BI_MAP_CTOR { return true }
+    if nid == BI_SET_CTOR { return true }
+    if nid == BI_WEAKMAP_CTOR { return true }
+    if nid == BI_WEAKSET_CTOR { return true }
+    if nid == PROM_NATIVE_CTOR { return true }
+    if nid == BI_TYPED_TA_CTOR { return true }
+    if nid == BI_TYPED_AB_CTOR { return true }
+    if nid == BI_TYPED_DV_CTOR { return true }
+    if nid == BI_TYPED_BUF_CTOR { return true }
+    false
+}
+
+/// The prototype a native constructor called with `new.target` staged in
+/// `vm.pending_new_target` builds over: `new.target.prototype` when that is an object,
+/// `fallback` otherwise. Takes and clears the staged target, so a direct `new` (nothing
+/// staged) keeps the default and a staged one never leaks into the next construction.
+/// `.None` means the `prototype` read raised; the caller bails out.
+priv fn ops_take_new_target_proto(mut vm: Vm, fallback: u32) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let nt: Slot = vm.pending_new_target
+    vm.pending_new_target = SLOT_UNDEF
+    if val_is_obj(nt) {
+        let got: Option<Slot> = ops_get_prop(mut vm, nt, ATOM_PROTOTYPE, false)
+        if got is .None { return .None }
+        let pv: Slot = if got is .Some(x) { x } else { SLOT_UNDEF }
+        let inner: Slot = lbl_see_through(vm, pv)
+        if val_is_obj(inner) { return .Some(val_as_id(inner)) }
+    }
+    .Some(fallback)
+}
+
+/// The prototype `map`, `then` and friends build their result over: that of the constructor that
+/// `recv.constructor[Symbol.species]` names, or `fallback` when it names none. The constructor itself
+/// does not run. `.None` means that a getter raised or that it is no constructor.
+priv fn ops_species_proto(mut vm: Vm, recv: Slot, fallback: u32) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(recv) { return .Some(fallback) }
+    let mark: (u64, u64) = vm_held(vm)
+    vm_hold(mut vm, recv)
+    let made: Option<u32> = ops_species_proto_held(mut vm, recv, fallback)
+    vm_release(mut vm, mark)
+    made
+}
+
+priv fn ops_species_proto_held(mut vm: Vm, recv: Slot, fallback: u32) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let ctor: Slot = lbl_see_through(vm, ops_get_prop(mut vm, recv, ATOM_CONSTRUCTOR, false) ?? return .None)
+    if !val_is_obj(ctor) { return .Some(fallback) }
+    vm_hold(mut vm, ctor)
+    let species: Slot = lbl_see_through(vm, ops_get_prop(mut vm, ctor, SYM_SPECIES, true) ?? return .None)
+    if val_is_nullish(species) { return .Some(fallback) }
+    if !ops_is_callable(vm, species) {
+        vm_throw_type(mut vm, "object.constructor[Symbol.species] is not a constructor")
+        return .None
+    }
+    ops_proto_of_ctor(mut vm, species, fallback)
+}
+
+/// The `prototype` of `ctor` if it is an object, else `fallback`. `.None` means that a getter raised.
+priv fn ops_proto_of_ctor(mut vm: Vm, ctor: Slot, fallback: u32) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(ctor) { return .Some(fallback) }
+    let mark: (u64, u64) = vm_held(vm)
+    vm_hold(mut vm, ctor)
+    let found: Option<Slot> = ops_get_prop(mut vm, ctor, ATOM_PROTOTYPE, false)
+    vm_release(mut vm, mark)
+    let proto: Slot = lbl_see_through(vm, found ?? return .None)
+    .Some(if val_is_obj(proto) { val_as_id(proto) } else { fallback })
+}
+
 /// `OP_CLASS`'s heritage step, separated so a null parent is a null prototype.
 /// Unlabels a labeled parent, asks `DEC_CALLEE` when valid, and formats diagnostics without fault poisoning.
 priv fn ops_class_heritage(mut vm: Vm, cid: u32, parent: Slot) -> i32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
@@ -3076,30 +3485,49 @@ priv fn ops_class_heritage(mut vm: Vm, cid: u32, parent: Slot) -> i32 needs { ps
         vm_throw_type(mut vm, "Class extends value ${desc} is not a constructor or null.")
         return -2i32
     }
+    // A bound parent constructs through its target: the checks and the prototype read run
+    // on the unwrapped end, while the class itself still chains to the bound function.
     let pid: u32 = val_as_id(parent_inner)
-    let pk: u8 = ops_obj_kind(vm, pid)
-    if pk == KIND_NATIVE {
-        let np: u64 = vm.heap.objs[pid.to_u64()].payload.to_u64()
-        if np < vm.heap.natives.len() && vm.heap.natives[np].is_ctor {
-            let nid: u32 = vm.heap.natives[np].native_id
-            if nid != BI_ERROR_CTOR {
-                let cname: str = str_get_utf8(vm.strs, vm.heap.natives[np].name)
-                vm_throw_type(mut vm, "Extending the built-in ${cname} is not supported. Only classes and Error types can be extended.")
-                return -2i32
-            }
-        } else {
+    let eff: Slot = parent_inner
+    if ops_obj_kind(vm, pid) == KIND_BOUND {
+        let seen: u32 = 0u32
+        let cur: Slot = parent_inner
+        while val_is_obj(cur) && ops_obj_kind(vm, val_as_id(cur)) == KIND_BOUND && seen < VM_MAX_BOUND_CHAIN {
+            let bp: u64 = vm.heap.objs[val_as_id(cur).to_u64()].payload.to_u64()
+            if bp >= vm.heap.bounds.len() { break }
+            cur = vm.heap.bounds[bp].target
+            seen += 1u32
+        }
+        if !val_is_obj(cur) || ops_obj_kind(vm, val_as_id(cur)) == KIND_BOUND || !ops_is_callable(vm, cur) {
             let desc: str = ops_describe(vm, parent_inner)
             vm_throw_type(mut vm, "Class extends value ${desc} is not a constructor or null.")
             return -2i32
         }
-    } else if pk == KIND_CLOSURE {
-        let cp: u64 = vm.heap.objs[pid.to_u64()].payload.to_u64()
-        let pr: u64 = vm.heap.closures[cp].proto_id.to_u64()
-        if pr >= vm.program.protos.len() || vm.program.protos[pr].class_kind == CLASS_NONE {
+        eff = cur
+    }
+    let eid: u32 = val_as_id(eff)
+    let ek: u8 = ops_obj_kind(vm, eid)
+    if ek == KIND_NATIVE {
+        let np: u64 = vm.heap.objs[eid.to_u64()].payload.to_u64()
+        let allowed: bool = np < vm.heap.natives.len() && vm.heap.natives[np].is_ctor && ops_native_extensible(vm.heap.natives[np].native_id)
+        if !allowed {
+            let cname: str = if np < vm.heap.natives.len() { str_get_utf8(vm.strs, vm.heap.natives[np].name) } else { ops_describe(vm, parent_inner) }
+            vm_throw_type(mut vm, "Extending the built-in ${cname} is not supported.")
+            return -2i32
+        }
+    } else if ek == KIND_CLOSURE {
+        let cp: u64 = vm.heap.objs[eid.to_u64()].payload.to_u64()
+        let pr: u64 = if cp < vm.heap.closures.len() { vm.heap.closures[cp].proto_id.to_u64() } else { 0xffff_ffffu64 }
+        let is_class: bool = pr < vm.program.protos.len() && vm.program.protos[pr].class_kind != CLASS_NONE
+        if !is_class && !ops_closure_constructible(vm, eid) {
             let desc: str = ops_describe(vm, parent_inner)
             vm_throw_type(mut vm, "Class extends value ${desc} is not a constructor or null.")
             return -2i32
         }
+    } else {
+        let desc: str = ops_describe(vm, parent_inner)
+        vm_throw_type(mut vm, "Class extends value ${desc} is not a constructor or null.")
+        return -2i32
     }
     if parent_set != 0u32 {
         let _ = lbl_decide(mut vm, DEC_CALLEE, parent_set, "")
@@ -3110,7 +3538,7 @@ priv fn ops_class_heritage(mut vm: Vm, cid: u32, parent: Slot) -> i32 needs { ps
     if proto_opt is .None { return -2i32 }
     let proto: Slot = if proto_opt is .Some(x) { x } else { SLOT_UNDEF }
     if !val_is_obj(proto) {
-        vm_throw_type(mut vm, "Class extends value does not have a valid prototype property.")
+        vm_throw_type(mut vm, "Class extends value does not have valid prototype property ${ops_show(mut vm, proto)}")
         return -2i32
     }
     val_as_id(proto).to_i32()
@@ -3250,7 +3678,8 @@ priv fn ops_key_list_has(list: Vec<PropKey>, k: PropKey) -> bool {
 }
 
 /// The own enumerable keys a spread or rest copies from `src`, string keys and symbols included.
-priv fn ops_spread_keys(mut vm: Vm, src: Slot) -> Option<Vec<PropKey>> {
+/// A proxy source runs its `ownKeys` trap, filtered to enumerable keys.
+priv fn ops_spread_keys(mut vm: Vm, src: Slot) -> Option<Vec<PropKey>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Vec<PropKey> = Vec.new<PropKey>()
     if val_is_str(src) {
         let sid: u32 = val_as_id(src)
@@ -3264,7 +3693,7 @@ priv fn ops_spread_keys(mut vm: Vm, src: Slot) -> Option<Vec<PropKey>> {
     }
     if !val_is_obj(src) { return .Some(out) }
     let id: u32 = val_as_id(src)
-    .Some(ops_own_keys_full(mut vm, id, false, true))
+    ops_own_keys_full(mut vm, id, false, true)
 }
 
 /// Object rest in a destructuring pattern: a fresh object with every own enumerable property of
@@ -3458,78 +3887,6 @@ priv fn ops_array_spread(mut vm: Vm, arr: Slot, iterable: Slot) -> bool needs { 
     iter_close(mut vm, iter)
     vm_heap_point_slot(mut vm, arr)
 }
-// -- circular containment -----------------------------------------------------------------
-
-/// A fresh visit stamp, resetting the heap's marks when the counter would wrap.
-priv fn ops_next_stamp(mut vm: Vm) -> u32 {
-    if vm.heap.visit_stamp >= 4_294_967_295u32 {
-        let n: u64 = vm.heap.objs.len()
-        let i: u64 = 0u64
-        while i < n {
-            vm.heap.objs[i].visit = 0u32
-            i += 1u64
-        }
-        vm.heap.visit_stamp = 1u32
-        return 1u32
-    }
-    let next: u32 = vm.heap.visit_stamp + 1u32
-    vm.heap.visit_stamp = next
-    next
-}
-
-/// Whether `s` reaches object `target` through properties, elements, map/set entries, a bound
-/// function's parts or a boxed primitive. Nodes already walked under this stamp are skipped, so a
-/// graph with shared references stays linear.
-priv fn ops_contains_slot(mut vm: Vm, target: u32, s: Slot, depth: u32, stamp: u32) -> bool {
-    if !val_is_obj(s) { return false }
-    let id: u32 = val_as_id(s)
-    if id == target { return true }
-    if depth >= OPS_CYCLE_DEPTH { return false }
-    if !ops_obj_live(vm, id) { return false }
-    let at: u64 = id.to_u64()
-    if vm.heap.objs[at].visit == stamp { return false }
-    vm.heap.objs[at].visit = stamp
-    let kind: u8 = vm.heap.objs[at].kind
-    if kind != KIND_ORDINARY && kind != KIND_ARRAY && kind != KIND_ARGUMENTS && kind != KIND_ERROR {
-        return false
-    }
-    let nprops: u64 = vm.heap.objs[at].props.len()
-    let i: u64 = 0u64
-    while i < nprops {
-        let p: Prop = vm.heap.objs[at].props[i]
-        if (p.flags & PROP_ACCESSOR) == 0u8 {
-            if ops_contains_slot(mut vm, target, p.val, depth + 1u32, stamp) { return true }
-        }
-        i += 1u64
-    }
-    if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
-        let store: u64 = ops_elem_store(vm, id)
-        if store < vm.heap.arrays.len() {
-            let n: u64 = vm.heap.arrays[store].len()
-            let j: u64 = 0u64
-            while j < n {
-                let e: Slot = vm.heap.arrays[store][j]
-                if ops_contains_slot(mut vm, target, e, depth + 1u32, stamp) { return true }
-                j += 1u64
-            }
-        }
-        return false
-    }
-    false
-}
-
-/// PsychoScript's circular-reference check: does assigning `value` into `container` make the object
-/// graph reach itself back? A circular containment is a TypeError and reports true.
-priv fn ops_check_cycle(mut vm: Vm, container: Slot, value: Slot, label: str) -> bool {
-    if !val_is_obj(value) { return false }
-    if !val_is_obj(container) { return false }
-    let target: u32 = val_as_id(container)
-    let stamp: u32 = ops_next_stamp(mut vm)
-    if !ops_contains_slot(mut vm, target, value, 0u32, stamp) { return false }
-    vm_throw_type(mut vm, "${label} contains a circular value.")
-    true
-}
-
 // -- boundary JSON ------------------------------------------------------------------------
 
 /// An InvalidDataValue diagnostic for the boundary serializer.
@@ -3720,6 +4077,9 @@ priv fn ops_json_container(mut vm: Vm, id: u32, kind: u8, depth: u32, max_depth:
         out.push_byte(']')
         return .Ok(true)
     }
+    if kind == KIND_PROXY {
+        return ops_json_proxy(mut vm, id, depth, max_depth, mut path, mut out)
+    }
     if kind == KIND_SET {
         return ops_json_set(mut vm, id, depth, max_depth, mut path, mut out)
     }
@@ -3737,9 +4097,60 @@ priv fn ops_json_container(mut vm: Vm, id: u32, kind: u8, depth: u32, max_depth:
     ops_json_plain(mut vm, id, depth, max_depth, mut path, mut out)
 }
 
+/// A proxy as JSON: an array when its target chain ends at one (a proxy of an array answers
+/// `Array.isArray`), an object otherwise. Elements and members both go through the generic
+/// read, so traps run exactly as they would outside serialization.
+priv fn ops_json_proxy(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let final_target: Slot = ops_proxy_final_target(vm, val_obj(id))
+    let is_arr: bool = false
+    if val_is_obj(final_target) {
+        let tid: u32 = val_as_id(final_target)
+        if tid.to_u64() < vm.heap.objs.len() && vm.heap.objs[tid.to_u64()].alive {
+            is_arr = vm.heap.objs[tid.to_u64()].kind == KIND_ARRAY
+        }
+    }
+    if !is_arr {
+        return ops_json_plain(mut vm, id, depth, max_depth, mut path, mut out)
+    }
+    let len_raw: Option<Slot> = ops_get_prop(mut vm, val_obj(id), ATOM_LENGTH, false)
+    if len_raw is .None { return .Err(ops_json_thrown(vm)) }
+    let len_num: Option<f64> = ops_to_number(mut vm, if len_raw is .Some(x) { x } else { SLOT_UNDEF })
+    if len_num is .None { return .Err(ops_json_thrown(vm)) }
+    let n: u64 = val_to_length(if len_num is .Some(x) { x } else { 0.0 })
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 { out.push_byte(',') }
+        let v_opt: Option<Slot> = ops_get_elem(mut vm, val_obj(id), val_num(i.to_f64()))
+        if v_opt is .None { return .Err(ops_json_thrown(vm)) }
+        let v: Slot = if v_opt is .Some(x) { x } else { SLOT_UNDEF }
+        if val_is_undef(v) || val_is_uninit(v) {
+            out.push_str("null")
+        } else {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+            let k: u32 = str_from_u32(mut vm.strs, i.to_u32())
+            let r: Result<bool, Diagnostic> = ops_json_walk(mut vm, v, k, depth + 1u32, max_depth, mut path, mut tmp)
+            if r is .Err(e) { return .Err(e.clone()) }
+            if r is .Ok(wrote) {
+                if wrote {
+                    let text: str = tmp.to_str() ?? "null"
+                    out.push_str(text)
+                } else {
+                    out.push_str("null")
+                }
+            }
+        }
+        i += 1u64
+    }
+    out.push_byte(']')
+    .Ok(true)
+}
+
 /// A plain object as JSON: each own enumerable string key in [[OwnPropertyKeys]] order.
 priv fn ops_json_plain(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let keys: Vec<PropKey> = ops_own_keys_full(mut vm, id, false, false)
+    let keys_opt: Option<Vec<PropKey>> = ops_own_keys_full(mut vm, id, false, false)
+    if keys_opt is .None { return .Err(ops_json_thrown(vm)) }
+    let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
     out.push_byte('{')
     let first: bool = true
     let i: u64 = 0u64
@@ -3821,7 +4232,9 @@ priv fn ops_json_error(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path
     out.push_str(",\"message\":")
     let msg_text: str = msg_tmp.to_str() ?? "null"
     out.push_str(msg_text)
-    let keys: Vec<PropKey> = ops_own_keys_full(mut vm, id, false, false)
+    let ekeys_opt: Option<Vec<PropKey>> = ops_own_keys_full(mut vm, id, false, false)
+    if ekeys_opt is .None { return .Err(ops_json_thrown(vm)) }
+    let keys: Vec<PropKey> = if ekeys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
     let i: u64 = 0u64
     while i < keys.len() {
         let k: PropKey = keys[i]
@@ -3975,4 +4388,1372 @@ priv fn ops_value_to_json(mut vm: Vm, s: Slot, max_depth: u32) -> Result<str, Di
     if !wrote { out.push_str("null") }
     let text: str = out.to_str() ?? "null"
     .Ok(text)
+}
+// -- proxies -------------------------------------------------------------------------------
+
+/// A `Proxy`'s thirteen traps (ECMA-262 10.5). A proxy is a `KIND_PROXY` object whose payload
+/// names a `ProxyObj` with the target and the handler; the object's own property table stays
+/// empty and its `proto` mirrors the target's, so a raw chain walk that never runs a trap still
+/// answers sanely. Every operation below starts with the revoked check and the depth guard: a
+/// proxy of a proxy forwards, so a long chain recurses here and ends in a RangeError.
+///
+/// Each trap call roots the proxy, its target and its handler on the value stack across the call
+/// into program code, exactly as the `Object.assign` slow path roots its operands.
+///
+/// How many proxy internal methods may nest: a longer forwarding chain recurses here and ends in a RangeError.
+priv const OPS_PROXY_MAX_DEPTH: u32 = 100u32
+
+/// How far a prototype chain walk follows links before it stops: a proxy's `getPrototypeOf` trap
+/// may hand back a cycle no program could build, and the walk must end instead of spinning.
+priv const OPS_PROTO_HOPS: u32 = 1024u32
+
+/// A property descriptor as the proxy layer reads and writes it: `present` tells an absent own
+/// property from one that is there, and the rest is the completed descriptor.
+@derive(Copy)
+priv struct ProxyDesc {
+    present: bool,
+    is_accessor: bool,
+    value: Slot,
+    writable: bool,
+    get: Slot,
+    set: Slot,
+    enumerable: bool,
+    configurable: bool,
+}
+
+/// Whether `s` names a live proxy object.
+priv fn ops_is_proxy(vm: Vm, s: Slot) -> bool {
+    if !val_is_obj(s) { return false }
+    let id: u32 = val_as_id(s)
+    if id.to_u64() >= vm.heap.objs.len() { return false }
+    if !vm.heap.objs[id.to_u64()].alive { return false }
+    vm.heap.objs[id.to_u64()].kind == KIND_PROXY
+}
+
+/// Whether object `id` is a live proxy.
+priv fn ops_is_proxy_id(vm: Vm, id: u32) -> bool {
+    if id.to_u64() >= vm.heap.objs.len() { return false }
+    if !vm.heap.objs[id.to_u64()].alive { return false }
+    vm.heap.objs[id.to_u64()].kind == KIND_PROXY
+}
+
+/// The proxy record of object `id`, which the caller proved is a proxy. A payload past the arena
+/// cannot name a record, so it reads as revoked: nothing about it can be trusted.
+priv fn ops_proxy_data(vm: Vm, id: u32) -> ProxyObj {
+    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if p < vm.heap.proxies.len() { return vm.heap.proxies[p] }
+    ProxyObj { target: SLOT_UNDEF, handler: SLOT_UNDEF, revoked: true }
+}
+
+/// A revoked proxy refuses the operation `what` names, in V8's words.
+priv fn ops_proxy_live(mut vm: Vm, id: u32, what: str) -> bool {
+    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if p < vm.heap.proxies.len() && !vm.heap.proxies[p].revoked { return true }
+    vm_throw_type(mut vm, "Cannot perform '${what}' on a proxy that has been revoked.")
+    false
+}
+
+/// Enters one proxy internal method: the depth guard first, then one fuel step, so a chain of
+/// proxies that forwards without ever calling program code still ends instead of spinning.
+priv fn ops_proxy_enter(mut vm: Vm) -> bool needs { std.sys.Clock } {
+    if vm.proxy_depth >= OPS_PROXY_MAX_DEPTH {
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return false
+    }
+    vm.proxy_depth += 1u32
+    if !vm_check_limits(mut vm, 16u64) {
+        vm.proxy_depth -= 1u32
+        return false
+    }
+    true
+}
+
+priv fn ops_proxy_exit(mut vm: Vm) {
+    if vm.proxy_depth > 0u32 { vm.proxy_depth -= 1u32 }
+}
+
+/// Roots the proxy, its target and its handler across a call into program code.
+priv fn ops_proxy_roots(mut vm: Vm, proxy: Slot, target: Slot, handler: Slot) -> u64 {
+    let mark: u64 = vm.stack.len()
+    vm.stack.push(proxy)
+    vm.stack.push(target)
+    vm.stack.push(handler)
+    mark
+}
+
+/// Whether `s` is callable through proxies: a proxy counts when its target chain ends at a
+/// callable, and a revoked proxy or a cycle counts as not callable.
+priv fn ops_proxy_callable(vm: Vm, s: Slot) -> bool {
+    let cur: Slot = s
+    let depth: u32 = 0u32
+    while true {
+        if !val_is_obj(cur) { return false }
+        let id: u32 = val_as_id(cur)
+        if !ops_obj_live(vm, id) { return false }
+        let kind: u8 = vm.heap.objs[id.to_u64()].kind
+        if kind != KIND_PROXY { return ops_is_callable(vm, cur) }
+        if depth >= OPS_PROXY_MAX_DEPTH { return false }
+        depth += 1u32
+        let data: ProxyObj = ops_proxy_data(vm, id)
+        if data.revoked { return false }
+        cur = data.target
+    }
+    false
+}
+
+/// Whether `s` can run as a constructor through proxies and binds.
+priv fn ops_is_constructor(vm: Vm, s: Slot) -> bool {
+    let cur: Slot = s
+    let depth: u32 = 0u32
+    while true {
+        if !val_is_obj(cur) { return false }
+        let id: u32 = val_as_id(cur)
+        if !ops_obj_live(vm, id) { return false }
+        let kind: u8 = vm.heap.objs[id.to_u64()].kind
+        if kind == KIND_PROXY {
+            if depth >= OPS_PROXY_MAX_DEPTH { return false }
+            depth += 1u32
+            let data: ProxyObj = ops_proxy_data(vm, id)
+            if data.revoked { return false }
+            cur = data.target
+            continue
+        }
+        if kind == KIND_BOUND {
+            if depth >= OPS_PROXY_MAX_DEPTH { return false }
+            depth += 1u32
+            let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+            if p >= vm.heap.bounds.len() { return false }
+            cur = vm.heap.bounds[p].target
+            continue
+        }
+        if kind == KIND_CLOSURE {
+            let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+            if p >= vm.heap.closures.len() { return false }
+            let pid: u64 = vm.heap.closures[p].proto_id.to_u64()
+            if pid >= vm.program.protos.len() { return false }
+            return vm.program.protos[pid].class_kind != CLASS_NONE
+        }
+        if kind == KIND_NATIVE {
+            let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+            if p >= vm.heap.natives.len() { return false }
+            return vm.heap.natives[p].is_ctor
+        }
+        return false
+    }
+    false
+}
+
+/// The first non-proxy value down a proxy chain, for the tag and `isArray` questions that never
+/// run a trap. A revoked proxy still names its target, which is what those questions answer.
+priv fn ops_proxy_final_target(vm: Vm, s: Slot) -> Slot {
+    let cur: Slot = s
+    let depth: u32 = 0u32
+    while ops_is_proxy(vm, cur) {
+        if depth >= OPS_PROXY_MAX_DEPTH { return cur }
+        depth += 1u32
+        cur = ops_proxy_data(vm, val_as_id(cur)).target
+    }
+    cur
+}
+
+/// Reads the trap `name` off `handler`: undefined or null means no trap, a non-callable present
+/// value is a TypeError. `.None` is only a thrown failure.
+priv fn ops_proxy_trap(mut vm: Vm, handler: Slot, name: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let key: u32 = str_intern(mut vm.strs, name)
+    let got: Option<Slot> = ops_get_prop(mut vm, handler, key, false)
+    if got is .None { return .None }
+    let t: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_undef(t) || val_is_null(t) { return .Some(SLOT_UNDEF) }
+    if !ops_is_callable(vm, t) {
+        vm_throw_type(mut vm, "'${name}' on proxy: trap must be a function.")
+        return .None
+    }
+    .Some(t)
+}
+
+/// The trap argument for a property key.
+priv fn ops_proxy_key_slot(key: u32, is_sym: bool) -> Slot {
+    if is_sym { val_sym(key) } else { val_str(key) }
+}
+
+/// Calls `trap` with `handler` as `this` and roots the three proxy slots across the call.
+priv fn ops_proxy_call_trap(mut vm: Vm, proxy: Slot, target: Slot, handler: Slot, trap: Slot, move call_args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let mark: u64 = ops_proxy_roots(mut vm, proxy, target, handler)
+    let i: u64 = 0u64
+    while i < call_args.len() {
+        vm.stack.push(call_args[i])
+        i += 1u64
+    }
+    let r: Option<Slot> = vm_call(mut vm, trap, handler, call_args)
+    vm.stack.truncate(mark)
+    r
+}
+
+/// A fresh argument array holding `items`, rooted by the caller.
+priv fn ops_proxy_arg_array(mut vm: Vm, items: Vec<Slot>) -> u32 {
+    let arr: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let ap: u64 = vm.heap.objs[arr.to_u64()].payload.to_u64()
+    let i: u64 = 0u64
+    while i < items.len() {
+        vm.heap.arrays[ap].push(items[i])
+        i += 1u64
+    }
+    arr
+}
+
+/// Whether `desc` is present, non-configurable and a data descriptor, for the invariant checks.
+priv fn ops_proxy_desc_frozen(desc: ProxyDesc) -> bool {
+    desc.present && !desc.configurable && !desc.is_accessor && !desc.writable
+}
+
+/// The target's own descriptor for `key`: the trap-aware read the invariants compare against.
+priv fn ops_target_desc(mut vm: Vm, target: Slot, key: u32, is_sym: bool) -> Option<Option<ProxyDesc>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    ops_get_own_desc(mut vm, target, key, is_sym)
+}
+
+/// Whether the target chain's object `id` refuses new properties.
+priv fn ops_target_non_extensible(vm: Vm, id: u32) -> bool {
+    (vm.heap.objs[id.to_u64()].flags & OBJ_NON_EXTENSIBLE) != 0u8
+}
+
+/// `[[Get]]` through a proxy: the `get` trap, or the target's own `[[Get]]` with the original
+/// receiver. The invariants refuse a trap value that contradicts a non-configurable target
+/// property, since a proxy must never report what its target cannot have.
+priv fn ops_proxy_get(mut vm: Vm, proxy: Slot, pid: u32, key: u32, is_sym: bool, recv: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_proxy_live(mut vm, pid, "get") { return .None }
+    if !ops_proxy_enter(mut vm) { return .None }
+    let data: ProxyObj = ops_proxy_data(vm, pid)
+    let trap: Option<Slot> = ops_proxy_trap(mut vm, data.handler, "get")
+    if trap is .None { ops_proxy_exit(mut vm); return .None }
+    let t: Slot = if trap is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_undef(t) {
+        let r: Option<Slot> = ops_get_prop_recv(mut vm, data.target, key, is_sym, recv)
+        ops_proxy_exit(mut vm)
+        return r
+    }
+    let args: Vec<Slot> = []
+    args.push(data.target)
+    args.push(ops_proxy_key_slot(key, is_sym))
+    args.push(recv)
+    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, data.target, data.handler, t, args)
+    if r is .None { ops_proxy_exit(mut vm); return .None }
+    let v: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+    let td: Option<Option<ProxyDesc>> = ops_target_desc(mut vm, data.target, key, is_sym)
+    if td is .None { ops_proxy_exit(mut vm); return .None }
+    let desc: Option<ProxyDesc> = if td is .Some(d) { d } else { .None }
+    if desc is .Some(d) {
+        if !d.configurable {
+            if !d.is_accessor && !d.writable {
+                if !bi_core_same_value(vm, v, d.value) {
+                    let name: str = ops_key_text(vm, key, is_sym)
+                    vm_throw_type(mut vm, "'get' on proxy: trap returned a different value for non-configurable, non-writable property '${name}'.")
+                    ops_proxy_exit(mut vm)
+                    return .None
+                }
+            }
+            if d.is_accessor && val_is_undef(d.get) && !val_is_undef(v) {
+                let name: str = ops_key_text(vm, key, is_sym)
+                vm_throw_type(mut vm, "'get' on proxy: trap returned a value for non-configurable accessor property '${name}' with no getter.")
+                ops_proxy_exit(mut vm)
+                return .None
+            }
+        }
+    }
+    ops_proxy_exit(mut vm)
+    .Some(v)
+}
+
+/// `[[Set]]` through a proxy: the `set` trap, or the target's own `[[Set]]`. A falsy trap result
+/// is a plain failure for `Reflect.set` to report; the ordinary set path throws it instead, as
+/// every refused write throws on that path.
+priv fn ops_proxy_set(mut vm: Vm, proxy: Slot, pid: u32, key: u32, is_sym: bool, val: Slot, recv: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_proxy_live(mut vm, pid, "set") { return .None }
+    if !ops_proxy_enter(mut vm) { return .None }
+    let data: ProxyObj = ops_proxy_data(vm, pid)
+    let trap: Option<Slot> = ops_proxy_trap(mut vm, data.handler, "set")
+    if trap is .None { ops_proxy_exit(mut vm); return .None }
+    let t: Slot = if trap is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_undef(t) {
+        let r: Option<bool> = ops_set_prop_recv(mut vm, data.target, key, is_sym, val, recv)
+        ops_proxy_exit(mut vm)
+        return r
+    }
+    let args: Vec<Slot> = []
+    args.push(data.target)
+    args.push(ops_proxy_key_slot(key, is_sym))
+    args.push(val)
+    args.push(recv)
+    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, data.target, data.handler, t, args)
+    if r is .None { ops_proxy_exit(mut vm); return .None }
+    let ok: bool = ops_truthy(vm, if r is .Some(x) { x } else { SLOT_UNDEF })
+    if ok {
+        let td: Option<Option<ProxyDesc>> = ops_target_desc(mut vm, data.target, key, is_sym)
+        if td is .None { ops_proxy_exit(mut vm); return .None }
+        let desc: Option<ProxyDesc> = if td is .Some(d) { d } else { .None }
+        if desc is .Some(d) {
+            if !d.configurable {
+                if !d.is_accessor && !d.writable && !bi_core_same_value(vm, val, d.value) {
+                    let name: str = ops_key_text(vm, key, is_sym)
+                    vm_throw_type(mut vm, "'set' on proxy: trap succeeded for non-configurable, non-writable property '${name}' with a different value.")
+                    ops_proxy_exit(mut vm)
+                    return .None
+                }
+                if d.is_accessor && val_is_undef(d.set) {
+                    let name: str = ops_key_text(vm, key, is_sym)
+                    vm_throw_type(mut vm, "'set' on proxy: trap succeeded for non-configurable accessor property '${name}' with no setter.")
+                    ops_proxy_exit(mut vm)
+                    return .None
+                }
+            }
+        }
+    }
+    ops_proxy_exit(mut vm)
+    .Some(ok)
+}
+
+/// `[[HasProperty]]` through proxies: the `has` trap, or the target chain's own answer. A proxy
+/// must never hide a non-configurable own property of its target, nor anything when the target
+/// refuses extensions.
+priv fn ops_proxy_has(mut vm: Vm, proxy: Slot, pid: u32, key: u32, is_sym: bool) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_proxy_live(mut vm, pid, "has") { return .None }
+    if !ops_proxy_enter(mut vm) { return .None }
+    let data: ProxyObj = ops_proxy_data(vm, pid)
+    let trap: Option<Slot> = ops_proxy_trap(mut vm, data.handler, "has")
+    if trap is .None { ops_proxy_exit(mut vm); return .None }
+    let t: Slot = if trap is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_undef(t) {
+        let r: Option<bool> = ops_has_proxied(mut vm, data.target, key, is_sym)
+        ops_proxy_exit(mut vm)
+        return r
+    }
+    let args: Vec<Slot> = []
+    args.push(data.target)
+    args.push(ops_proxy_key_slot(key, is_sym))
+    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, data.target, data.handler, t, args)
+    if r is .None { ops_proxy_exit(mut vm); return .None }
+    let ok: bool = ops_truthy(vm, if r is .Some(x) { x } else { SLOT_UNDEF })
+    if !ok {
+        let td: Option<Option<ProxyDesc>> = ops_target_desc(mut vm, data.target, key, is_sym)
+        if td is .None { ops_proxy_exit(mut vm); return .None }
+        let desc: Option<ProxyDesc> = if td is .Some(d) { d } else { .None }
+        let blocked: bool = false
+        if desc is .Some(d) {
+            if !d.configurable { blocked = true }
+        }
+        if !blocked && val_is_obj(data.target) {
+            let tid: u32 = val_as_id(data.target)
+            if ops_obj_live(vm, tid) && ops_target_non_extensible(vm, tid) {
+                if desc is .None { blocked = true }
+            }
+        }
+        if blocked {
+            let name: str = ops_key_text(vm, key, is_sym)
+            vm_throw_type(mut vm, "'has' on proxy: trap reported a property '${name}' missing that the target cannot hide.")
+            ops_proxy_exit(mut vm)
+            return .None
+        }
+    }
+    ops_proxy_exit(mut vm)
+    .Some(ok)
+}
+
+/// `[[Delete]]` through a proxy: the `deleteProperty` trap, or the target's own delete. A
+/// non-configurable target property cannot be deleted, however the trap answers.
+priv fn ops_proxy_delete(mut vm: Vm, proxy: Slot, pid: u32, key: u32, is_sym: bool) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_proxy_live(mut vm, pid, "deleteProperty") { return .None }
+    if !ops_proxy_enter(mut vm) { return .None }
+    let data: ProxyObj = ops_proxy_data(vm, pid)
+    let trap: Option<Slot> = ops_proxy_trap(mut vm, data.handler, "deleteProperty")
+    if trap is .None { ops_proxy_exit(mut vm); return .None }
+    let t: Slot = if trap is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_undef(t) {
+        let r: Option<bool> = ops_del_prop(mut vm, data.target, key, is_sym)
+        ops_proxy_exit(mut vm)
+        return r
+    }
+    let args: Vec<Slot> = []
+    args.push(data.target)
+    args.push(ops_proxy_key_slot(key, is_sym))
+    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, data.target, data.handler, t, args)
+    if r is .None { ops_proxy_exit(mut vm); return .None }
+    let ok: bool = ops_truthy(vm, if r is .Some(x) { x } else { SLOT_UNDEF })
+    if ok {
+        let td: Option<Option<ProxyDesc>> = ops_target_desc(mut vm, data.target, key, is_sym)
+        if td is .None { ops_proxy_exit(mut vm); return .None }
+        let desc: Option<ProxyDesc> = if td is .Some(d) { d } else { .None }
+        if desc is .Some(d) {
+            if !d.configurable {
+                let name: str = ops_key_text(vm, key, is_sym)
+                vm_throw_type(mut vm, "'deleteProperty' on proxy: trap deleted non-configurable property '${name}'.")
+                ops_proxy_exit(mut vm)
+                return .None
+            }
+        }
+    }
+    ops_proxy_exit(mut vm)
+    .Some(ok)
+}
+
+/// The trap result of `ownKeys` as property keys: an array of only strings and symbols with no
+/// duplicates. `.None` is a thrown failure.
+priv fn ops_proxy_trap_keys(mut vm: Vm, proxy: Slot, target: Slot, handler: Slot, trap: Slot) -> Option<Vec<PropKey>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let args: Vec<Slot> = []
+    args.push(target)
+    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, target, handler, trap, args)
+    if r is .None { return .None }
+    let list: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+    if !val_is_obj(list) {
+        vm_throw_type(mut vm, "'ownKeys' on proxy: trap must return an array.")
+        return .None
+    }
+    let len_raw: Option<Slot> = ops_get_prop(mut vm, list, ATOM_LENGTH, false)
+    if len_raw is .None { return .None }
+    let len_num: Option<f64> = ops_to_number(mut vm, if len_raw is .Some(x) { x } else { SLOT_UNDEF })
+    if len_num is .None { return .None }
+    let n: u64 = val_to_length(if len_num is .Some(x) { x } else { 0.0 })
+    let out: Vec<PropKey> = Vec.new<PropKey>()
+    let mark: u64 = ops_proxy_roots(mut vm, proxy, target, handler)
+    vm.stack.push(list)
+    let i: u64 = 0u64
+    while i < n {
+        if !vm_budget_point(mut vm, i) { vm.stack.truncate(mark); return .None }
+        let item: Option<Slot> = ops_get_elem(mut vm, list, val_num(i.to_f64()))
+        if item is .None { vm.stack.truncate(mark); return .None }
+        let s: Slot = if item is .Some(x) { x } else { SLOT_UNDEF }
+        if val_is_str(s) {
+            out.push(PropKey { key: val_as_id(s), is_sym: false })
+        } else if val_is_sym(s) {
+            out.push(PropKey { key: val_as_id(s), is_sym: true })
+        } else {
+            vm_throw_type(mut vm, "'ownKeys' on proxy: trap must return an array with only string and symbol elements.")
+            vm.stack.truncate(mark)
+            return .None
+        }
+        i += 1u64
+    }
+    vm.stack.truncate(mark)
+    let a: u64 = 0u64
+    while a < out.len() {
+        if !vm_budget_point(mut vm, a) { return .None }
+        let b: u64 = a + 1u64
+        while b < out.len() {
+            if out[a].is_sym == out[b].is_sym && out[a].key == out[b].key {
+                vm_throw_type(mut vm, "'ownKeys' on proxy: trap must return an array with no duplicate entries.")
+                return .None
+            }
+            b += 1u64
+        }
+        a += 1u64
+    }
+    .Some(out)
+}
+
+/// Whether `keys` holds `k`.
+priv fn ops_proxy_key_list_has(keys: Vec<PropKey>, k: PropKey) -> bool {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i].is_sym == k.is_sym && keys[i].key == k.key { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// `[[OwnPropertyKeys]]` through a proxy, in trap order. The invariants pin the result to the
+/// target: every non-configurable own key of the target must appear, and a non-extensible target
+/// allows no key that is not its own. Non-enumerable keys stay in the list here; the caller that
+/// asked for enumerable-only filters them through the proxy's own descriptors.
+priv fn ops_proxy_own_keys(mut vm: Vm, proxy: Slot, pid: u32, include_non_enum: bool, include_syms: bool) -> Option<Vec<PropKey>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_proxy_live(mut vm, pid, "ownKeys") { return .None }
+    if !ops_proxy_enter(mut vm) { return .None }
+    let data: ProxyObj = ops_proxy_data(vm, pid)
+    let trap: Option<Slot> = ops_proxy_trap(mut vm, data.handler, "ownKeys")
+    if trap is .None { ops_proxy_exit(mut vm); return .None }
+    let t: Slot = if trap is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_undef(t) {
+        let r: Option<Vec<PropKey>> = ops_own_keys_full(mut vm, val_as_id(data.target), include_non_enum, include_syms)
+        ops_proxy_exit(mut vm)
+        return r
+    }
+    if !val_is_obj(data.target) {
+        ops_proxy_exit(mut vm)
+        let r2: Option<Vec<PropKey>> = ops_proxy_trap_keys(mut vm, proxy, data.target, data.handler, t)
+        return r2
+    }
+    let tid: u32 = val_as_id(data.target)
+    if !ops_obj_live(vm, tid) {
+        ops_proxy_exit(mut vm)
+        let r3: Option<Vec<PropKey>> = ops_proxy_trap_keys(mut vm, proxy, data.target, data.handler, t)
+        return r3
+    }
+    let target_keys: Option<Vec<PropKey>> = ops_own_keys_full(mut vm, tid, true, true)
+    if target_keys is .None { ops_proxy_exit(mut vm); return .None }
+    let tkeys: Vec<PropKey> = if target_keys is .Some(x) { x } else { Vec.new<PropKey>() }
+    let keys: Option<Vec<PropKey>> = ops_proxy_trap_keys(mut vm, proxy, data.target, data.handler, t)
+    if keys is .None { ops_proxy_exit(mut vm); return .None }
+    let out: Vec<PropKey> = if keys is .Some(x) { x } else { Vec.new<PropKey>() }
+    let extensible: bool = !ops_target_non_extensible(vm, tid)
+    let i: u64 = 0u64
+    while i < tkeys.len() {
+        if !vm_budget_point(mut vm, i) { ops_proxy_exit(mut vm); return .None }
+        let k: PropKey = tkeys[i]
+        let td: Option<Option<ProxyDesc>> = ops_get_own_desc(mut vm, data.target, k.key, k.is_sym)
+        if td is .None { ops_proxy_exit(mut vm); return .None }
+        let desc: Option<ProxyDesc> = if td is .Some(d) { d } else { .None }
+        let non_conf: bool = false
+        if desc is .Some(d) {
+            if !d.configurable { non_conf = true }
+        }
+        if non_conf && !ops_proxy_key_list_has(out, k) {
+            let name: str = ops_key_text(vm, k.key, k.is_sym)
+            vm_throw_type(mut vm, "'ownKeys' on proxy: trap result did not include non-configurable property '${name}'.")
+            ops_proxy_exit(mut vm)
+            return .None
+        }
+        if !extensible && !ops_proxy_key_list_has(out, k) {
+            let name: str = ops_key_text(vm, k.key, k.is_sym)
+            vm_throw_type(mut vm, "'ownKeys' on proxy: trap result lists a property '${name}' the non-extensible target does not have.")
+            ops_proxy_exit(mut vm)
+            return .None
+        }
+        i += 1u64
+    }
+    if !extensible && out.len() != tkeys.len() {
+        vm_throw_type(mut vm, "'ownKeys' on proxy: trap result lists properties the non-extensible target does not have.")
+        ops_proxy_exit(mut vm)
+        return .None
+    }
+    if !include_non_enum {
+        let keep: Vec<PropKey> = Vec.new<PropKey>()
+        let j: u64 = 0u64
+        while j < out.len() {
+            if !vm_budget_point(mut vm, j) { ops_proxy_exit(mut vm); return .None }
+            let k: PropKey = out[j]
+            let ed: Option<Option<ProxyDesc>> = ops_get_own_desc(mut vm, proxy, k.key, k.is_sym)
+            if ed is .None { ops_proxy_exit(mut vm); return .None }
+            let edesc: Option<ProxyDesc> = if ed is .Some(d) { d } else { .None }
+            let vis: bool = false
+            if edesc is .Some(d) {
+                if d.enumerable { vis = true }
+            }
+            if vis { keep.push(k) }
+            j += 1u64
+        }
+        if !include_syms {
+            let no_sym: Vec<PropKey> = Vec.new<PropKey>()
+            let m: u64 = 0u64
+            while m < keep.len() {
+                if !keep[m].is_sym { no_sym.push(keep[m]) }
+                m += 1u64
+            }
+            ops_proxy_exit(mut vm)
+            return .Some(no_sym)
+        }
+        ops_proxy_exit(mut vm)
+        return .Some(keep)
+    }
+    if !include_syms {
+        let no_sym: Vec<PropKey> = Vec.new<PropKey>()
+        let m: u64 = 0u64
+        while m < out.len() {
+            if !out[m].is_sym { no_sym.push(out[m]) }
+            m += 1u64
+        }
+        ops_proxy_exit(mut vm)
+        return .Some(no_sym)
+    }
+    ops_proxy_exit(mut vm)
+    .Some(out)
+}
+
+/// A descriptor object the program handed to a trap, completed with the absent attributes
+/// defaulted. Presence is read through the generic lookup so a proxy descriptor works too.
+priv fn ops_proxy_parse_desc(mut vm: Vm, desc: Slot) -> Option<ProxyDesc> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let has_value: Option<bool> = ops_has_proxied(mut vm, desc, ATOM_VALUE, false)
+    if has_value is .None { return .None }
+    let has_writable: Option<bool> = ops_has_proxied(mut vm, desc, ATOM_WRITABLE, false)
+    if has_writable is .None { return .None }
+    let has_get: Option<bool> = ops_has_proxied(mut vm, desc, ATOM_GET, false)
+    if has_get is .None { return .None }
+    let has_set: Option<bool> = ops_has_proxied(mut vm, desc, ATOM_SET, false)
+    if has_set is .None { return .None }
+    let hv: bool = if has_value is .Some(x) { x } else { false }
+    let hw: bool = if has_writable is .Some(x) { x } else { false }
+    let hg: bool = if has_get is .Some(x) { x } else { false }
+    let hs: bool = if has_set is .Some(x) { x } else { false }
+    if (hg || hs) && (hv || hw) {
+        vm_throw_type(mut vm, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute.")
+        return .None
+    }
+    let has_enum: Option<bool> = ops_has_proxied(mut vm, desc, ATOM_ENUMERABLE, false)
+    if has_enum is .None { return .None }
+    let has_conf: Option<bool> = ops_has_proxied(mut vm, desc, ATOM_CONFIGURABLE, false)
+    if has_conf is .None { return .None }
+    let out: ProxyDesc = ProxyDesc {
+        present: true,
+        is_accessor: hg || hs,
+        value: SLOT_UNDEF,
+        writable: false,
+        get: SLOT_UNDEF,
+        set: SLOT_UNDEF,
+        enumerable: false,
+        configurable: false,
+    }
+    if hg || hs {
+        if hg {
+            let g: Option<Slot> = ops_get_prop(mut vm, desc, ATOM_GET, false)
+            if g is .None { return .None }
+            out.get = if g is .Some(x) { x } else { SLOT_UNDEF }
+            if !val_is_undef(out.get) && !ops_is_callable(vm, out.get) {
+                let gd: str = ops_describe(vm, out.get)
+                vm_throw_type(mut vm, "Getter must be a function: ${gd}")
+                return .None
+            }
+        }
+        if hs {
+            let st: Option<Slot> = ops_get_prop(mut vm, desc, ATOM_SET, false)
+            if st is .None { return .None }
+            out.set = if st is .Some(x) { x } else { SLOT_UNDEF }
+            if !val_is_undef(out.set) && !ops_is_callable(vm, out.set) {
+                let sd: str = ops_describe(vm, out.set)
+                vm_throw_type(mut vm, "Setter must be a function: ${sd}")
+                return .None
+            }
+        }
+    } else {
+        if hv {
+            let v: Option<Slot> = ops_get_prop(mut vm, desc, ATOM_VALUE, false)
+            if v is .None { return .None }
+            out.value = if v is .Some(x) { x } else { SLOT_UNDEF }
+        }
+        if hw {
+            let w: Option<Slot> = ops_get_prop(mut vm, desc, ATOM_WRITABLE, false)
+            if w is .None { return .None }
+            out.writable = ops_truthy(vm, if w is .Some(x) { x } else { SLOT_UNDEF })
+        }
+    }
+    if has_enum is .Some(true) {
+        let e: Option<Slot> = ops_get_prop(mut vm, desc, ATOM_ENUMERABLE, false)
+        if e is .None { return .None }
+        out.enumerable = ops_truthy(vm, if e is .Some(x) { x } else { SLOT_UNDEF })
+    }
+    if has_conf is .Some(true) {
+        let c: Option<Slot> = ops_get_prop(mut vm, desc, ATOM_CONFIGURABLE, false)
+        if c is .None { return .None }
+        out.configurable = ops_truthy(vm, if c is .Some(x) { x } else { SLOT_UNDEF })
+    }
+    .Some(out)
+}
+
+/// The own descriptor of any value, traps included: the read `defineProperty`, `hasOwn` and the
+/// enumerable filters compare against.
+priv fn ops_get_own_desc(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<Option<ProxyDesc>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_lbl(obj) {
+        let inner: Slot = lbl_see_through(vm, obj)
+        return ops_get_own_desc(mut vm, inner, key, is_sym)
+    }
+    if !val_is_obj(obj) { return .Some(.None) }
+    let id: u32 = val_as_id(obj)
+    if !ops_obj_live(vm, id) { return .Some(.None) }
+    if vm.heap.objs[id.to_u64()].kind == KIND_PROXY {
+        return ops_proxy_get_desc(mut vm, obj, id, key, is_sym)
+    }
+    let d: Option<Option<Slot>> = bi_core_own_desc(mut vm, obj, key, is_sym)
+    if d is .None { return .None }
+    let inner: Option<Slot> = if d is .Some(x) { x } else { .None }
+    if inner is .None { return .Some(.None) }
+    let desc_obj: Slot = if inner is .Some(x) { x } else { SLOT_UNDEF }
+    let parsed: Option<ProxyDesc> = ops_proxy_parse_desc(mut vm, desc_obj)
+    if parsed is .None { return .None }
+    .Some(.Some(if parsed is .Some(x) { x } else { ProxyDesc {
+        present: false,
+        is_accessor: false,
+        value: SLOT_UNDEF,
+        writable: false,
+        get: SLOT_UNDEF,
+        set: SLOT_UNDEF,
+        enumerable: false,
+        configurable: false,
+    } }))
+}
+
+/// `[[GetOwnProperty]]` through a proxy: the `getOwnPropertyDescriptor` trap, completed and
+/// checked against the target, or the target's own descriptor. A trap must never hide a
+/// non-configurable target property nor invent a configurable one the target cannot have.
+priv fn ops_proxy_get_desc(mut vm: Vm, proxy: Slot, pid: u32, key: u32, is_sym: bool) -> Option<Option<ProxyDesc>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_proxy_live(mut vm, pid, "getOwnPropertyDescriptor") { return .None }
+    if !ops_proxy_enter(mut vm) { return .None }
+    let data: ProxyObj = ops_proxy_data(vm, pid)
+    let trap: Option<Slot> = ops_proxy_trap(mut vm, data.handler, "getOwnPropertyDescriptor")
+    if trap is .None { ops_proxy_exit(mut vm); return .None }
+    let t: Slot = if trap is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_undef(t) {
+        let r: Option<Option<ProxyDesc>> = ops_get_own_desc(mut vm, data.target, key, is_sym)
+        ops_proxy_exit(mut vm)
+        return r
+    }
+    let td: Option<Option<ProxyDesc>> = ops_target_desc(mut vm, data.target, key, is_sym)
+    if td is .None { ops_proxy_exit(mut vm); return .None }
+    let target_desc: Option<ProxyDesc> = if td is .Some(d) { d } else { .None }
+    let extensible: bool = true
+    if val_is_obj(data.target) {
+        let tid: u32 = val_as_id(data.target)
+        if ops_obj_live(vm, tid) { extensible = !ops_target_non_extensible(vm, tid) }
+    }
+    let args: Vec<Slot> = []
+    args.push(data.target)
+    args.push(ops_proxy_key_slot(key, is_sym))
+    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, data.target, data.handler, t, args)
+    if r is .None { ops_proxy_exit(mut vm); return .None }
+    let raw: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+    if val_is_undef(raw) {
+        if target_desc is .Some(d) {
+            if !d.configurable {
+                let name: str = ops_key_text(vm, key, is_sym)
+                vm_throw_type(mut vm, "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable property '${name}' as non-existent.")
+                ops_proxy_exit(mut vm)
+                return .None
+            }
+        }
+        ops_proxy_exit(mut vm)
+        return .Some(.None)
+    }
+    if !val_is_obj(raw) {
+        vm_throw_type(mut vm, "'getOwnPropertyDescriptor' on proxy: trap must return an object or undefined.")
+        ops_proxy_exit(mut vm)
+        return .None
+    }
+    let parsed: Option<ProxyDesc> = ops_proxy_parse_desc(mut vm, raw)
+    if parsed is .None { ops_proxy_exit(mut vm); return .None }
+    let got: ProxyDesc = if parsed is .Some(x) { x } else { ProxyDesc {
+        present: false,
+        is_accessor: false,
+        value: SLOT_UNDEF,
+        writable: false,
+        get: SLOT_UNDEF,
+        set: SLOT_UNDEF,
+        enumerable: false,
+        configurable: false,
+    } }
+    if !got.configurable {
+        if target_desc is .None {
+            let name: str = ops_key_text(vm, key, is_sym)
+            vm_throw_type(mut vm, "'getOwnPropertyDescriptor' on proxy: trap reported a non-configurable property '${name}' the target does not have.")
+            ops_proxy_exit(mut vm)
+            return .None
+        }
+        if target_desc is .Some(d) {
+            if d.configurable {
+                let name: str = ops_key_text(vm, key, is_sym)
+                vm_throw_type(mut vm, "'getOwnPropertyDescriptor' on proxy: trap reported configurable property '${name}' as non-configurable.")
+                ops_proxy_exit(mut vm)
+                return .None
+            }
+            if got.is_accessor != d.is_accessor {
+                let name: str = ops_key_text(vm, key, is_sym)
+                vm_throw_type(mut vm, "'getOwnPropertyDescriptor' on proxy: trap changed the kind of non-configurable property '${name}'.")
+                ops_proxy_exit(mut vm)
+                return .None
+            }
+            if !got.is_accessor {
+                if ops_proxy_desc_frozen(d) {
+                    if !bi_core_same_value(vm, got.value, d.value) || got.writable {
+                        let name: str = ops_key_text(vm, key, is_sym)
+                        vm_throw_type(mut vm, "'getOwnPropertyDescriptor' on proxy: trap changed non-configurable, non-writable property '${name}'.")
+                        ops_proxy_exit(mut vm)
+                        return .None
+                    }
+                }
+            } else {
+                if !bi_core_same_value(vm, got.get, d.get) || !bi_core_same_value(vm, got.set, d.set) {
+                    let name: str = ops_key_text(vm, key, is_sym)
+                    vm_throw_type(mut vm, "'getOwnPropertyDescriptor' on proxy: trap changed the accessors of non-configurable property '${name}'.")
+                    ops_proxy_exit(mut vm)
+                    return .None
+                }
+            }
+            if got.enumerable != d.enumerable {
+                let name: str = ops_key_text(vm, key, is_sym)
+                vm_throw_type(mut vm, "'getOwnPropertyDescriptor' on proxy: trap changed the enumerability of non-configurable property '${name}'.")
+                ops_proxy_exit(mut vm)
+                return .None
+            }
+        }
+    } else {
+        if target_desc is .None && !extensible {
+            let name: str = ops_key_text(vm, key, is_sym)
+            vm_throw_type(mut vm, "'getOwnPropertyDescriptor' on proxy: trap reported a configurable property '${name}' the non-extensible target does not have.")
+            ops_proxy_exit(mut vm)
+            return .None
+        }
+    }
+    ops_proxy_exit(mut vm)
+    .Some(.Some(got))
+}
+
+/// `[[DefineOwnProperty]]` on any value: a proxy runs its `defineProperty` trap, anything else
+/// stores the completed descriptor. A falsy trap result is a plain failure for `Reflect` to
+/// report; `Object.defineProperty` throws it instead.
+priv fn ops_define_own(mut vm: Vm, target: Slot, key: u32, is_sym: bool, desc: ProxyDesc) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ops_is_proxy(vm, target) {
+        return ops_proxy_define(mut vm, target, val_as_id(target), key, is_sym, desc)
+    }
+    if val_is_lbl(target) {
+        return ops_define_own(mut vm, lbl_see_through(vm, target), key, is_sym, desc)
+    }
+    if !val_is_obj(target) {
+        let name: str = ops_key_text(vm, key, is_sym)
+        vm_throw_type(mut vm, "Cannot define property '${name}' on a non-object.")
+        return .None
+    }
+    let value: Slot = SLOT_UNDEF
+    let flags: u8 = 0u8
+    if desc.is_accessor {
+        let acc: u32 = heap_alloc_accessor(mut vm.heap, desc.get, desc.set)
+        value = Slot { raw: acc.to_u64() }
+        flags = (if desc.enumerable { PROP_ENUM } else { 0u8 }) | (if desc.configurable { 0u8 } else { PROP_FIXED }) | PROP_ACCESSOR
+    } else {
+        value = desc.value
+        flags = (if desc.enumerable { PROP_ENUM } else { 0u8 }) | (if desc.configurable { 0u8 } else { PROP_FIXED }) | (if desc.writable { PROP_WRIT } else { 0u8 })
+    }
+    let ok: bool = bi_core_store_prop(mut vm, target, key, is_sym, value, flags, false)
+    if vm.has_exception || vm.has_fatal { return .None }
+    .Some(ok)
+}
+
+/// `[[DefineOwnProperty]]` through a proxy: the `defineProperty` trap, or the target's own
+/// define. The trap must neither add a property the non-extensible target cannot take nor
+/// loosen a non-configurable one.
+priv fn ops_proxy_define(mut vm: Vm, proxy: Slot, pid: u32, key: u32, is_sym: bool, desc: ProxyDesc) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_proxy_live(mut vm, pid, "defineProperty") { return .None }
+    if !ops_proxy_enter(mut vm) { return .None }
+    let data: ProxyObj = ops_proxy_data(vm, pid)
+    let trap: Option<Slot> = ops_proxy_trap(mut vm, data.handler, "defineProperty")
+    if trap is .None { ops_proxy_exit(mut vm); return .None }
+    let t: Slot = if trap is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_undef(t) {
+        let r: Option<bool> = ops_define_own(mut vm, data.target, key, is_sym, desc)
+        ops_proxy_exit(mut vm)
+        return r
+    }
+    let td: Option<Option<ProxyDesc>> = ops_target_desc(mut vm, data.target, key, is_sym)
+    if td is .None { ops_proxy_exit(mut vm); return .None }
+    let target_desc: Option<ProxyDesc> = if td is .Some(d) { d } else { .None }
+    let extensible: bool = true
+    if val_is_obj(data.target) {
+        let tid: u32 = val_as_id(data.target)
+        if ops_obj_live(vm, tid) { extensible = !ops_target_non_extensible(vm, tid) }
+    }
+    let desc_obj: u32 = bi_core_new_object(mut vm, vm.protos.object_proto.to_i32())
+    let dslot: Slot = val_obj(desc_obj)
+    let mark: u64 = ops_proxy_roots(mut vm, proxy, data.target, data.handler)
+    vm.stack.push(dslot)
+    if desc.is_accessor {
+        bi_core_def(mut vm, desc_obj, "get", desc.get, 3u8)
+        bi_core_def(mut vm, desc_obj, "set", desc.set, 3u8)
+    } else {
+        bi_core_def(mut vm, desc_obj, "value", desc.value, 3u8)
+        bi_core_def(mut vm, desc_obj, "writable", val_bool(desc.writable), 3u8)
+    }
+    bi_core_def(mut vm, desc_obj, "enumerable", val_bool(desc.enumerable), 3u8)
+    bi_core_def(mut vm, desc_obj, "configurable", val_bool(desc.configurable), 3u8)
+    let args: Vec<Slot> = []
+    args.push(data.target)
+    args.push(ops_proxy_key_slot(key, is_sym))
+    args.push(dslot)
+    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, data.target, data.handler, t, args)
+    vm.stack.truncate(mark)
+    if r is .None { ops_proxy_exit(mut vm); return .None }
+    let ok: bool = ops_truthy(vm, if r is .Some(x) { x } else { SLOT_UNDEF })
+    if ok {
+        if target_desc is .None {
+            if !extensible {
+                let name: str = ops_key_text(vm, key, is_sym)
+                vm_throw_type(mut vm, "'defineProperty' on proxy: trap added property '${name}' to a non-extensible target.")
+                ops_proxy_exit(mut vm)
+                return .None
+            }
+        } else if target_desc is .Some(d) {
+            if !d.configurable {
+                let bad: bool = ops_proxy_define_breaks(vm, d, desc)
+                if bad {
+                    let name: str = ops_key_text(vm, key, is_sym)
+                    vm_throw_type(mut vm, "'defineProperty' on proxy: trap changed non-configurable property '${name}'.")
+                    ops_proxy_exit(mut vm)
+                    return .None
+                }
+            }
+        }
+    }
+    ops_proxy_exit(mut vm)
+    .Some(ok)
+}
+
+/// Whether completing `desc` over the non-configurable `current` breaks it: a configurable
+/// result, a changed enumerability or kind, or a changed value, writability or accessors where
+/// the current descriptor pins them.
+priv fn ops_proxy_define_breaks(vm: Vm, current: ProxyDesc, desc: ProxyDesc) -> bool {
+    if desc.configurable { return true }
+    if desc.enumerable != current.enumerable { return true }
+    if desc.is_accessor != current.is_accessor { return true }
+    if !desc.is_accessor {
+        if !current.writable {
+            if !bi_core_same_value(vm, desc.value, current.value) { return true }
+            if desc.writable { return true }
+        }
+        return false
+    }
+    if !bi_core_same_value(vm, desc.get, current.get) { return true }
+    if !bi_core_same_value(vm, desc.set, current.set) { return true }
+    false
+}
+
+/// `[[GetPrototypeOf]]` of any value, traps included.
+priv fn ops_get_prototype_of(mut vm: Vm, obj: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_lbl(obj) {
+        return ops_get_prototype_of(mut vm, lbl_see_through(vm, obj))
+    }
+    if !val_is_obj(obj) { return .Some(SLOT_UNDEF) }
+    let id: u32 = val_as_id(obj)
+    if !ops_obj_live(vm, id) { return .Some(SLOT_NULL) }
+    if vm.heap.objs[id.to_u64()].kind != KIND_PROXY {
+        let p: i32 = vm.heap.objs[id.to_u64()].proto
+        if p < 0i32 { return .Some(SLOT_NULL) }
+        return .Some(val_obj(p.to_u32()))
+    }
+    ops_proxy_get_proto(mut vm, obj, id)
+}
+
+/// `[[GetPrototypeOf]]` through a proxy: the `getPrototypeOf` trap, or the target's prototype.
+/// A non-extensible target pins the answer to its own prototype.
+priv fn ops_proxy_get_proto(mut vm: Vm, proxy: Slot, pid: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_proxy_live(mut vm, pid, "getPrototypeOf") { return .None }
+    if !ops_proxy_enter(mut vm) { return .None }
+    let data: ProxyObj = ops_proxy_data(vm, pid)
+    let trap: Option<Slot> = ops_proxy_trap(mut vm, data.handler, "getPrototypeOf")
+    if trap is .None { ops_proxy_exit(mut vm); return .None }
+    let t: Slot = if trap is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_undef(t) {
+        let r: Option<Slot> = ops_get_prototype_of(mut vm, data.target)
+        ops_proxy_exit(mut vm)
+        return r
+    }
+    let target_proto: Option<Slot> = ops_get_prototype_of(mut vm, data.target)
+    if target_proto is .None { ops_proxy_exit(mut vm); return .None }
+    let tp: Slot = if target_proto is .Some(x) { x } else { SLOT_NULL }
+    let args: Vec<Slot> = []
+    args.push(data.target)
+    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, data.target, data.handler, t, args)
+    if r is .None { ops_proxy_exit(mut vm); return .None }
+    let got: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+    if !val_is_obj(got) && !val_is_null(got) {
+        vm_throw_type(mut vm, "'getPrototypeOf' on proxy: trap must return an object or null.")
+        ops_proxy_exit(mut vm)
+        return .None
+    }
+    if val_is_obj(data.target) {
+        let tid: u32 = val_as_id(data.target)
+        if ops_obj_live(vm, tid) && ops_target_non_extensible(vm, tid) {
+            if !bi_core_same_value(vm, got, tp) {
+                vm_throw_type(mut vm, "'getPrototypeOf' on proxy: trap returned a different prototype for a non-extensible target.")
+                ops_proxy_exit(mut vm)
+                return .None
+            }
+        }
+    }
+    ops_proxy_exit(mut vm)
+    .Some(got)
+}
+
+/// `[[SetPrototypeOf]]` of any value, traps included: the prototype must be an object or null.
+priv fn ops_set_prototype_of(mut vm: Vm, obj: Slot, proto: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_lbl(obj) {
+        return ops_set_prototype_of(mut vm, lbl_see_through(vm, obj), proto)
+    }
+    if !val_is_obj(obj) { return .Some(true) }
+    if !val_is_obj(proto) && !val_is_null(proto) {
+        vm_throw_type(mut vm, "Object prototype may only be an Object or null.")
+        return .None
+    }
+    let id: u32 = val_as_id(obj)
+    if !ops_obj_live(vm, id) { return .Some(true) }
+    if vm.heap.objs[id.to_u64()].kind == KIND_PROXY {
+        return ops_proxy_set_proto(mut vm, obj, id, proto)
+    }
+    if vm.heap.objs[id.to_u64()].kind == KIND_NAMESPACE {
+        vm_throw_type(mut vm, "Cannot set the prototype of a namespace object.")
+        return .None
+    }
+    let want: i32 = if val_is_null(proto) { -1i32 } else { val_as_id(proto).to_i32() }
+    let flags: u8 = vm.heap.objs[id.to_u64()].flags
+    let locked: bool = (flags & (OBJ_NON_EXTENSIBLE | OBJ_SEALED | OBJ_FROZEN)) != 0u8
+    if locked && vm.heap.objs[id.to_u64()].proto != want {
+        vm_throw_type(mut vm, "Cannot set the prototype of a non-extensible object.")
+        return .None
+    }
+    if bi_core_proto_would_cycle(vm, id, want) {
+        vm_throw_type(mut vm, "Cyclic __proto__ value.")
+        return .None
+    }
+    vm.heap.objs[id.to_u64()].proto = want
+    .Some(true)
+}
+
+/// `[[SetPrototypeOf]]` through a proxy: the `setPrototypeOf` trap, or the target's own set. A
+/// success keeps the proxy's own link in step, so a raw chain walk still finds the new
+/// prototype; a non-extensible target pins the answer to its own prototype.
+priv fn ops_proxy_set_proto(mut vm: Vm, proxy: Slot, pid: u32, proto: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_proxy_live(mut vm, pid, "setPrototypeOf") { return .None }
+    if !ops_proxy_enter(mut vm) { return .None }
+    let data: ProxyObj = ops_proxy_data(vm, pid)
+    let trap: Option<Slot> = ops_proxy_trap(mut vm, data.handler, "setPrototypeOf")
+    if trap is .None { ops_proxy_exit(mut vm); return .None }
+    let t: Slot = if trap is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_undef(t) {
+        let r: Option<bool> = ops_set_prototype_of(mut vm, data.target, proto)
+        if r is .Some(true) {
+            let want: i32 = if val_is_null(proto) { -1i32 } else { val_as_id(proto).to_i32() }
+            vm.heap.objs[pid.to_u64()].proto = want
+        }
+        ops_proxy_exit(mut vm)
+        return r
+    }
+    let target_proto: Option<Slot> = ops_get_prototype_of(mut vm, data.target)
+    if target_proto is .None { ops_proxy_exit(mut vm); return .None }
+    let tp: Slot = if target_proto is .Some(x) { x } else { SLOT_NULL }
+    let args: Vec<Slot> = []
+    args.push(data.target)
+    args.push(proto)
+    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, data.target, data.handler, t, args)
+    if r is .None { ops_proxy_exit(mut vm); return .None }
+    let ok: bool = ops_truthy(vm, if r is .Some(x) { x } else { SLOT_UNDEF })
+    if ok {
+        if val_is_obj(data.target) {
+            let tid: u32 = val_as_id(data.target)
+            if ops_obj_live(vm, tid) && ops_target_non_extensible(vm, tid) {
+                if !bi_core_same_value(vm, proto, tp) {
+                    vm_throw_type(mut vm, "'setPrototypeOf' on proxy: trap succeeded with a different prototype for a non-extensible target.")
+                    ops_proxy_exit(mut vm)
+                    return .None
+                }
+            }
+        }
+        let want: i32 = if val_is_null(proto) { -1i32 } else { val_as_id(proto).to_i32() }
+        vm.heap.objs[pid.to_u64()].proto = want
+    }
+    ops_proxy_exit(mut vm)
+    .Some(ok)
+}
+
+/// `[[IsExtensible]]` of any value, traps included.
+priv fn ops_is_extensible(mut vm: Vm, obj: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_lbl(obj) {
+        return ops_is_extensible(mut vm, lbl_see_through(vm, obj))
+    }
+    if !val_is_obj(obj) { return .Some(false) }
+    let id: u32 = val_as_id(obj)
+    if !ops_obj_live(vm, id) { return .Some(false) }
+    if vm.heap.objs[id.to_u64()].kind != KIND_PROXY {
+        return .Some((vm.heap.objs[id.to_u64()].flags & OBJ_NON_EXTENSIBLE) == 0u8)
+    }
+    ops_proxy_is_extensible(mut vm, obj, id)
+}
+
+/// `[[IsExtensible]]` through a proxy: the `isExtensible` trap, which must agree with the target.
+priv fn ops_proxy_is_extensible(mut vm: Vm, proxy: Slot, pid: u32) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_proxy_live(mut vm, pid, "isExtensible") { return .None }
+    if !ops_proxy_enter(mut vm) { return .None }
+    let data: ProxyObj = ops_proxy_data(vm, pid)
+    let trap: Option<Slot> = ops_proxy_trap(mut vm, data.handler, "isExtensible")
+    if trap is .None { ops_proxy_exit(mut vm); return .None }
+    let t: Slot = if trap is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_undef(t) {
+        let r: Option<bool> = ops_is_extensible(mut vm, data.target)
+        ops_proxy_exit(mut vm)
+        return r
+    }
+    let target_ext: Option<bool> = ops_is_extensible(mut vm, data.target)
+    if target_ext is .None { ops_proxy_exit(mut vm); return .None }
+    let args: Vec<Slot> = []
+    args.push(data.target)
+    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, data.target, data.handler, t, args)
+    if r is .None { ops_proxy_exit(mut vm); return .None }
+    let got: bool = ops_truthy(vm, if r is .Some(x) { x } else { SLOT_UNDEF })
+    let want: bool = if target_ext is .Some(x) { x } else { false }
+    if got != want {
+        vm_throw_type(mut vm, "'isExtensible' on proxy: trap disagreed with the target's extensibility.")
+        ops_proxy_exit(mut vm)
+        return .None
+    }
+    ops_proxy_exit(mut vm)
+    .Some(got)
+}
+
+/// `[[PreventExtensions]]` of any value, traps included.
+priv fn ops_prevent_extensions(mut vm: Vm, obj: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_lbl(obj) {
+        return ops_prevent_extensions(mut vm, lbl_see_through(vm, obj))
+    }
+    if !val_is_obj(obj) { return .Some(true) }
+    let id: u32 = val_as_id(obj)
+    if !ops_obj_live(vm, id) { return .Some(true) }
+    if vm.heap.objs[id.to_u64()].kind == KIND_PROXY {
+        return ops_proxy_prevent_extensions(mut vm, obj, id)
+    }
+    let f: u8 = vm.heap.objs[id.to_u64()].flags
+    vm.heap.objs[id.to_u64()].flags = f | OBJ_NON_EXTENSIBLE
+    .Some(true)
+}
+
+/// `[[PreventExtensions]]` through a proxy: the `preventExtensions` trap, which must really lock
+/// the target down before it reports success.
+priv fn ops_proxy_prevent_extensions(mut vm: Vm, proxy: Slot, pid: u32) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_proxy_live(mut vm, pid, "preventExtensions") { return .None }
+    if !ops_proxy_enter(mut vm) { return .None }
+    let data: ProxyObj = ops_proxy_data(vm, pid)
+    let trap: Option<Slot> = ops_proxy_trap(mut vm, data.handler, "preventExtensions")
+    if trap is .None { ops_proxy_exit(mut vm); return .None }
+    let t: Slot = if trap is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_undef(t) {
+        let r: Option<bool> = ops_prevent_extensions(mut vm, data.target)
+        ops_proxy_exit(mut vm)
+        return r
+    }
+    let args: Vec<Slot> = []
+    args.push(data.target)
+    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, data.target, data.handler, t, args)
+    if r is .None { ops_proxy_exit(mut vm); return .None }
+    let ok: bool = ops_truthy(vm, if r is .Some(x) { x } else { SLOT_UNDEF })
+    if ok {
+        let locked: Option<bool> = ops_prevent_extensions(mut vm, data.target)
+        if locked is .None { ops_proxy_exit(mut vm); return .None }
+        let now_ext: Option<bool> = ops_is_extensible(mut vm, data.target)
+        if now_ext is .None { ops_proxy_exit(mut vm); return .None }
+        if now_ext is .Some(true) {
+            vm_throw_type(mut vm, "'preventExtensions' on proxy: trap succeeded but the target is still extensible.")
+            ops_proxy_exit(mut vm)
+            return .None
+        }
+    }
+    ops_proxy_exit(mut vm)
+    .Some(ok)
+}
+
+/// The next prototype up from object `id`, through a proxy's trap when the link is one: the walk
+/// `instanceof`, `isPrototypeOf` and `for-in` share, so a proxy prototype with a trap still
+/// answers the chain question.
+priv fn ops_next_proto(mut vm: Vm, id: u32) -> Option<i32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ops_is_proxy_id(vm, id) {
+        let p: Option<Slot> = ops_get_prototype_of(mut vm, val_obj(id))
+        if p is .None { return .None }
+        let pv: Slot = if p is .Some(x) { x } else { SLOT_NULL }
+        if val_is_null(pv) { return .Some(-1i32) }
+        if !val_is_obj(pv) {
+            vm_throw_type(mut vm, "'getPrototypeOf' on proxy: trap must return an object or null.")
+            return .None
+        }
+        return .Some(val_as_id(pv).to_i32())
+    }
+    if id.to_u64() >= vm.heap.objs.len() { return .Some(-1i32) }
+    .Some(vm.heap.objs[id.to_u64()].proto)
+}
+
+/// Whether `s` holds an own or inherited property `key`, traps included.
+priv fn ops_has_proxied(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_lbl(obj) {
+        return ops_has_proxied(mut vm, lbl_see_through(vm, obj), key, is_sym)
+    }
+    if !val_is_obj(obj) {
+        let proto: i32 = ops_prim_proto(vm, obj)
+        return ops_has_proxied_from(mut vm, proto, key, is_sym)
+    }
+    let id: u32 = val_as_id(obj)
+    if !ops_obj_live(vm, id) { return .Some(false) }
+    if ops_is_proxy_id(vm, id) {
+        return ops_proxy_has(mut vm, obj, id, key, is_sym)
+    }
+    ops_has_proxied_from(mut vm, id.to_i32(), key, is_sym)
+}
+
+/// The chain walk `ops_has_proxied` shares with primitive receivers: a proxy link runs its `has`
+/// trap, every other link answers from its own table and exotic storage.
+priv fn ops_has_proxied_from(mut vm: Vm, start: i32, key: u32, is_sym: bool) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let cur: i32 = start
+    let guard: u32 = 0u32
+    while cur >= 0i32 {
+        if guard > BI_CORE_PROTO_HOPS {
+            vm_throw_range(mut vm, "Maximum call stack size exceeded")
+            return .None
+        }
+        guard += 1u32
+        if !vm_budget_point(mut vm, guard.to_u64()) { return .None }
+        let cid: u32 = cur.to_u32()
+        if !ops_obj_live(vm, cid) { return .Some(false) }
+        if ops_is_proxy_id(vm, cid) {
+            return ops_proxy_has(mut vm, val_obj(cid), cid, key, is_sym)
+        }
+        let kind: u8 = vm.heap.objs[cid.to_u64()].kind
+        if ops_has_own_layer(vm, cid, kind, key, is_sym) { return .Some(true) }
+        cur = vm.heap.objs[cid.to_u64()].proto
+    }
+    .Some(false)
+}
+
+/// Whether one chain link holds `key` itself: the exotic own properties of arrays, arguments
+/// objects, typed views and boxed strings, then the ordinary property table.
+priv fn ops_has_own_layer(vm: Vm, id: u32, kind: u8, key: u32, is_sym: bool) -> bool {
+    if !is_sym && kind == KIND_ARRAY {
+        if key == ATOM_LENGTH { return true }
+        let ix: Option<u32> = str_parse_array_index(vm.strs, key)
+        if ix is .Some(x) {
+            if ops_arr_sparse(vm, id) {
+                return obj_get_own(vm.heap, id, key, false) is .Some(_)
+            }
+            return ops_dense_has(vm, id, x.to_u64())
+        }
+    } else if !is_sym && kind == KIND_ARGUMENTS {
+        let ix: Option<u32> = str_parse_array_index(vm.strs, key)
+        if ix is .Some(x) {
+            if ops_dense_has(vm, id, x.to_u64()) { return true }
+        }
+    } else if !is_sym && kind == KIND_TYPED_VIEW {
+        let tv: Option<TypedViewObj> = ops_typed_view(vm, id)
+        let is_dv: bool = false
+        if tv is .Some(t) {
+            if t.elem_kind == ELEM_DATA_VIEW { is_dv = true }
+        }
+        if key == ATOM_BYTE_LENGTH || key == ATOM_BYTE_OFFSET || key == ATOM_BUFFER
+            || key == ATOM_BYTES_PER_ELEMENT {
+            return true
+        }
+        if key == ATOM_LENGTH { return !is_dv }
+        if !is_dv {
+            let ix: Option<u32> = str_parse_array_index(vm.strs, key)
+            if ix is .Some(x) { return ops_index_has(vm, id, x.to_u64()) }
+        }
+    } else if !is_sym && kind == KIND_BOXED_PRIM {
+        let inner: Slot = ops_boxed_inner(vm, id)
+        if val_is_str(inner) {
+            if key == ATOM_LENGTH { return true }
+            let ix: Option<u32> = str_parse_array_index(vm.strs, key)
+            if ix is .Some(x) { return x.to_u64() < str_len_utf16(vm.strs, val_as_id(inner)) }
+        }
+    }
+    obj_get_own(vm.heap, id, key, is_sym) is .Some(_)
+}
+
+/// `[[Call]]` through a proxy: the `apply` trap, or the target called with the same arguments.
+/// The target must be callable, however many proxies wrap it.
+priv fn ops_proxy_apply(mut vm: Vm, proxy: Slot, pid: u32, this_arg: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_proxy_live(mut vm, pid, "apply") { return .None }
+    if !ops_proxy_enter(mut vm) { return .None }
+    let data: ProxyObj = ops_proxy_data(vm, pid)
+    if !ops_proxy_callable(vm, data.target) {
+        vm_throw_not_fn(mut vm, data.target)
+        ops_proxy_exit(mut vm)
+        return .None
+    }
+    let trap: Option<Slot> = ops_proxy_trap(mut vm, data.handler, "apply")
+    if trap is .None { ops_proxy_exit(mut vm); return .None }
+    let t: Slot = if trap is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_undef(t) {
+        let r: Option<Slot> = vm_call(mut vm, data.target, this_arg, args)
+        ops_proxy_exit(mut vm)
+        return r
+    }
+    let arr: u32 = ops_proxy_arg_array(mut vm, args)
+    let mark: u64 = ops_proxy_roots(mut vm, proxy, data.target, data.handler)
+    vm.stack.push(val_obj(arr))
+    let call_args: Vec<Slot> = []
+    call_args.push(data.target)
+    call_args.push(this_arg)
+    call_args.push(val_obj(arr))
+    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, data.target, data.handler, t, call_args)
+    vm.stack.truncate(mark)
+    ops_proxy_exit(mut vm)
+    r
+}
+
+/// `[[Construct]]` through a proxy: the `construct` trap, or the target constructed with the same
+/// arguments. `new_target` defaults to the proxy; a default construction takes the result's
+/// prototype from it, which is how the interpreter honours `newTarget` without threading one
+/// through every frame.
+priv fn ops_proxy_construct(mut vm: Vm, proxy: Slot, pid: u32, args: Vec<Slot>, new_target: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !ops_proxy_live(mut vm, pid, "construct") { return .None }
+    if !ops_proxy_enter(mut vm) { return .None }
+    let data: ProxyObj = ops_proxy_data(vm, pid)
+    let nt: Slot = if val_is_undef(new_target) { proxy } else { new_target }
+    if !ops_is_constructor(vm, data.target) {
+        let label: str = vm_callee_site_name(vm)
+        let what: str = if label.len() > 0u64 { label } else { "The called value" }
+        vm_throw_type(mut vm, "${what} is not a constructor.")
+        ops_proxy_exit(mut vm)
+        return .None
+    }
+    let trap: Option<Slot> = ops_proxy_trap(mut vm, data.handler, "construct")
+    if trap is .None { ops_proxy_exit(mut vm); return .None }
+    let t: Slot = if trap is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_undef(t) {
+        let r: Option<Slot> = ops_construct_new_target(mut vm, data.target, args, nt)
+        ops_proxy_exit(mut vm)
+        return r
+    }
+    let arr: u32 = ops_proxy_arg_array(mut vm, args)
+    let mark: u64 = ops_proxy_roots(mut vm, proxy, data.target, data.handler)
+    vm.stack.push(val_obj(arr))
+    vm.stack.push(nt)
+    let call_args: Vec<Slot> = []
+    call_args.push(data.target)
+    call_args.push(val_obj(arr))
+    call_args.push(nt)
+    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, data.target, data.handler, t, call_args)
+    vm.stack.truncate(mark)
+    if r is .None { ops_proxy_exit(mut vm); return .None }
+    let out: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+    if !val_is_obj(out) {
+        vm_throw_type(mut vm, "'construct' on proxy: trap must return an object.")
+        ops_proxy_exit(mut vm)
+        return .None
+    }
+    ops_proxy_exit(mut vm)
+    .Some(out)
+}
+
+/// Takes the result's prototype from `new_target`'s `prototype`, when that is an object: the
+/// `newTarget` half of `Reflect.construct` and of a default proxy construction.
+priv fn ops_proxy_adopt_proto(mut vm: Vm, out: Slot, new_target: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(new_target) { return true }
+    let got: Option<Slot> = ops_get_prop(mut vm, new_target, ATOM_PROTOTYPE, false)
+    if got is .None { return false }
+    let proto: Slot = if got is .Some(x) { x } else { SLOT_UNDEF }
+    if !val_is_obj(proto) { return true }
+    let oid: u32 = val_as_id(out)
+    let want: i32 = val_as_id(proto).to_i32()
+    if bi_core_proto_would_cycle(vm, oid, want) {
+        vm_throw_type(mut vm, "Cyclic __proto__ value.")
+        return false
+    }
+    vm.heap.objs[oid.to_u64()].proto = want
+    true
+}
+
+/// `new target(...args)` with an explicit `new_target`, for `Reflect.construct`: a proxy target
+/// runs its `construct` trap, anything else constructs normally and then takes the result's
+/// prototype from `new_target` when one names a different constructor.
+priv fn ops_construct_new_target(mut vm: Vm, target: Slot, args: Vec<Slot>, new_target: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ops_is_proxy(vm, target) {
+        return ops_proxy_construct(mut vm, target, val_as_id(target), args, new_target)
+    }
+    if !ops_is_constructor(vm, target) {
+        let label: str = vm_callee_site_name(vm)
+        let what: str = if label.len() > 0u64 { label } else { "The called value" }
+        vm_throw_type(mut vm, "${what} is not a constructor.")
+        return .None
+    }
+    if val_is_undef(new_target) || new_target.raw == target.raw { return vm_construct(mut vm, target, args) }
+    let out: Slot = vm_construct_as(mut vm, target, args, new_target) ?? return .None
+    // Not every native constructor asks for the prototype itself.
+    if val_is_obj(out) && ops_obj_kind(vm, val_as_id(target)) == KIND_NATIVE {
+        if !ops_proxy_adopt_proto(mut vm, out, new_target) { return .None }
+    }
+    .Some(out)
 }

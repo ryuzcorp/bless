@@ -53,6 +53,8 @@ priv struct BuiltinProtos {
     set_proto: u32
     weakmap_proto: u32
     weakset_proto: u32
+    weakref_proto: u32
+    finreg_proto: u32
     date_proto: u32
     regexp_proto: u32
     iter_proto: u32
@@ -235,6 +237,9 @@ priv struct Vm {
     program_rejected: bool
     metadata_json: str
     native_depth: u32
+    /// How many proxy internal methods are on the host stack: forwarding through a long proxy
+    /// chain recurses here, so this caps it with a RangeError instead of a stack overflow.
+    proxy_depth: u32
     pending_new_target: Slot
     session_exports: Slot
     has_running_job: bool
@@ -407,6 +412,8 @@ priv fn vm_builtin_protos_blank() -> BuiltinProtos {
         set_proto: 0u32
         weakmap_proto: 0u32
         weakset_proto: 0u32
+        weakref_proto: 0u32
+        finreg_proto: 0u32
         date_proto: 0u32
         regexp_proto: 0u32
         iter_proto: 0u32
@@ -536,6 +543,7 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         program_rejected: false
         metadata_json: ""
         native_depth: 0u32
+        proxy_depth: 0u32
         pending_new_target: SLOT_UNDEF
         session_exports: SLOT_UNDEF
         has_running_job: false
@@ -616,6 +624,9 @@ priv fn vm_new_proto(mut vm: Vm, proto: i32) -> u32 {
 
 /// Marks every live object allocated so far as a permanent built-in root.
 priv fn vm_seal_builtins(mut vm: Vm) {
+    // The built-ins define the default `Symbol.hasInstance` themselves; a program has not run,
+    // so the hook path starts disarmed no matter what setup installed.
+    vm.heap.has_instance_custom = false
     let n: u64 = vm.heap.objs.len()
     let i: u64 = 0u64
     while i < n {
@@ -657,6 +668,8 @@ priv fn vm_init_builtins(mut vm: Vm) {
     let set_proto: u32 = vm_new_proto(mut vm, obj_i)
     let weakmap_proto: u32 = vm_new_proto(mut vm, obj_i)
     let weakset_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let weakref_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let finreg_proto: u32 = vm_new_proto(mut vm, obj_i)
     let date_proto: u32 = vm_new_proto(mut vm, obj_i)
     let regexp_proto: u32 = vm_new_proto(mut vm, obj_i)
     let iter_proto: u32 = vm_new_proto(mut vm, obj_i)
@@ -709,6 +722,8 @@ priv fn vm_init_builtins(mut vm: Vm) {
         set_proto: set_proto
         weakmap_proto: weakmap_proto
         weakset_proto: weakset_proto
+        weakref_proto: weakref_proto
+        finreg_proto: finreg_proto
         date_proto: date_proto
         regexp_proto: regexp_proto
         iter_proto: iter_proto
@@ -888,7 +903,17 @@ priv fn vm_push(mut vm: Vm, s: Slot) {
 /// has rooted what it needs, so only what was held around the last call back counts there.
 @inline
 priv fn vm_hold(mut vm: Vm, v: Slot) {
+    if val_is_sym(v) {
+        vm_hold_sym(mut vm, val_as_id(v))
+        return
+    }
     if val_is_obj(v) || val_is_lbl(v) { vm.heap.held.push(val_as_id(v)) } else if val_is_str(v) { vm.strs.held.push(val_as_id(v)) }
+}
+
+/// Holds a user symbol by its backing object; a well-known id names no object. Outlined so
+/// `vm_hold` stays as small as it was before user symbols existed.
+priv fn vm_hold_sym(mut vm: Vm, id: u32) {
+    if id >= SYM_COUNT { vm.heap.held.push(id) }
 }
 
 /// How much is held now: what `vm_release` goes back to.
@@ -3200,6 +3225,9 @@ priv fn vm_call(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Op
 priv fn vm_call_dispatch(mut vm: Vm, target: Slot, recv: Slot, call_args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let id: u32 = val_as_id(target)
     let kind: u8 = vm.heap.objs[id.to_u64()].kind
+    if kind == KIND_PROXY {
+        return ops_proxy_apply(mut vm, target, id, recv, call_args)
+    }
     if kind == KIND_CLOSURE {
         let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
         let proto_id: u32 = vm.heap.closures[payload].proto_id
@@ -3322,13 +3350,12 @@ priv fn vm_new_instance(mut vm: Vm, ctor: Slot) -> Slot needs { ps.Host, ps.Secr
             if val_is_obj(cand_plain) {
                 pt = val_as_id(cand_plain).to_i32()
             } else if val_is_undef(cand_plain) {
-                // A plain function's `prototype` object exists from its creation in ECMAScript;
-                // this VM makes it on the first `new`, so the instance chains through it and
-                // `instanceof` answers the same way.
-                let made: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
-                obj_define_prop(mut vm.heap, made, ATOM_CONSTRUCTOR, false, ctor, PROP_WRIT | PROP_FIXED)
-                obj_define_prop(mut vm.heap, val_as_id(plain_ctor), ATOM_PROTOTYPE, false, val_obj(made), PROP_WRIT)
-                pt = made.to_i32()
+                // A plain function's `prototype` object exists from its creation in
+                // ECMAScript; this VM makes it on the first use that needs it, so the
+                // instance chains through it and `instanceof` answers the same way.
+                if ops_ensure_fn_prototype(mut vm, val_as_id(plain_ctor)) is .Some(made) {
+                    pt = made.to_i32()
+                }
             }
         }
     }
@@ -3409,6 +3436,17 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
     }
     let id: u32 = val_as_id(target)
     let kind: u8 = vm.heap.objs[id.to_u64()].kind
+    // `new.target`: what `super(...)` or `vm_construct_as` staged, else the constructor itself. A
+    // native one takes the staged value itself, everything else clears it here, so that a `new Error`
+    // in the constructor's body keeps the default prototype. Whoever stages restores its own value.
+    let frame_nt: Slot = target
+    if kind != KIND_NATIVE {
+        if val_is_obj(vm.pending_new_target) { frame_nt = vm.pending_new_target }
+        vm.pending_new_target = SLOT_UNDEF
+    }
+    if kind == KIND_PROXY {
+        return ops_proxy_construct(mut vm, target, id, call_args, frame_nt)
+    }
     if kind == KIND_NATIVE {
         let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
         let native_id: u32 = vm.heap.natives[payload].native_id
@@ -3457,10 +3495,7 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
     }
     let class_kind: u8 = vm.program.protos[proto_id.to_u64()].class_kind
     if class_kind == CLASS_NONE {
-        let cname: str = ops_fn_name(vm, target)
-        let prefix: str = if cname.len() > 0u64 { cname } else { "The called value" }
-        vm_throw_type(mut vm, "${prefix} is not a constructor: only classes can be constructed with new. Use a class, or call it as a function that returns an object.")
-        return .None
+        return vm_construct_function(mut vm, target, call_args, frame_nt)
     }
     let derived: bool = class_kind == CLASS_DERIVED
     let inst: Slot = SLOT_UNDEF
@@ -3468,14 +3503,14 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
     if derived {
         this_arg = SLOT_UNINIT
     } else {
-        inst = vm_new_instance(mut vm, target)
+        inst = vm_new_instance(mut vm, frame_nt)
         if vm.has_exception {
             return .None
         }
         this_arg = inst
     }
     let mark: u64 = vm.stack.len()
-    if !vm_push_closure_frame(mut vm, target, this_arg, call_args, FRAME_NORMAL, 0u32, true, target) {
+    if !vm_push_closure_frame(mut vm, target, this_arg, call_args, FRAME_NORMAL, 0u32, true, frame_nt) {
         return .None
     }
     vm_resume_loop(mut vm)
@@ -3494,6 +3529,55 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
         return .Some(out)
     }
     .Some(inst)
+}
+
+/// `new` on a function that is no class. Apart from `vm_construct`, whose usual case is a class.
+priv fn vm_construct_function(mut vm: Vm, target: Slot, call_args: Vec<Slot>, frame_nt: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    // An ordinary function constructs an instance over its own `prototype` (made on
+    // first use, like any read of `F.prototype`), runs with it as `this`, and keeps an
+    // object result instead. Anything else with no class - a method, an arrow, an async
+    // function, a generator - is not a constructor.
+    if !ops_closure_constructible(vm, val_as_id(target)) {
+        let cname: str = ops_fn_name(vm, target)
+        if cname.len() > 0u64 {
+            vm_throw_type(mut vm, "${cname} is not a constructor.")
+        } else {
+            vm_throw_type(mut vm, "The called value is not a constructor.")
+        }
+        return .None
+    }
+    let inst_fn: Slot = vm_new_instance(mut vm, frame_nt)
+    if vm.has_exception {
+        return .None
+    }
+    let fmark: u64 = vm.stack.len()
+    if !vm_push_closure_frame(mut vm, target, inst_fn, call_args, FRAME_NORMAL, 0u32, true, frame_nt) {
+        return .None
+    }
+    vm_resume_loop(mut vm)
+    if vm.has_exception || vm.has_fatal {
+        return .None
+    }
+    let fout: Slot = SLOT_UNDEF
+    if vm.stack.len() > fmark {
+        fout = vm.stack[fmark]
+        vm.stack.truncate(fmark)
+    }
+    if val_is_obj(fout) {
+        return .Some(fout)
+    }
+    .Some(inst_fn)
+}
+
+/// `new ctor(...args)` with an explicit `new.target`, for `Reflect.construct`: stages
+/// `new_target` where a native constructor takes it and where a closure frame inherits it,
+/// then restores whatever was staged before.
+priv fn vm_construct_as(mut vm: Vm, ctor: Slot, args: Vec<Slot>, new_target: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let saved: Slot = vm.pending_new_target
+    vm.pending_new_target = new_target
+    let out: Option<Slot> = vm_construct(mut vm, ctor, args)
+    vm.pending_new_target = saved
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -3660,6 +3744,10 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
     for v in vm.globals.values() {
         roots.push(v)
     }
+    // The `Symbol.for` registry keeps every registered symbol alive, the way a global would.
+    for id in vm.heap.sym_registry.values() {
+        roots.push(val_sym(id))
+    }
     for i in 0..vm.held_roots.0 { roots.push(val_obj(vm.heap.held[i])) }
     for i in 0..vm.held_roots.1 { roots.push(val_str(vm.strs.held[i])) }
     if vm.std_state.blob_proto != 0u32 { roots.push(val_obj(vm.std_state.blob_proto)) }
@@ -3766,6 +3854,9 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
     roots.push(vm.exception)
     roots.push(vm.program_result)
     roots.push(vm.session_exports)
+    // The `new.target` a `super()` call staged for the native constructor it is about to run:
+    // a getter on its `prototype` can run program code, which can collect.
+    roots.push(vm.pending_new_target)
     i = 0u64
     n = vm.module_roots.len()
     while i < n {
@@ -4554,6 +4645,12 @@ priv fn vm_template_object(mut vm: Vm, idx: u32) -> Slot {
         i += 1u64
     }
     obj_define_prop(mut vm.heap, arr, ATOM_RAW, false, val_obj(raw), PROP_FIXED)
+    // A template object is frozen, with a frozen `raw`: the specification freezes both before
+    // caching, so every later run of the same site answers the identical, immutable pair. The
+    // flag alone suffices here: the elements are strings, and every mutating array path refuses
+    // a frozen receiver before touching an element.
+    vm.heap.objs[arr.to_u64()].flags = vm.heap.objs[arr.to_u64()].flags | OBJ_NON_EXTENSIBLE | OBJ_FROZEN
+    vm.heap.objs[raw.to_u64()].flags = vm.heap.objs[raw.to_u64()].flags | OBJ_NON_EXTENSIBLE | OBJ_FROZEN
     let out: Slot = val_obj(arr)
     if at < vm.templates_cache.len() {
         vm.templates_cache[at] = out
@@ -4778,6 +4875,18 @@ priv fn vm_make_closure(mut vm: Vm, proto_id: u32, fi: u64) -> Slot {
     if vm.program.protos[proto_id.to_u64()].is_arrow {
         vm.heap.closures[payload].bound_this = vm.frames[fi].this_val
         vm.heap.closures[payload].bound_this_cell = vm.frames[fi].this_cell
+    }
+    // An arrow captures its lexical `new.target` like its `this`: the creating frame's
+    // own, or the creating closure's when the arrow is made inside another arrow. The
+    // frame of a call through the arrow then needs no inheritance of its own.
+    if fi < vm.frames.len() && proto_id.to_u64() < vm.program.protos.len() && vm.program.protos[proto_id.to_u64()].is_arrow {
+        let cc: u32 = vm.frames[fi].closure_idx
+        let creating_arrow: bool = cc != FRAME_NO_CLOSURE && cc.to_u64() < vm.heap.closures.len() && vm.heap.closures[cc.to_u64()].proto_id.to_u64() < vm.program.protos.len() && vm.program.protos[vm.heap.closures[cc.to_u64()].proto_id.to_u64()].is_arrow
+        if creating_arrow {
+            vm.heap.closures[payload].bound_nt = vm.heap.closures[cc.to_u64()].bound_nt
+        } else {
+            vm.heap.closures[payload].bound_nt = vm.frames[fi].ctor_obj
+        }
     }
     val_obj(id)
 }
@@ -9123,6 +9232,7 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
         let obj: Slot = vm_pop(mut vm)
         let out: Option<bool> = ops_del_prop(mut vm, obj, a, false)
         let r: bool = if out is .Some(b) { b } else { false }
+        if !r && !vm.has_exception && !vm.has_fatal { ops_throw_undeleted(mut vm, obj, val_str(a)) }
         if !vm.has_exception && !vm.has_fatal {
             if val_is_lbl(obj) {
                 let d: Slot = lbl_derived(mut vm, "delete", [obj, val_str(a)], val_bool(r), lbl_set_of(vm, obj))
@@ -9136,6 +9246,7 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
         let obj: Slot = vm_pop(mut vm)
         let out: Option<bool> = ops_del_elem(mut vm, obj, key)
         let r: bool = if out is .Some(b) { b } else { false }
+        if !r && !vm.has_exception && !vm.has_fatal { ops_throw_undeleted(mut vm, obj, key) }
         if !vm.has_exception && !vm.has_fatal {
             if val_is_lbl(obj) || val_is_lbl(key) {
                 let set: u32 = lbl_union(mut vm, lbl_set_of(vm, obj), lbl_set_of(vm, key))
@@ -9296,6 +9407,36 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
             vm_define_accessor_key(mut vm, obj, k, fn_slot, b == 1u32)
             vm_stack_note_home(mut vm, fn_slot, obj)
         }
+    } else if op == OP_NEWTARGET {
+        // An arrow answers its captured lexical `new.target`; any other call its frame's.
+        let fpid: u32 = vm.frames[fi].proto_id
+        let is_arr: bool = fpid.to_u64() < vm.program.protos.len() && vm.program.protos[fpid.to_u64()].is_arrow
+        if is_arr {
+            let cc: u32 = vm.frames[fi].closure_idx
+            if cc != FRAME_NO_CLOSURE && cc.to_u64() < vm.heap.closures.len() && vm.heap.closures[cc.to_u64()].proto_id == fpid {
+                vm.stack.push(vm.heap.closures[cc.to_u64()].bound_nt)
+            } else {
+                vm.stack.push(SLOT_UNDEF)
+            }
+        } else {
+            vm.stack.push(vm.frames[fi].ctor_obj)
+        }
+    } else if op == OP_DEFINE_PROTO {
+        // `{ __proto__: v }`: an object or null becomes the fresh literal's prototype, anything
+        // else has no effect. The object is fresh, so neither a cycle nor a frozen target is
+        // possible here.
+        let value: Slot = vm_pop(mut vm)
+        let obj: Slot = lbl_see_through(vm, vm_peek(vm))
+        let v_plain: Slot = lbl_see_through(vm, value)
+        if val_is_obj(obj) && vm_obj_alive(vm, val_as_id(obj)) {
+            if val_is_obj(v_plain) || val_is_null(v_plain) {
+                let oid: u32 = val_as_id(obj)
+                vm.heap.objs[oid.to_u64()].proto = if val_is_null(v_plain) { -1i32 } else { val_as_id(v_plain).to_i32() }
+            }
+        }
+        if val_is_obj(value) {
+            vm_stack_note_home(mut vm, value, obj)
+        }
     } else if op == OP_CLOSURE {
         let made: Slot = vm_make_closure(mut vm, a, fi)
         vm.stack.push(made)
@@ -9418,7 +9559,13 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
                     if !vm.has_exception {
                         let out: Option<Slot> = vm_invoke_closure(mut vm, parent_slot, inst, args, true, new_target)
                         if out is .Some(r) {
-                            vm.stack.push(r)
+                            // A plain-function parent returning a non-object leaves the
+                            // fresh instance, exactly like `new` on it does.
+                            if val_is_obj(lbl_see_through(vm, r)) {
+                                vm.stack.push(r)
+                            } else {
+                                vm.stack.push(inst)
+                            }
                         }
                     }
                 }
@@ -10404,7 +10551,9 @@ priv fn vm_define_accessor_key(mut vm: Vm, obj: Slot, key: PropKey, fn_slot: Slo
 }
 
 /// Records `holder` as a closure's home object when the closure is defined as its method
-/// (the object-literal `super` rule).
+/// (the object-literal `super` rule). A method's home is the object it is defined on even
+/// when creation inherited an enclosing home (a literal inside a method); anything else -
+/// a plain function value, an arrow - keeps what creation gave it.
 priv fn vm_stack_note_home(mut vm: Vm, value: Slot, holder: Slot) {
     let v_inner: Slot = lbl_see_through(vm, value)
     let h_inner: Slot = lbl_see_through(vm, holder)
@@ -10416,13 +10565,16 @@ priv fn vm_stack_note_home(mut vm: Vm, value: Slot, holder: Slot) {
         return
     }
     let payload: u64 = vm.heap.objs[fid.to_u64()].payload.to_u64()
-    if val_is_uninit(vm.heap.closures[payload].home) {
+    let cpid: u32 = vm.heap.closures[payload].proto_id
+    let is_meth: bool = cpid.to_u64() < vm.program.protos.len() && vm.program.protos[cpid.to_u64()].is_method
+    if is_meth || val_is_uninit(vm.heap.closures[payload].home) {
         vm.heap.closures[payload].home = holder
     }
 }
 
 /// Records the class member's home object so `super.x` inside a method resolves on the class
-/// prototype (or the labeled constructor itself for a static member).
+/// prototype (or the labeled constructor itself for a static member). Defined members
+/// overwrite an inherited enclosing home, exactly like object-literal methods do.
 priv fn vm_note_method_home(mut vm: Vm, target: Slot, fn_slot: Slot, flags: u8) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let target_inner: Slot = lbl_see_through(vm, target)
     let fn_inner: Slot = lbl_see_through(vm, fn_slot)
@@ -10434,9 +10586,6 @@ priv fn vm_note_method_home(mut vm: Vm, target: Slot, fn_slot: Slot, flags: u8) 
         return
     }
     let payload: u64 = vm.heap.objs[fid.to_u64()].payload.to_u64()
-    if !val_is_uninit(vm.heap.closures[payload].home) {
-        return
-    }
     if (flags & METHOD_STATIC) != 0u8 {
         vm.heap.closures[payload].home = target
     } else {

@@ -250,6 +250,12 @@ priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm) {
         b.push_str(",\"combinators\":")
         snap_w_combinators(mut b, vm)
     }
+    if vm.heap.sym_registry.keys().len() > 0u64 {
+        b.push_str(",\"sym_registry\":")
+        snap_w_sym_registry(mut b, vm)
+    }
+    b.push_str(",\"template_cache\":")
+    snap_w_slots(mut b, vm.templates_cache)
     b.push_str(",\"cells\":")
     snap_w_slots(mut b, vm.cells)
     b.push_str(",\"globals\":")
@@ -481,6 +487,28 @@ priv fn snap_w_combinators(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_byte(0x5du8)
 }
 
+/// Writes the `Symbol.for` registry as `[description, backing object id]` pairs, so a hibernated
+/// VM registers the very same symbols when it wakes.
+priv fn snap_w_sym_registry(mut b: std.bytes.Bytes, vm: Vm) {
+    b.push_byte(0x5bu8)
+    let ks: Vec<str> = vm.heap.sym_registry.keys()
+    let vs: Vec<u32> = vm.heap.sym_registry.values()
+    let n: u64 = ks.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        b.push_byte(0x5bu8)
+        snap_w_escaped(mut b, ks[i])
+        b.push_byte(0x2cu8)
+        b.push_u64(vs[i].to_u64())
+        b.push_byte(0x5du8)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
 priv fn snap_w_objs(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_byte(0x5bu8)
     let wm: u64 = vm.heap.builtin_watermark.to_u64()
@@ -544,6 +572,8 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         snap_w_u32s(mut b, vm.heap.closures[at].upvals)
         b.push_str(",\"this\":")
         b.push_u64(vm.heap.closures[at].bound_this.raw)
+        b.push_str(",\"nt\":")
+        b.push_u64(vm.heap.closures[at].bound_nt.raw)
         b.push_str(",\"home\":")
         b.push_u64(vm.heap.closures[at].home.raw)
         b.push_str(",\"fields\":")
@@ -588,6 +618,21 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_u64(vm.heap.bounds[at].this_arg.raw)
         b.push_str(",\"args\":")
         snap_w_slots(mut b, vm.heap.bounds[at].args)
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_PROXY {
+        if at >= vm.heap.proxies.len() {
+            return
+        }
+        b.push_str(",\"prx\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"target\":")
+        b.push_u64(vm.heap.proxies[at].target.raw)
+        b.push_str(",\"handler\":")
+        b.push_u64(vm.heap.proxies[at].handler.raw)
+        b.push_str(",\"revoked\":")
+        snap_w_bool(mut b, vm.heap.proxies[at].revoked)
         b.push_byte(0x7du8)
         return
     }
@@ -911,6 +956,36 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         snap_w_combinator(mut b, vm, at)
         return
     }
+    if kind == KIND_FINREG {
+        // The payload names the entry list; the target ids ride inside it, so a hostile payload
+        // cannot smuggle an out-of-range arena index past the decoder's own placement check.
+        b.push_str(",\"fr\":")
+        b.push_byte(0x5bu8)
+        if at < vm.heap.finregs.len() {
+            let ne: u64 = vm.heap.finregs[at].len()
+            let j: u64 = 0u64
+            while j < ne {
+                if j > 0u64 {
+                    b.push_byte(0x2cu8)
+                }
+                let rec: FinRegRec = vm.heap.finregs[at][j]
+                b.push_byte(0x5bu8)
+                b.push_u64(rec.target.to_u64())
+                b.push_byte(0x2cu8)
+                b.push_u64(rec.held.raw)
+                b.push_byte(0x2cu8)
+                b.push_u64(rec.token.raw)
+                b.push_byte(0x2cu8)
+                b.push_u64(if rec.alive { 1u64 } else { 0u64 })
+                b.push_byte(0x5du8)
+                j += 1u64
+            }
+        }
+        b.push_byte(0x5du8)
+        return
+    }
+    // `KIND_WEAKREF` needs no extra key: the common header already carries the target id, and the
+    // decoder validates it as an object id (or the cleared sentinel) in `snap_obj_payload_ok`.
 }
 
 priv fn snap_w_omap(mut b: std.bytes.Bytes, vm: Vm, at: u64) {

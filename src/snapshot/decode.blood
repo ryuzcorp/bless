@@ -679,6 +679,40 @@ priv fn snap_restore_state(mut vm: Vm, payload: str, move program: Option<Progra
             return .Some(snap_bad_payload())
         }
     }
+    // Optional so a payload written before the `Symbol.for` registry existed still restores;
+    // without it the symbols come back but share no registry.
+    if snap_r_key_opt(mut r, "sym_registry") {
+        if !snap_r_arr_open(mut r) {
+            return .Some(snap_bad_payload())
+        }
+        while snap_r_arr_more(mut r) {
+            if !snap_r_arr_open(mut r) {
+                return .Some(snap_bad_payload())
+            }
+            let desc: str = snap_r_str(mut r)
+            snap_r_comma(mut r)
+            let sid: u64 = snap_r_uint(mut r)
+            if !snap_r_close_arr(mut r) || !r.ok {
+                return .Some(snap_bad_payload())
+            }
+            let at: u64 = sid
+            if at >= SNAP_MAX_ARENA_IDX || at >= vm.heap.objs.len() || !vm.heap.objs[at].alive {
+                return .Some("Invalid snapshot: a registered symbol names no live object.")
+            }
+            vm.heap.sym_registry.insert(desc, at.to_u32())
+        }
+        // `snap_r_arr_more` already consumed the closing bracket; only a reader failure is left.
+        if !r.ok {
+            return .Some(snap_bad_payload())
+        }
+    }
+    // Optional so a payload written before the template cache was serialized still restores;
+    // without it the first run of each site after the restore rebuilds its frozen pair.
+    if snap_r_key_opt(mut r, "template_cache") {
+        if !snap_restore_templates(mut vm, mut r, cap) {
+            return .Some(snap_bad_payload())
+        }
+    }
     if !snap_r_key(mut r, "cells") {
         return .Some(snap_bad_payload())
     }
@@ -813,8 +847,26 @@ priv fn snap_restore_state(mut vm: Vm, payload: str, move program: Option<Progra
     if bad_lbl is .Some(lmsg) {
         return .Some(lmsg)
     }
+    // A property keyed `Symbol.hasInstance` may have hibernated with the heap; re-arm the
+    // `instanceof` hook path exactly when one survived.
+    vm.heap.has_instance_custom = snap_has_instance_custom(vm)
     snap_rebuild_free_lists(mut vm)
     .None
+}
+
+/// Whether any restored user object has an own property keyed `Symbol.hasInstance`.
+priv fn snap_has_instance_custom(vm: Vm) -> bool {
+    let n: u64 = vm.heap.objs.len()
+    let wm: u64 = vm.heap.builtin_watermark.to_u64()
+    for oid in wm..n {
+        if !vm.heap.objs[oid].alive { continue }
+        let pn: u64 = vm.heap.objs[oid].props.len()
+        for pi in 0..pn {
+            let p: Prop = vm.heap.objs[oid].props[pi]
+            if p.is_sym && p.key == SYM_HAS_INSTANCE { return true }
+        }
+    }
+    false
 }
 
 /// Validates all restored label invariants (matching Rust snapshot.rs fail-closed checks).
@@ -1322,7 +1374,6 @@ priv fn snap_restore_one_obj(mut vm: Vm, mut r: SnapReader, cap: u64, mut seen: 
             kind: kind
             payload: payload
             alive: false
-            visit: 0u32
             props: props
             prop_idx: OBJ_NO_PROP_IDX
         })
@@ -1342,7 +1393,6 @@ priv fn snap_restore_one_obj(mut vm: Vm, mut r: SnapReader, cap: u64, mut seen: 
         kind: kind
         payload: payload
         alive: true
-        visit: 0u32
         props: props
         prop_idx: OBJ_NO_PROP_IDX
     })
@@ -1393,6 +1443,10 @@ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payloa
             return
         }
         let bound_this: Slot = snap_r_slot(mut r)
+        if !snap_r_key(mut r, "nt") {
+            return
+        }
+        let bound_nt: Slot = snap_r_slot(mut r)
         if !snap_r_key(mut r, "home") {
             return
         }
@@ -1412,6 +1466,7 @@ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payloa
             proto_id: proto_id
             upvals: upvals
             bound_this: bound_this
+            bound_nt: bound_nt
             home: home
             fields_proto: fields
             class_parent: parent
@@ -1501,6 +1556,39 @@ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payloa
             target: target
             this_arg: this_arg
             args: args
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_PROXY {
+        if !snap_r_key(mut r, "prx") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "target") {
+            return
+        }
+        let target: Slot = snap_r_slot(mut r)
+        if !snap_r_key(mut r, "handler") {
+            return
+        }
+        let handler: Slot = snap_r_slot(mut r)
+        if !snap_r_key(mut r, "revoked") {
+            return
+        }
+        let revoked: bool = snap_r_bool(mut r)
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_proxy(mut vm.heap, at, cap, ProxyObj {
+            target: target,
+            handler: handler,
+            revoked: revoked,
         })
         if !placed {
             r.ok = false
@@ -2130,6 +2218,99 @@ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payloa
         snap_r_combinator(mut vm, mut r, at, cap)
         return
     }
+    if kind == KIND_FINREG {
+        if !snap_r_key(mut r, "fr") {
+            return
+        }
+        snap_restore_finreg(mut vm, mut r, at, cap)
+        return
+    }
+    // `KIND_WEAKREF` carries no extra key: the header payload already names the target, and
+    // `snap_obj_payload_ok` checks it.
+}
+
+/// Restores one `FinalizationRegistry` entry list at arena index `idx`. Every target must name an
+/// object id (or the cleared sentinel), and every slot must itself be restorable, or the whole
+/// restore fails instead of leaving a registry that names things the heap does not hold.
+priv fn snap_restore_finreg(mut vm: Vm, mut r: SnapReader, idx: u64, cap: u64) {
+    let recs: Vec<FinRegRec> = []
+    if snap_r_arr_open(mut r) {
+        while snap_r_arr_more(mut r) {
+            if recs.len() >= r.cap {
+                r.ok = false
+                return
+            }
+            if !snap_r_arr_open(mut r) {
+                return
+            }
+            let target: u64 = snap_r_uint(mut r)
+            snap_r_comma(mut r)
+            let held: Slot = snap_r_slot(mut r)
+            snap_r_comma(mut r)
+            let token: Slot = snap_r_slot(mut r)
+            snap_r_comma(mut r)
+            let alive_n: u64 = snap_r_uint(mut r)
+            if !snap_r_close_arr(mut r) {
+                return
+            }
+            let tagged: bool = (target & 0x8000_0000u64) != 0u64
+            let named: u64 = if tagged { target & 0x7fff_ffffu64 } else { target }
+            if target != WEAKREF_DEAD.to_u64() && !tagged && target > cap {
+                r.ok = false
+                return
+            }
+            if tagged && named >= SYM_COUNT.to_u64() && named > cap {
+                r.ok = false
+                return
+            }
+            if !snap_slot_ok(vm, held) || !snap_slot_ok(vm, token) {
+                r.ok = false
+                return
+            }
+            recs.push(FinRegRec {
+                target: target.to_u32()
+                held: held
+                token: token
+                alive: alive_n != 0u64
+            })
+        }
+    }
+    if !snap_place_finregs(mut vm.heap, idx, cap, move recs) {
+        r.ok = false
+        return
+    }
+}
+
+/// Restores the per-site template object cache. Every slot must be uninitialized or a live
+/// array the restored heap holds, and the count must match the program image, or the whole
+/// restore fails instead of handing one site another site's strings.
+priv fn snap_restore_templates(mut vm: Vm, mut r: SnapReader, cap: u64) -> bool {
+    let cached: Vec<Slot> = snap_r_slots(mut r)
+    if !r.ok {
+        return false
+    }
+    if cached.len() != vm.program.templates.len() {
+        r.ok = false
+        return false
+    }
+    let i: u64 = 0u64
+    while i < cached.len() {
+        let s: Slot = cached[i]
+        if !val_is_uninit(s) {
+            if !val_is_obj(s) {
+                r.ok = false
+                return false
+            }
+            let at: u64 = val_as_id(s).to_u64()
+            if at >= vm.heap.objs.len() || !vm.heap.objs[at].alive || vm.heap.objs[at].kind != KIND_ARRAY {
+                r.ok = false
+                return false
+            }
+        }
+        i += 1u64
+    }
+    vm.templates_cache = move cached
+    true
 }
 
 priv fn snap_restore_omap(mut vm: Vm, mut r: SnapReader, idx: u64, cap: u64) {
@@ -2451,6 +2632,14 @@ priv fn snap_slot_ok(vm: Vm, s: Slot) -> bool {
     if val_is_big(s) {
         return val_as_id(s).to_u64() < vm.heap.bigints.len()
     }
+    if val_is_sym(s) {
+        let sid: u32 = val_as_id(s)
+        if sid < SYM_COUNT {
+            return true
+        }
+        let at: u64 = sid.to_u64()
+        return at < vm.heap.objs.len() && vm.heap.objs[at].alive
+    }
     true
 }
 
@@ -2488,7 +2677,14 @@ priv fn snap_props_ok(vm: Vm, v: Vec<Prop>) -> bool {
     let i: u64 = 0u64
     while i < n {
         let p: Prop = v[i]
-        if !p.is_sym && !snap_str_alive(vm, p.key) {
+        if p.is_sym {
+            if p.key >= SYM_COUNT {
+                let at: u64 = p.key.to_u64()
+                if at >= vm.heap.objs.len() || !vm.heap.objs[at].alive {
+                    return false
+                }
+            }
+        } else if !snap_str_alive(vm, p.key) {
             return false
         }
         if (p.flags & PROP_ACCESSOR) != 0u8 {
@@ -2662,6 +2858,9 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
         if !snap_slot_ok(vm, vm.heap.closures[p].bound_this) {
             return false
         }
+        if !snap_slot_ok(vm, vm.heap.closures[p].bound_nt) {
+            return false
+        }
         if !snap_upvals_ok(vm, vm.heap.closures[p].upvals) {
             return false
         }
@@ -2685,6 +2884,15 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
             return false
         }
         return snap_slots_ok(vm, vm.heap.bounds[p].args)
+    }
+    if kind == KIND_PROXY {
+        if p >= vm.heap.proxies.len() {
+            return false
+        }
+        if !snap_slot_ok(vm, vm.heap.proxies[p].target) {
+            return false
+        }
+        return snap_slot_ok(vm, vm.heap.proxies[p].handler)
     }
     if kind == KIND_PROMISE {
         if p >= vm.heap.promises.len() {
@@ -2796,6 +3004,40 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
             return false
         }
         return snap_obj_ref_ok(vm, vm.heap.search_params[p].url_obj)
+    }
+    if kind == KIND_WEAKREF {
+        // A cleared reference names nothing; a live one must name an object id the heap holds,
+        // or a tagged symbol id, which needs no heap at all when it is well-known.
+        if p == WEAKREF_DEAD.to_u64() { return true }
+        if (p & 0x8000_0000u64) != 0u64 {
+            let sid: u64 = p & 0x7fff_ffffu64
+            return sid < SYM_COUNT.to_u64() || sid < vm.heap.objs.len()
+        }
+        return p < vm.heap.objs.len()
+    }
+    if kind == KIND_FINREG {
+        if p >= vm.heap.finregs.len() {
+            return false
+        }
+        let ne: u64 = vm.heap.finregs[p].len()
+        let j: u64 = 0u64
+        while j < ne {
+            let rec: FinRegRec = vm.heap.finregs[p][j]
+            let raw: u64 = rec.target.to_u64()
+            if (raw & 0x8000_0000u64) != 0u64 {
+                let sid: u64 = raw & 0x7fff_ffffu64
+                if sid >= SYM_COUNT.to_u64() && sid >= vm.heap.objs.len() {
+                    return false
+                }
+            } else if rec.target != WEAKREF_DEAD && raw >= vm.heap.objs.len() {
+                return false
+            }
+            if !snap_slot_ok(vm, rec.held) || !snap_slot_ok(vm, rec.token) {
+                return false
+            }
+            j += 1u64
+        }
+        return true
     }
     true
 }
@@ -2955,6 +3197,8 @@ priv fn snap_protos_ok(vm: Vm) -> bool {
     if !snap_obj_ref_ok(vm, p.set_proto.to_i32()) { return false }
     if !snap_obj_ref_ok(vm, p.weakmap_proto.to_i32()) { return false }
     if !snap_obj_ref_ok(vm, p.weakset_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.weakref_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.finreg_proto.to_i32()) { return false }
     if !snap_obj_ref_ok(vm, p.regexp_proto.to_i32()) { return false }
     if !snap_obj_ref_ok(vm, p.date_proto.to_i32()) { return false }
     if !snap_obj_ref_ok(vm, p.array_buffer_proto.to_i32()) { return false }
@@ -3085,6 +3329,18 @@ priv fn snap_rebuild_free_lists(mut vm: Vm) {
         i += 1u64
     }
     vm.heap.free_objs = free
+    // The sweeper's weak-reference index is transient, so it is rebuilt here before the
+    // collection below: without it a cleared reference could outlive the restore and then name
+    // a recycled id after the first new allocation.
+    let weak_live: Vec<u32> = []
+    let wj: u64 = vm.heap.builtin_watermark.to_u64()
+    while wj < n {
+        if vm.heap.objs[wj].alive && vm.heap.objs[wj].kind == KIND_WEAKREF {
+            weak_live.push(wj.to_u32())
+        }
+        wj += 1u64
+    }
+    vm.heap.weak_ids = move weak_live
     let strs: Vec<u32> = []
     for id in vm.strs.base_count.to_u64()..vm.strs.entries.len() {
         if !vm.strs.entries[id].alive { strs.push(id.to_u32()) }
@@ -3201,6 +3457,25 @@ priv fn snap_place_bound(mut heap: Heap, idx: u64, cap: u64, move v: BoundObj) -
     true
 }
 
+priv fn snap_place_proxy(mut heap: Heap, idx: u64, cap: u64, move v: ProxyObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.proxies.len() < idx {
+        heap.proxies.push(ProxyObj {
+            target: SLOT_UNDEF,
+            handler: SLOT_UNDEF,
+            revoked: true,
+        })
+    }
+    if idx < heap.proxies.len() {
+        heap.proxies[idx] = v
+        return true
+    }
+    heap.proxies.push(v)
+    true
+}
+
 priv fn snap_place_accessor(mut heap: Heap, idx: u64, cap: u64, move a: AccessorObj) -> bool {
     if idx > cap {
         return false
@@ -3217,6 +3492,23 @@ priv fn snap_place_accessor(mut heap: Heap, idx: u64, cap: u64, move a: Accessor
         return true
     }
     heap.accessors.push(a)
+    true
+}
+
+/// Puts a restored `FinalizationRegistry` entry list at exactly `idx`. A refused index fails the
+/// restore rather than growing an arena a payload invented.
+priv fn snap_place_finregs(mut heap: Heap, idx: u64, cap: u64, move recs: Vec<FinRegRec>) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.finregs.len() < idx {
+        heap.finregs.push(Vec.new<FinRegRec>())
+    }
+    if idx < heap.finregs.len() {
+        heap.finregs[idx] = move recs
+        return true
+    }
+    heap.finregs.push(move recs)
     true
 }
 

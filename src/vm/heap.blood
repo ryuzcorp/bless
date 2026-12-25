@@ -38,6 +38,9 @@ priv const KIND_BOXED_PRIM: u8 = 24u8
 priv const KIND_COMBINATOR: u8 = 25u8
 priv const KIND_LABELED: u8 = 26u8
 priv const KIND_HOST_ITEMS: u8 = 27u8
+priv const KIND_PROXY: u8 = 28u8
+priv const KIND_WEAKREF: u8 = 29u8
+priv const KIND_FINREG: u8 = 30u8
 
 // -- TypedArray / Buffer / DataView element kinds -----------------------------------------
 
@@ -80,6 +83,9 @@ priv const PROP_HIDDEN: u8 = 2u8
 /// How many own properties an object may hold before `Obj.prop_idx` is built. At or below it a
 /// linear scan is cheaper than hashing.
 priv const OBJ_PROP_LINEAR_MAX: u64 = 12u64
+/// How many deletes an index outlives. More make a lookup longer, fewer make a delete dearer, which
+/// otherwise costs an entry for every property that is left.
+priv const OBJ_PROP_MAX_DELETES: u32 = 64u32
 
 // -- promises, reactions, generators, iterators -------------------------------------------
 
@@ -150,7 +156,6 @@ priv struct Obj {
     kind: u8,
     payload: u32,
     alive: bool,
-    visit: u32,
     props: Vec<Prop>,
     prop_idx: u32,
 }
@@ -163,6 +168,9 @@ priv struct ClosureObj {
     bound_this: Slot,
     bound_this_cell: i32 = -1i32,
     home: Slot,
+    /// An arrow's lexical `new.target`, captured from the creating frame; `SLOT_UNDEF`
+    /// for every other function, whose frames carry their own.
+    bound_nt: Slot = SLOT_UNDEF,
     fields_proto: i32,
     class_parent: i32,
 }
@@ -193,6 +201,15 @@ priv struct AccessorObj {
     set: Slot,
 }
 
+/// A `Proxy` object: the target it forwards to and the handler holding its traps.
+/// A revoked proxy keeps its slots but refuses every trap, so decoding checks both.
+@derive(Copy)
+priv struct ProxyObj {
+    target: Slot,
+    handler: Slot,
+    revoked: bool,
+}
+
 /// One entry of an `OrderedMapObj`. A deleted entry stays in `entries` (a tombstone) with
 /// `alive: false` until `omap_compact` rewrites the list, so insertion order never changes.
 ///
@@ -208,6 +225,20 @@ priv struct MapEntry {
     next: i32,
     alive: bool,
 }
+
+/// One `FinalizationRegistry` registration: the weakly held target by object id, the strongly
+/// held value, and the unregister token (`SLOT_UNDEF` when none was given). A dead target keeps
+/// its entry until the sweeper retires it, so `unregister` still answers while the id is stable.
+priv struct FinRegRec {
+    target: u32,
+    held: Slot,
+    token: Slot,
+    alive: bool,
+}
+
+/// The payload of a `KIND_WEAKREF` whose target the collector found dead: no object id, so a
+/// later allocation can never reuse the slot and look like the old target.
+priv const WEAKREF_DEAD: u32 = 0xffff_ffffu32
 
 /// An insertion-ordered Map or Set (weak variants share it).
 ///
@@ -431,7 +462,15 @@ priv struct Heap {
     boxed_prims: Vec<Slot>,
     labeled: Vec<LabeledVal>,
     host_items: Vec<Slot>,
-    visit_stamp: u32,
+    proxies: Vec<ProxyObj>,
+    /// One entry list per `KIND_FINREG` object: its registrations. A registration's target is a
+    /// raw object id, never traced, so a registry never keeps its targets alive; the held value
+    /// and the unregister token are ordinary slots the collector does trace.
+    finregs: Vec<Vec<FinRegRec>>,
+    /// The ids of every live `KIND_WEAKREF` object, so the sweeper can clear the ones whose
+    /// target died without scanning the whole arena. Rebuilt after every collection and every
+    /// snapshot restore, and appended to by the allocator in between.
+    weak_ids: Vec<u32>,
     builtin_watermark: u32,
     /// The object ids of every live `WeakMap` / `WeakSet`, so the collector can find the two weak
     /// kinds without scanning the whole `objs` arena.
@@ -448,7 +487,10 @@ priv struct Heap {
     /// Side table of the ids of builtin objects created after `builtin_watermark` was frozen.
     builtin_extra: Vec<u32>,
     /// Out-of-line property hash indices for wide objects (`props.len() > OBJ_PROP_LINEAR_MAX`).
+    /// Where a property was when it was entered. It may have moved down since, by one place for
+    /// each delete that `prop_idx_deletes` counts.
     prop_idxs: Vec<Map<u64, u32>>,
+    prop_idx_deletes: Vec<u32>,
     /// Recycled indices into `prop_idxs`.
     free_prop_idxs: Vec<u32>,
     /// The side-arena slots no live object names, by `heap_arena`: what the allocators take before
@@ -456,6 +498,14 @@ priv struct Heap {
     free_slots: Vec<Vec<u32>>,
     /// Objects that maybe only native code holds, and so a collection must keep: see `vm_hold`.
     held: Vec<u32>,
+    /// The `Symbol.for` registry: description text to the backing object id of the registered
+    /// symbol. The entries keep their symbols alive the way a global would, and travel with the
+    /// snapshot so `Symbol.for` stays identical across hibernation.
+    sym_registry: Map<str, u32>,
+    /// Whether any own property keyed `Symbol.hasInstance` was ever defined. While false,
+    /// `instanceof` skips the `Symbol.hasInstance` lookup and takes the old prototype walk, so
+    /// programs that never touch the hook pay nothing for it. Recomputed on snapshot restore.
+    has_instance_custom: bool,
 }
 
 // -- construction -------------------------------------------------------------------------
@@ -488,16 +538,21 @@ priv fn heap_new() -> Heap {
         boxed_prims: [],
         labeled: [],
         host_items: [],
-        visit_stamp: 0u32,
+        proxies: [],
+        finregs: [],
+        weak_ids: [],
         builtin_watermark: 0u32,
         weak_objs: [],
         free_promises: [],
         free_slots: heap_no_free_slots(),
         held: [],
+        sym_registry: Map.new<str, u32>(),
+        has_instance_custom: false,
         prom_r0: [],
         prom_r0_set: [],
         builtin_extra: [],
         prop_idxs: [],
+        prop_idx_deletes: [],
         free_prop_idxs: [],
     }
 }
@@ -525,7 +580,6 @@ priv fn heap_obj_new(kind: u8, proto: i32, payload: u32) -> Obj {
         kind: kind,
         payload: payload,
         alive: true,
-        visit: 0u32,
         props: [],
         prop_idx: OBJ_NO_PROP_IDX,
     }
@@ -552,7 +606,7 @@ priv fn heap_saved_frame_blank() -> SavedFrame {
 // -- side arenas ---------------------------------------------------------------------------
 
 /// One past the largest object kind.
-priv const HEAP_KINDS: u64 = 28u64
+priv const HEAP_KINDS: u64 = 31u64
 
 /// The kind that stands for the side arena `kind` keeps its payload in, or `KIND_ORDINARY` for a
 /// kind whose arena is not recycled here: a promise's is, on its own list; the others are used by
@@ -562,6 +616,7 @@ priv fn heap_arena(kind: u8) -> u8 {
     if kind == KIND_SET || kind == KIND_WEAKMAP || kind == KIND_WEAKSET { return KIND_MAP }
     if kind == KIND_ASYNC_GENERATOR { return KIND_GENERATOR }
     if kind == KIND_PROMISE || kind == KIND_COMBINATOR || kind == KIND_NAMESPACE || kind == KIND_LABELED || kind == KIND_HOST_ITEMS { return KIND_ORDINARY }
+    if kind == KIND_FINREG { return KIND_FINREG }
     kind
 }
 
@@ -583,7 +638,9 @@ priv fn heap_arena_len(heap: Heap, arena: u8) -> u64 {
         KIND_SEARCH_PARAMS => heap.search_params.len()
         KIND_HEADERS => heap.headers.len()
         KIND_TEXT_DECODER => heap.text_decoders.len()
+        KIND_PROXY => heap.proxies.len()
         KIND_BOXED_PRIM => heap.boxed_prims.len()
+        KIND_FINREG => heap.finregs.len()
         _ => 0u64
     }
 }
@@ -603,12 +660,15 @@ priv fn heap_find_free_slots(mut heap: Heap, stores: Vec<u32>) {
     for arena in 0..HEAP_KINDS {
         used.push(std.Vec.filled<bool>(heap_arena_len(heap, arena.to_u8()), false))
     }
+    let weak_live: Vec<u32> = []
     for id in 0..heap.objs.len() {
         if !heap.objs[id].alive { continue }
         let arena: u64 = heap_arena(heap.objs[id].kind).to_u64()
         let slot: u64 = heap.objs[id].payload.to_u64()
         if slot < used[arena].len() { used[arena][slot] = true }
+        if heap.objs[id].kind == KIND_WEAKREF { weak_live.push(id.to_u32()) }
     }
+    heap.weak_ids = move weak_live
     for store in stores {
         if store.to_u64() < used[KIND_STORAGE.to_u64()].len() { used[KIND_STORAGE.to_u64()][store.to_u64()] = true }
     }
@@ -653,7 +713,6 @@ priv fn heap_alloc_obj(mut heap: Heap, kind: u8, proto: i32, payload: u32) -> u3
         heap.objs[at].kind = kind
         heap.objs[at].payload = payload
         heap.objs[at].alive = true
-        heap.objs[at].visit = 0u32
         heap.objs[at].props.clear()
         heap_drop_prop_idx(mut heap, at)
         heap.held.push(id)
@@ -732,6 +791,17 @@ priv fn heap_alloc_bound(mut heap: Heap, proto: i32, target: Slot, this_arg: Slo
     heap_alloc_obj(mut heap, KIND_BOUND, proto, idx)
 }
 
+/// A `Proxy` over `target` with `handler`, linked under `proto` (kept in step with the target's
+/// own prototype, so a raw chain walk still answers sanely where no trap runs).
+priv fn heap_alloc_proxy(mut heap: Heap, proto: i32, target: Slot, handler: Slot) -> u32 {
+    let idx: u32 = heap_place(mut heap.proxies, mut heap.free_slots, KIND_PROXY, ProxyObj {
+        target: target,
+        handler: handler,
+        revoked: false,
+    })
+    heap_alloc_obj(mut heap, KIND_PROXY, proto, idx)
+}
+
 /// A getter/setter pair. Returns the *accessor arena index* (a `Prop.val` payload), not an
 /// object id: an accessor is not an object.
 priv fn heap_alloc_accessor(mut heap: Heap, get: Slot, set: Slot) -> u32 {
@@ -764,6 +834,20 @@ priv fn heap_alloc_set(mut heap: Heap, proto: i32) -> u32 {
 
 priv fn heap_alloc_weakmap(mut heap: Heap, proto: i32) -> u32 {
     heap_alloc_omap(mut heap, KIND_WEAKMAP, proto)
+}
+
+/// A `WeakRef` to object `target`: the payload names the target directly, and no side arena or
+/// trace branch keeps it alive. The id joins `heap.weak_ids` so the sweeper finds it.
+priv fn heap_alloc_weakref(mut heap: Heap, proto: i32, target: u32) -> u32 {
+    let id: u32 = heap_alloc_obj(mut heap, KIND_WEAKREF, proto, target)
+    heap.weak_ids.push(id)
+    id
+}
+
+/// An empty `FinalizationRegistry`: its registrations live in a fresh `heap.finregs` list.
+priv fn heap_alloc_finreg(mut heap: Heap, proto: i32) -> u32 {
+    let idx: u32 = heap_place(mut heap.finregs, mut heap.free_slots, KIND_FINREG, Vec.new<FinRegRec>())
+    heap_alloc_obj(mut heap, KIND_FINREG, proto, idx)
 }
 
 priv fn heap_alloc_weakset(mut heap: Heap, proto: i32) -> u32 {
@@ -1193,7 +1277,11 @@ priv fn obj_find_prop(heap: Heap, id: u32, key: u32, is_sym: bool) -> i64 {
         let px: u32 = heap.objs[oid].prop_idx
         if px != OBJ_NO_PROP_IDX && px.to_u64() < heap.prop_idxs.len() {
             match heap.prop_idxs[px.to_u64()].lookup(obj_prop_key_u64(key, is_sym)) {
-                .Some(i) => return i.to_i64(),
+                .Some(i) => {
+                    let deletes: u32 = heap.prop_idx_deletes[px.to_u64()]
+                    if deletes == 0u32 { return i.to_i64() }
+                    return obj_find_moved(heap, id, key, is_sym, i.to_u64(), deletes.to_u64())
+                },
                 .None => return -1i64,
             }
         }
@@ -1205,6 +1293,19 @@ priv fn obj_find_prop(heap: Heap, id: u32, key: u32, is_sym: bool) -> i64 {
             return i.to_i64()
         }
         i += 1u64
+    }
+    -1i64
+}
+
+/// The index of a property that was at `from` and has moved down by at most `deletes` places since.
+priv fn obj_find_moved(heap: Heap, id: u32, key: u32, is_sym: bool, from: u64, deletes: u64) -> i64 {
+    let oid: u64 = id.to_u64()
+    let lowest: u64 = from.saturating_sub(deletes)
+    let at: u64 = std.num.min(from + 1u64, heap.objs[oid].props.len())
+    while at > lowest {
+        at -= 1u64
+        let p: Prop = heap.objs[oid].props[at]
+        if p.key == key && p.is_sym == is_sym { return at.to_i64() }
     }
     -1i64
 }
@@ -1227,8 +1328,8 @@ priv fn obj_find_prop_hint(heap: Heap, id: u32, key: u32, is_sym: bool, hint: u3
 }
 
 /// Rebuilds `obj.prop_idx` from the object's current property list, or releases it when the object
-/// is small enough to scan linearly. Called when the list crosses the linear limit and after a
-/// delete shifts every later index.
+/// is small enough to scan linearly. Called when the list crosses the linear limit, and now and
+/// then after deletes.
 priv fn heap_rebuild_prop_idx(mut heap: Heap, id: u32) {
     let oid: u64 = id.to_u64()
     let n: u64 = heap.objs[oid].props.len()
@@ -1246,12 +1347,14 @@ priv fn heap_rebuild_prop_idx(mut heap: Heap, id: u32) {
         } else {
             px = heap.prop_idxs.len().to_u32()
             heap.prop_idxs.push(Map.new<u64, u32>())
+            heap.prop_idx_deletes.push(0u32)
         }
         heap.objs[oid].prop_idx = px
     } else {
         heap.prop_idxs[px.to_u64()] = Map.new<u64, u32>()
     }
     let pxi: u64 = px.to_u64()
+    heap.prop_idx_deletes[pxi] = 0u32
     let i: u64 = 0
     while i < n {
         let p: Prop = heap.objs[oid].props[i]
@@ -1272,7 +1375,11 @@ priv fn obj_get_own(heap: Heap, id: u32, key: u32, is_sym: bool) -> Option<Prop>
 
 /// Defines (or redefines) the own property `key` of object `id` with value `val` and `flags`,
 /// keeping insertion order and building `prop_idx` when the object crosses the linear limit.
+/// A `Symbol.hasInstance` key arms the `instanceof` hook path; every other key costs one test.
 priv fn obj_define_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot, flags: u8) {
+    if is_sym && key == SYM_HAS_INSTANCE {
+        heap.has_instance_custom = true
+    }
     let idx: i64 = obj_find_prop(heap, id, key, is_sym)
     let oid: u64 = id.to_u64()
     if idx >= 0i64 {
@@ -1365,8 +1472,15 @@ priv fn obj_delete_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool) -> i32 
         j += 1u64
     }
     heap.objs[oid].props.truncate(n - 1u64)
-    if heap.objs[oid].prop_idx != OBJ_NO_PROP_IDX {
-        heap_rebuild_prop_idx(mut heap, id)
+    let px: u32 = heap.objs[oid].prop_idx
+    if px != OBJ_NO_PROP_IDX {
+        let pxi: u64 = px.to_u64()
+        if n - 1u64 <= OBJ_PROP_LINEAR_MAX || heap.prop_idx_deletes[pxi] >= OBJ_PROP_MAX_DELETES {
+            heap_rebuild_prop_idx(mut heap, id)
+        } else {
+            let _ = heap.prop_idxs[pxi].remove(obj_prop_key_u64(key, is_sym))
+            heap.prop_idx_deletes[pxi] += 1u32
+        }
     }
     1i32
 }

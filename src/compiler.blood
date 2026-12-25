@@ -1799,6 +1799,9 @@ priv fn comp_class(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, name_
                 }
                 let mend: u32 = a.exprs[fid].end_pos
                 let mp: u32 = comp_fn_begin(mut c, comp_key_prop(idx, COMP_TAG_METHOD), key_sid, a.exprs[fid].flag_a, a.exprs[fid].flag_b, false, CLASS_NONE, false, mstart, mend)
+                // A method is not a constructor and owns no `prototype`: the flag keeps
+                // `new` and `extends` from treating it as one.
+                c.prog.protos[mp].is_method = true
                 c.fns[c.cur_fn].strict = true
                 comp_fn_body(mut c, a, mut strs, a.exprs[fid].b, comp_func_plen(a, fid), a.exprs[fid].c, comp_func_blen(a, fid), AST_NONE, a.exprs[fid].flag_b, false, CLASS_NONE, false, ATOM_EMPTY, a.props[idx].pos)
                 comp_fn_end(mut c)
@@ -3778,15 +3781,31 @@ priv fn comp_object(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
         } else if a.props[at].kind == PROP_KIND_GET || a.props[at].kind == PROP_KIND_SET {
             comp_accessor(mut c, a, mut strs, at)
         } else {
+            let is_meth: bool = a.props[at].kind == PROP_KIND_METHOD
             if a.props[at].computed {
                 comp_expr(mut c, a, mut strs, a.props[at].key_expr)
                 comp_emit(mut c, OP_TO_KEY, 0u32, 0u32, a.props[at].pos)
+            }
+            // `comp_fn_begin` pushes the method's own prototype first, so its index is the
+            // prototype count now; anything the body compiles only appends past it. The key
+            // above may itself hold functions, so its compilation comes first.
+            let meth_proto: u32 = c.prog.protos.len().to_u32()
+            if a.props[at].computed {
                 comp_expr(mut c, a, mut strs, a.props[at].val_expr)
             } else {
                 comp_expr_named(mut c, a, mut strs, a.props[at].val_expr, a.props[at].key_str)
             }
+            if is_meth && meth_proto < c.prog.protos.len() {
+                c.prog.protos[meth_proto].is_method = true
+            }
             if a.props[at].computed {
                 comp_emit(mut c, OP_DEFINE_ELEM, 0u32, 0u32, a.props[at].pos)
+            } else if !is_meth && !a.props[at].shorthand && a.props[at].key_str == "__proto__" {
+                // `{ __proto__: v }` sets the fresh object's prototype instead of defining
+                // a property: an object or null becomes the prototype, anything else an
+                // own `__proto__` data property. Methods (`__proto__() {}`), computed keys
+                // (`{["__proto__"]: v}`) and shorthand (`{__proto__}`) all define properties.
+                comp_emit(mut c, OP_DEFINE_PROTO, 0u32, 0u32, a.props[at].pos)
             } else {
                 comp_emit(mut c, OP_DEFINE_FIELD, str_intern(mut strs, a.props[at].key_str), 0u32, a.props[at].pos)
             }
@@ -3802,7 +3821,13 @@ priv fn comp_accessor(mut c: Comp, a: AstArena, mut strs: StrTable, at: u32) {
         comp_expr(mut c, a, mut strs, a.props[at].key_expr)
         comp_emit(mut c, OP_TO_KEY, 0u32, 0u32, a.props[at].pos)
     }
+    // As for shorthand methods in `comp_object`: the accessor's own prototype is the
+    // count on entry, and it is a method, never a constructor.
+    let acc_proto: u32 = c.prog.protos.len().to_u32()
     comp_expr(mut c, a, mut strs, a.props[at].val_expr)
+    if acc_proto < c.prog.protos.len() {
+        c.prog.protos[acc_proto].is_method = true
+    }
     if a.props[at].computed {
         if setter {
             comp_emit(mut c, OP_DEFINE_ACCESSOR_ELEM, 1u32, 0u32, a.props[at].pos)
@@ -3891,6 +3916,13 @@ priv fn comp_expr_inner(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) 
     else if k == EXPR_SPREAD { comp_expr(mut c, a, mut strs, a.exprs[eid].a) }
     else if k == EXPR_IMPORT_CALL { comp_import_call(mut c, a, mut strs, eid) }
     else if k == EXPR_UNSUPPORTED { comp_throw_unsupported(mut c, mut strs, a.exprs[eid].str_val, pos) }
+    else if k == EXPR_NEWTARGET {
+        if c.fns[c.cur_fn].is_program {
+            comp_set_err(mut c, "new.target expression is not allowed here", pos)
+            return
+        }
+        comp_emit(mut c, OP_NEWTARGET, 0u32, 0u32, pos)
+    }
     else if k == EXPR_SUPER { comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos) }
     else { comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos) }
 }
