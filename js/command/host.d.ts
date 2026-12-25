@@ -26,6 +26,7 @@ declare module "node:internal/command" {
     Module: unknown;
     exportsOf: (name: string) => unknown;
     names: string[];
+    formatOf: (code: string, path: string) => string;
     registerHooks: (hooks: object) => object;
     syncBuiltins: () => void;
     clearUncaught: (handler: ((e: unknown) => void) | null) => void;

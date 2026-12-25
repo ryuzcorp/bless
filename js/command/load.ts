@@ -54,7 +54,7 @@ const _valuesModule = (name: string, values: Record<string, unknown>): ModuleRec
 const _made: Record<string, () => Record<string, unknown>> = {
   "async_hooks": () => _ASYNC_HOOKS_MODULE as unknown as Record<string, unknown>,
   "internal/timers": () => ({ setTimeout, setInterval, clearTimeout, setRef: (id: number, on: boolean) => { __bless_system("ref", id, on); } }),
-  "internal/command": () => ({ loader: { Module: _Module, exportsOf: _builtinExports, names: _builtinNames, registerHooks: _registerHooks, syncBuiltins: _syncBuiltins, clearUncaught: (handler: ((e: unknown) => void) | null) => { _capture = handler; }, events: _events, cwd: () => _cwd, encode: _encode, decode: _decode, ports: _ports } }),
+  "internal/command": () => ({ loader: { Module: _Module, exportsOf: _builtinExports, names: _builtinNames, formatOf: _formatOfCode, registerHooks: _registerHooks, syncBuiltins: _syncBuiltins, clearUncaught: (handler: ((e: unknown) => void) | null) => { _capture = handler; }, events: _events, cwd: () => _cwd, encode: _encode, decode: _decode, ports: _ports } }),
   // js/node/net.ts asks for it, and says that there are no connections when one is made.
   "sockets": () => ({ connect: () => { throw new Error("Connections are not supported by Bless"); } }),
 };
@@ -363,8 +363,13 @@ _Module._resolveFilename = (request, parent, _isMain, options) => {
   for (const from of froms) {
     try { return _askModule("resolve", _toPath(request), from.startsWith("/") ? from : `${_cwd}/_`, false, options?.conditions ?? _requireConditions(), extensions); } catch (e) { errors.push(e); }
   }
+  // A folder of NODE_PATH, for a package that is nowhere else.
+  if (!/^(?:\.{0,2}\/|\.{1,2}$|#|file:)/.test(request)) for (const dir of _Module.globalPaths as string[]) {
+    try { return _askModule("resolve", `${dir}/${request}`, `${dir}/_`, false, options?.conditions ?? _requireConditions(), extensions); } catch { /* the next one */ }
+  }
   throw errors[0];
 };
+_Module.globalPaths = [];
 
 _Module._load = (request, parent, isMain) => {
   if (_resolveHooks.length > 0) {
@@ -483,7 +488,8 @@ const _runScript: Extension = (module, file) => {
 _Module._extensions = Object.assign(Object.create(null), {
   ".js": _runScript,
   ".json": (module: CommonModule, file: string) => { module.exports = _loadHooks.length > 0 ? _jsonIn(_hookedCode(module, file).code, file) : _parseJson(file); },
-  ".node": (_module: CommonModule, file: string) => {
+  ".node": (module: CommonModule, file: string) => {
+    if (file.endsWith("/nub-native.node")) { module.exports = _builtinExports("internal/nub"); return; }
     throw Object.assign(new Error(`${file}: Bless does not load native addons. Many packages have a variant in WebAssembly.`), { code: "ERR_DLOPEN_FAILED" });
   },
   ".ts": _runScript, ".cts": _runScript, ".mts": _runScript,

@@ -45,7 +45,7 @@ export const findSourceMap = (): undefined => undefined;
 
 Object.assign(Module, {
   Module, builtinModules, isBuiltin, createRequire, findPackageJSON, stripTypeScriptTypes, wrap, syncBuiltinESMExports, registerHooks, register, enableCompileCache,
-  getCompileCacheDir, flushCompileCache, findSourceMap, globalPaths: [], _pathCache: Object.create(null),
+  getCompileCacheDir, flushCompileCache, findSourceMap, _pathCache: Object.create(null),
   runMain: () => { throw new Error("The program runs already"); },
 });
 export { Module };

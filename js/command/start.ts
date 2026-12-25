@@ -1,6 +1,6 @@
 // Starts the program, runs its timers, and says what becomes of an error that nobody catches.
 
-interface Started { args: string[]; env: Record<string, string>; cwd: string; execPath: string; pid: number }
+interface Started { args: string[]; env: Record<string, string>; cwd: string; execPath: string; argv0: string; pid: number }
 interface Emitter { emit: (name: string, ...args: unknown[]) => boolean; listenerCount: (name: string) => number }
 type CommandProcess = Emitter & Record<string, unknown> & { exitCode: number | string | undefined };
 
@@ -136,9 +136,14 @@ const _idle = (): number | null => {
 
 /// The options before the program, and what is left for it.
 const _wanted: Record<string, boolean> = {};
-const _optionsOf = (args: string[]) => {
-  const options = { code: undefined as string | undefined, isPrinted: false, inputType: "", requires: [] as string[], imports: [] as string[], own: [] as string[] };
-  const rest = [...args];
+const _noOptions = () => ({ code: undefined as string | undefined, isPrinted: false, inputType: "", requires: [] as string[], imports: [] as string[], own: [] as string[], rest: [] as string[] });
+/// The words of NODE_OPTIONS, where quotes keep one together.
+const _wordsOf = (text: string): string[] =>
+  [...text.matchAll(/(?:"(?:[^"\\]|\\.)*"|[^\s"])+/g)].map(([word]) => word.replace(/"((?:[^"\\]|\\.)*)"/g, (_, inner: string) => inner.replace(/\\(.)/g, "$1")));
+/// What `process.allowedNodeEnvironmentFlags` has, and so what a tool may put into NODE_OPTIONS.
+const _FLAGS = ["--require", "-r", "--import", "--conditions", "-C", "--input-type", "--no-warnings", "--no-deprecation", "--trace-warnings", "--enable-source-maps", "--disable-warning", "--stack-trace-limit", "--max-old-space-size"];
+const _optionsOf = (args: string[], isNode: boolean, isFromEnvironment = false) => {
+  const options = _noOptions(), rest = [...args];
   const refuse = (text: string): never => { _write(2, `bless: ${text}\n`); __bless_system("exit", 9); throw new Error("unreachable"); };
   while (rest.length > 0 && rest[0].startsWith("-") && rest[0] !== "-") {
     const [given] = rest.splice(0, 1);
@@ -152,7 +157,7 @@ const _optionsOf = (args: string[]) => {
       options.own.push(rest[0]);
       return rest.shift()!;
     };
-    if (name === "-v" || name === "--version") { _write(1, `v${_VERSION}\n`); __bless_system("exit", 0); }
+    if (name === "-v" || name === "--version") { _write(1, `${isNode ? (_builtinExports("process") as { version: string }).version : `v${_VERSION}`}\n`); __bless_system("exit", 0); }
     else if (name === "-h" || name === "--help") { _write(1, _HELP); __bless_system("exit", 0); }
     else if (name === "-e" || name === "--eval") options.code = value();
     else if (name === "-p" || name === "--print" || name === "-pe") { options.code = value(); options.isPrinted = true; }
@@ -164,7 +169,7 @@ const _optionsOf = (args: string[]) => {
     else if (name === "--no-deprecation") _wanted.noDeprecation = true;
     else if (name === "--trace-warnings") _wanted.traceWarnings = true;
     // They ask for what Bless does anyway, or are about warnings that it does not have.
-    else if (!/^--(?:disable-warning|enable-source-maps|experimental-[\w-]+|no-experimental-[\w-]+|trace-[\w-]+|stack-trace-limit|max-old-space-size)$/.test(name)) refuse(`bad option: ${name}`);
+    else if (!/^--(?:disable-warning|enable-source-maps|experimental-[\w-]+|no-experimental-[\w-]+|trace-[\w-]+|stack-trace-limit|max-old-space-size)$/.test(name) && !isFromEnvironment) refuse(`bad option: ${name}`);
   }
   return { ...options, rest };
 };
@@ -199,14 +204,21 @@ const _environment = (env: Record<string, string>): Record<string, string> => ne
   },
 });
 
-/// The name that the program was started by.
-const _argv0 = (): string => (_builtinExports("fs") as { readFileSync: (path: string, encoding: string) => string }).readFileSync("/proc/self/cmdline", "utf8").split("\0")[0];
+/// A tool that takes this for its Node, through a link of that name, is told of a Node, and starts it again by that name.
+const _isNode = (argv0: string): boolean => /(?:^|\/)node$/.test(argv0);
+const _execPath = ({ argv0, execPath, env }: Started): string => {
+  if (!_isNode(argv0)) return execPath;
+  if (argv0.includes("/")) return _normalized(argv0.startsWith("/") ? argv0 : `${_cwd}/${argv0}`);
+  const dir = (env.PATH ?? "").split(":").find((dir) => dir.startsWith("/") && _isFile(`${dir}/node`));
+  return dir === undefined ? execPath : `${dir}/node`;
+};
+const _isFile = (path: string): boolean => Array.isArray(__bless_file(null, "stat", path, true));
 
-const _prepare = ({ env, execPath, pid }: Started): void => {
+const _prepare = ({ env, execPath, argv0, pid }: Started): void => {
   _process = _builtinExports("process") as CommandProcess;
   const stream = _builtinExports("internal/stdio") as { stdin: unknown; stdout: unknown; stderr: unknown };
   Object.assign(_process, {
-    ..._wanted, env: _environment(env), execPath, pid, title: "bless",
+    ..._wanted, env: _environment(env), execPath, argv0, pid, title: "bless",
     openStdin: () => (_process.stdin as { resume: () => unknown }).resume(),
     cwd: () => _cwd,
     chdir: (to: string) => {
@@ -234,9 +246,10 @@ const _prepare = ({ env, execPath, pid }: Started): void => {
     uptime: () => ((__bless_system("clock") as [number])[0] - _startedAt) / 1e9,
     setUncaughtExceptionCaptureCallback: (handler: ((e: unknown) => void) | null) => { _capture = handler; },
     hasUncaughtExceptionCaptureCallback: () => _capture !== null,
+    allowedNodeEnvironmentFlags: new Set(_FLAGS),
   });
   (_process.versions as Record<string, string>).bless = _VERSION;
-  Object.defineProperties(_process, { ...Object.getOwnPropertyDescriptors(stream), argv0: { get: () => _argv0(), enumerable: true, configurable: true } });
+  Object.defineProperties(_process, Object.getOwnPropertyDescriptors(stream));
   const timers = _builtinExports("timers") as Record<string, unknown>;
   const { Buffer } = _builtinExports("buffer") as Record<string, unknown>;
   _defineGlobals({
@@ -263,10 +276,18 @@ const _startedAt = (__bless_system("clock") as [number])[0];
 
 /// The name of code that was given as an option, as if it were a file where the program was started.
 const _EVAL = "[eval]";
-const _runCode = (code: string, isPrinted: boolean, inputType: string): Promise<unknown> | undefined => {
+/// Whether the VM takes it, with the names of a file around it.
+const _compiles = (code: string): boolean => { try { __ps_compile(code, _EVAL, _wrapped); return true; } catch { return false; } };
+const _runCode = (given: string, isPrinted: boolean, inputType: string): Promise<unknown> | undefined => {
   const from = `${_cwd}/${_EVAL}`;
+  let code = given;
+  if (!_compiles(code)) {
+    // It may have types in it, and is told of its own mistakes if not.
+    const stripped = __bless_module("strip", code);
+    if (typeof stripped === "string") code = stripped;
+  }
   let isModule = inputType === "module";
-  if (inputType === "" && _looksLikeModule(code)) try { __ps_compile(code, from, _wrapped); } catch { isModule = true; }
+  if (inputType === "" && _looksLikeModule(code)) isModule = !_compiles(code);
   if (isModule) {
     const record = _sourceModule(`file://${from}`, code, from, _importMeta(from, `file://${from}`), _importInto(from), _importedFrom(from), _addRecord(from));
     _link(record);
@@ -316,7 +337,14 @@ const _runHooked = (specifier: string): Promise<unknown> | undefined => {
 
 const _start = (started: Started): void => {
   _cwd = started.cwd;
-  const options = _optionsOf(started.args);
+  started.execPath = _execPath(started);
+  const options = _optionsOf(started.args, _isNode(started.argv0)), { NODE_OPTIONS: more } = started.env;
+  if (more) {
+    const { requires, imports, inputType } = _optionsOf(_wordsOf(more), false, true);
+    options.requires.unshift(...requires);
+    options.imports.unshift(...imports);
+    options.inputType ||= inputType;
+  }
   _guarded(() => {
     _prepare(started);
     (_builtinExports("internal/path") as { where: { cwd: () => string } }).where.cwd = () => _cwd;
@@ -342,6 +370,7 @@ const _start = (started: Started): void => {
     if (options.code === undefined && file === undefined) { _write(2, _HELP); __bless_system("exit", 9); }
     _process.argv = [started.execPath, ...(options.code === undefined ? [file.startsWith("/") || file.startsWith("data:") ? file : _normalized(`${_cwd}/${file}`), ...args] : options.rest)];
     _listenForSignals();
+    _Module.globalPaths = (started.env.NODE_PATH ?? "").split(":").filter(Boolean);
     // This is a child of `fork`, which has a channel to it.
     if (channel !== undefined) {
       const env = _process.env as Record<string, string>;
