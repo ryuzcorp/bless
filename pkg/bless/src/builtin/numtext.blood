@@ -1,0 +1,201 @@
+/// Numbers as text with as many digits as a program asks for: `toFixed`, `toExponential`, `toPrecision`, and `toString`
+/// in other bases. A double is an exact number, and rounding starts from all of its decimal digits.
+namespace ps;
+
+/// The digits of `0.ddd * 10^point`, without zeros at the front.
+priv struct Decimal { digits: Vec<u8>, point: i64 }
+
+/// All digits of a positive finite number. It is a whole number times a power of two, and `1 / 2` is `5 / 10`.
+@overflow(wrap)
+priv fn decimal_of(x: f64) -> Decimal {
+    let bits: u64 = x.to_bits()
+    let exponent: i64 = ((bits >> 52u64) & 0x7ffu64).to_i64()
+    let whole: u64 = bits & 0xf_ffff_ffff_ffffu64
+    let power: i64 = -1074i64
+    if exponent > 0i64 { whole = whole | (1u64 << 52u64); power = exponent - 1075i64 }
+    let zeros: u64 = whole.trailing_zeros()
+    whole = whole >> zeros
+    power = power + zeros.to_i64()
+    // Nine digits in each, the last ones first.
+    let limbs: Vec<u32> = []
+    while whole > 0u64 {
+        limbs.push((whole % 1_000_000_000u64).to_u32())
+        whole = whole / 1_000_000_000u64
+    }
+    let left: i64 = if power < 0i64 { -power } else { power }
+    let step: i64 = if power < 0i64 { 13i64 } else { 29i64 }
+    while left > 0i64 {
+        let times: i64 = if left < step { left } else { step }
+        let factor: u64 = if power < 0i64 { pow_u64(5u64, times.to_u64()) } else { 1u64 << times.to_u64() }
+        let carry: u64 = 0u64
+        for i in 0..limbs.len() {
+            let made: u64 = limbs[i].to_u64() * factor + carry
+            limbs[i] = (made % 1_000_000_000u64).to_u32()
+            carry = made / 1_000_000_000u64
+        }
+        while carry > 0u64 {
+            limbs.push((carry % 1_000_000_000u64).to_u32())
+            carry = carry / 1_000_000_000u64
+        }
+        left -= times
+    }
+    let digits: Vec<u8> = Vec.with_capacity<u8>(limbs.len() * 9u64)
+    let at: u64 = limbs.len()
+    while at > 0u64 {
+        at -= 1u64
+        let limb: u32 = limbs[at]
+        let unit: u32 = 100_000_000u32
+        while unit > 0u32 {
+            let digit: u8 = ((limb / unit) % 10u32).to_u8()
+            if digit > 0u8 || !digits.is_empty() { digits.push(digit) }
+            unit = unit / 10u32
+        }
+    }
+    let point: i64 = digits.len().to_i64()
+    if power < 0i64 { point += power }
+    Decimal { digits, point }
+}
+
+@overflow(wrap)
+priv fn pow_u64(base: u64, times: u64) -> u64 {
+    let out: u64 = 1u64
+    for _ in 0..times { out = out * base }
+    out
+}
+
+/// Keeps `count` digits, half a digit rounds up. A carry out of the front makes the number one place longer.
+priv fn Decimal.round(mut d: Decimal, count: i64) {
+    if count < 0i64 { d.digits.clear(); return }
+    let keep: u64 = count.to_u64()
+    if keep >= d.digits.len() { return }
+    let is_up: bool = d.digits[keep] >= 5u8
+    d.digits.truncate(keep)
+    if !is_up { return }
+    let at: u64 = keep
+    while at > 0u64 {
+        at -= 1u64
+        if d.digits[at] < 9u8 { d.digits[at] = d.digits[at] + 1u8; return }
+        d.digits[at] = 0u8
+    }
+    d.digits = [1u8]
+    d.point += 1i64
+}
+
+/// The digits from place `from` up to `to`, with zeros where the number has none.
+priv fn Decimal.write(d: Decimal, mut out: str, from: i64, to: i64) {
+    let at: i64 = from
+    while at < to {
+        out.push_byte(if at >= 0i64 && at.to_u64() < d.digits.len() { 48u8 + d.digits[at.to_u64()] } else { 48u8 })
+        at += 1i64
+    }
+}
+
+priv fn number_to_fixed(x: f64, places: u64) -> str {
+    if std.f64.is_nan(x) || x.abs() >= 1000000000000000000000.0 { return val_f64_to_str(x) }
+    let d: Decimal = if x == 0.0 { Decimal { digits: [], point: 0i64 } } else { decimal_of(x.abs()) }
+    d.round(d.point + places.to_i64())
+    let out: str = std.text.with_capacity(places + 24u64)
+    if x < 0.0 { out.push_byte('-') }
+    if d.point <= 0i64 { out.push_byte('0') } else { d.write(mut out, 0i64, d.point) }
+    if places > 0u64 {
+        out.push_byte('.')
+        d.write(mut out, d.point, d.point + places.to_i64())
+    }
+    out
+}
+
+/// `places` digits after the point, or as many as it takes to read the same number again.
+priv fn number_to_exponential(x: f64, places: Option<u64>) -> str {
+    let d: Decimal = if x == 0.0 { Decimal { digits: [], point: 1i64 } } else if places is .Some(_) { decimal_of(x.abs()) } else { shortest_of(x.abs()) }
+    let count: i64 = if places is .Some(n) { n.to_i64() + 1i64 } else if d.digits.is_empty() { 1i64 } else { d.digits.len().to_i64() }
+    d.round(count)
+    let out: str = std.text.with_capacity(count.to_u64() + 8u64)
+    if x < 0.0 { out.push_byte('-') }
+    write_exponential(d, mut out, count)
+    out
+}
+
+priv fn write_exponential(d: Decimal, mut out: str, count: i64) {
+    d.write(mut out, 0i64, 1i64)
+    if count > 1i64 {
+        out.push_byte('.')
+        d.write(mut out, 1i64, count)
+    }
+    out.push(if d.point > 0i64 { "e+" } else { "e" })
+    out.push(bi_core_dec_i64(d.point - 1i64))
+}
+
+priv fn number_to_precision(x: f64, digits: u64) -> str {
+    let d: Decimal = if x == 0.0 { Decimal { digits: [], point: 1i64 } } else { decimal_of(x.abs()) }
+    let count: i64 = digits.to_i64()
+    d.round(count)
+    let out: str = std.text.with_capacity(digits + 8u64)
+    if x < 0.0 { out.push_byte('-') }
+    if d.point < -5i64 || d.point > count { write_exponential(d, mut out, count); return out }
+    if d.point <= 0i64 {
+        out.push("0.")
+        d.write(mut out, d.point, count)
+        return out
+    }
+    d.write(mut out, 0i64, d.point)
+    if d.point < count {
+        out.push_byte('.')
+        d.write(mut out, d.point, count)
+    }
+    out
+}
+
+/// The fewest digits that read as the same number.
+priv fn shortest_of(x: f64) -> Decimal {
+    let text: str = std.text.with_capacity(32u64)
+    text.push_f64_shortest(x)
+    let (digits, point): (Vec<u8>, i64) = val_shortest_parts(text)
+    Decimal { digits, point }
+}
+
+/// `toString` in a base other than 10: the digits of V8, which stops when no other double is as close.
+@overflow(wrap)
+priv fn number_to_radix(x: f64, radix: u32) -> str {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) { return val_f64_to_str(x) }
+    let base: f64 = radix.to_f64()
+    let size: f64 = x.abs()
+    let whole: f64 = size.floor()
+    let rest: f64 = size - whole
+    // Half the way to the next double.
+    let near: f64 = std.num.max((std.f64.from_bits(size.to_bits() + 1u64) - size) * 0.5, std.f64.from_bits(1u64))
+    let places: Vec<u8> = []
+    while rest >= near {
+        rest = rest * base
+        near = near * base
+        let digit: f64 = rest.floor()
+        places.push(digit.to_u64().to_u8())
+        rest = rest - digit
+        if (rest > 0.5 || (rest == 0.5 && digit % 2.0 == 1.0)) && rest + near > 1.0 {
+            while !places.is_empty() {
+                let last: u8 = places.pop() ?? 0u8
+                if last.to_u32() + 1u32 < radix { places.push(last + 1u8); break }
+            }
+            if places.is_empty() { whole = whole + 1.0 }
+            break
+        }
+    }
+    let digits: Vec<u8> = []
+    // Beyond 2^53 the last places are not known.
+    while whole / base >= 9007199254740992.0 {
+        whole = whole / base
+        digits.push(0u8)
+    }
+    while true {
+        let last: f64 = whole % base
+        digits.push(last.to_u64().to_u8())
+        whole = (whole - last) / base
+        if whole <= 0.0 { break }
+    }
+    let out: str = std.text.with_capacity(digits.len() + places.len() + 2u64)
+    if x < 0.0 { out.push_byte('-') }
+    let at: u64 = digits.len()
+    while at > 0u64 { at -= 1u64; out.push_byte(val_digit_byte(digits[at])) }
+    if !places.is_empty() { out.push_byte('.') }
+    for digit in places { out.push_byte(val_digit_byte(digit)) }
+    out
+}

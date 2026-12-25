@@ -26,6 +26,8 @@ declare module "node:internal/command" {
     Module: unknown;
     exportsOf: (name: string) => unknown;
     names: string[];
+    registerHooks: (hooks: object) => object;
+    syncBuiltins: () => void;
     clearUncaught: (handler: ((e: unknown) => void) | null) => void;
     events: {
       watch: (fd: number, readable: boolean, writable: boolean, isAwaited: boolean, run: (readable: boolean, writable: boolean) => void) => void;

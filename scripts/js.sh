@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 # In dependency order: a class must come after the one it extends.
 runtime=(wasm web clone base encoding lib/web-streams-polyfill/library streams form keys subtle context intl language
-    lib/urlpattern-polyfill/library global messages command/graph command/answers command/shared command/stack command/load command/events command/start command/close)
+    lib/urlpattern-polyfill/library global messages command/graph command/answers command/hooks command/shared command/stack command/load command/events command/start command/close)
 
 out=pkg/command/js.blood
 # Blood reads all of the packages to build one of them.

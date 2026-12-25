@@ -54,7 +54,7 @@ const _valuesModule = (name: string, values: Record<string, unknown>): ModuleRec
 const _made: Record<string, () => Record<string, unknown>> = {
   "async_hooks": () => _ASYNC_HOOKS_MODULE as unknown as Record<string, unknown>,
   "internal/timers": () => ({ setTimeout, setInterval, clearTimeout, setRef: (id: number, on: boolean) => { __bless_system("ref", id, on); } }),
-  "internal/command": () => ({ loader: { Module: _Module, exportsOf: _builtinExports, names: _builtinNames, clearUncaught: (handler: ((e: unknown) => void) | null) => { _capture = handler; }, events: _events, cwd: () => _cwd, encode: _encode, decode: _decode, ports: _ports } }),
+  "internal/command": () => ({ loader: { Module: _Module, exportsOf: _builtinExports, names: _builtinNames, registerHooks: _registerHooks, syncBuiltins: _syncBuiltins, clearUncaught: (handler: ((e: unknown) => void) | null) => { _capture = handler; }, events: _events, cwd: () => _cwd, encode: _encode, decode: _decode, ports: _ports } }),
   // js/node/net.ts asks for it, and says that there are no connections when one is made.
   "sockets": () => ({ connect: () => { throw new Error("Connections are not supported by Bless"); } }),
 };
@@ -92,6 +92,15 @@ const _builtinExports = (name: string): unknown => {
   return main;
 };
 
+/// Gives the names of the modules of Node what their default exports have by now, for a program may change those.
+const _syncBuiltins = (): void => {
+  for (const [name, whole] of _whole) {
+    for (const [key, cell] of _builtin(name).names) {
+      if (key !== "default" && Object.hasOwn(whole as object, key)) __ps_cell_set(...cell, (whole as Record<string, unknown>)[key]);
+    }
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Files
 // ---------------------------------------------------------------------------
@@ -102,23 +111,25 @@ const _toUrl = (path: string): string => (_builtinExports("url") as { pathToFile
 const _dirname = (path: string): string => path.slice(0, Math.max(path.lastIndexOf("/"), 1));
 
 /// The file of a module, without the query that makes two modules of one file.
-const _resolveImport = (specifier: string, from: string): { path: string; query: string } => {
+const _importConditions = (): string[] => ["node", "import", "module-sync", "node-addons", ..._userConditions];
+const _resolveImport = (specifier: string, from: string, conditions = _importConditions()): { path: string; query: string } => {
   const cut = /^(?:\.{0,2}\/|file:)/.test(specifier) ? specifier.search(/[?#]/) : -1;
   const query = cut < 0 ? "" : specifier.slice(cut), name = cut < 0 ? specifier : specifier.slice(0, cut);
   if (/^(?!file:)[a-z][a-z0-9+.-]+:/i.test(name)) {
     throw Object.assign(new Error(`Only URLs with a scheme in: file, data, and node are supported by the default ESM loader. Received protocol '${name.slice(0, name.indexOf(":") + 1)}'`), { code: "ERR_UNSUPPORTED_ESM_URL_SCHEME" });
   }
-  const path = _askModule("resolve", name.startsWith("file:") ? _toPath(name) : name.startsWith("#") ? name : decodeURIComponent(name), from, true, ["node", "import", "module-sync", "node-addons", ..._userConditions], []);
+  const path = _askModule("resolve", name.startsWith("file:") ? _toPath(name) : name.startsWith("#") ? name : decodeURIComponent(name), from, true, conditions, []);
   return { path, query };
 };
 
 const _looksLikeModule = (source: string): boolean => /^\s*(?:import\b(?!\s*\()|export\b)|\bimport\.meta\b|^\s*(?:(?:const|let|var)\s[^=]+=\s*)?(?:for\s+)?await\b/m.test(source);
 const _isTypeScript = (path: string): boolean => /\.[mc]?ts$/.test(path);
-/// The JavaScript of a file. A first line that says what runs it is no code.
-const _codeOf = (path: string): string => {
-  const text = _readFile(path).replace(/^\uFEFF?#!/, "//");
-  return _isTypeScript(path) ? _askModule("strip", text) : text;
+/// The JavaScript in a text. A first line that says what runs it is no code.
+const _toCode = (text: string, isTypeScript: boolean): string => {
+  const code = text.replace(/^\uFEFF?#!/, "//");
+  return isTypeScript ? _askModule("strip", code) : code;
 };
+const _codeOf = (path: string): string => _toCode(_readFile(path), _isTypeScript(path));
 
 /// "module", "commonjs", "json", "wasm" or "addon". A `.js` file of which no package.json says what it is counts as a
 /// module if it is one and no program of the other kind.
@@ -126,21 +137,19 @@ const _formats = new Map<string, string>();
 const _formatOf = (path: string, code: () => string): string => {
   const known = _formats.get(path);
   if (known) return known;
-  let format = _askModule("format", path);
-  if (format === "") {
-    format = "commonjs";
-    const text = code();
-    if (_looksLikeModule(text)) {
-      try { __ps_compile(text, path, _wrapped); } catch { format = "module"; }
-    }
-  }
+  const format = _askModule("format", path) || _formatOfCode(code(), path);
   _formats.set(path, format);
   return format;
+};
+const _formatOfCode = (code: string, path: string): string => {
+  if (_looksLikeModule(code)) try { __ps_compile(code, path, _wrapped); } catch { return "module"; }
+  return "commonjs";
 };
 
 const _importMeta = (path: string, url: string): object => Object.assign(Object.create(null), {
   dirname: _dirname(path), filename: path, main: path === _mainPath,
   resolve: (specifier: string) => {
+    if (_resolveHooks.length > 0) return _resolveWithHooks(specifier, { parentURL: url, importAttributes: {}, conditions: _importConditions() }, _resolveUrl).url;
     const name = _builtinOf(specifier);
     if (name !== null) return `node:${name}`;
     const found = _resolveImport(specifier, path);
@@ -150,23 +159,97 @@ const _importMeta = (path: string, url: string): object => Object.assign(Object.
 });
 let _mainPath = "";
 
-/// The module that `specifier` means in the file `from`.
-const _importedFrom = (from: string) => (specifier: string, isJson: boolean): ModuleRecord => {
+/// The module that `specifier` means in the file `from`, which has an URL of its own if it is no plain file.
+const _importedFrom = (from: string, url?: string) => (specifier: string, isJson: boolean): ModuleRecord => {
+  if (_resolveHooks.length > 0 || _loadHooks.length > 0) return _hookedModule(specifier, url ?? _toUrl(from), isJson);
   if (specifier.startsWith("data:")) return _dataModule(specifier);
   const name = _builtinOf(specifier);
   if (name !== null) return _builtin(name);
   const { path, query } = _resolveImport(specifier, from);
   return _fileModule(path, query, isJson);
 };
-const _importInto = (from: string): unknown => _dynamicImport(_importedFrom(from));
+const _importInto = (from: string, url?: string): unknown => _dynamicImport(_importedFrom(from, url));
+
+// ---------------------------------------------------------------------------
+// With hooks: everything goes by URLs, and a module need not be a file
+// ---------------------------------------------------------------------------
+
+const _scheme = (url: string): string => /^[a-z][a-z0-9+.-]+:/i.exec(url)?.[0].toLowerCase() ?? "";
+const _attributes = (isJson: boolean): Record<string, string> => Object.assign(Object.create(null), isJson ? { type: "json" } : {});
+/// The format of a file as far as its name and package.json say it.
+const _namedFormat = (path: string): string | undefined => {
+  const format = _askModule("format", path);
+  return format === "" ? undefined : _isTypeScript(path) ? `${format}-typescript` : format;
+};
+/// What happens after all hooks: where an `import` leads.
+const _resolveUrl = (specifier: string, { parentURL, conditions }: ResolveContext): Resolved => {
+  if (specifier.startsWith("data:")) return { url: specifier };
+  const name = _builtinOf(specifier);
+  if (name !== null) return { url: `node:${name}`, format: "builtin" };
+  const scheme = _scheme(specifier);
+  if (scheme !== "" && scheme !== "file:") return { url: specifier };
+  if (parentURL && _scheme(parentURL) !== "file:" && /^\.{0,2}\//.test(specifier)) return { url: new URL(specifier, parentURL).href };
+  const { path, query } = _resolveImport(specifier, parentURL?.startsWith("file:") ? _toPath(parentURL.replace(/[?#].*$/, "")) : `${_cwd}/_`, conditions);
+  return { url: _toUrl(path) + query, format: _namedFormat(path) };
+};
+const _loadUrl = (url: string, { format }: LoadContext): Loaded => {
+  const { Buffer } = _builtinExports("buffer") as { Buffer: { from: (text: string, encoding?: string) => Uint8Array } };
+  if (url.startsWith("node:")) return { format: "builtin", source: null };
+  if (url.startsWith("data:")) { const { type, text } = _dataOf(url); return { format: { "text/javascript": "module", "application/json": "json" }[type], source: Buffer.from(text) }; }
+  if (!url.startsWith("file:")) throw _wrongScheme(url);
+  const path = _toPath(url.replace(/[?#].*$/, "")), text = _readFile(path);
+  const found = format ?? _namedFormat(path);
+  return { format: found ?? _formatOf(path, () => _toCode(text, _isTypeScript(path))) + (_isTypeScript(path) ? "-typescript" : ""), source: Buffer.from(text) };
+};
+const _wrongScheme = (url: string): Error =>
+  Object.assign(new Error(`Only URLs with a scheme in: file, data, and node are supported by the default ESM loader. Received protocol '${_scheme(url)}'`), { code: "ERR_UNSUPPORTED_ESM_URL_SCHEME" });
+
+/// What the hooks made of a file, for the one that is about to load it.
+const _given = new Map<string, { format: string; code: string }>();
+const _codeAt = (url: string, file: string, context: LoadContext, last: (url: string, context: LoadContext) => Loaded): { format: string; code: string } => {
+  const known = _given.get(file);
+  if (known) { _given.delete(file); return known; }
+  const { format, source } = _loadWithHooks(url, context, last);
+  const text = typeof source === "string" ? source : source ? new TextDecoder().decode(source as Uint8Array) : url.startsWith("node:") ? "" : _readFile(file);
+  const isScript = /^(?:module|commonjs|typescript)/.test(format ?? "commonjs");
+  const code = isScript ? _toCode(text, (format ?? "").endsWith("typescript")) : text;
+  return { format: format && format !== "typescript" ? format.replace(/-(?:typescript|sync)$/, "") : _formatOfCode(code, file), code };
+};
+
+const _hookedModule = (specifier: string, parentURL: string | undefined, isJson: boolean): ModuleRecord => {
+  const conditions = _importConditions(), importAttributes = _attributes(isJson);
+  const found = _resolveWithHooks(specifier, { parentURL, importAttributes, conditions }, _resolveUrl);
+  return _moduleAt(found.url, found.format ?? undefined, found.importAttributes ?? importAttributes);
+};
+const _moduleAt = (url: string, named: string | undefined, importAttributes: Record<string, string>): ModuleRecord => {
+  const isFile = url.startsWith("file:"), isBuiltin = url.startsWith("node:"), cut = url.search(/[?#]/);
+  if (isBuiltin && _loadHooks.length === 0) return _builtin(_builtinOf(url)!);
+  const path = isFile ? _toPath(cut < 0 ? url : url.slice(0, cut)) : url;
+  const key = isBuiltin ? `instead of ${url}` : isFile && cut >= 0 ? path + url.slice(cut) : path;
+  const known = _records.get(key);
+  if (known) return known;
+  const { format, code } = _codeAt(url, path, { format: named, importAttributes, conditions: _importConditions() }, _loadUrl);
+  if (format === "builtin") return _builtin(_builtinOf(url)!);
+  if (format === "module") {
+    const meta = isFile ? _importMeta(path, url) : Object.assign(Object.create(null), { url });
+    return _sourceModule(url, code, path, meta, _importInto(path, url), _importedFrom(path, url), _addRecord(key));
+  }
+  if (format === "json" && importAttributes.type !== "json") throw _needsAttribute(url);
+  if (format !== "commonjs" && format !== "json") throw Object.assign(new TypeError(`Unknown module format: ${format} for URL ${url}`), { code: "ERR_UNKNOWN_MODULE_FORMAT" });
+  const record = format === "json" ? _madeModule(url, ["default"], (set) => { set("default", _jsonIn(code, path)); }) : _commonModule(path, code, url);
+  _records.set(key, record);
+  return record;
+};
+const _needsAttribute = (url: string): Error => Object.assign(new TypeError(`Module "${url}" needs an import attribute of "type: json"`), { code: "ERR_IMPORT_ATTRIBUTE_MISSING" });
 
 const _fileModule = (path: string, query: string, isJson: boolean): ModuleRecord => {
+  if (_loadHooks.length > 0) return _moduleAt(_scheme(path) ? path : _toUrl(path) + query, undefined, _attributes(isJson));
   const key = path + query, known = _records.get(key);
   if (known) return known;
   let text: string | undefined;
   const code = (): string => text ??= _codeOf(path);
   const format = _formatOf(path, code);
-  if (format === "json" && !isJson) throw Object.assign(new TypeError(`Module "${_toUrl(path)}" needs an import attribute of "type: json"`), { code: "ERR_IMPORT_ATTRIBUTE_MISSING" });
+  if (format === "json" && !isJson) throw _needsAttribute(_toUrl(path));
   if (format === "module") {
     const url = _toUrl(path) + query;
     return _sourceModule(url, code(), path, _importMeta(path, url), _importInto(path), _importedFrom(path), _addRecord(key));
@@ -177,20 +260,24 @@ const _fileModule = (path: string, query: string, isJson: boolean): ModuleRecord
   return record;
 };
 
+const _dataOf = (url: string): { type: string; text: string } => {
+  const [, type = "", base64, data] = /^data:([^,;]*)(?:;[^,;]*?)*?(;base64)?,([^]*)$/.exec(url) ?? [];
+  return { type, text: base64 ? new TextDecoder().decode(Uint8Array.fromBase64(decodeURIComponent(data))) : decodeURIComponent(data ?? "") };
+};
 const _dataModule = (url: string): ModuleRecord => {
   const known = _records.get(url);
   if (known) return known;
-  const [, type, base64, data] = /^data:([^,;]*)(?:;[^,;]*?)*?(;base64)?,([^]*)$/.exec(url) ?? [];
-  const text = base64 ? new TextDecoder().decode(Uint8Array.fromBase64(decodeURIComponent(data))) : decodeURIComponent(data ?? "");
-  if (type === "text/javascript") return _sourceModule(url, text, url, Object.assign(Object.create(null), { url }), _importInto("/"), _importedFrom("/"), _addRecord(url));
+  const { type, text } = _dataOf(url);
+  if (type === "text/javascript") return _sourceModule(url, text, url, Object.assign(Object.create(null), { url }), _importInto("/", url), _importedFrom("/", url), _addRecord(url));
   if (type !== "application/json") throw Object.assign(new TypeError(`Unknown module format: ${type} for URL ${url}`), { code: "ERR_UNKNOWN_MODULE_FORMAT" });
   const record = _madeModule(url, ["default"], (set) => { set("default", JSON.parse(text)); });
   _records.set(url, record);
   return record;
 };
 
-const _parseJson = (path: string): unknown => {
-  try { return JSON.parse(_readFile(path).replace(/^\uFEFF/, "")); } catch (e) {
+const _parseJson = (path: string): unknown => _jsonIn(_readFile(path), path);
+const _jsonIn = (text: string, path: string): unknown => {
+  try { return JSON.parse(text.replace(/^\uFEFF/, "")); } catch (e) {
     if (e instanceof SyntaxError) e.message = `${path}: ${e.message}`;
     throw e;
   }
@@ -221,7 +308,7 @@ interface ModuleClass {
   _cache: Record<string, CommonModule | undefined>;
   _extensions: Record<string, Extension>;
   _load: (request: string, parent: CommonModule | null, isMain?: boolean) => unknown;
-  _resolveFilename: (request: string, parent: CommonModule | null | undefined, isMain?: boolean, options?: { paths?: string[] }) => string;
+  _resolveFilename: (request: string, parent: CommonModule | null | undefined, isMain?: boolean, options?: { paths?: string[]; conditions?: string[] }) => string;
   _nodeModulePaths: (from: string) => string[];
   [name: string]: unknown;
 }
@@ -245,6 +332,8 @@ _Module._requireFor = (module: CommonModule): Require => _requireFor(module);
 
 _Module._nodeModulePaths = (from) => {
   const paths: string[] = [];
+  // The name that a hook gave is no folder.
+  if (!from.startsWith("/")) return paths;
   for (let dir = from; ; dir = _dirname(dir)) {
     if (!dir.endsWith("/node_modules")) paths.push(dir === "/" ? "/node_modules" : `${dir}/node_modules`);
     if (dir === "/") return paths;
@@ -272,21 +361,49 @@ _Module._resolveFilename = (request, parent, _isMain, options) => {
   const froms = options?.paths?.map((dir) => `${dir}/_`) ?? [parent?.filename ?? parent?.id ?? `${_cwd}/_`];
   const errors: unknown[] = [];
   for (const from of froms) {
-    try { return _askModule("resolve", _toPath(request), from.startsWith("/") ? from : `${_cwd}/_`, false, _requireConditions(), extensions); } catch (e) { errors.push(e); }
+    try { return _askModule("resolve", _toPath(request), from.startsWith("/") ? from : `${_cwd}/_`, false, options?.conditions ?? _requireConditions(), extensions); } catch (e) { errors.push(e); }
   }
   throw errors[0];
 };
 
 _Module._load = (request, parent, isMain) => {
+  if (_resolveHooks.length > 0) {
+    const { url } = _resolveWithHooks(request, { parentURL: parent?.filename ? _urlOf(parent.filename) : undefined, importAttributes: {}, conditions: _requireConditions() }, (specifier, { parentURL, conditions }) => {
+      const name = _builtinOf(specifier);
+      if (name !== null) return { url: `node:${name}`, format: "builtin" };
+      const from = parent?.filename && parentURL !== _urlOf(parent.filename) && parentURL ? _moduleFor(_toPath(parentURL)) : parent;
+      const file = _Module._resolveFilename(specifier, from, isMain, { conditions });
+      return { url: _urlOf(file), format: _scheme(file) ? undefined : _namedFormat(file) };
+    });
+    return url.startsWith("node:") ? _requireBuiltin(_builtinOf(url)!, parent) : _loadFile(url.startsWith("file:") ? _toPath(url.replace(/[?#].*$/, "")) : url, parent, isMain, url);
+  }
   const name = _builtinOf(request);
-  if (name !== null) return _builtinExports(name);
-  const file = _Module._resolveFilename(request, parent, isMain);
+  if (name !== null) return _requireBuiltin(name, parent);
+  return _loadFile(_Module._resolveFilename(request, parent, isMain), parent, isMain);
+};
+/// Hooks may put something else in the place of a module of Node.
+const _requireBuiltin = (name: string, parent: CommonModule | null): unknown => {
+  if (_loadHooks.length === 0) return _builtinExports(name);
+  const url = `node:${name}`;
+  if (!_Module._cache[url]) {
+    const found = _codeAt(url, url, { format: "builtin", importAttributes: {}, conditions: _requireConditions() }, _loadUrl);
+    if (found.format === "builtin") return _builtinExports(name);
+    _given.set(url, found);
+  }
+  return _loadFile(url, parent, false, url);
+};
+/// The URL of what a module of CommonJS has as its name, which need not be a file if hooks had their part in it.
+const _urlOf = (file: string): string => file.startsWith("/") ? _toUrl(file) : file;
+const _moduleFor = (file: string): CommonModule => Object.assign(new _Module(file), { filename: file, paths: _Module._nodeModulePaths(_dirname(file)) });
+const _urls = new WeakMap<CommonModule, string>();
+const _loadFile = (file: string, parent: CommonModule | null, isMain?: boolean, url?: string): unknown => {
   const known = _Module._cache[file];
   if (known) {
     if (parent && !parent.children.includes(known)) parent.children.push(known);
     return known.exports;
   }
   const module = new _Module(file, parent);
+  if (url) _urls.set(module, url);
   if (isMain) {
     module.id = ".";
     _mainModule = module;
@@ -330,7 +447,8 @@ _Module.prototype._compile = function (this: CommonModule, code: string, file: s
 };
 
 /// `require` of an ES module, which must not wait for anything.
-const _requireModule = (module: CommonModule, file: string): void => {
+const _requireModule = (module: CommonModule, file: string, code?: string): void => {
+  if (code !== undefined) _given.set(file, { format: "module", code });
   const record = _fileModule(file, "", false);
   _link(record);
   if (_evaluate(record)) {
@@ -340,7 +458,23 @@ const _requireModule = (module: CommonModule, file: string): void => {
   module.exports = "module.exports" in namespace ? namespace["module.exports"] : namespace;
 };
 
+const _hookedCode = (module: CommonModule, file: string): { format: string; code: string } => {
+  const isFile = file.startsWith("/");
+  const context = { format: isFile ? _namedFormat(file) : undefined, importAttributes: {}, conditions: _requireConditions() };
+  return _codeAt(_urls.get(module) ?? _urlOf(file), file, context, (url, { format }) => {
+    // It may be another one by now.
+    if (!url.startsWith("file:")) throw _wrongScheme(url);
+    return { format, source: _readFile(_toPath(url.replace(/[?#].*$/, ""))) };
+  });
+};
 const _runScript: Extension = (module, file) => {
+  if (_loadHooks.length > 0 || _given.has(file)) {
+    const { format, code } = _hookedCode(module, file);
+    if (format === "module") _requireModule(module, file, code);
+    else if (format === "json") module.exports = _jsonIn(code, file);
+    else module._compile(code, file);
+    return;
+  }
   let text: string | undefined;
   const code = (): string => text ??= _codeOf(file);
   if (_formatOf(file, code) === "module") _requireModule(module, file);
@@ -348,7 +482,7 @@ const _runScript: Extension = (module, file) => {
 };
 _Module._extensions = Object.assign(Object.create(null), {
   ".js": _runScript,
-  ".json": (module: CommonModule, file: string) => { module.exports = _parseJson(file); },
+  ".json": (module: CommonModule, file: string) => { module.exports = _loadHooks.length > 0 ? _jsonIn(_hookedCode(module, file).code, file) : _parseJson(file); },
   ".node": (_module: CommonModule, file: string) => {
     throw Object.assign(new Error(`${file}: Bless does not load native addons. Many packages have a variant in WebAssembly.`), { code: "ERR_DLOPEN_FAILED" });
   },
@@ -379,13 +513,18 @@ const _guessExports = (code: string): string[] => {
 };
 
 /// A file of CommonJS for those that import it.
-const _commonModule = (path: string, code: string): ModuleRecord => {
+const _commonModule = (path: string, code: string, url?: string): ModuleRecord => {
   const loaded = _Module._cache[path]?.loaded ? _Module._cache[path].exports : undefined;
   const names = loaded && typeof loaded === "object" ? Object.keys(loaded).filter((name) => name !== "default") : _guessExports(code);
   let exports: Record<string, unknown> | undefined;
-  const run = (): Record<string, unknown> => exports ??= _Module._load(path, null) as Record<string, unknown>;
+  const run = (): Record<string, unknown> => {
+    if (exports !== undefined) return exports;
+    if (url === undefined) return exports = _Module._load(path, null) as Record<string, unknown>;
+    if (!_Module._cache[path]) _given.set(path, { format: "commonjs", code });
+    return exports = _loadFile(path, null, false, url) as Record<string, unknown>;
+  };
   const valueOf = (name: string): unknown => { const from = run(); return from === null || from === undefined ? undefined : from[name]; };
-  const record = _madeModule(_toUrl(path), [...new Set([...names, "module.exports", "default"])], (set) => {
+  const record = _madeModule(url ?? _toUrl(path), [...new Set([...names, "module.exports", "default"])], (set) => {
     for (const name of names) set(name, valueOf(name));
     set("default", run());
     set("module.exports", run());

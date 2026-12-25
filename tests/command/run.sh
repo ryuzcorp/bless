@@ -12,9 +12,9 @@ ran() {
     echo "status $status"
 }
 
-[[ ${1-} == --update ]] && for program in *.* modules/*.cjs modules/*.mjs; do [[ $program == *.out ]] || ran node "$program" >"$program.out" ; done
+[[ ${1-} == --update ]] && for program in *.* modules/*.cjs modules/*.mjs unmarked/*.js; do [[ $program == *.out ]] || NODE_NO_WARNINGS=1 ran node "$program" >"$program.out" ; done
 failed=0
-for expected in *.out modules/*.out; do
+for expected in *.out */*.out; do
     program=${expected%.out}
     diff "$expected" <(ran ../../../bin/bless "$program") || { echo "^ $program"; failed=1; }
 done

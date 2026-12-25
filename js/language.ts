@@ -160,3 +160,29 @@ Object.defineProperty(Array.prototype, Symbol.unscopables, {
   value: Object.assign(Object.create(null), Object.fromEntries(["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"].map((name) => [name, true]))),
   configurable: true,
 });
+
+// What only old programs use: strings as HTML, years since 1900, and other names for the same methods.
+const _added = (to: object, methods: Record<string, unknown>): void => {
+  for (const [name, value] of Object.entries(methods)) Object.defineProperty(to, name, { value, writable: true, configurable: true });
+};
+const _textOfThis = (value: unknown, name: string): string => {
+  if (value === undefined || value === null) throw new TypeError(`String.prototype.${name} called on null or undefined`);
+  return String(value);
+};
+_added(String.prototype, Object.fromEntries([
+  ...[["big"], ["blink"], ["bold", "b"], ["fixed", "tt"], ["italics", "i"], ["small"], ["strike"], ["sub"], ["sup"]].map(([name, tag = name]) =>
+    [name, { [name](this: unknown) { const text = _textOfThis(this, name); return `<${tag}>${text}</${tag}>`; } }[name]]),
+  ...[["anchor", "a", "name"], ["fontcolor", "font", "color"], ["fontsize", "font", "size"], ["link", "a", "href"]].map(([name, tag, attribute]) =>
+    [name, { [name](this: unknown, value: unknown) { const text = _textOfThis(this, name); return `<${tag} ${attribute}="${String(value).replaceAll("\"", "&quot;")}">${text}</${tag}>`; } }[name]]),
+]) as Record<string, unknown>);
+_added(Date.prototype, {
+  getYear(this: Date) { return this.getFullYear() - 1900; },
+  setYear(this: Date, year: unknown) {
+    const time = this.getTime(), given = +(year as number);
+    if (Number.isNaN(given)) return this.setTime(NaN);
+    if (Number.isNaN(time)) this.setTime(new Date(1970, 0).getTime());
+    const whole = Math.trunc(given);
+    return this.setFullYear(whole >= 0 && whole <= 99 ? 1900 + whole : given);
+  },
+  toGMTString: Date.prototype.toUTCString,
+});

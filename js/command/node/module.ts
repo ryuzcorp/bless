@@ -35,14 +35,16 @@ export const stripTypeScriptTypes = (code: string): string => {
   throw Object.assign(new SyntaxError((text as HostRefusal).message), { code: "ERR_INVALID_TYPESCRIPT_SYNTAX" });
 };
 export const wrap = (code: string): string => `(function (exports, require, module, __filename, __dirname) { ${code}\n});`;
-export const syncBuiltinESMExports = (): void => {};
+export const syncBuiltinESMExports = (): void => { loader.syncBuiltins(); };
+export const registerHooks = (hooks: object): object => loader.registerHooks(hooks);
+export const register = (): never => { throw Object.assign(new Error("module.register is not supported by Bless; module.registerHooks is"), { code: "ERR_NOT_SUPPORTED" }); };
 export const enableCompileCache = (): { status: number } => ({ status: 3 });
 export const getCompileCacheDir = (): undefined => undefined;
 export const flushCompileCache = (): void => {};
 export const findSourceMap = (): undefined => undefined;
 
 Object.assign(Module, {
-  Module, builtinModules, isBuiltin, createRequire, findPackageJSON, stripTypeScriptTypes, wrap, syncBuiltinESMExports, enableCompileCache,
+  Module, builtinModules, isBuiltin, createRequire, findPackageJSON, stripTypeScriptTypes, wrap, syncBuiltinESMExports, registerHooks, register, enableCompileCache,
   getCompileCacheDir, flushCompileCache, findSourceMap, globalPaths: [], _pathCache: Object.create(null),
   runMain: () => { throw new Error("The program runs already"); },
 });

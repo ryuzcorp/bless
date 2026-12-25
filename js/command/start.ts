@@ -287,6 +287,7 @@ interface Console { log: (...values: unknown[]) => void }
 const _runFile = (name: string): Promise<unknown> | undefined => {
   if (name.startsWith("data:")) return _dynamicImport(_importedFrom(`${_cwd}/_`))(name);
   _mainPath = _Module._resolveFilename(name.startsWith("/") ? name : `./${name}`, null, true);
+  if (_resolveHooks.length > 0 || _loadHooks.length > 0) return _runHooked(_toUrl(_mainPath));
   let text: string | undefined;
   const code = (): string => text ??= _codeOf(_mainPath);
   if (/\.[cm]?[jt]s$/.test(_mainPath) && _formatOf(_mainPath, code) === "module") {
@@ -298,6 +299,19 @@ const _runFile = (name: string): Promise<unknown> | undefined => {
   // Through the property, which a module loaded before may have replaced.
   _Module._load(_mainPath, null, true);
   return undefined;
+};
+
+const _runHooked = (specifier: string): Promise<unknown> | undefined => {
+  const conditions = _importConditions(), importAttributes = _attributes(false);
+  const { url, format } = _resolveWithHooks(specifier, { parentURL: undefined, importAttributes, conditions }, _resolveUrl);
+  const path = url.startsWith("file:") ? _toPath(url.replace(/[?#].*$/, "")) : url;
+  const found = _codeAt(url, path, { format: format ?? undefined, importAttributes, conditions }, _loadUrl);
+  _given.set(path, found);
+  if (found.format !== "module") { _loadFile(path, null, true, url); return undefined; }
+  _isModuleMain = true;
+  const record = _moduleAt(url, "module", importAttributes);
+  _link(record);
+  return _evaluate(record);
 };
 
 const _start = (started: Started): void => {
