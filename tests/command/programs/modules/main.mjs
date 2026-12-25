@@ -9,3 +9,5 @@ try { readFileSync("nope") } catch (e) { console.log(e.message, e.errno, e.code)
 console.log(await fs.promises.readFile("out/a/x.txt", "utf8")); fs.createReadStream("out/a/x.txt", { encoding: "utf8", start: 6 }).on("data", (d) => console.log("stream", d)).on("close", () => { fs.rmSync("out", { recursive: true }); console.log("gone", !existsSync("out")) });
 await sleep(5); const e = new EventEmitter(); setTimeout(() => e.emit("go", 5), 1); console.log(await once(e, "go"));
 process.on("exit", (c) => console.log("exit", c)); process.on("beforeExit", () => console.log("before")); process.exitCode = 3; const t = setTimeout(() => {}, 100000); t.unref();
+import * as getters from "./sub/getters.cjs";
+console.log(Object.keys(getters));

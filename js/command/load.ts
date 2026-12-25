@@ -549,7 +549,8 @@ const _guessExports = (code: string, path: string, seen = new Set<string>()): st
     } catch { /* It says so itself when it runs. */ }
   }
   for (const [, dot, quoted] of code.matchAll(/\bexports\s*(?:\.\s*([\w$]+)|\[\s*["']([^"']+)["']\s*\])\s*=(?!=)/g)) names.add(dot ?? quoted);
-  for (const [, name] of code.matchAll(/\bdefineProperty\(\s*(?:module\.)?exports\s*,\s*["']([^"']+)["']/g)) names.add(name);
+  // A getter that does more than to return something may have an effect: that one Node does not see either.
+  for (const [, name] of code.matchAll(/\bdefineProperty\(\s*(?:module\.)?exports\s*,\s*["']([^"']+)["']\s*,\s*\{\s*(?:(?:enumerable\s*:\s*(?:true|!0)\s*,\s*)?value\s*:|enumerable\s*:\s*(?:true|!0)\s*,\s*get\b[^{]*\{\s*return\s+[A-Za-z_$][\w$]*(?:\s*\.\s*[\w$]+|\s*\[\s*["'][^"']+["']\s*\])?\s*;?\s*\})/g)) names.add(name);
   const literal = /\bmodule\.exports\s*=\s*\{([^{}]*)\}/.exec(code)?.[1];
   for (const part of literal?.split(",") ?? []) {
     const name = /^\s*(?:["']([^"']+)["']|([\w$]+))\s*(?::|$|\()/.exec(part);
