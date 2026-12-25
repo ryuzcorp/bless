@@ -61,6 +61,9 @@ priv const GC_FLOOR: u64 = 8192u64
 /// a walk; skipping a doubling hides real growth.
 priv const GC_METER_MIN_GROWTH: u64 = 4096u64
 
+/// Objects and strings a program under a limit makes before the first collection.
+priv const GC_COLLECT_GROWTH: u64 = 16384u64
+
 /// The same growth step for an *unbounded* heap. A program with no `max_heap_bytes` is in no danger,
 /// so collecting it every few thousand allocations only buys mark-sweep time; 128 KiB is twice the
 /// Rust collector's first trigger (`FIRST` in `collector.rs`). Bounded heaps keep the tight
@@ -111,6 +114,10 @@ priv struct HeapMeter {
     measures: u64
     heap_len: u64
     str_len: u64
+    /// Objects and strings alive after the last collection, and bytes charged since. A measurement
+    /// must not touch these: it frees nothing, and used to put collections off for good.
+    survivors: u64
+    unswept: u64
 }
 
 /// A fresh collector: empty mark sets, no collections yet, and the first trigger.
@@ -135,11 +142,12 @@ priv fn gc_new() -> GcState {
 /// exports, and the program's template and constant slots. Anything missing from `roots` is treated
 /// as garbage, so the caller packs the list once per collection and passes it whole.
 ///
-/// `cells` is the cell arena, not a root set: a cell is marked only when a reachable closure names it
-/// through `ClosureObj.upvals`, which is exactly JavaScript's captured-variable lifetime.
+/// `cells` is the cell arena, not a root set: a cell is marked when a reachable closure names it
+/// through `ClosureObj.upvals`, or a frame does. `cell_roots` are those of the frames outside the
+/// heap. `gc.cell_marked` says afterwards which cells are still in use.
 ///
 /// Returns how many objects this collection freed.
-priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: Vec<Slot>, roots: Vec<Slot>) -> u64 {
+priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: Vec<Slot>, cell_roots: Vec<u32>, roots: Vec<Slot>) -> u64 {
     strs.sole_grow_id = STR_NO_GROW
     gc_reset_marks(mut gc, heap, strs, cells)
     let big_marks: Vec<u8> = []
@@ -148,10 +156,12 @@ priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: V
     for r in roots {
         gc_mark_slot(mut gc, mut grey, mut big_marks, 0u64, r)
     }
+    for cell in cell_roots { gc_mark_cell(mut gc, mut grey, mut big_marks, 0u64, cells, cell) }
     gc_ephemerons(mut gc, heap, mut grey, cells, 0u64, mut big_marks)
     let stores: Vec<u32> = gc_live_stores(gc, heap)
     gc_weak_sweep(mut heap, gc)
     let freed: u64 = gc_sweep_objs(mut gc, mut heap, stores)
+    heap_find_free_slots(mut heap, stores)
     gc_sweep_strs(mut gc, mut strs)
     let live: u64 = gc.live_objs
     if live > gc.peak_objs { gc.peak_objs = live }
@@ -177,7 +187,7 @@ priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: V
 /// Built-in objects (below `heap.builtin_watermark` or flagged `OBJ_BUILTIN`), built-in prototypes,
 /// and the base atoms count zero: they are the runtime's fixed cost, identical for every program.
 /// `log_bytes` is added unchanged, because the console log is heap the program caused.
-priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Vec<Slot>, log_bytes: u64) -> u64 {
+priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, cell_roots: Vec<u32>, roots: Vec<Slot>, log_bytes: u64) -> u64 {
     let marks: GcState = gc_marks_for(heap, strs, cells)
     let big_count: u64 = heap.bigints.len()
     let big_marks: Vec<u8> = gc_zeroes(big_count)
@@ -243,6 +253,8 @@ priv fn gc_meter_new(lim: VmLimits) -> HeapMeter {
         limit
         has_limit: lim.has_max_heap_bytes
         spent: 0u64
+        survivors: 0u64
+        unswept: 0u64
         measured: 0u64
         measures: 0u64
         heap_len: 0u64
@@ -255,6 +267,7 @@ priv fn gc_meter_new(lim: VmLimits) -> HeapMeter {
 @inline
 priv fn gc_meter_charge(mut m: HeapMeter, bytes: u64) -> bool {
     m.spent = gc_add_saturating(m.spent, bytes)
+    m.unswept = gc_add_saturating(m.unswept, bytes)
     m.spent >= gc_meter_slack(m)
 }
 
@@ -458,6 +471,15 @@ priv fn gc_mark_cell(mut gc: GcState, mut grey: Vec<u32>, mut big_marks: Vec<u8>
     gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, s)
 }
 
+/// The cell a frame's slot names, if any. A frame keeps the id of a captured variable's cell as a
+/// plain number, so any number that could be one counts as one: at worst a cell lives longer.
+@inline
+priv fn gc_slot_cell(s: Slot, cell_count: u64) -> Option<u32> {
+    if !val_is_num(s) { return .None }
+    let x: f64 = val_as_num(s)
+    if x >= 0.0f64 && x < cell_count.to_f64() { .Some(x.to_u32()) } else { .None }
+}
+
 /// Mark an accessor record reached from a `PROP_ACCESSOR` property. `val` holds the arena index as a
 /// raw `u32` payload rather than a tagged `Slot`.
 priv fn gc_mark_accessor(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_marks: Vec<u8>, big_count: u64, slot: Slot) {
@@ -536,6 +558,8 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
             }
             let bound_this: Slot = heap.closures[p].bound_this
             if !val_is_uninit(bound_this) { gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, bound_this) }
+            let this_cell: i32 = heap.closures[p].bound_this_cell
+            if this_cell >= 0i32 { gc_mark_cell(mut gc, mut grey, mut big_marks, big_count, cells, this_cell.to_u32()) }
             let home: Slot = heap.closures[p].home
             if !val_is_uninit(home) { gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, home) }
             let fields_proto: i32 = heap.closures[p].fields_proto
@@ -584,6 +608,7 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
                 gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, on_reject)
                 let child: i32 = heap.promises[p].reactions[j].child_promise
                 if child >= 0i32 { gc_mark_obj(mut gc, mut grey, child.to_u32()) }
+                gc_mark_waiting_generator(mut gc, mut grey, heap.promises[p].reactions[j])
             }
         }
         // The promise's single inline reaction lives beside the arena rather than in
@@ -597,6 +622,7 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
             gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, on_reject)
             let child: i32 = heap.prom_r0[p].child_promise
             if child >= 0i32 { gc_mark_obj(mut gc, mut grey, child.to_u32()) }
+            gc_mark_waiting_generator(mut gc, mut grey, heap.prom_r0[p])
         }
         return
     }
@@ -618,6 +644,7 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
             for j in 0..nl {
                 let s: Slot = heap.generators[p].saved.locals[j]
                 gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, s)
+                if gc_slot_cell(s, cells.len()) is .Some(cell) { gc_mark_cell(mut gc, mut grey, mut big_marks, big_count, cells, cell) }
             }
             let nu: u64 = heap.generators[p].saved.upvals.len()
             for j in 0..nu {
@@ -707,7 +734,13 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
         return
     }
     if kind == KIND_NATIVE {
-        if p < heap.natives.len() { gc_mark_str(mut gc, heap.natives[p].name) }
+        if p < heap.natives.len() {
+            gc_mark_str(mut gc, heap.natives[p].name)
+            // Often the only way left to a pending promise and whoever awaits it.
+            if heap.natives[p].native_id == PROM_NATIVE_RESOLVER {
+                gc_mark_obj(mut gc, mut grey, ((heap.natives[p].data >> 1i64) & 0xffff_ffffi64).to_u32())
+            }
+        }
         return
     }
     if kind == KIND_URL {
@@ -740,6 +773,11 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
         }
         return
     }
+}
+
+/// Keeps the async generator a reaction resumes alive: nothing else may refer to it while it waits.
+priv fn gc_mark_waiting_generator(mut gc: GcState, mut grey: Vec<u32>, r: Reaction) {
+    if r.kind == REACT_AWAIT_GEN || r.kind == REACT_GEN_RETURN { gc_mark_obj(mut gc, mut grey, r.aux_id) }
 }
 
 // --- ephemeron fixpoint ------------------------------------------------------------------------
@@ -1158,6 +1196,14 @@ priv fn gc_meter_over(m: HeapMeter) -> bool {
 /// Charged bytes between collection rounds: an eighth of the limit, never below the minimum charge.
 /// An unlimited heap paces on a wide fixed slack instead, so a program with no limit still collects
 /// without paying a full mark-sweep per burst of allocations.
+/// Whether a collection is due, with `live` objects and strings that may be garbage by now: once
+/// half as many were made as survived the last one.
+priv fn gc_meter_needs_collection(m: HeapMeter, live: u64) -> bool {
+    let made: u64 = if live > m.survivors { live - m.survivors } else { 0u64 }
+    let least: u64 = if m.has_limit { GC_COLLECT_GROWTH } else { GC_UNBOUNDED_GROWTH }
+    made >= (if m.survivors / 2u64 > least { m.survivors / 2u64 } else { least }) || m.unswept >= gc_meter_slack(m)
+}
+
 priv fn gc_meter_slack(m: HeapMeter) -> u64 {
     if !m.has_limit { return GC_UNBOUNDED_SLACK }
     let eighth: u64 = m.limit / GC_METER_SLACK_DIV

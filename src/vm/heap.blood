@@ -451,6 +451,11 @@ priv struct Heap {
     prop_idxs: Vec<Map<u64, u32>>,
     /// Recycled indices into `prop_idxs`.
     free_prop_idxs: Vec<u32>,
+    /// The side-arena slots no live object names, by `heap_arena`: what the allocators take before
+    /// they grow an arena. `heap_find_free_slots` finds them after a collection.
+    free_slots: Vec<Vec<u32>>,
+    /// Objects that maybe only native code holds, and so a collection must keep: see `vm_hold`.
+    held: Vec<u32>,
 }
 
 // -- construction -------------------------------------------------------------------------
@@ -487,6 +492,8 @@ priv fn heap_new() -> Heap {
         builtin_watermark: 0u32,
         weak_objs: [],
         free_promises: [],
+        free_slots: heap_no_free_slots(),
+        held: [],
         prom_r0: [],
         prom_r0_set: [],
         builtin_extra: [],
@@ -542,6 +549,95 @@ priv fn heap_saved_frame_blank() -> SavedFrame {
     }
 }
 
+// -- side arenas ---------------------------------------------------------------------------
+
+/// One past the largest object kind.
+priv const HEAP_KINDS: u64 = 28u64
+
+/// The kind that stands for the side arena `kind` keeps its payload in, or `KIND_ORDINARY` for a
+/// kind whose arena is not recycled here: a promise's is, on its own list; the others are used by
+/// objects that live as long as the program, or name their slot from elsewhere too.
+priv fn heap_arena(kind: u8) -> u8 {
+    if kind == KIND_ARGUMENTS { return KIND_ARRAY }
+    if kind == KIND_SET || kind == KIND_WEAKMAP || kind == KIND_WEAKSET { return KIND_MAP }
+    if kind == KIND_ASYNC_GENERATOR { return KIND_GENERATOR }
+    if kind == KIND_PROMISE || kind == KIND_COMBINATOR || kind == KIND_NAMESPACE || kind == KIND_LABELED || kind == KIND_HOST_ITEMS { return KIND_ORDINARY }
+    kind
+}
+
+priv fn heap_arena_len(heap: Heap, arena: u8) -> u64 {
+    match arena {
+        KIND_ARRAY => heap.arrays.len()
+        KIND_CLOSURE => heap.closures.len()
+        KIND_NATIVE => heap.natives.len()
+        KIND_BOUND => heap.bounds.len()
+        KIND_MAP => heap.maps.len()
+        KIND_GENERATOR => heap.generators.len()
+        KIND_STORAGE => heap.storages.len()
+        KIND_TYPED_VIEW => heap.typed_views.len()
+        KIND_REGEXP => heap.regexps.len()
+        KIND_DATE => heap.dates.len()
+        KIND_ERROR => heap.errors.len()
+        KIND_ITER => heap.iters.len()
+        KIND_URL => heap.urls.len()
+        KIND_SEARCH_PARAMS => heap.search_params.len()
+        KIND_HEADERS => heap.headers.len()
+        KIND_TEXT_DECODER => heap.text_decoders.len()
+        KIND_BOXED_PRIM => heap.boxed_prims.len()
+        _ => 0u64
+    }
+}
+
+priv fn heap_no_free_slots() -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for _ in 0..HEAP_KINDS { out.push([]) }
+    out
+}
+
+/// Finds the side-arena slots that no live object names. Working them out from the live objects,
+/// rather than noting each slot as its object dies, also recovers the gaps a snapshot restores with
+/// and cannot list a slot twice. `stores` are the byte storages live views read: one of them may
+/// have outlived its own object.
+priv fn heap_find_free_slots(mut heap: Heap, stores: Vec<u32>) {
+    let used: Vec<Vec<bool>> = []
+    for arena in 0..HEAP_KINDS {
+        used.push(std.Vec.filled<bool>(heap_arena_len(heap, arena.to_u8()), false))
+    }
+    for id in 0..heap.objs.len() {
+        if !heap.objs[id].alive { continue }
+        let arena: u64 = heap_arena(heap.objs[id].kind).to_u64()
+        let slot: u64 = heap.objs[id].payload.to_u64()
+        if slot < used[arena].len() { used[arena][slot] = true }
+    }
+    for store in stores {
+        if store.to_u64() < used[KIND_STORAGE.to_u64()].len() { used[KIND_STORAGE.to_u64()][store.to_u64()] = true }
+    }
+    for arena in 0..HEAP_KINDS {
+        let free: Vec<u32> = []
+        // Backwards, so the lowest slots are taken first.
+        let slot: u64 = used[arena].len()
+        while slot > 0u64 {
+            slot -= 1u64
+            if !used[arena][slot] { free.push(slot.to_u32()) }
+        }
+        heap.free_slots[arena] = free
+    }
+    for slot in heap.free_slots[KIND_STORAGE.to_u64()] {
+        // The last view of a storage may die after the storage's own object did.
+        if !heap.storages[slot.to_u64()].data.is_empty() { heap.storages[slot.to_u64()].data = [] }
+    }
+}
+
+/// Puts `value` in a free slot of the arena of `kind`, or in a new one, and returns which.
+priv fn heap_place<T>(mut arena: Vec<T>, mut free_slots: Vec<Vec<u32>>, kind: u8, move value: T) -> u32 {
+    if (try free_slots[kind.to_u64()].pop()) is .Ok(slot) {
+        arena[slot.to_u64()] = value
+        return slot
+    }
+    arena.push(value)
+    (arena.len() - 1u64).to_u32()
+}
+
 // -- allocators ---------------------------------------------------------------------------
 
 /// Places a fresh object of `kind` in the arena, reusing a freed slot when one is available and
@@ -560,10 +656,12 @@ priv fn heap_alloc_obj(mut heap: Heap, kind: u8, proto: i32, payload: u32) -> u3
         heap.objs[at].visit = 0u32
         heap.objs[at].props.clear()
         heap_drop_prop_idx(mut heap, at)
+        heap.held.push(id)
         return id
     }
     let id: u32 = heap.objs.len().to_u32()
     heap.objs.push(heap_obj_new(kind, proto, payload))
+    heap.held.push(id)
     id
 }
 
@@ -586,22 +684,19 @@ priv fn heap_free_obj(mut heap: Heap, id: u32) {
 
 /// An array whose element list (in `heap.arrays`) is empty.
 priv fn heap_alloc_array(mut heap: Heap, proto: i32) -> u32 {
-    let idx: u32 = heap.arrays.len().to_u32()
-    heap.arrays.push(Vec.new<Slot>())
+    let idx: u32 = heap_place(mut heap.arrays, mut heap.free_slots, KIND_ARRAY, Vec.new<Slot>())
     heap_alloc_obj(mut heap, KIND_ARRAY, proto, idx)
 }
 
 /// An `arguments` object; it keeps its indexed elements in `heap.arrays`, like an array.
 priv fn heap_alloc_arguments(mut heap: Heap, proto: i32) -> u32 {
-    let idx: u32 = heap.arrays.len().to_u32()
-    heap.arrays.push(Vec.new<Slot>())
+    let idx: u32 = heap_place(mut heap.arrays, mut heap.free_slots, KIND_ARRAY, Vec.new<Slot>())
     heap_alloc_obj(mut heap, KIND_ARGUMENTS, proto, idx)
 }
 
 /// A function object for `FuncProto` `proto_id`; the caller sets `upvals` / `bound_this` after.
 priv fn heap_alloc_closure(mut heap: Heap, proto: i32, proto_id: u32) -> u32 {
-    let idx: u32 = heap.closures.len().to_u32()
-    heap.closures.push(ClosureObj {
+    let idx: u32 = heap_place(mut heap.closures, mut heap.free_slots, KIND_CLOSURE, ClosureObj {
         proto_id: proto_id,
         upvals: [],
         bound_this: SLOT_UNINIT,
@@ -615,8 +710,7 @@ priv fn heap_alloc_closure(mut heap: Heap, proto: i32, proto_id: u32) -> u32 {
 
 /// A builtin (`native_id` selects it) or host (`is_host`, `host_fn_idx`) function object.
 priv fn heap_alloc_native(mut heap: Heap, proto: i32, native_id: u32, name: u32, length: u8, is_ctor: bool, is_host: bool, host_fn_idx: u32) -> u32 {
-    let idx: u32 = heap.natives.len().to_u32()
-    heap.natives.push(NativeObj {
+    let idx: u32 = heap_place(mut heap.natives, mut heap.free_slots, KIND_NATIVE, NativeObj {
         native_id: native_id,
         data: 0i64,
         name: name,
@@ -630,8 +724,7 @@ priv fn heap_alloc_native(mut heap: Heap, proto: i32, native_id: u32, name: u32,
 
 /// A bound function: `target.bind(this_arg, ...args)`, owning its leading argument list.
 priv fn heap_alloc_bound(mut heap: Heap, proto: i32, target: Slot, this_arg: Slot, move args: Vec<Slot>) -> u32 {
-    let idx: u32 = heap.bounds.len().to_u32()
-    heap.bounds.push(BoundObj {
+    let idx: u32 = heap_place(mut heap.bounds, mut heap.free_slots, KIND_BOUND, BoundObj {
         target: target,
         this_arg: this_arg,
         args: args,
@@ -653,8 +746,7 @@ priv fn heap_alloc_accessor(mut heap: Heap, get: Slot, set: Slot) -> u32 {
 /// A Map, Set, WeakMap or WeakSet object over a fresh `OrderedMapObj`. A weak one is recorded in
 /// `heap.weak_objs`, the collector's index of the objects whose keys do not keep their values alive.
 priv fn heap_alloc_omap(mut heap: Heap, kind: u8, proto: i32) -> u32 {
-    let idx: u32 = heap.maps.len().to_u32()
-    heap.maps.push(omap_new())
+    let idx: u32 = heap_place(mut heap.maps, mut heap.free_slots, KIND_MAP, omap_new())
     let id: u32 = heap_alloc_obj(mut heap, kind, proto, idx)
     if kind == KIND_WEAKMAP || kind == KIND_WEAKSET {
         heap.weak_objs.push(id)
@@ -840,8 +932,7 @@ priv fn heap_alloc_combinator(mut heap: Heap, kind: u8, promise_id: u32) -> u32 
 
 /// A generator whose frame is still at `GEN_SUSPENDED_START`; `is_async` picks the object kind.
 priv fn heap_alloc_generator(mut heap: Heap, proto: i32, is_async: bool) -> u32 {
-    let idx: u32 = heap.generators.len().to_u32()
-    heap.generators.push(GenObj {
+    let idx: u32 = heap_place(mut heap.generators, mut heap.free_slots, KIND_GENERATOR, GenObj {
         state: GEN_SUSPENDED_START,
         is_async: is_async,
         saved: heap_saved_frame_blank(),
@@ -854,8 +945,7 @@ priv fn heap_alloc_generator(mut heap: Heap, proto: i32, is_async: bool) -> u32 
 
 /// Storage for the bytes an ArrayBuffer (or a Buffer) owns.
 priv fn heap_alloc_storage(mut heap: Heap, proto: i32, move data: Vec<u8>) -> u32 {
-    let idx: u32 = heap.storages.len().to_u32()
-    heap.storages.push(BytesStorage {
+    let idx: u32 = heap_place(mut heap.storages, mut heap.free_slots, KIND_STORAGE, BytesStorage {
         data: data,
         detached: false,
         buffer_obj: -1i32,
@@ -866,8 +956,7 @@ priv fn heap_alloc_storage(mut heap: Heap, proto: i32, move data: Vec<u8>) -> u3
 /// A TypedArray/Buffer/DataView object viewing
 /// `store_id[byte_offset .. byte_offset + byte_len]` as `elem_len` elements of `elem_kind`.
 priv fn heap_alloc_typed(mut heap: Heap, proto: i32, store_id: u32, elem_kind: u8, elem_len: u64, byte_offset: u64, byte_len: u64, buffer_obj: i32) -> u32 {
-    let idx: u32 = heap.typed_views.len().to_u32()
-    heap.typed_views.push(TypedViewObj {
+    let idx: u32 = heap_place(mut heap.typed_views, mut heap.free_slots, KIND_TYPED_VIEW, TypedViewObj {
         store_id: store_id,
         byte_offset: byte_offset,
         byte_len: byte_len,
@@ -951,8 +1040,7 @@ priv fn heap_bigint_bytes(b: BigIntVal) -> u64 {
 }
 
 priv fn heap_alloc_regexp(mut heap: Heap, proto: i32, pattern: u32, flags: u8) -> u32 {
-    let idx: u32 = heap.regexps.len().to_u32()
-    heap.regexps.push(RegExpObj {
+    let idx: u32 = heap_place(mut heap.regexps, mut heap.free_slots, KIND_REGEXP, RegExpObj {
         pattern: pattern,
         flags: flags,
         last_index: SLOT_ZERO,
@@ -962,15 +1050,13 @@ priv fn heap_alloc_regexp(mut heap: Heap, proto: i32, pattern: u32, flags: u8) -
 
 /// A Date whose time value (ms since the epoch, `NaN` when invalid) is `time`.
 priv fn heap_alloc_date(mut heap: Heap, proto: i32, time: f64) -> u32 {
-    let idx: u32 = heap.dates.len().to_u32()
-    heap.dates.push(time)
+    let idx: u32 = heap_place(mut heap.dates, mut heap.free_slots, KIND_DATE, time)
     heap_alloc_obj(mut heap, KIND_DATE, proto, idx)
 }
 
 /// An Error with no stack yet and no host failure kind.
 priv fn heap_alloc_error(mut heap: Heap, proto: i32, kind_name: u32, message: u32) -> u32 {
-    let idx: u32 = heap.errors.len().to_u32()
-    heap.errors.push(ErrorObj {
+    let idx: u32 = heap_place(mut heap.errors, mut heap.free_slots, KIND_ERROR, ErrorObj {
         kind_name: kind_name,
         message: message,
         stack_str: ATOM_EMPTY,
@@ -992,8 +1078,7 @@ priv fn heap_alloc_host_items(mut heap: Heap, proto: i32, handler: Slot) -> u32 
 
 /// An iterator cursor at index 0 over `target`, not yet done.
 priv fn heap_alloc_iter(mut heap: Heap, proto: i32, kind: u8, target: Slot) -> u32 {
-    let idx: u32 = heap.iters.len().to_u32()
-    heap.iters.push(IterObj {
+    let idx: u32 = heap_place(mut heap.iters, mut heap.free_slots, KIND_ITER, IterObj {
         kind: kind,
         target: target,
         index: 0u64,
@@ -1031,8 +1116,7 @@ priv fn heap_alloc_iter_result(mut heap: Heap, proto: u32, key_value: u32, val: 
 
 /// A URL with every component empty and no coupled `URLSearchParams` object.
 priv fn heap_alloc_url(mut heap: Heap, proto: i32) -> u32 {
-    let idx: u32 = heap.urls.len().to_u32()
-    heap.urls.push(UrlObj {
+    let idx: u32 = heap_place(mut heap.urls, mut heap.free_slots, KIND_URL, UrlObj {
         href: "",
         protocol: "",
         username: "",
@@ -1049,8 +1133,7 @@ priv fn heap_alloc_url(mut heap: Heap, proto: i32) -> u32 {
 
 /// `URLSearchParams`; `url_obj` is the URL it stays in sync with, or `-1`.
 priv fn heap_alloc_search_params(mut heap: Heap, proto: i32, url_obj: i32) -> u32 {
-    let idx: u32 = heap.search_params.len().to_u32()
-    heap.search_params.push(SearchParamsObj {
+    let idx: u32 = heap_place(mut heap.search_params, mut heap.free_slots, KIND_SEARCH_PARAMS, SearchParamsObj {
         entries: [],
         url_obj: url_obj,
     })
@@ -1058,8 +1141,7 @@ priv fn heap_alloc_search_params(mut heap: Heap, proto: i32, url_obj: i32) -> u3
 }
 
 priv fn heap_alloc_headers(mut heap: Heap, proto: i32) -> u32 {
-    let idx: u32 = heap.headers.len().to_u32()
-    heap.headers.push(HeadersObj {
+    let idx: u32 = heap_place(mut heap.headers, mut heap.free_slots, KIND_HEADERS, HeadersObj {
         entries: [],
     })
     heap_alloc_obj(mut heap, KIND_HEADERS, proto, idx)
@@ -1076,8 +1158,7 @@ priv fn heap_alloc_namespace(mut heap: Heap, proto: i32, ns_idx: u32) -> u32 {
 }
 
 priv fn heap_alloc_text_decoder(mut heap: Heap, proto: i32, move encoding: str, fatal: bool, ignore_bom: bool) -> u32 {
-    let idx: u32 = heap.text_decoders.len().to_u32()
-    heap.text_decoders.push(TextDecoderObj {
+    let idx: u32 = heap_place(mut heap.text_decoders, mut heap.free_slots, KIND_TEXT_DECODER, TextDecoderObj {
         encoding: encoding,
         fatal: fatal,
         ignore_bom: ignore_bom,
@@ -1089,8 +1170,7 @@ priv fn heap_alloc_text_decoder(mut heap: Heap, proto: i32, move encoding: str, 
 
 /// A `new Number(...)`-style wrapper: `val` is the primitive it boxes.
 priv fn heap_alloc_boxed_prim(mut heap: Heap, proto: i32, val: Slot) -> u32 {
-    let idx: u32 = heap.boxed_prims.len().to_u32()
-    heap.boxed_prims.push(val)
+    let idx: u32 = heap_place(mut heap.boxed_prims, mut heap.free_slots, KIND_BOXED_PRIM, val)
     heap_alloc_obj(mut heap, KIND_BOXED_PRIM, proto, idx)
 }
 

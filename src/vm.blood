@@ -197,6 +197,10 @@ priv struct Vm {
     frames: Vec<Frame>
     handlers: Vec<Handler>
     cells: Vec<Slot>
+    /// Cells nothing used at the last collection.
+    free_cells: Vec<u32>
+    /// How many of `heap.held` and `strs.held` are roots: see `vm_hold`.
+    held_roots: (u64, u64)
     globals: Map<u32, Slot>
     templates_cache: Vec<Slot>
     jobs: Vec<Job>
@@ -499,6 +503,8 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         frames: []
         handlers: []
         cells: []
+        free_cells: []
+        held_roots: (0u64, 0u64)
         globals: Map.new()
         templates_cache: []
         jobs: []
@@ -835,6 +841,7 @@ priv fn vm_load_program(mut vm: Vm, move prog: ProgramData) {
     vm.frames.clear()
     vm.handlers.clear()
     vm.cells.clear()
+    vm.free_cells.clear()
     vm.jobs.clear()
     vm.jobs_head = 0u64
     vm.coroutines.clear()
@@ -873,6 +880,45 @@ priv fn vm_push(mut vm: Vm, s: Slot) {
     vm.stack.push(s)
 }
 
+/// Native code keeps values where the collector cannot see them, and may call back into the
+/// program, which may collect. So everything it could have by then is kept: whatever was allocated,
+/// popped off the stack or returned to it since the dispatch loop around it began. A loop needs
+/// none of this for itself, as its values are on the stack, and forgets what came after its own
+/// beginning before it collects and when it ends. Where native code checks the heap limit itself it
+/// has rooted what it needs, so only what was held around the last call back counts there.
+@inline
+priv fn vm_hold(mut vm: Vm, v: Slot) {
+    if val_is_obj(v) || val_is_lbl(v) { vm.heap.held.push(val_as_id(v)) } else if val_is_str(v) { vm.strs.held.push(val_as_id(v)) }
+}
+
+/// How much is held now: what `vm_release` goes back to.
+@inline
+priv fn vm_held(vm: Vm) -> (u64, u64) { (vm.heap.held.len(), vm.strs.held.len()) }
+
+@inline
+priv fn vm_release(mut vm: Vm, mark: (u64, u64)) {
+    vm.heap.held.truncate(mark.0)
+    vm.strs.held.truncate(mark.1)
+    if vm.held_roots.0 > mark.0 { vm.held_roots.0 = mark.0 }
+    if vm.held_roots.1 > mark.1 { vm.held_roots.1 = mark.1 }
+}
+
+/// Begins a dispatch loop: from here on, all that is held is a root. Returns its beginning.
+@inline
+priv fn vm_begin_loop(mut vm: Vm) -> (u64, u64) {
+    vm.held_roots = vm_held(vm)
+    vm.held_roots
+}
+
+/// Ends the dispatch loop that began at `mark`, keeping what it hands to the native code around it.
+priv fn vm_end_loop(mut vm: Vm, mark: (u64, u64)) {
+    vm_release(mut vm, mark)
+    vm_hold(mut vm, vm_peek(vm))
+    vm_hold(mut vm, vm.program_result)
+    vm_hold(mut vm, vm.exception)
+    vm.held_roots = vm_held(vm)
+}
+
 @inline
 priv fn vm_pop(mut vm: Vm) -> Slot {
     let n: u64 = vm.stack.len()
@@ -881,6 +927,7 @@ priv fn vm_pop(mut vm: Vm) -> Slot {
     }
     let v: Slot = vm.stack[n - 1u64]
     vm.stack.truncate(n - 1u64)
+    vm_hold(mut vm, v)
     v
 }
 
@@ -1008,6 +1055,7 @@ priv fn vm_take_args(mut vm: Vm, argc: u64) -> Vec<Slot> {
     let i: u64 = start
     while i < n {
         out.push(vm.stack[i])
+        vm_hold(mut vm, vm.stack[i])
         i += 1u64
     }
     vm.stack.truncate(start)
@@ -1702,8 +1750,7 @@ priv fn vm_push_closure_frame(mut vm: Vm, callee: Slot, this_val: Slot, args: Ve
             this_final = vm.heap.closures[payload].bound_this
         }
     } else if vm.program.protos[at].class_kind == CLASS_DERIVED {
-        tcell = vm.cells.len().to_i32()
-        vm.cells.push(this_final)
+        tcell = vm_new_cell(mut vm, this_final).to_i32()
     }
     let args_obj: i32 = -1i32
     if has_arguments {
@@ -2016,9 +2063,11 @@ priv fn vm_call_fast_argc(mut vm: Vm, cb: VmFastCb, argc: u64, a0: Slot, a1: Slo
     let at: u64 = cb.proto_id.to_u64()
     // The leaf executor runs the whole callback for the shapes it knows, and the dispatch loop
     // takes the frame over from the very instruction it stopped on for every other shape.
+    let held: (u64, u64) = vm_begin_loop(mut vm)
     if !vm_exec_fast_cb(mut vm, stop, at, mark) {
-        vm_exec_loop(mut vm, stop)
+        vm_exec_loop(mut vm, stop, held)
     }
+    vm_end_loop(mut vm, held)
     // The leaf executor charges its own instructions without a batch boundary, and a walk calls it
     // once per element: a whole interval of steps can pass with no budget check at all. Once that
     // has happened the budget catches up here, the way a back-edge charge makes it - never per
@@ -3552,8 +3601,54 @@ priv fn vm_next_rand_u64(mut vm: Vm) -> u64 {
 // Limits, collector and heap accounting
 // ---------------------------------------------------------------------------
 
-/// Every `Slot` still reachable outside the heap: stack, cells, globals, frames, coroutine resumes,
-/// jobs, the pending exception, the program result and the constant pool.
+/// Every cell a frame outside the heap still uses: see `gc_slot_cell`.
+priv fn vm_collect_cell_roots(vm: Vm) -> Vec<u32> {
+    let roots: Vec<u32> = []
+    let count: u64 = vm.cells.len()
+    for s in vm.stack {
+        if gc_slot_cell(s, count) is .Some(cell) { roots.push(cell) }
+    }
+    for f in vm.frames {
+        if f.this_cell >= 0i32 { roots.push(f.this_cell.to_u32()) }
+    }
+    for i in 0..vm.coroutines.len() {
+        for s in vm.coroutines[i].saved.locals {
+            if gc_slot_cell(s, count) is .Some(cell) { roots.push(cell) }
+        }
+        for cell in vm.coroutines[i].saved.upvals { roots.push(cell) }
+    }
+    roots
+}
+
+/// Marks and sweeps the whole heap, and takes back what nothing reaches.
+priv fn vm_collect(mut vm: Vm) {
+    let roots: Vec<Slot> = vm_collect_roots(vm)
+    let cell_roots: Vec<u32> = vm_collect_cell_roots(vm)
+    let _ = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, cell_roots, roots)
+    vm.free_cells.clear()
+    for i in 0..vm.cells.len() {
+        if vm.gc.cell_marked[i] != GC_WHITE { continue }
+        vm.cells[i] = SLOT_UNDEF
+        vm.free_cells.push(i.to_u32())
+    }
+    vm.meter.survivors = vm_live_objs(vm) + vm_live_strs(vm)
+    vm.meter.unswept = 0u64
+    vm.ns_last_oid = 0xffff_ffffu32
+    bi_re_cache_clear(mut vm)
+}
+
+/// A cell holding `v`: what a captured variable lives in.
+priv fn vm_new_cell(mut vm: Vm, v: Slot) -> u32 {
+    if (try vm.free_cells.pop()) is .Ok(cell) {
+        vm.cells[cell.to_u64()] = v
+        return cell
+    }
+    vm.cells.push(v)
+    (vm.cells.len() - 1u64).to_u32()
+}
+
+/// Every `Slot` still reachable outside the heap: stack, globals, frames, coroutine resumes, jobs,
+/// the pending exception, the program result, the constant pool and what native code may hold.
 priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
     let roots: Vec<Slot> = []
     let i: u64 = 0u64
@@ -3562,15 +3657,11 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(vm.stack[i])
         i += 1u64
     }
-    i = 0u64
-    n = vm.cells.len()
-    while i < n {
-        roots.push(vm.cells[i])
-        i += 1u64
-    }
     for v in vm.globals.values() {
         roots.push(v)
     }
+    for i in 0..vm.held_roots.0 { roots.push(val_obj(vm.heap.held[i])) }
+    for i in 0..vm.held_roots.1 { roots.push(val_str(vm.strs.held[i])) }
     if vm.std_state.blob_proto != 0u32 { roots.push(val_obj(vm.std_state.blob_proto)) }
     if vm.std_state.file_proto != 0u32 { roots.push(val_obj(vm.std_state.file_proto)) }
     if vm.std_state.form_data_proto != 0u32 { roots.push(val_obj(vm.std_state.form_data_proto)) }
@@ -3586,6 +3677,9 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(vm.frames[i].this_val)
         roots.push(vm.frames[i].callee_val)
         roots.push(vm.frames[i].ctor_obj)
+        if vm.frames[i].args_obj >= 0i32 { roots.push(val_obj(vm.frames[i].args_obj.to_u32())) }
+        // The generator the frame runs: whoever resumed it may have let go of it since.
+        if vm.frames[i].kind == FRAME_GENERATOR || vm.frames[i].kind == FRAME_GEN_ITER { roots.push(val_obj(vm.frames[i].aux_id)) }
         i += 1u64
     }
     i = 0u64
@@ -3610,6 +3704,8 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(vm.coroutines[i].saved.this_val)
         roots.push(vm.coroutines[i].saved.callee_val)
         roots.push(vm.coroutines[i].saved.ctor_obj)
+        let args_obj: i32 = vm.coroutines[i].saved.args_obj
+        if args_obj >= 0i32 { roots.push(val_obj(args_obj.to_u32())) }
         i += 1u64
     }
     i = vm.jobs_head
@@ -3617,6 +3713,9 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
     while i < n {
         roots.push(vm.jobs[i].reaction.on_fulfill)
         roots.push(vm.jobs[i].reaction.on_reject)
+        if vm.jobs[i].reaction.kind == REACT_AWAIT_GEN || vm.jobs[i].reaction.kind == REACT_GEN_RETURN {
+            roots.push(val_obj(vm.jobs[i].reaction.aux_id))
+        }
         if vm.jobs[i].reaction.child_promise >= 0i32 {
             roots.push(val_obj(vm.jobs[i].reaction.child_promise.to_u32()))
         }
@@ -3679,6 +3778,13 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(vm.program.consts[i])
         i += 1u64
     }
+    // Literals beyond ASCII are not interned, so nothing else keeps them.
+    for id in vm.program.const_strs { roots.push(val_str(id)) }
+    for id in vm.program.regex_pats { roots.push(val_str(id)) }
+    for t in vm.program.templates {
+        for id in t.raw { roots.push(val_str(id)) }
+        for id in t.cooked { if id >= 0i32 { roots.push(val_str(id.to_u32())) } }
+    }
     let mc_vals: Vec<Slot> = vm.module_cache.values()
     i = 0u64
     n = mc_vals.len()
@@ -3722,10 +3828,7 @@ priv fn vm_live_strs(vm: Vm) -> u64 {
 
 /// Forces one full mark-sweep collection, recalibrating pending promises and namespace cache.
 priv fn vm_gc_force(mut vm: Vm) {
-    let roots: Vec<Slot> = vm_collect_roots(vm)
-    let _ = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
-    vm.ns_last_oid = 0xffff_ffffu32
-    bi_re_cache_clear(mut vm)
+    vm_collect(mut vm)
     let recount: u64 = prom_pending_recount(vm)
     vm.pending_promises = recount
 }
@@ -3908,13 +4011,10 @@ priv fn vm_str_concat_checked(mut vm: Vm, a: u32, b: u32) -> Option<u32> {
 
 /// Collects when the meter says the heap grew enough to be worth a walk.
 priv fn vm_gc_if_needed(mut vm: Vm) {
-    if !gc_meter_needs_measure(vm.meter, vm.heap.objs.len(), vm.strs.entries.len()) {
+    if !gc_meter_needs_collection(vm.meter, vm_live_objs(vm) + vm_live_strs(vm)) {
         return
     }
-    let roots: Vec<Slot> = vm_collect_roots(vm)
-    gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
-    vm.ns_last_oid = 0xffff_ffffu32
-    bi_re_cache_clear(mut vm)
+    vm_collect(mut vm)
     // A pending promise the collector just freed would otherwise leave the incremental counter
     // high forever; the walk here is already linear, so recalibrating costs nothing extra.
     let recount: u64 = prom_pending_recount(vm)
@@ -3930,7 +4030,7 @@ priv fn vm_gc_if_needed(mut vm: Vm) {
     let again: Vec<Slot> = vm_collect_roots(vm)
     let queued: u64 = vm_job_queue_bytes(vm)
     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
-    let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes + queued + lbytes)
+    let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, vm_collect_cell_roots(vm), again, vm.log_bytes + queued + lbytes)
     let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
     if over {
         vm_set_heap_fatal(mut vm)
@@ -3986,7 +4086,7 @@ priv fn vm_check_heap_limit(mut vm: Vm) -> bool {
     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
     let log_bytes: u64 = vm.log_bytes + queued + lbytes
     let roots: Vec<Slot> = vm_collect_roots(vm)
-    let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, log_bytes)
+    let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, vm_collect_cell_roots(vm), roots, log_bytes)
     let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
     if over || measured > vm.limits.max_heap_bytes {
         vm_set_heap_fatal(mut vm)
@@ -4615,7 +4715,9 @@ priv fn vm_resume_loop(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Cod
     if n > 0u64 {
         stop = n - 1u64
     }
-    vm_exec_loop(mut vm, stop)
+    let held: (u64, u64) = vm_begin_loop(mut vm)
+    vm_exec_loop(mut vm, stop, held)
+    vm_end_loop(mut vm, held)
 }
 
 /// A closure object for prototype `proto_id`, resolving its capture list against frame `fi`.
@@ -4903,7 +5005,7 @@ priv fn vm_typed_elem_set(mut vm: Vm, tid: u64, idx: u64, val: Slot) -> bool {
 /// with `continue`, jumping straight back to the fetch: only a slow-path fallback, a cold
 /// instruction, or a call that ran program code reaches the exception/fatal/frame-dirty tail.
 @overflow(wrap)
-priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let fi: u64 = 0u64
     let at: u64 = 0u64
     let cbase: u64 = 0u64
@@ -4995,6 +5097,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
             // cached view name a different object, so the entries (and the cached generator step)
             // go before the collector and the budget check see anything.
             vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+            vm_release(mut vm, held)
             if !vm_check_limits(mut vm, fuel_batch.to_u64()) {
                 fuel = fuel_batch
                 break
@@ -8910,8 +9013,7 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
         let slot: u64 = base + a.to_u64()
         if slot < vm.stack.len() {
             let cur: Slot = vm.stack[slot]
-            let cid: u32 = vm.cells.len().to_u32()
-            vm.cells.push(cur)
+            let cid: u32 = vm_new_cell(mut vm, cur)
             vm.stack[slot] = val_u32(cid)
         }
     } else if op == OP_GET_CELL {
@@ -9341,8 +9443,7 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
             vm.stack[slot] = inst
         }
         if a != 0u32 {
-            let cid: u32 = vm.cells.len().to_u32()
-            vm.cells.push(inst)
+            let cid: u32 = vm_new_cell(mut vm, inst)
             if slot < vm.stack.len() {
                 vm.stack[slot] = val_u32(cid)
             }
