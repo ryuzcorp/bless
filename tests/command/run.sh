@@ -31,6 +31,7 @@ diff <(echo "[eval]") <(../../../bin/bless --input-type=commonjs -e 'console.log
 diff <(echo "function") <(../../../bin/bless -p 'typeof require') || failed=1
 # Node ends its own process over this one.
 diff <(echo 'still here true') <(../../../bin/bless own/gone.mjs) || failed=1
+diff <(echo 'done') <(../../../bin/bless own/language.mjs 2>/dev/null) || failed=1
 status=0; ../../../bin/bless -e 'await new Promise(() => {})' 2>/dev/null || status=$?
 [[ $status == 13 ]] || { echo "an await that never ends: $status, not 13"; failed=1; }
 exit $failed
