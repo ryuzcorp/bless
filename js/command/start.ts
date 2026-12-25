@@ -257,7 +257,10 @@ const _prepare = ({ env, execPath, argv0, arch, pid }: Started): void => {
     clearTimeout: timers.clearTimeout, clearInterval: timers.clearInterval, clearImmediate: timers.clearImmediate,
   });
   // Most programs start without them.
-  const lazy = { MessageChannel: "internal/threads", MessagePort: "internal/threads", BroadcastChannel: "internal/threads", URL: "internal/whatwg_url", URLSearchParams: "internal/whatwg_url" };
+  const lazy = {
+    performance: "perf_hooks", PerformanceEntry: "perf_hooks", PerformanceMark: "perf_hooks", PerformanceMeasure: "perf_hooks", PerformanceObserver: "perf_hooks", PerformanceObserverEntryList: "perf_hooks",
+    MessageChannel: "internal/threads", MessagePort: "internal/threads", BroadcastChannel: "internal/threads", URL: "internal/whatwg_url", URLSearchParams: "internal/whatwg_url",
+  };
   for (const [name, from] of Object.entries(lazy)) {
     const plain = _globalThis[name], set = (value: unknown): void => { Object.defineProperty(_globalThis, name, { value, writable: true, enumerable: false, configurable: true }); };
     Object.defineProperty(_globalThis, name, {
@@ -283,7 +286,7 @@ const _runCode = (given: string, isPrinted: boolean, inputType: string): Promise
   let code = _evalText = given;
   if (!_compiles(code)) {
     // It may have types in it, and is told of its own mistakes if not.
-    const stripped = __bless_module("strip", code);
+    const stripped = __bless_module("transform", code, _EVAL, inputType === "" && !_looksLikeModule(code) ? "commonjs" : inputType);
     if (typeof stripped === "string") code = stripped;
   }
   let isModule = inputType === "module";
@@ -316,7 +319,7 @@ const _runFile = (name: string): Promise<unknown> | undefined => {
   if (_resolveHooks.length > 0 || _loadHooks.length > 0) return _runHooked(_toUrl(_mainPath));
   let text: string | undefined;
   const code = (): string => text ??= _codeOf(_mainPath);
-  if (/\.[cm]?[jt]s$/.test(_mainPath) && _formatOf(_mainPath, code) === "module") {
+  if (/\.(?:[cm]?[jt]s|[jt]sx)$/.test(_mainPath) && _formatOf(_mainPath, code) === "module") {
     _isModuleMain = true;
     const record = _fileModule(_mainPath, "", false);
     _link(record);

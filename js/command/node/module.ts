@@ -29,8 +29,8 @@ export const findPackageJSON = (specifier: string | URL, base?: string | URL): s
   }
   return undefined;
 };
-export const stripTypeScriptTypes = (code: string): string => {
-  const text = __bless_module("strip", code);
+export const stripTypeScriptTypes = (code: string, { mode = "strip" }: { mode?: "strip" | "transform" } = {}): string => {
+  const text = mode === "strip" ? __bless_module("strip", code) : __bless_module("transform", code, "file.ts", "module", {});
   if (typeof text === "string") return text;
   throw Object.assign(new SyntaxError((text as HostRefusal).message), { code: "ERR_INVALID_TYPESCRIPT_SYNTAX" });
 };

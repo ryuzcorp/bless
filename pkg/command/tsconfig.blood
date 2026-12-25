@@ -1,0 +1,167 @@
+/// What a tsconfig.json says about reading a file, and the paths that it has for modules.
+namespace command
+
+/// With what it extends. `text` is that of all these files, for whoever keeps what was made with them.
+pub struct Tsconfig { pub path: str, options: Vec<(str, std.json.Value)>, base: str, text: str }
+
+/// Those read so far, by path.
+pub struct Tsconfigs { priv known: Map<str, Tsconfig>, priv nearest: Map<str, str> }
+
+pub fn Tsconfigs.new() -> Tsconfigs { Tsconfigs { known: Map.new(), nearest: Map.new() } }
+
+/// JSON without comments, and without the commas that it does not have.
+pub fn json_of(jsonc: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(jsonc.len())
+    let i = if jsonc.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+    let comma: Option<u64> = .None
+    while i < jsonc.len() {
+        let byte = jsonc.byte(i)
+        let next = if i + 1 < jsonc.len() { jsonc.byte(i + 1) } else { 0u8 }
+        if byte == 47 && next == 47 { while i < jsonc.len() && jsonc.byte(i) != 10 { i += 1 }; continue }
+        if byte == 47 && next == 42 { i += 2; while i + 1 < jsonc.len() && !(jsonc.byte(i) == 42 && jsonc.byte(i + 1) == 47) { i += 1 }; i += 2; continue }
+        if byte == 44 { comma = .Some(out.len()) } else if byte > 32 {
+            if (byte == 93 || byte == 125) && comma is .Some(at) { out[at] = 32 }
+            comma = .None
+        }
+        out.push(byte)
+        i += 1
+        if byte != 34 { continue }
+        while i < jsonc.len() && jsonc.byte(i) != 34 {
+            if jsonc.byte(i) == 92 && i + 1 < jsonc.len() { out.push(92); i += 1 }
+            out.push(jsonc.byte(i))
+            i += 1
+        }
+        if i < jsonc.len() { out.push(34); i += 1 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn Tsconfig.get(c: Tsconfig, name: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    for (key, value) in c.options { if key == name { found = .Some(value.clone()) } }
+    found
+}
+
+priv fn Tsconfig.text_of(c: Tsconfig, name: str, otherwise: str) -> str { match c.get(name) { .Some(v) => v.as_str() ?? otherwise, .None => otherwise.clone() } }
+
+priv fn Tsconfig.is_on(c: Tsconfig, name: str) -> bool { match c.get(name) { .Some(v) => v.as_bool() ?? false, .None => false } }
+
+/// `compilerOptions` as JSON, the last of each name.
+pub fn Tsconfig.encoded(c: Tsconfig) -> str {
+    let out = "{"
+    for i in 0..c.options.len() {
+        let (name, value) = c.options[i].clone()
+        let is_last = true
+        for j in i + 1..c.options.len() { if c.options[j].0 == name { is_last = false } }
+        if is_last { out = "${out}${if out == "{" { "" } else { "," }}${std.json.encode<str>(name)}:${std.json.encode<std.json.Value>(value)}" }
+    }
+    "${out}}"
+}
+
+/// The one of a file in `dir`, or `explicit`. Without a path if there is none.
+pub fn Tsconfigs.around(mut t: Tsconfigs, mut packages: Packages, dir: str, explicit: str) -> Tsconfig needs { std.sys.Fs } fails { Unresolved } {
+    if explicit != "" { return t.read(mut packages, explicit, 0)? }
+    if t.nearest.lookup(dir) is .Some(path) { return if path == "" { Tsconfig { path: "", options: [], base: dir.clone(), text: "" } } else { t.read(mut packages, path, 0)? } }
+    let at = dir.clone()
+    let found = ""
+    loop {
+        let path = std.path.join(at, "tsconfig.json")
+        if is_file(path) { found = path; break }
+        let up = std.path.parent(at) ?? at
+        if up == at { break }
+        at = up
+    }
+    t.nearest.insert(dir.clone(), found.clone())
+    if found == "" { Tsconfig { path: "", options: [], base: dir.clone(), text: "" } } else { t.read(mut packages, found, 0)? }
+}
+
+priv fn bad_config(path: str, why: str) -> Unresolved { Unresolved { code: "ERR_INVALID_TSCONFIG", message: "${path}: ${why}" } }
+
+priv fn Tsconfigs.read(mut t: Tsconfigs, mut packages: Packages, path: str, depth: u32) -> Tsconfig needs { std.sys.Fs } fails { Unresolved } {
+    if t.known.lookup(path) is .Some(known) { return known }
+    if depth > 16 { fail bad_config(path, "it extends itself") }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail bad_config(path, "cannot be read") }
+    let json = try { std.json.Value.parse(json_of(text))? } catch { _ => fail bad_config(path, "is no JSON") }
+    let dir = std.path.parent(path) ?? "/"
+    let made = Tsconfig { path: path.clone(), options: [], base: dir.clone(), text: "" }
+    let parents: Vec<str> = []
+    if (try json.get("extends")) is .Ok(of) {
+        if of.as_str() is .Some(one) { parents.push(one.clone()) } else { for i in 0..of.len() { if of.at_view(i) is .Some(one) { parents.push(one.as_str() ?? "") } } }
+    }
+    for parent in parents {
+        let file = if parent.starts_with(".") || parent.starts_with("/") {
+            let whole = std.path.normalize(std.path.join(dir, parent))
+            if whole.ends_with(".json") { whole } else { "${whole}.json" }
+        } else { packages.resolve(Query { specifier: parent.clone(), from: path.clone(), is_import: false, conditions: ["node", "require"], extensions: [".json"] })? }
+        let from = t.read(mut packages, file, depth + 1)?
+        for one in from.options { made.options.push(one.clone()) }
+        if from.get("paths") is .Some(_) { made.base = from.base }
+        made.text = "${made.text}${from.text}"
+    }
+    if (try json.get("compilerOptions")) is .Ok(.Object { keys, values }) {
+        for i in 0..keys.len() { made.options.push((keys.get(i).clone(), values.get(i).clone())) }
+        if made.get("baseUrl") is .Some(_) || made.get("paths") is .Some(_) {
+            let base = match (try json.get("compilerOptions")) { .Ok(own) => text_of(own, "baseUrl"), .Err(_) => "" }
+            made.base = std.path.normalize(std.path.join(dir, if base == "" { "." } else { base }))
+        }
+    }
+    made.text = "${made.text}${text}"
+    t.known.insert(path.clone(), made.clone())
+    made
+}
+
+/// One of the options alone.
+pub fn config_of(options: std.json.Value) -> Tsconfig {
+    let made = Tsconfig { path: "", options: [], base: "/", text: "" }
+    if options is .Object { keys, values } { for i in 0..keys.len() { made.options.push((keys.get(i).clone(), values.get(i).clone())) } }
+    made
+}
+
+/// How to read `file`, which is an ES module or not.
+pub fn Tsconfig.reading(c: Tsconfig, file: str, is_module: bool) -> ps.TsOptions {
+    let options = ps.ts_options()
+    let jsx = c.text_of("jsx", "react-jsx")
+    options.jsx = c.text_of("lang", file).ends_with("x")
+    options.classic = jsx == "react"
+    options.import_source = c.text_of("jsxImportSource", "react")
+    options.factory = c.text_of("jsxFactory", options.factory)
+    options.fragment = c.text_of("jsxFragmentFactory", options.fragment)
+    options.decorators = c.is_on("experimentalDecorators")
+    options.metadata = c.is_on("emitDecoratorMetadata")
+    options.verbatim = c.is_on("verbatimModuleSyntax")
+    options.module = is_module
+    options
+}
+
+/// The file for a path as TypeScript has it: without its ending, or with that of the JavaScript that would be made of it.
+priv fn typed_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    if is_file(path) { return .Some(path.clone()) }
+    for (written, typed) in [(".js", ".ts"), (".js", ".tsx"), (".jsx", ".tsx"), (".mjs", ".mts"), (".cjs", ".cts")] {
+        if path.ends_with(written) && is_file("${path[0..path.len() - written.len()]}${typed}") { return .Some("${path[0..path.len() - written.len()]}${typed}") }
+    }
+    for ending in [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", "/index.ts", "/index.tsx", "/index.js"] { if is_file("${path}${ending}") { return .Some("${path}${ending}") } }
+    .None
+}
+
+/// What TypeScript finds for `specifier` and Node does not: by its `paths`, and without endings. Empty for nothing.
+pub fn Tsconfigs.find(mut t: Tsconfigs, mut packages: Packages, specifier: str, dir: str, explicit: str) -> str needs { std.sys.Fs } fails { Unresolved } {
+    if specifier.starts_with("/") || specifier == "." || specifier == ".." || specifier.starts_with("./") || specifier.starts_with("../") {
+        return match typed_file(std.path.normalize(std.path.join(dir, specifier))) { .Some(found) => std.sys.Fs.resolve(found) ?? found, .None => "" }
+    }
+    let config = t.around(mut packages, dir, explicit)?
+    let .Some(.Object { keys, values }) = config.get("paths") else { return "" }
+    for i in 0..keys.len() {
+        let pattern: str = keys.get(i).clone()
+        let parts = pattern.split("*")
+        let start: str = parts[0].clone()
+        let end: str = if parts.len() > 1 { parts[1].clone() } else { "" }
+        if if parts.len() == 1 { specifier != pattern } else { !specifier.starts_with(start) || !specifier.ends_with(end) || specifier.len() < start.len() + end.len() } { continue }
+        let middle = specifier[start.len()..specifier.len() - end.len()].clone()
+        let targets = values.get(i).clone()
+        for j in 0..targets.len() {
+            let target = match targets.at_view(j) { .Some(one) => one.as_str() ?? "", .None => "" }
+            if typed_file(std.path.normalize(std.path.join(config.base, target.replace("*", middle)))) is .Some(found) { return std.sys.Fs.resolve(found) ?? found }
+        }
+    }
+    ""
+}

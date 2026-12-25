@@ -77,7 +77,7 @@ const _VmURL = URL;
 const _made: Record<string, () => Record<string, unknown>> = {
   "async_hooks": () => _ASYNC_HOOKS_MODULE as unknown as Record<string, unknown>,
   "internal/timers": () => ({ setTimeout, setInterval, clearTimeout, setRef: (id: number, on: boolean) => { __bless_system("ref", id, on); } }),
-  "internal/command": () => ({ loader: { VmURL: _VmURL, Module: _Module, exportsOf: _builtinExports, names: _builtinNames, formatOf: _formatOfCode, registerHooks: _registerHooks, syncBuiltins: _syncBuiltins, clearUncaught: (handler: ((e: unknown) => void) | null) => { _capture = handler; }, events: _events, cwd: () => _cwd, encode: _encode, decode: _decode, ports: _ports } }),
+  "internal/command": () => ({ loader: { clock: performance, VmURL: _VmURL, Module: _Module, exportsOf: _builtinExports, names: _builtinNames, formatOf: _formatOfCode, registerHooks: _registerHooks, syncBuiltins: _syncBuiltins, clearUncaught: (handler: ((e: unknown) => void) | null) => { _capture = handler; }, events: _events, cwd: () => _cwd, encode: _encode, decode: _decode, ports: _ports } }),
   "internal/host": () => ({
     sourceExpression: _sourceExpression,
     isInsidePackage: (stack: string) => _FRAME.exec(stack)?.[1].includes("/node_modules/") === true,
@@ -151,13 +151,14 @@ const _resolveImport = (specifier: string, from: string, conditions = _importCon
 };
 
 const _looksLikeModule = (source: string): boolean => /^\s*(?:import\b(?!\s*\()|export\b)|\bimport\.meta\b|^\s*(?:(?:const|let|var)\s[^=]+=\s*)?(?:for\s+)?await\b/m.test(source);
-const _isTypeScript = (path: string): boolean => /\.[mc]?ts$/.test(path);
+/// Whether it takes a compiler to run it.
+const _isTypeScript = (path: string): boolean => /\.(?:[mc]?ts|[jt]sx)$/.test(path);
 /// The JavaScript in a text. A first line that says what runs it is no code.
-const _toCode = (text: string, isTypeScript: boolean): string => {
+const _toCode = (text: string, path: string, isTypeScript = _isTypeScript(path), format = isTypeScript ? _askModule("format", path) : ""): string => {
   const code = text.replace(/^\uFEFF?#!/, "//");
-  return isTypeScript ? _askModule("strip", code) : code;
+  return isTypeScript ? _askModule("transform", code, path, format || (_looksLikeModule(code) ? "module" : "commonjs")) : code;
 };
-const _codeOf = (path: string): string => _toCode(_readFile(path), _isTypeScript(path));
+const _codeOf = (path: string): string => _toCode(_readFile(path), path);
 
 /// "module", "commonjs", "json", "wasm" or "addon". A `.js` file of which no package.json says what it is counts as a
 /// module if it is one and no program of the other kind.
@@ -231,7 +232,7 @@ const _loadUrl = (url: string, { format }: LoadContext): Loaded => {
   if (!url.startsWith("file:")) throw _wrongScheme(url);
   const path = _toPath(url.replace(/[?#].*$/, "")), text = _readFile(path);
   const found = format ?? _namedFormat(path);
-  return { format: found ?? _formatOf(path, () => _toCode(text, _isTypeScript(path))) + (_isTypeScript(path) ? "-typescript" : ""), source: Buffer.from(text) };
+  return { format: found ?? _formatOf(path, () => _toCode(text, path)) + (_isTypeScript(path) ? "-typescript" : ""), source: Buffer.from(text) };
 };
 const _unknownFormat = (format: string | undefined, url: string): Error =>
   Object.assign(new TypeError(`Unknown module format: ${format} for URL ${url}`), { code: "ERR_UNKNOWN_MODULE_FORMAT" });
@@ -246,7 +247,7 @@ const _codeAt = (url: string, file: string, context: LoadContext, last: (url: st
   const { format, source } = _loadWithHooks(url, context, last);
   const text = typeof source === "string" ? source : source ? new TextDecoder().decode(source as Uint8Array) : url.startsWith("node:") ? "" : _readFile(file);
   const isScript = /^(?:module|commonjs|typescript)/.test(format ?? "commonjs");
-  const code = isScript ? _toCode(text, (format ?? "").endsWith("typescript")) : text;
+  const code = isScript ? _toCode(text, file, (format ?? "").endsWith("typescript"), (format ?? "").replace(/-?typescript$/, "")) : text;
   return { format: format && format !== "typescript" ? format.replace(/-(?:typescript|sync)$/, "") : _formatOfCode(code, file), code };
 };
 
@@ -537,9 +538,16 @@ const _requireFor = (module: CommonModule): Require => {
 };
 
 /// The names that a file of CommonJS most likely exports, from its text: an `import` has to know them before it runs.
-/// One that is missed is found when somebody asks for it, which runs the file a little earlier.
-const _guessExports = (code: string): string[] => {
+const _guessExports = (code: string, path: string, seen = new Set<string>()): string[] => {
   const names = new Set<string>();
+  seen.add(path);
+  // All that another file has, as compilers of TypeScript write it.
+  for (const [, request] of code.matchAll(/(?:\b__export(?:Star)?\(|\bmodule\.exports\s*=\s*|\.\.\.)require\(\s*["']([^"']+)["']\s*\)/g)) {
+    try {
+      const from = _Module._resolveFilename(request, _moduleFor(path), false);
+      if (!seen.has(from) && /\.c?js$/.test(from)) for (const name of _guessExports(_readFile(from), from, seen)) names.add(name);
+    } catch { /* It says so itself when it runs. */ }
+  }
   for (const [, dot, quoted] of code.matchAll(/\bexports\s*(?:\.\s*([\w$]+)|\[\s*["']([^"']+)["']\s*\])\s*=(?!=)/g)) names.add(dot ?? quoted);
   for (const [, name] of code.matchAll(/\bdefineProperty\(\s*(?:module\.)?exports\s*,\s*["']([^"']+)["']/g)) names.add(name);
   const literal = /\bmodule\.exports\s*=\s*\{([^{}]*)\}/.exec(code)?.[1];
@@ -552,10 +560,11 @@ const _guessExports = (code: string): string[] => {
   return [...names];
 };
 
+const _has = (exports: unknown, name: string): boolean => exports !== null && exports !== undefined && name in Object(exports);
 /// A file of CommonJS for those that import it.
 const _commonModule = (path: string, code: string, url?: string): ModuleRecord => {
   const loaded = _Module._cache[path]?.loaded ? _Module._cache[path].exports : undefined;
-  const names = loaded && typeof loaded === "object" ? Object.keys(loaded).filter((name) => name !== "default") : _guessExports(code);
+  const names = loaded && typeof loaded === "object" ? Object.keys(loaded).filter((name) => name !== "default") : _guessExports(code, path);
   let exports: Record<string, unknown> | undefined;
   const run = (): Record<string, unknown> => {
     if (exports !== undefined) return exports;
@@ -568,12 +577,19 @@ const _commonModule = (path: string, code: string, url?: string): ModuleRecord =
     for (const name of names) set(name, valueOf(name));
     set("default", run());
     set("module.exports", run());
+    for (const name of promised) {
+      if (!_has(run(), name)) throw new SyntaxError(`The requested module '${url ?? _toUrl(path)}' does not provide an export named '${name}'`);
+      set(name, valueOf(name));
+    }
   });
-  record.late = (name) => {
-    const from = run();
-    if (from === null || from === undefined || !(name in Object(from))) return undefined;
+  // It must not run before those that are imported in front of it, so what it does not have is said when it has run.
+  const promised: string[] = [];
+  record.late = (name, isSure) => {
     const cells = __ps_cells(1) as Unit;
-    __ps_cell_set(cells, 0, from[name]);
+    if (isSure || exports !== undefined) {
+      if (!_has(run(), name)) return undefined;
+      __ps_cell_set(cells, 0, valueOf(name));
+    } else promised.push(name);
     record.names.set(name, [cells, 0]);
     return [cells, 0];
   };

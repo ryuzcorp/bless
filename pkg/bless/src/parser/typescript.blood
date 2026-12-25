@@ -28,6 +28,8 @@ priv struct TsSave {
     expr_allowed: bool
     erasure_len: u64
     no_dir_len: u64
+    insert_len: u64
+    name_len: u64
     failed: bool
 }
 
@@ -43,9 +45,14 @@ priv struct TsStripper {
     fail_msg: str
     fail_pos: u32
     depth: u32
+    /// Whether this is between the `?` and the `:` of a condition.
+    between: bool
+    /// Whether it writes JavaScript for what is more than a type, see `transform.blood`.
+    makes: bool
+    work: TsWork
 }
 
-priv fn ts_stripper_new(src: str) -> TsStripper {
+priv fn ts_stripper_new(src: str, options: Option<TsOptions>) -> TsStripper {
     TsStripper {
         src: src.clone(),
         lex: lex_new(src),
@@ -58,6 +65,9 @@ priv fn ts_stripper_new(src: str) -> TsStripper {
         fail_msg: "",
         fail_pos: 0u32,
         depth: 0u32,
+        between: false,
+        makes: options is .Some(_),
+        work: ts_work(options ?? ps.ts_options()),
     }
 }
 
@@ -73,6 +83,8 @@ priv fn ts_save(st: TsStripper) -> TsSave {
         expr_allowed: st.expr_allowed,
         erasure_len: st.erasures.len(),
         no_dir_len: st.no_dirs.len(),
+        insert_len: st.work.inserts.len(),
+        name_len: st.work.names.len(),
         failed: st.failed,
     }
 }
@@ -88,6 +100,8 @@ priv fn ts_restore(mut st: TsStripper, sv: TsSave) {
     st.expr_allowed = sv.expr_allowed
     st.erasures.truncate(sv.erasure_len)
     st.no_dirs.truncate(sv.no_dir_len)
+    st.work.inserts.truncate(sv.insert_len)
+    st.work.names.truncate(sv.name_len)
     st.failed = sv.failed
 }
 
@@ -161,6 +175,7 @@ priv fn ts_advance(mut st: TsStripper) -> Token {
     let t: Token = lex_next(mut st.lex)
     st.prev_end = t.end
     st.expr_allowed = ts_expr_allowed_after(t.kind)
+    if st.makes && t.kind == TOK_IDENT { st.work.names.push((t.start, t.end)) }
     t
 }
 
@@ -428,15 +443,26 @@ priv fn ts_is_fn_type_start(mut st: TsStripper) -> bool {
         return false
     }
     if st.lex.cur.kind == TOK_LPAREN {
-        if ts_skip_balanced(mut st, TOK_LPAREN) && st.lex.cur.kind == TOK_ARROW {
-            ts_restore(mut st, sv)
-            return true
-        }
+        let is_it = ts_begins_parameters(mut st)
         ts_restore(mut st, sv)
-        return false
+        return is_it
     }
     ts_restore(mut st, sv)
     false
+}
+
+/// Whether `(` begins the parameters of a function type. `(() => T) => x` is a type in brackets, and what an arrow
+/// function with that type returns.
+priv fn ts_begins_parameters(mut st: TsStripper) -> bool {
+    let _ = ts_advance(mut st)
+    let k = st.lex.cur.kind
+    if k == TOK_RPAREN || k == TOK_ELLIPSIS { return true }
+    if k == TOK_LBRACE || k == TOK_LBRACKET { if !ts_skip_balanced(mut st, k) { return false } } else if lex_tok_is_ident_like(k) { let _ = ts_advance(mut st) } else { return false }
+    let next = st.lex.cur.kind
+    if next == TOK_COLON || next == TOK_COMMA || next == TOK_QUESTION || next == TOK_EQ { return true }
+    if next != TOK_RPAREN { return false }
+    let _ = ts_advance(mut st)
+    st.lex.cur.kind == TOK_ARROW
 }
 
 priv fn ts_skip_type(mut st: TsStripper) -> bool {
@@ -640,7 +666,7 @@ priv fn ts_skip_type_alias(mut st: TsStripper) -> bool {
     // Assumes `type` is current token
     let _ = ts_advance(mut st) // `type`
     if !lex_tok_is_ident_like(st.lex.cur.kind) { return false }
-    let _ = ts_advance(mut st) // name
+    st.work.types.push(ts_advance(mut st).str_val.clone())
     if ts_is_lt(st) {
         if !ts_skip_type_params(mut st) { return false }
     }
@@ -655,7 +681,7 @@ priv fn ts_skip_interface(mut st: TsStripper) -> bool {
     // Assumes `interface` is current token
     let _ = ts_advance(mut st) // `interface`
     if !lex_tok_is_ident_like(st.lex.cur.kind) { return false }
-    let _ = ts_advance(mut st) // name
+    st.work.types.push(ts_advance(mut st).str_val.clone())
     if ts_is_lt(st) {
         if !ts_skip_type_params(mut st) { return false }
     }
@@ -749,7 +775,8 @@ priv fn ts_skip_ambient_stmt(mut st: TsStripper) -> bool {
         if lex_tok_is_ident_like(st.lex.cur.kind) { let _ = ts_advance(mut st) }
         if ts_is_lt(st) { let _ = ts_skip_type_params(mut st) }
         while st.lex.cur.kind != TOK_LBRACE && st.lex.cur.kind != TOK_EOF {
-            let _ = ts_advance(mut st)
+            // `extends Base<{}>` has braces of its own.
+            if ts_is_lt(st) { if !ts_skip_type_args(mut st, false) { return false } } else { let _ = ts_advance(mut st) }
         }
         return ts_skip_balanced(mut st, TOK_LBRACE)
     }
@@ -933,10 +960,15 @@ priv fn ts_strip_params(mut st: TsStripper, is_ctor: bool) -> bool {
     if st.lex.cur.kind != TOK_LPAREN { return false }
     let _ = ts_advance(mut st)
     let first: bool = true
+    let properties: Vec<str> = []
+    let decorators: Vec<str> = []
+    let types: Vec<str> = []
     while st.lex.cur.kind != TOK_RPAREN && st.lex.cur.kind != TOK_EOF && !st.failed {
         if ts_is_at_decorator(st) {
-            ts_unsupported(mut st, "Decorators are not supported.", st.lex.cur.start)
-            return false
+            let before = std.mem.replace(mut st.work.decorators, [])
+            ts_decorators(mut st)
+            if st.failed { return false }
+            for one in std.mem.replace(mut st.work.decorators, before) { decorators.push("__param(${types.len()}, ${one})") }
         }
         // Check `this: Type` parameter (only valid as first parameter)
         if first && st.lex.cur.kind == TOK_KW_THIS {
@@ -961,18 +993,27 @@ priv fn ts_strip_params(mut st: TsStripper, is_ctor: bool) -> bool {
         }
         first = false
         // Check constructor parameter properties (`public`/`private`/`protected`/`readonly`/`override`)
-        if is_ctor && (ts_is_ctx(st, "public") || ts_is_ctx(st, "private") || ts_is_ctx(st, "protected")
+        let is_property = false
+        while is_ctor && (ts_is_ctx(st, "public") || ts_is_ctx(st, "private") || ts_is_ctx(st, "protected")
             || ts_is_ctx(st, "readonly") || ts_is_ctx(st, "override")) {
             let sv: TsSave = ts_save(st)
             let mpos: u32 = st.lex.cur.start
             let _ = ts_advance(mut st)
             if st.lex.cur.kind != TOK_COMMA && st.lex.cur.kind != TOK_RPAREN
                 && st.lex.cur.kind != TOK_COLON && st.lex.cur.kind != TOK_EQ && st.lex.cur.kind != TOK_QUESTION {
-                ts_unsupported(mut st, "TypeScript parameter properties are not supported.", mpos)
-                return false
+                if !st.makes {
+                    ts_unsupported(mut st, "TypeScript parameter properties are not supported.", mpos)
+                    return false
+                }
+                is_property = true
+                ts_erase(mut st, mpos, st.prev_end)
+                continue
             }
             ts_restore(mut st, sv)
+            break
         }
+        st.work.last_type = ""
+        let is_rest = st.lex.cur.kind == TOK_ELLIPSIS
         if st.lex.cur.kind == TOK_ELLIPSIS {
             let _ = ts_advance(mut st)
         }
@@ -982,7 +1023,8 @@ priv fn ts_strip_params(mut st: TsStripper, is_ctor: bool) -> bool {
         } else if st.lex.cur.kind == TOK_LBRACKET {
             ts_strip_binding_arr(mut st)
         } else if lex_tok_is_ident_like(st.lex.cur.kind) {
-            let _ = ts_advance(mut st)
+            let name = ts_advance(mut st).str_val.clone()
+            if is_property { properties.push(name) }
         } else {
             return false
         }
@@ -1001,7 +1043,9 @@ priv fn ts_strip_params(mut st: TsStripper, is_ctor: bool) -> bool {
                 return false
             }
             ts_erase(mut st, c_start, st.prev_end)
+            if st.work.options.metadata { st.work.last_type = ts_source(st, c_start + 1, st.prev_end).clone() }
         }
+        types.push(if is_rest { ts_element_type(st.work.last_type) } else { st.work.last_type.clone() })
         // Default value `= expr`
         if st.lex.cur.kind == TOK_EQ {
             let _ = ts_advance(mut st)
@@ -1015,9 +1059,36 @@ priv fn ts_strip_params(mut st: TsStripper, is_ctor: bool) -> bool {
     }
     if st.lex.cur.kind == TOK_RPAREN {
         let _ = ts_advance(mut st)
+        st.work.properties = properties
+        st.work.parameter_decorators = decorators
+        st.work.parameter_types = types
         return true
     }
     false
+}
+
+/// `(a, ...b)` of a call, which is the current token.
+priv fn ts_strip_arguments(mut st: TsStripper) {
+    let _ = ts_advance(mut st)
+    while st.lex.cur.kind != TOK_RPAREN && st.lex.cur.kind != TOK_EOF && !st.failed {
+        if st.lex.cur.kind == TOK_ELLIPSIS { let _ = ts_advance(mut st) }
+        let _ = ts_strip_expr(mut st, true, false)
+        if st.lex.cur.kind == TOK_COMMA { let _ = ts_advance(mut st) } else { break }
+    }
+    if st.lex.cur.kind == TOK_RPAREN { let _ = ts_advance(mut st) }
+}
+
+/// What a name is given, whose own names are not bound here.
+priv fn ts_strip_initial(mut st: TsStripper) {
+    let bound = st.work.bound.len()
+    let _ = ts_strip_expr(mut st, true, false)
+    st.work.bound.truncate(bound)
+}
+
+/// Reads a name that is bound here.
+priv fn ts_bind(mut st: TsStripper) {
+    let name = ts_advance(mut st).str_val.clone()
+    if st.makes { st.work.bound.push(name.clone()); st.work.values.push(name) }
 }
 
 priv fn ts_strip_binding_obj(mut st: TsStripper) {
@@ -1025,14 +1096,15 @@ priv fn ts_strip_binding_obj(mut st: TsStripper) {
     while st.lex.cur.kind != TOK_RBRACE && st.lex.cur.kind != TOK_EOF && !st.failed {
         if st.lex.cur.kind == TOK_ELLIPSIS {
             let _ = ts_advance(mut st)
-            if lex_tok_is_ident_like(st.lex.cur.kind) { let _ = ts_advance(mut st) }
+            if lex_tok_is_ident_like(st.lex.cur.kind) { ts_bind(mut st) }
         } else {
             if st.lex.cur.kind == TOK_LBRACKET {
                 let _ = ts_advance(mut st)
                 let _ = ts_strip_expr(mut st, false, false)
                 if st.lex.cur.kind == TOK_RBRACKET { let _ = ts_advance(mut st) }
             } else {
-                let _ = ts_advance(mut st)
+                let key = ts_advance(mut st)
+                if st.lex.cur.kind != TOK_COLON && st.makes { st.work.bound.push(key.str_val.clone()); st.work.values.push(key.str_val.clone()) }
             }
             if st.lex.cur.kind == TOK_COLON {
                 let _ = ts_advance(mut st)
@@ -1041,12 +1113,12 @@ priv fn ts_strip_binding_obj(mut st: TsStripper) {
                 } else if st.lex.cur.kind == TOK_LBRACKET {
                     ts_strip_binding_arr(mut st)
                 } else if lex_tok_is_ident_like(st.lex.cur.kind) {
-                    let _ = ts_advance(mut st)
+                    ts_bind(mut st)
                 }
             }
             if st.lex.cur.kind == TOK_EQ {
                 let _ = ts_advance(mut st)
-                let _ = ts_strip_expr(mut st, true, false)
+                ts_strip_initial(mut st)
             }
         }
         if st.lex.cur.kind == TOK_COMMA { let _ = ts_advance(mut st) } else { break }
@@ -1067,13 +1139,13 @@ priv fn ts_strip_binding_arr(mut st: TsStripper) {
         } else if st.lex.cur.kind == TOK_LBRACKET {
             ts_strip_binding_arr(mut st)
         } else if lex_tok_is_ident_like(st.lex.cur.kind) {
-            let _ = ts_advance(mut st)
+            ts_bind(mut st)
         } else {
             break
         }
         if st.lex.cur.kind == TOK_EQ {
             let _ = ts_advance(mut st)
-            let _ = ts_strip_expr(mut st, true, false)
+            ts_strip_initial(mut st)
         }
         if st.lex.cur.kind == TOK_COMMA { let _ = ts_advance(mut st) } else { break }
     }
@@ -1090,11 +1162,25 @@ priv fn ts_is_class_member_start(k: u8) -> bool {
 }
 
 /// Strips a class declaration or expression starting at `class`.
-priv fn ts_strip_class(mut st: TsStripper) {
+priv fn ts_strip_class(mut st: TsStripper, is_stmt: bool) {
+    let decorators = std.mem.replace(mut st.work.decorators, [])
+    let erasures = st.erasures.len()
+    let class_at = st.lex.cur.start
     let _ = ts_advance(mut st) // `class`
+    let name = ""
+    let name_at = st.lex.cur.start
     if lex_tok_is_ident_like(st.lex.cur.kind) && st.lex.cur.kind != TOK_KW_EXTENDS && !ts_is_ctx(st, "implements") {
-        let _ = ts_advance(mut st)
+        name = ts_advance(mut st).str_val.clone()
+        if st.makes && is_stmt { let _ = ts_declare(mut st, name) }
     }
+    // The only declaration without one is that of `export default`.
+    let is_named = name != ""
+    if !is_named && is_stmt { name = "default_1" }
+    let name_end = st.prev_end
+    let names = st.work.names.len()
+    let instance_calls: Vec<str> = []
+    let static_calls: Vec<str> = []
+    let is_derived = false
     if ts_is_lt(st) {
         let tp_start: u32 = st.lex.cur.start
         if ts_skip_type_params(mut st) {
@@ -1102,6 +1188,7 @@ priv fn ts_strip_class(mut st: TsStripper) {
         }
     }
     if st.lex.cur.kind == TOK_KW_EXTENDS {
+        is_derived = true
         let _ = ts_advance(mut st)
         // Heritage expression (stop before `{` or `implements`)
         let _ = ts_strip_expr(mut st, false, true)
@@ -1119,15 +1206,18 @@ priv fn ts_strip_class(mut st: TsStripper) {
     }
     if st.lex.cur.kind != TOK_LBRACE { return }
     let _ = ts_advance(mut st) // `{`
+    let body = st.prev_end
+    let first = st.work.inserts.len()
     while st.lex.cur.kind != TOK_RBRACE && st.lex.cur.kind != TOK_EOF && !st.failed {
         if st.lex.cur.kind == TOK_SEMI {
             let _ = ts_advance(mut st)
             continue
         }
-        if ts_is_at_decorator(st) {
-            ts_unsupported(mut st, "Decorators are not supported.", st.lex.cur.start)
-            return
-        }
+        ts_decorators(mut st)
+        if st.failed { return }
+        let own_decorators = std.mem.replace(mut st.work.decorators, [])
+        let key = ""
+        let accessor = ""
         let mem_start: u32 = st.lex.cur.start
         let is_static: bool = false
         let is_erased_member: bool = false
@@ -1187,9 +1277,10 @@ priv fn ts_strip_class(mut st: TsStripper) {
         let is_ctor: bool = false
         if (ts_is_ctx(st, "async") || ts_is_ctx(st, "get") || ts_is_ctx(st, "set")) {
             let sv_m: TsSave = ts_save(st)
-            let _ = ts_advance(mut st)
+            accessor = ts_advance(mut st).str_val.clone()
             if ts_has_lb(st) || !ts_is_class_member_start(st.lex.cur.kind) {
                 ts_restore(mut st, sv_m)
+                accessor = ""
             }
         }
         if st.lex.cur.kind == TOK_STAR {
@@ -1198,13 +1289,16 @@ priv fn ts_strip_class(mut st: TsStripper) {
         // Member key
         if st.lex.cur.kind == TOK_LBRACKET {
             let _ = ts_advance(mut st)
+            let from = st.lex.cur.start
             let _ = ts_strip_expr(mut st, false, false)
+            key = ts_source(st, from, st.prev_end).clone()
             if st.lex.cur.kind == TOK_RBRACKET { let _ = ts_advance(mut st) }
         } else if lex_tok_is_ident_like(st.lex.cur.kind) || st.lex.cur.kind == TOK_PRIVATE || st.lex.cur.kind == TOK_STR || st.lex.cur.kind == TOK_NUM || st.lex.cur.kind == TOK_BIGINT {
             if !is_static && st.lex.cur.kind == TOK_IDENT && st.lex.cur.str_val == "constructor" {
                 is_ctor = true
             }
-            let _ = ts_advance(mut st)
+            let token = ts_advance(mut st)
+            key = if lex_tok_is_ident_like(token.kind) { ts_quoted(token.str_val) } else { ts_source(st, token.start, token.end).clone() }
         } else {
             // Skip unknown token to avoid infinite loop
             let _ = ts_advance(mut st)
@@ -1225,6 +1319,10 @@ priv fn ts_strip_class(mut st: TsStripper) {
         // Method / constructor
         if st.lex.cur.kind == TOK_LPAREN {
             if !ts_strip_params(mut st, is_ctor) { return }
+            let properties = std.mem.replace(mut st.work.properties, [])
+            let types = std.mem.replace(mut st.work.parameter_types, [])
+            for one in std.mem.replace(mut st.work.parameter_decorators, []) { own_decorators.push(one.clone()) }
+            let returns = "void"
             if st.lex.cur.kind == TOK_COLON {
                 let rt_s: u32 = st.lex.cur.start
                 let _ = ts_advance(mut st)
@@ -1233,9 +1331,22 @@ priv fn ts_strip_class(mut st: TsStripper) {
                     return
                 }
                 ts_erase(mut st, rt_s, st.prev_end)
+                returns = ts_source(st, rt_s + 1, st.prev_end).clone()
             }
             if st.lex.cur.kind == TOK_LBRACE && !is_erased_member {
-                ts_strip_block(mut st)
+                let is_accessor = accessor == "get" || accessor == "set"
+                if st.work.options.metadata && (!own_decorators.is_empty() || is_ctor && !decorators.is_empty()) {
+                    if !is_ctor { own_decorators.push(ts_metadata("type", if accessor == "get" { ts_type_value(mut st, returns) } else if is_accessor && types.len() > 0 { ts_type_value(mut st, types[0]) } else { "Function" })) }
+                    own_decorators.push(ts_metadata("paramtypes", ts_types_value(mut st, types)))
+                    if !is_ctor && !is_accessor { own_decorators.push(ts_metadata("returntype", if returns.starts_with("void") || returns.starts_with(" void") { "void 0" } else { ts_type_value(mut st, returns) })) }
+                }
+                if is_ctor {
+                    for one in own_decorators { decorators.push(one.clone()) }
+                    ts_constructor(mut st, properties, is_derived, body)
+                } else {
+                    ts_strip_block(mut st)
+                    if !own_decorators.is_empty() { let call = ts_member_call(name, key, is_static, false, own_decorators); if is_static { static_calls.push(call) } else { instance_calls.push(call) } }
+                }
             } else {
                 // Body-less overload / abstract method signature: erase whole member!
                 ts_eat_semi_opt(mut st)
@@ -1244,25 +1355,57 @@ priv fn ts_strip_class(mut st: TsStripper) {
             continue
         }
         // Class field: optional `: Type` and optional `= init`
+        let key_end = st.prev_end
+        let has_type = false
         if st.lex.cur.kind == TOK_COLON {
             let ta_s: u32 = st.lex.cur.start
             let _ = ts_advance(mut st)
-            if !ts_skip_type(mut st) {
+            if !ts_skip_type_or_predicate(mut st) {
                 ts_parse_err(mut st, "Invalid field type annotation", ta_s)
                 return
             }
             ts_erase(mut st, ta_s, st.prev_end)
+            has_type = true
+            if st.work.options.metadata && !own_decorators.is_empty() { let type = ts_source(st, ta_s + 1, st.prev_end).clone(); own_decorators.push(ts_metadata("type", ts_type_value(mut st, type))) }
         }
+        if !has_type && st.work.options.metadata && !own_decorators.is_empty() { own_decorators.push(ts_metadata("type", "Object")) }
+        if !own_decorators.is_empty() { let call = ts_member_call(name, key, is_static, true, own_decorators); if is_static { static_calls.push(call) } else { instance_calls.push(call) } }
         if st.lex.cur.kind == TOK_EQ {
             let _ = ts_advance(mut st)
             let _ = ts_strip_expr(mut st, false, false)
         }
+        // What comes next may go on with it, now that its type does not end it.
+        if st.makes && st.lex.cur.kind != TOK_SEMI && !is_erased_member && (st.prev_end != key_end || ts_is_at_decorator(st)) { let _ = ts_insert(mut st, st.prev_end, ";") }
         ts_eat_semi_opt(mut st)
         if is_erased_member {
             ts_erase(mut st, mem_start, st.prev_end)
         }
     }
     if st.lex.cur.kind == TOK_RBRACE { let _ = ts_advance(mut st) }
+    let calls = ""
+    for one in instance_calls { calls = "${calls}${one}" }
+    for one in static_calls { calls = "${calls}${one}" }
+    if calls == "" && decorators.is_empty() { st.work.class_name = ""; return }
+    if !is_stmt { ts_unsupported(mut st, "Decorators need a class that is a statement of its own.", class_at); return }
+    if !is_named { let _ = ts_insert(mut st, class_at + 5, " ${name}") }
+    if !decorators.is_empty() {
+        let all = ""
+        for one in decorators { all = "${all}${if all == "" { "" } else { ", " }}${one}" }
+        // What the class says of itself is what the decorators make of it.
+        let is_read = false
+        for i in names..st.work.names.len() {
+            let (from, to) = st.work.names[i]
+            if ts_source(st, from, to) == name && ts_is_kept(st, from, erasures) && !ts_is_property(st.src, from.to_u64(), to.to_u64()) { is_read = true }
+        }
+        if is_read && is_named {
+            ts_erase(mut st, name_at, name_end)
+            st.work.inserts.insert(first, TsInsert { at: body, text: " static { ${name} = this; }" }) ?? ()
+            let _ = ts_insert(mut st, class_at, "let ${name}; ${name} = ")
+        } else { let _ = ts_insert(mut st, class_at, "let ${name} = ") }
+        calls = ";${calls} ${name} = __decorate([${all}], ${name});"
+    }
+    let _ = ts_insert(mut st, st.prev_end, calls)
+    st.work.class_name = if decorators.is_empty() { "" } else { name }
 }
 
 // ---------------------------------------------------------------------------
@@ -1273,6 +1416,7 @@ priv fn ts_strip_block(mut st: TsStripper) {
     if st.lex.cur.kind != TOK_LBRACE { return }
     if !ts_enter_depth(mut st) { return }
     let _ = ts_advance(mut st) // `{`
+    st.work.scopes.push([])
     while st.lex.cur.kind != TOK_RBRACE && st.lex.cur.kind != TOK_EOF && !st.failed {
         let before: u32 = st.lex.cur.start
         ts_strip_stmt(mut st, false)
@@ -1280,6 +1424,7 @@ priv fn ts_strip_block(mut st: TsStripper) {
             let _ = ts_advance(mut st)
         }
     }
+    let _ = st.work.scopes.pop() ?? []
     if st.lex.cur.kind == TOK_RBRACE { let _ = ts_advance(mut st) }
     ts_leave_depth(mut st)
 }
@@ -1290,7 +1435,8 @@ priv fn ts_strip_function(mut st: TsStripper, stmt_start: u32, is_stmt: bool) {
     if st.lex.cur.kind != TOK_KW_FUNCTION { return }
     let _ = ts_advance(mut st) // `function`
     if st.lex.cur.kind == TOK_STAR { let _ = ts_advance(mut st) }
-    if lex_tok_is_ident_like(st.lex.cur.kind) { let _ = ts_advance(mut st) }
+    let name = ""
+    if lex_tok_is_ident_like(st.lex.cur.kind) { name = ts_advance(mut st).str_val.clone() }
     if ts_is_lt(st) {
         let tp_s: u32 = st.lex.cur.start
         if ts_skip_type_params(mut st) {
@@ -1311,6 +1457,7 @@ priv fn ts_strip_function(mut st: TsStripper, stmt_start: u32, is_stmt: bool) {
     }
     if st.lex.cur.kind == TOK_LBRACE {
         ts_strip_block(mut st)
+        if is_stmt { let _ = ts_declare(mut st, name) }
     } else if is_stmt {
         // Function overload signature (no `{`): erase entire signature + optional `;`!
         ts_eat_semi_opt(mut st)
@@ -1320,7 +1467,7 @@ priv fn ts_strip_function(mut st: TsStripper, stmt_start: u32, is_stmt: bool) {
 
 /// Strips named specifiers `{ type A, B, type C as D }`: erases type-only specifiers and returns
 /// `true` if ALL specifiers were type-only (or empty when `any_type` was true).
-priv fn ts_strip_named_specifiers(mut st: TsStripper) -> bool {
+priv fn ts_strip_named_specifiers(mut st: TsStripper, is_import: bool) -> bool {
     if st.lex.cur.kind != TOK_LBRACE { return false }
     let _ = ts_advance(mut st) // `{`
     let kept: u32 = 0u32
@@ -1353,13 +1500,15 @@ priv fn ts_strip_named_specifiers(mut st: TsStripper) -> bool {
             if !is_type_spec { ts_restore(mut st, sv) }
         }
         // Specifier name [as alias]
+        let local = ""
         if lex_tok_is_ident_like(st.lex.cur.kind) || st.lex.cur.kind == TOK_STR {
-            let _ = ts_advance(mut st)
+            local = ts_advance(mut st).str_val.clone()
         }
         if ts_is_ctx(st, "as") {
             let _ = ts_advance(mut st)
             if lex_tok_is_ident_like(st.lex.cur.kind) || st.lex.cur.kind == TOK_STR {
-                let _ = ts_advance(mut st)
+                let alias = ts_advance(mut st).str_val.clone()
+                if is_import { local = alias }
             }
         }
         let spec_e: u32 = st.prev_end
@@ -1386,6 +1535,7 @@ priv fn ts_strip_named_specifiers(mut st: TsStripper) -> bool {
                 }
             }
         } else {
+            if st.makes { st.work.exported.push(TsImported { name: local, lo: spec_s, hi: if had_comma { comma_e } else { spec_e } }) }
             kept = kept + 1u32
             has_last_comma = had_comma
             last_kept_comma_s = comma_s
@@ -1397,6 +1547,7 @@ priv fn ts_strip_named_specifiers(mut st: TsStripper) -> bool {
 }
 
 priv fn ts_strip_import(mut st: TsStripper, stmt_start: u32) {
+    if st.makes && ts_import_equals(mut st, stmt_start, .None) { return }
     let _ = ts_advance(mut st) // `import`
     // Dynamic `import(...)` expression statement
     if st.lex.cur.kind == TOK_LPAREN || st.lex.cur.kind == TOK_DOT {
@@ -1415,6 +1566,13 @@ priv fn ts_strip_import(mut st: TsStripper, stmt_start: u32) {
         }
         let is_import_type: bool = st.lex.cur.kind == TOK_LBRACE || st.lex.cur.kind == TOK_STAR
             || (lex_tok_is_ident_like(st.lex.cur.kind) && !ts_is_ctx(st, "from"))
+        if ts_is_ctx(st, "from") {
+            // `import type from from "x"` imports a type named `from`.
+            let before: TsSave = ts_save(st)
+            let _ = ts_advance(mut st)
+            is_import_type = ts_is_ctx(st, "from")
+            ts_restore(mut st, before)
+        }
         if is_import_type {
             // Check `import type X = ...`
             if lex_tok_is_ident_like(st.lex.cur.kind) {
@@ -1465,23 +1623,31 @@ priv fn ts_strip_import(mut st: TsStripper, stmt_start: u32) {
     // Normal import: possibly with default binding + `{ type A, ... }`
     let has_default: bool = false
     let comma_before_brace: u32 = 0u32
+    let default: Option<TsImported> = .None
+    let space: Option<str> = .None
+    let named: Vec<TsImported> = []
     if lex_tok_is_ident_like(st.lex.cur.kind) {
         has_default = true
-        let _ = ts_advance(mut st)
+        let token = ts_advance(mut st)
         if st.lex.cur.kind == TOK_COMMA {
             comma_before_brace = st.lex.cur.start
             let _ = ts_advance(mut st)
         }
+        default = .Some(TsImported { name: token.str_val.clone(), lo: token.start, hi: st.prev_end })
     }
     let all_type_named: bool = false
+    let brace_start: u32 = st.lex.cur.start
     let brace_end: u32 = 0u32
     if st.lex.cur.kind == TOK_LBRACE {
-        all_type_named = ts_strip_named_specifiers(mut st)
+        let before = std.mem.replace(mut st.work.exported, [])
+        all_type_named = ts_strip_named_specifiers(mut st, true)
+        named = std.mem.replace(mut st.work.exported, before)
         brace_end = st.prev_end
     } else if st.lex.cur.kind == TOK_STAR {
         let _ = ts_advance(mut st)
         if ts_is_ctx(st, "as") { let _ = ts_advance(mut st) }
-        if lex_tok_is_ident_like(st.lex.cur.kind) { let _ = ts_advance(mut st) }
+        if lex_tok_is_ident_like(st.lex.cur.kind) { space = .Some(ts_advance(mut st).str_val.clone()) }
+        brace_end = st.prev_end
     }
     if ts_is_ctx(st, "from") { let _ = ts_advance(mut st) }
     if st.lex.cur.kind == TOK_STR { let _ = ts_advance(mut st) }
@@ -1495,6 +1661,15 @@ priv fn ts_strip_import(mut st: TsStripper, stmt_start: u32) {
         }
     }
     ts_eat_semi_opt(mut st)
+    // One without names is there for what it does.
+    if st.makes && !all_type_named && (has_default || space is .Some(_) || brace_end > 0) {
+        for one in named { st.work.values.push(one.name.clone()) }
+        if default is .Some(one) { st.work.values.push(one.name.clone()) }
+        if space is .Some(name) { st.work.values.push(name.clone()) }
+        st.work.imports.push(TsImport { lo: stmt_start, hi: st.prev_end, default, named, space, braces: (brace_start, brace_end), insert: .None })
+    } else if st.makes && all_type_named && default is .Some(one) {
+        st.work.imports.push(TsImport { lo: stmt_start, hi: st.prev_end, default: .Some(one), named: [], space: .None, braces: (brace_start, brace_end), insert: .None })
+    }
     if all_type_named {
         if has_default {
             ts_erase(mut st, comma_before_brace, brace_end)
@@ -1507,13 +1682,11 @@ priv fn ts_strip_import(mut st: TsStripper, stmt_start: u32) {
 priv fn ts_strip_export(mut st: TsStripper, stmt_start: u32, top_level: bool) {
     let _ = ts_advance(mut st) // `export`
     if st.lex.cur.kind == TOK_EQ {
-        ts_unsupported(mut st, "TypeScript export = is not supported.", stmt_start)
+        if st.makes { ts_export_equals(mut st, stmt_start) } else { ts_unsupported(mut st, "TypeScript export = is not supported.", stmt_start) }
         return
     }
-    if ts_is_at_decorator(st) {
-        ts_unsupported(mut st, "Decorators are not supported.", st.lex.cur.start)
-        return
-    }
+    ts_decorators(mut st)
+    if st.failed || st.makes && st.lex.cur.kind == TOK_KW_IMPORT && ts_import_equals(mut st, st.lex.cur.start, .Some(stmt_start)) { return }
     // `#407`: `export import A = ...` / `export import type A = ...` -> UnsupportedSyntax!
     if st.lex.cur.kind == TOK_KW_IMPORT {
         let sv: TsSave = ts_save(st)
@@ -1566,31 +1739,36 @@ priv fn ts_strip_export(mut st: TsStripper, stmt_start: u32, top_level: bool) {
             let abs_tok: Token = ts_advance(mut st)
             if !ts_has_lb(st) && st.lex.cur.kind == TOK_KW_CLASS {
                 ts_erase(mut st, abs_tok.start, abs_tok.end)
-                ts_strip_class(mut st)
+                ts_export_class(mut st, stmt_start, true)
                 return
             }
             ts_restore(mut st, sv)
         } else if st.lex.cur.kind == TOK_KW_CLASS {
-            ts_strip_class(mut st)
+            ts_export_class(mut st, stmt_start, true)
             return
         } else if st.lex.cur.kind == TOK_KW_FUNCTION || ts_is_ctx(st, "async") {
             ts_strip_function(mut st, stmt_start, true)
             return
         } else {
+            let at = st.lex.cur.clone()
             let _ = ts_strip_expr(mut st, false, false)
+            let is_name = at.kind == TOK_IDENT && st.prev_end == at.end
             ts_eat_semi_opt(mut st)
+            // It may be that of a type.
+            if is_name && st.makes { st.work.exported.push(TsImported { name: at.str_val.clone(), lo: stmt_start, hi: st.prev_end }) }
             return
         }
     }
     if ts_is_ctx(st, "enum") {
-        ts_unsupported(mut st, "TypeScript enums are not supported.", st.lex.cur.start)
+        ts_export_enum(mut st, stmt_start)
         return
     }
     if st.lex.cur.kind == TOK_KW_CONST {
         let sv: TsSave = ts_save(st)
         let _ = ts_advance(mut st)
         if !ts_has_lb(st) && ts_is_ctx(st, "enum") {
-            ts_unsupported(mut st, "TypeScript enums are not supported.", sv.lex_cur.start)
+            ts_restore(mut st, sv)
+            ts_export_enum(mut st, stmt_start)
             return
         }
         ts_restore(mut st, sv)
@@ -1622,7 +1800,7 @@ priv fn ts_strip_export(mut st: TsStripper, stmt_start: u32, top_level: bool) {
                 let _ = ts_advance(mut st)
                 if ts_is_ctx(st, "as") {
                     let _ = ts_advance(mut st)
-                    if lex_tok_is_ident_like(st.lex.cur.kind) { let _ = ts_advance(mut st) }
+                    if lex_tok_is_ident_like(st.lex.cur.kind) || st.lex.cur.kind == TOK_STR { let _ = ts_advance(mut st) }
                 }
             }
             if ts_is_ctx(st, "from") {
@@ -1667,8 +1845,11 @@ priv fn ts_strip_export(mut st: TsStripper, stmt_start: u32, top_level: bool) {
         return
     }
     if st.lex.cur.kind == TOK_LBRACE {
-        let all_type: bool = ts_strip_named_specifiers(mut st)
+        let known = st.work.exported.len()
+        let all_type: bool = ts_strip_named_specifiers(mut st, false)
         if ts_is_ctx(st, "from") {
+            // They are not names of this file.
+            st.work.exported.truncate(known)
             let _ = ts_advance(mut st)
             if st.lex.cur.kind == TOK_STR { let _ = ts_advance(mut st) }
         }
@@ -1691,12 +1872,12 @@ priv fn ts_strip_export(mut st: TsStripper, stmt_start: u32, top_level: bool) {
         let abs_tok: Token = ts_advance(mut st)
         if !ts_has_lb(st) && st.lex.cur.kind == TOK_KW_CLASS {
             ts_erase(mut st, abs_tok.start, abs_tok.end)
-            ts_strip_class(mut st)
+            ts_export_class(mut st, stmt_start, false)
             return
         }
     }
     if st.lex.cur.kind == TOK_KW_CLASS {
-        ts_strip_class(mut st)
+        ts_export_class(mut st, stmt_start, false)
         return
     }
     if st.lex.cur.kind == TOK_KW_FUNCTION || ts_is_ctx(st, "async") {
@@ -1723,7 +1904,35 @@ priv fn ts_strip_export(mut st: TsStripper, stmt_start: u32, top_level: bool) {
     ts_eat_semi_opt(mut st)
 }
 
+/// A class with decorators is a variable, and so exported on its own.
+priv fn ts_export_class(mut st: TsStripper, export_at: u32, is_default: bool) {
+    let at = st.lex.cur.start
+    ts_strip_class(mut st, true)
+    if st.failed || st.work.class_name == "" { return }
+    ts_erase(mut st, export_at, at)
+    let _ = ts_insert(mut st, st.prev_end, " export { ${st.work.class_name}${if is_default { " as default" } else { "" }} };")
+}
+
+/// `const` or `enum` is the current token.
+priv fn ts_enum_or_not(mut st: TsStripper, start: u32) {
+    if st.makes { let _ = ts_enum(mut st, start, "") } else { ts_unsupported(mut st, "TypeScript enums are not supported.", start) }
+}
+
+/// One that is there already cannot be exported twice.
+priv fn ts_export_enum(mut st: TsStripper, export_at: u32) {
+    let at = st.lex.cur.start
+    let known = st.work.scopes[st.work.scopes.len() - 1].len()
+    ts_enum_or_not(mut st, at)
+    if st.makes && !st.failed && st.work.scopes[st.work.scopes.len() - 1].len() == known { ts_erase(mut st, export_at, at) }
+}
+
 priv fn ts_strip_namespace(mut st: TsStripper, stmt_start: u32) {
+    if st.makes {
+        let is_exported = st.lex.cur.start != stmt_start
+        let at = st.lex.cur.start
+        ts_namespace(mut st, at, if is_exported { .Some(stmt_start) } else { .None })
+        return
+    }
     let _ = ts_advance(mut st) // `namespace` or `module`
     if st.lex.cur.kind == TOK_STR {
         // Non-ambient `module "m" {}` -> UnsupportedSyntax (`#407`)!
@@ -1749,7 +1958,7 @@ priv fn ts_strip_var_decl(mut st: TsStripper) {
         } else if st.lex.cur.kind == TOK_LBRACKET {
             ts_strip_binding_arr(mut st)
         } else if lex_tok_is_ident_like(st.lex.cur.kind) {
-            let _ = ts_advance(mut st)
+            ts_bind(mut st)
         } else {
             break
         }
@@ -1769,7 +1978,7 @@ priv fn ts_strip_var_decl(mut st: TsStripper) {
         }
         if st.lex.cur.kind == TOK_EQ {
             let _ = ts_advance(mut st)
-            let _ = ts_strip_expr(mut st, true, false)
+            ts_strip_initial(mut st)
         }
         if st.lex.cur.kind == TOK_COMMA {
             let _ = ts_advance(mut st)
@@ -1786,7 +1995,7 @@ priv fn ts_strip_stmt(mut st: TsStripper, top_level: bool) {
     let k: u8 = st.lex.cur.kind
 
     if ts_is_at_decorator(st) {
-        ts_unsupported(mut st, "Decorators are not supported.", start)
+        ts_decorators(mut st)
         return
     }
     if k == TOK_SEMI {
@@ -1802,11 +2011,12 @@ priv fn ts_strip_stmt(mut st: TsStripper, top_level: bool) {
         return
     }
     if k == TOK_KW_EXPORT {
+        if st.makes && st.work.space != "" && ts_namespace_export(mut st, start) { return }
         ts_strip_export(mut st, start, top_level)
         return
     }
     if k == TOK_KW_CLASS {
-        ts_strip_class(mut st)
+        ts_strip_class(mut st, true)
         return
     }
     if k == TOK_KW_FUNCTION {
@@ -1817,7 +2027,8 @@ priv fn ts_strip_stmt(mut st: TsStripper, top_level: bool) {
         let sv: TsSave = ts_save(st)
         let _ = ts_advance(mut st)
         if !ts_has_lb(st) && ts_is_ctx(st, "enum") {
-            ts_unsupported(mut st, "TypeScript enums are not supported.", start)
+            ts_restore(mut st, sv)
+            ts_enum_or_not(mut st, start)
             return
         }
         ts_restore(mut st, sv)
@@ -2029,7 +2240,8 @@ priv fn ts_strip_stmt(mut st: TsStripper, top_level: bool) {
             let sv: TsSave = ts_save(st)
             let _ = ts_advance(mut st)
             if !ts_has_lb(st) && lex_tok_is_ident_like(st.lex.cur.kind) {
-                ts_unsupported(mut st, "TypeScript enums are not supported.", start)
+                ts_restore(mut st, sv)
+                ts_enum_or_not(mut st, start)
                 return
             }
             ts_restore(mut st, sv)
@@ -2059,7 +2271,7 @@ priv fn ts_strip_stmt(mut st: TsStripper, top_level: bool) {
             let abs_tok: Token = ts_advance(mut st)
             if !ts_has_lb(st) && st.lex.cur.kind == TOK_KW_CLASS {
                 ts_erase(mut st, abs_tok.start, abs_tok.end)
-                ts_strip_class(mut st)
+                ts_strip_class(mut st, true)
                 return
             }
             ts_restore(mut st, sv)
@@ -2155,8 +2367,27 @@ priv fn ts_strip_expr(mut st: TsStripper, stop_comma: bool, stop_implements: boo
     wrapped
 }
 
+/// Whether `<` begins the type parameters of an arrow function where it could be an element too: `<T,>` or `<T extends U>`.
+priv fn ts_is_generic(mut st: TsStripper) -> bool {
+    let sv: TsSave = ts_save(st)
+    let _ = ts_advance(mut st)
+    if st.lex.cur.kind == TOK_KW_CONST { let _ = ts_advance(mut st) }
+    let is_name = lex_tok_is_ident_like(st.lex.cur.kind)
+    if is_name { let _ = ts_advance(mut st) }
+    let is_it = is_name && (st.lex.cur.kind == TOK_COMMA || st.lex.cur.kind == TOK_KW_EXTENDS && ts_peek_is_type(mut st))
+    ts_restore(mut st, sv)
+    is_it
+}
+
+/// `extends` could be the name of an attribute.
+priv fn ts_peek_is_type(mut st: TsStripper) -> bool {
+    let _ = ts_advance(mut st)
+    st.lex.cur.kind != TOK_EQ && st.lex.cur.kind != TOK_GT && st.lex.cur.kind != TOK_SLASH
+}
+
 /// Attempts to parse a typed arrow function `<T>(...) [: R] => ...` or `(...) [: R] => ...`.
 priv fn ts_try_arrow(mut st: TsStripper, is_async: bool) -> bool {
+    let has_type = false
     let sv: TsSave = ts_save(st)
     if is_async { let _ = ts_advance(mut st) }
     if ts_is_lt(st) {
@@ -2187,16 +2418,24 @@ priv fn ts_try_arrow(mut st: TsStripper, is_async: bool) -> bool {
             return false
         }
         ts_erase(mut st, rt_s, st.prev_end)
+        has_type = true
     }
     if st.lex.cur.kind != TOK_ARROW {
         ts_restore(mut st, sv)
         return false
     }
     let _ = ts_advance(mut st) // `=>`
+    let between = std.mem.replace(mut st.between, false)
     if st.lex.cur.kind == TOK_LBRACE {
         ts_strip_block(mut st)
     } else {
         let _ = ts_strip_expr(mut st, true, false)
+    }
+    st.between = between
+    // In `a ? (b) : (c) => d` it was the colon of the condition.
+    if between && has_type && st.lex.cur.kind != TOK_COLON {
+        ts_restore(mut st, sv)
+        return false
     }
     true
 }
@@ -2282,11 +2521,24 @@ priv fn ts_strip_unary_or_primary(mut st: TsStripper, stop_implements: bool) -> 
     // Generic arrow `<T>(...) => ...` OR angle-bracket type assertion `<T>expr` (unsupported!)
     if k == TOK_LT {
         let lt_pos: u32 = st.lex.cur.start
+        if st.makes && st.work.options.jsx && !ts_is_generic(mut st) {
+            ts_jsx(mut st)
+            return false
+        }
         if ts_try_arrow(mut st, false) { return false }
         // Check angle-bracket type assertion `<Type>expr`
         let sv: TsSave = ts_save(st)
         let _ = ts_advance(mut st)
         if ts_skip_type(mut st) && ts_eat_gt(mut st, true) {
+            if st.makes {
+                ts_erase(mut st, lt_pos, st.prev_end)
+                // Without the type it could begin a block, or a declaration.
+                let is_bare = st.lex.cur.kind == TOK_LBRACE || st.lex.cur.kind == TOK_KW_FUNCTION || st.lex.cur.kind == TOK_KW_CLASS
+                if is_bare { let _ = ts_insert(mut st, st.lex.cur.start, "(") }
+                let is_wrapped = ts_strip_unary_or_primary(mut st, stop_implements)
+                if is_bare { let _ = ts_insert(mut st, st.prev_end, ")") }
+                return is_wrapped
+            }
             ts_unsupported(mut st, "Angle-bracket type assertions are not supported; use 'as' instead.", lt_pos)
             return false
         }
@@ -2314,9 +2566,11 @@ priv fn ts_strip_unary_or_primary(mut st: TsStripper, stop_implements: bool) -> 
     if k == TOK_LPAREN {
         if ts_try_arrow(mut st, false) { return false }
         let _ = ts_advance(mut st)
+        let between = std.mem.replace(mut st.between, false)
         if st.lex.cur.kind != TOK_RPAREN {
             let _ = ts_strip_expr(mut st, false, false)
         }
+        st.between = between
         if st.lex.cur.kind == TOK_RPAREN { let _ = ts_advance(mut st) }
         return false
     }
@@ -2325,7 +2579,7 @@ priv fn ts_strip_unary_or_primary(mut st: TsStripper, stop_implements: bool) -> 
         return false
     }
     if k == TOK_KW_CLASS {
-        ts_strip_class(mut st)
+        ts_strip_class(mut st, false)
         return false
     }
     if k == TOK_LBRACE {
@@ -2356,6 +2610,7 @@ priv fn ts_strip_unary_or_primary(mut st: TsStripper, stop_implements: bool) -> 
         }
         return false
     }
+    if st.makes && k == TOK_IDENT && !st.work.members.is_empty() && st.work.members.contains(st.lex.cur.str_val) { let _ = ts_insert(mut st, st.lex.cur.start, "${st.work.enum_name}.") }
     // Simple primary (identifier, literal, `this`, `super`, `import`)
     if k != TOK_EOF && k != TOK_SEMI && k != TOK_RPAREN && k != TOK_RBRACKET && k != TOK_RBRACE && k != TOK_COMMA {
         let _ = ts_advance(mut st)
@@ -2404,13 +2659,7 @@ priv fn ts_strip_expr_tail(mut st: TsStripper, expr_start: u32, stop_comma: bool
         }
         // Call `(args)`
         if k == TOK_LPAREN {
-            let _ = ts_advance(mut st)
-            while st.lex.cur.kind != TOK_RPAREN && st.lex.cur.kind != TOK_EOF && !st.failed {
-                if st.lex.cur.kind == TOK_ELLIPSIS { let _ = ts_advance(mut st) }
-                let _ = ts_strip_expr(mut st, true, false)
-                if st.lex.cur.kind == TOK_COMMA { let _ = ts_advance(mut st) } else { break }
-            }
-            if st.lex.cur.kind == TOK_RPAREN { let _ = ts_advance(mut st) }
+            ts_strip_arguments(mut st)
             continue
         }
         // Tagged template `` tag`...` ``
@@ -2450,7 +2699,9 @@ priv fn ts_strip_expr_tail(mut st: TsStripper, expr_start: u32, stop_comma: bool
             let ta_s: u32 = st.lex.cur.start
             if ts_skip_type_args(mut st, false) {
                 let ta_e: u32 = st.prev_end
+                // Or the body of a class whose base this is.
                 if st.lex.cur.kind == TOK_LPAREN || st.lex.cur.kind == TOK_NO_SUB_TMPL || st.lex.cur.kind == TOK_TMPL_HEAD
+                    || stop_implements && (st.lex.cur.kind == TOK_LBRACE || ts_is_ctx(st, "implements"))
                     || ts_is_instantiation_follower(mut st) {
                     ts_erase(mut st, ta_s, ta_e)
                     continue
@@ -2485,7 +2736,9 @@ priv fn ts_strip_expr_tail(mut st: TsStripper, expr_start: u32, stop_comma: bool
         // Ternary `cond ? a : b`
         if k == TOK_QUESTION {
             let _ = ts_advance(mut st)
+            let around = std.mem.replace(mut st.between, true)
             let _ = ts_strip_expr(mut st, false, false)
+            st.between = around
             if st.lex.cur.kind == TOK_COLON {
                 let _ = ts_advance(mut st)
                 let _ = ts_strip_expr(mut st, true, stop_implements)
@@ -2514,8 +2767,11 @@ priv fn ts_strip_expr_tail(mut st: TsStripper, expr_start: u32, stop_comma: bool
 // ---------------------------------------------------------------------------
 
 /// Strips erasable TypeScript syntax from `src`, preserving all line breaks and column offsets.
-priv fn ts_strip(src: str) -> TsStripResult {
-    let st: TsStripper = ts_stripper_new(src)
+priv fn ts_strip(src: str) -> TsStripResult { ts_run(src, .None) }
+
+priv fn ts_run(src: str, options: Option<TsOptions>) -> TsStripResult {
+    let st: TsStripper = ts_stripper_new(src, options)
+    if st.makes { ts_pragmas(mut st) }
     while st.lex.cur.kind != TOK_EOF && !st.failed {
         let before: u32 = st.lex.cur.start
         ts_strip_stmt(mut st, true)
@@ -2532,6 +2788,9 @@ priv fn ts_strip(src: str) -> TsStripResult {
             error: diag_with_loc(st.fail_kind, st.fail_msg, line, col),
             no_directive_offsets: [],
         }
+    }
+    if st.makes {
+        return TsStripResult { ok: true, js: ts_finish(mut st), error: diag_new(DIAG_PARSE_ERROR, ""), no_directive_offsets: [] }
     }
     if st.erasures.len() == 0u64 {
         return TsStripResult {

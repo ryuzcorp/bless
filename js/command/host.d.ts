@@ -15,7 +15,7 @@ interface HostRefusal { code: string; message?: string }
 /// Operations on the disk, see pkg/command/files.blood.
 declare function __bless_file(bytes: Uint8Array | null, operation: string, ...args: unknown[]): unknown;
 /// Finding modules, see pkg/command/resolve.blood, and the text of those that are part of Bless.
-declare function __bless_module(operation: "resolve" | "format" | "strip" | "compiled", ...args: unknown[]): string | Uint8Array | null | HostRefusal;
+declare function __bless_module(operation: "resolve" | "format" | "strip" | "transform" | "tsconfig" | "find" | "json" | "compiled", ...args: unknown[]): string | Uint8Array | null | HostRefusal;
 /// Processes, pipes and signals, see pkg/command/processes.blood.
 declare function __bless_process(bytes: Uint8Array | null, operation: string, ...args: unknown[]): unknown;
 declare function __bless_system(operation: "exit" | "hostname" | "clock" | "kill" | "sleep" | "ref", ...args: unknown[]): unknown;
@@ -23,6 +23,8 @@ declare function __bless_system(operation: "exit" | "hostname" | "clock" | "kill
 /// What the command knows of itself, for the modules of Node that are its own.
 declare module "node:internal/command" {
   export const loader: {
+    /// `performance` as the runtime has it.
+    clock: { now: () => number; timeOrigin: number };
     VmURL: typeof URL;
     Module: unknown;
     exportsOf: (name: string) => unknown;

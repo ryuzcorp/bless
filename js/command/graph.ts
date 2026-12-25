@@ -46,8 +46,9 @@ class ModuleRecord {
   settle: [resolve: () => void, reject: (e: unknown) => void] | undefined;
   namespace: object | undefined;
   namespaceCell: Cell | undefined;
-  /// Names that are known only after it has run, as for CommonJS: called with each one that is asked for.
-  late: ((name: string) => Cell | undefined) | undefined;
+  /// Names that are known only after it has run, as for CommonJS: called with each one that is asked for. It has to be sure
+  /// if the name may be that of another module.
+  late: ((name: string, isSure: boolean) => Cell | undefined) | undefined;
   constructor(url: string) { this.url = url; }
 }
 
@@ -127,7 +128,7 @@ const _find = (record: ModuleRecord, name: string, seen: [ModuleRecord, string][
     if (found && !_isSame(found, other)) return null;
     found = other;
   }
-  return found ?? record.late?.(name);
+  return found ?? record.late?.(name, seen.length > 1);
 };
 const _isSame = ([a, i]: Cell, [b, j]: Cell): boolean => a === b && i === j;
 

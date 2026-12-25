@@ -9,8 +9,8 @@ It has two halves:
 
 - **The engine** (`pkg/bless`): parser, compiler, bytecode VM, garbage collector and WebAssembly. A running program can be
   saved to bytes, and go on from them in another process.
-- **The runtime** (`js/`): the web's interfaces, `Intl` and the `node:` modules, in TypeScript on top of a few functions in
-  Blood.
+- **The runtime**: the web's interfaces, `Intl` and the `node:` modules. What is work rather than JavaScript is in Blood
+  (`pkg/bless/src/lib`), the rest in TypeScript (`js/`).
 
 **Early.** [BLADE](https://github.com/ryuzcorp/blade), a runtime for Durable Objects, runs on it.
 
@@ -21,12 +21,15 @@ It has two halves:
 bin/bless app.js
 ```
 
-A program is made of ES modules, in JavaScript or in TypeScript whose types can be left out, and needs no `"type": "module"`
-to say so. CommonJS is for the packages in `node_modules`, for files that end with `.cjs`, and for a package.json that asks
-for it. There are Node's timers, streams, events, files, child processes, exit codes and messages. It starts in about 10 ms.
+A program is made of ES modules, and needs no `"type": "module"` to say so. CommonJS is for the packages in `node_modules`,
+for files that end with `.cjs`, and for a package.json that asks for it. There are Node's timers, streams, events, files, child processes, exit codes and messages. It starts in about 10 ms.
 A worker thread is a process of its own, so messages go between them, and no shared memory. What it does not have yet:
 sockets, watching files, `node:vm` and `node:test`. It compiles nothing to machine code, so work that keeps the processor
 busy is many times slower than in Node.
+
+It runs TypeScript and JSX as they are, enums and namespaces too, and checks no types. Of the nearest tsconfig.json it
+follows `jsx` and what belongs to it, `experimentalDecorators`, `emitDecoratorMetadata` and `verbatimModuleSyntax`. The
+newer decorators, which are to become part of JavaScript, do not work yet.
 
 Under the name `node` it answers as Node 22, whose rules for CommonJS it follows then, for tools that look for one:
 
@@ -37,10 +40,8 @@ PATH=~/bin:$PATH nub app.ts
 
 ## Where it goes
 
-A small `node`, close enough that [Nub](https://nubjs.com) can drive it like the real one. It does for scripts, workers and
-TypeScript whose types can be left out; enums, JSX and decorators wait for a compiler in Blood. Nub has the scripts and the
-packages. So Bless has no package manager, bundler or test runner, and no interfaces of its own that a program could come
-to depend on.
+A small `node`, close enough that [Nub](https://nubjs.com) can drive it like the real one, for scripts, workers and TypeScript. Nub has the scripts and the packages. So Bless has no package
+manager, bundler or test runner, and no interfaces of its own that a program could come to depend on.
 
 Native addons (`.node`) need foreign code, so Bless will not load them. Those that also come as WebAssembly can run in its
 interpreter.
@@ -49,8 +50,9 @@ interpreter.
 
 | | |
 |---|---|
-| [test262](https://github.com/tc39/test262), the language | 37,048 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
-| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), for the modules that Bless has | 632 of 1,230 pass; `tests/node/passing.txt` lists them |
+| [test262](https://github.com/tc39/test262), the language | 37,051 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
+| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), for the modules that Bless has | 640 of 1,249 pass; `tests/node/passing.txt` lists them |
+| [TypeScript's own tests](https://github.com/microsoft/TypeScript/tree/v5.9.3/tests/cases), for its compiler | 11,856 of 12,068 files become what TypeScript makes of them; most of the others are no valid programs |
 | [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |
 
 About 12,000 files of test262 are not run: `Temporal`, shared memory and a few
@@ -66,6 +68,7 @@ npm ci && npm run check     # types of js/
 ./tests/command/run.sh      # programs, against what Node prints for them
 ./tests/node/run.sh         # Node's own tests; --update rewrites the list of what passes
 ./tests/nub/run.sh          # Nub, with Bless in the place of Node
+./tests/typescript/run.sh   # programs and TypeScript's own tests, against its compiler; --update rewrites the list of what differs
 ./tests/wasm/run.sh         # WebAssembly's
 ./tests/test262/run.sh      # the language's; --update rewrites the list of what fails
 ```
@@ -91,4 +94,5 @@ leaves out on purpose, such as `Proxy`, private members and WebAssembly, and tha
 ## License
 
 [Apache-2.0](LICENSE). PsychoScript (`pkg/bless`) is under the [MIT license](pkg/bless/LICENSE), and so are the two libraries in
-`js/lib` and the files of [Node](https://github.com/nodejs/node) under `js/`, which say so. `pkg/regex` and `pkg/rsa` come from [Blood](pkg/regex/LICENSE).
+`js/lib` and the files of [Node](https://github.com/nodejs/node) under `js/`, which say so. The helper functions for decorators are those of
+[TypeScript](https://github.com/microsoft/TypeScript) (Apache-2.0). `pkg/regex` and `pkg/rsa` come from [Blood](pkg/regex/LICENSE).

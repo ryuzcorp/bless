@@ -1,0 +1,951 @@
+/// What TypeScript has beyond types: enums, namespaces, parameter properties, `import x = …`, decorators as of
+/// `experimentalDecorators`, and JSX. It is part of the walk that takes the types out (`typescript.blood`): here that walk
+/// also writes something in the place of what it erases, so that every line stays where it was.
+namespace ps
+
+/// How a file is to be read, as tsconfig.json says it.
+pub struct TsOptions {
+    /// Whether `<` begins an element where an expression does.
+    pub jsx: bool
+    /// Calls of `factory`, in the place of the functions of `import_source`.
+    pub classic: bool
+    pub import_source: str
+    pub factory: str
+    pub fragment: str
+    pub decorators: bool
+    pub metadata: bool
+    /// Whether it is an ES module, or CommonJS.
+    pub module: bool
+    /// Keeps the imports that nothing uses, which may be types.
+    pub verbatim: bool
+}
+
+pub fn ps.ts_options() -> TsOptions {
+    TsOptions { jsx: false, classic: false, import_source: "react", factory: "React.createElement", fragment: "React.Fragment", decorators: false, metadata: false, module: true, verbatim: false }
+}
+
+pub struct TsError { pub message: str, pub line: u32, pub column: u32 }
+
+/// `source` as JavaScript, or why it is not possible.
+pub fn ps_transform_types(source: str, options: TsOptions) -> Result<str, TsError> {
+    let made = ts_run(source, .Some(options.clone()))
+    if made.ok { .Ok(made.js) } else { .Err(TsError { message: made.error.message, line: made.error.line, column: made.error.col }) }
+}
+
+/// Text that goes in front of what is at `at`.
+priv struct TsInsert { at: u32, text: str }
+
+/// One name that an import makes, with the comma behind it.
+priv struct TsImported { name: str, lo: u32, hi: u32 }
+
+/// An import that goes if nothing uses its names. `insert` is what was written for it.
+priv struct TsImport { lo: u32, hi: u32, default: Option<TsImported>, named: Vec<TsImported>, space: Option<str>, braces: (u32, u32), insert: Option<u64> }
+
+/// `name` is exported by a part of the namespace `path`. It may get another value if it is not fixed.
+priv struct TsPart { path: str, name: str, is_fixed: bool }
+
+/// What the walk keeps while it transforms.
+priv struct TsWork {
+    options: TsOptions
+    inserts: Vec<TsInsert>
+    /// Every name that was read, for `ts_drop_imports`.
+    names: Vec<(u32, u32)>
+    /// Those in text that was moved elsewhere.
+    used: Vec<str>
+    imports: Vec<TsImport>
+    /// Types, and values: an `export { … }` of the first goes.
+    types: Vec<str>
+    values: Vec<str>
+    exported: Vec<TsImported>
+    /// What each block has declared, the innermost last.
+    scopes: Vec<Vec<str>>
+    /// Names that patterns have bound since somebody looked.
+    bound: Vec<str>
+    /// The enum around, and its members, which the others can name.
+    enum_name: str
+    members: Vec<str>
+    /// The members of all, each with its enum.
+    enums: Vec<(str, str)>
+    /// "Number", "String" or "Object" for each enum.
+    kinds: Vec<(str, str)>
+    /// The namespace around: what stands for its parameter, and its name with those around it.
+    space: str
+    path: str
+    /// The parameters of namespaces, by the number in what stands for them.
+    spaces: Vec<str>
+    /// What namespaces have exported, for their other parts.
+    parts: Vec<TsPart>
+    /// What the parameters last read ask of a constructor, of decorators and of metadata.
+    properties: Vec<str>
+    parameter_decorators: Vec<str>
+    parameter_types: Vec<str>
+    /// The type that was erased last.
+    last_type: str
+    /// The class read last, if it is a variable now and was a declaration.
+    class_name: str
+    /// Decorators in front of what comes.
+    decorators: Vec<str>
+    helpers: TsHelpers
+}
+
+@derive(Copy)
+priv struct TsHelpers { jsx: bool, jsxs: bool, fragment: bool, decorate: bool, require: bool, create: bool }
+
+priv fn ts_work(options: TsOptions) -> TsWork {
+    TsWork {
+        options: options.clone(), inserts: [], names: [], used: [], imports: [], types: [], values: [], exported: [], scopes: [[]], bound: [], enum_name: "", members: [], enums: [], kinds: [], space: "", path: "", spaces: [], parts: [], properties: [], parameter_decorators: [],
+        parameter_types: [], last_type: "", class_name: "", decorators: [], helpers: TsHelpers { jsx: false, jsxs: false, fragment: false, decorate: false, require: false, create: false },
+    }
+}
+
+/// What the comments at the top say: `@jsx h`, `@jsxFrag F`, `@jsxImportSource preact` and `@jsxRuntime classic`.
+priv fn ts_pragmas(mut st: TsStripper) {
+    let words: Vec<str> = []
+    let top = st.src[0..st.lex.cur.start.to_u64()].clone()
+    if !top.contains("@jsx") { return }
+    for line in top.split("\n") { for word in line.replace("\t", " ").replace("\r", " ").replace("*/", " ").split(" ") { if word != "" { words.push(word.clone()) } } }
+    for i in 1..words.len() {
+        let value = words[i].clone()
+        if words[i - 1] == "@jsx" { st.work.options.factory = value; st.work.options.classic = true } else if words[i - 1] == "@jsxFrag" { st.work.options.fragment = value } else if words[i - 1] == "@jsxImportSource" { st.work.options.import_source = value; st.work.options.classic = false } else if words[i - 1] == "@jsxRuntime" { st.work.options.classic = value == "classic" }
+    }
+}
+
+priv fn ts_insert(mut st: TsStripper, at: u32, text: str) -> u64 {
+    st.work.inserts.push(TsInsert { at, text: text.clone() })
+    st.work.inserts.len() - 1
+}
+
+priv fn ts_replace(mut st: TsStripper, lo: u32, hi: u32, text: str) {
+    ts_erase(mut st, lo, hi)
+    let _ = ts_insert(mut st, lo, text)
+}
+
+priv fn ts_source(st: TsStripper, lo: u32, hi: u32) -> str { st.src[lo.to_u64()..hi.to_u64()] }
+
+/// Whether the innermost block has declared this name already, which it has now.
+priv fn ts_declare(mut st: TsStripper, name: str) -> bool {
+    let at = st.work.scopes.len() - 1
+    st.work.values.push(name.clone())
+    if st.work.scopes[at].contains(name) { return true }
+    st.work.scopes[at].push(name.clone())
+    false
+}
+
+/// `[lo, hi)` as it will be, taken out of its place: only edits after the marks are in it.
+priv fn ts_take(mut st: TsStripper, erasures: u64, inserts: u64, names: u64, lo: u32, hi: u32) -> str {
+    let text = ts_render(st.src[lo.to_u64()..hi.to_u64()], lo, ts_after(st.erasures, erasures), ts_later(st.work.inserts, inserts))
+    for i in names..st.work.names.len() {
+        let (from, to) = st.work.names[i]
+        if ts_is_kept(st, from, erasures) { st.work.used.push(ts_source(st, from, to).clone()) }
+    }
+    st.erasures.truncate(erasures)
+    st.work.inserts.truncate(inserts)
+    st.work.names.truncate(names)
+    ts_erase(mut st, lo, hi)
+    // On one line: what is moved must not move others.
+    ts_one_line(text)
+}
+
+priv fn ts_is_kept(st: TsStripper, at: u32, from: u64) -> bool {
+    for i in from..st.erasures.len() { let (lo, hi) = st.erasures[i]; if at >= lo && at < hi { return false } }
+    true
+}
+
+priv fn ts_after(all: Vec<(u32, u32)>, from: u64) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in from..all.len() { let (lo, hi) = all[i]; out.push((lo, hi)) }
+    out
+}
+
+priv fn ts_later(all: Vec<TsInsert>, from: u64) -> Vec<TsInsert> {
+    let out: Vec<TsInsert> = []
+    for i in from..all.len() { out.push(TsInsert { at: all[i].at, text: all[i].text.clone() }) }
+    out
+}
+
+/// Without line breaks, unless there is a comment or a text in which they matter.
+priv fn ts_one_line(text: str) -> str { if text.contains("//") || text.contains("`") || !text.contains("\n") { text.clone() } else { text.replace("\n", " ") } }
+
+/// `source`, which begins at `base` of the file, with spaces for what is erased and with what was inserted.
+priv fn ts_render(source: str, base: u32, erasures: Vec<(u32, u32)>, inserts: Vec<TsInsert>) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(source)
+    for (lo, hi) in erasures {
+        let i = std.num.max(lo, base).to_u64() - base.to_u64()
+        let end = std.num.min(std.num.max(hi, base).to_u64() - base.to_u64(), bytes.len())
+        while i < end { if bytes[i] != 10 && bytes[i] != 13 { bytes[i] = 32 }; i += 1 }
+    }
+    // By their place, and those of one place in the order that they were made in.
+    let order: Vec<(u64, u64)> = []
+    for i in 0..inserts.len() { order.push((inserts[i].at.to_u64() * 4_294_967_296 + i, i)) }
+    std.Vec.sort_by<(u64, u64)>(mut order, |a: (u64, u64), b: (u64, u64)| -> std.Ordering { a.0.cmp(b.0) })
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len() + inserts.len() * 16)
+    let from = 0u64
+    for (_, i) in order {
+        let to = std.num.min(std.num.max(inserts[i].at, base).to_u64() - base.to_u64(), bytes.len())
+        for at in from..to { out.push(bytes[at]) }
+        for byte in std.bytes.of_str(inserts[i].text) { out.push(byte) }
+        from = to
+    }
+    for at in from..bytes.len() { out.push(bytes[at]) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The whole file, with what it needs in front of it or behind it.
+priv fn ts_finish(mut st: TsStripper) -> str {
+    if !st.work.options.verbatim { ts_drop_imports(mut st) }
+    let needs = st.work.helpers
+    let before = ""
+    let after = ""
+    let jsx: Vec<str> = []
+    if needs.jsx { jsx.push("jsx") }
+    if needs.jsxs { jsx.push("jsxs") }
+    if needs.fragment { jsx.push("Fragment") }
+    if !jsx.is_empty() {
+        let names = ""
+        for name in jsx { names = "${names}${if names == "" { "" } else { ", " }}${name}${if st.work.options.module { " as" } else { ":" }} _${name}" }
+        let from = "${st.work.options.import_source}/jsx-runtime"
+        if st.work.options.module { after = "\nimport { ${names} } from ${ts_quoted(from)};" } else { before = "const { ${names} } = require(${ts_quoted(from)}); " }
+    }
+    if needs.create {
+        let from = ts_quoted(st.work.options.import_source)
+        if st.work.options.module { after = "${after}\nimport { createElement as _createElement } from ${from};" } else { before = "${before}const { createElement: _createElement } = require(${from}); " }
+    }
+    if needs.require { after = "${after}\nimport { createRequire as _createRequire } from \"node:module\";" }
+    if needs.decorate { after = "${after}\n${TS_DECORATE}" }
+    if before != "" {
+        // Behind the line of `#!`, and in front of all else.
+        let at = 0u64
+        if st.src.starts_with("#!") { while at < st.src.len() && st.src.byte(at) != 10 { at += 1 }; at = std.num.min(at + 1, st.src.len()) }
+        st.work.inserts.insert(0, TsInsert { at: at.to_u32(), text: before }) ?? ()
+    }
+    "${ts_name_spaces(st, ts_render(st.src, 0, ts_after(st.erasures, 0), ts_later(st.work.inserts, 0)))}${after}"
+}
+
+/// The parameters of namespaces in the place of what stands for them.
+priv fn ts_name_spaces(st: TsStripper, text: str) -> str {
+    if st.work.spaces.is_empty() { return text.clone() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(text.len())
+    let is_open = false
+    for piece in text.split("\0") {
+        let id = if is_open { std.num.parse_u64(piece) ?? st.work.spaces.len() } else { st.work.spaces.len() }
+        if id < st.work.spaces.len() { for byte in std.bytes.of_str(st.work.spaces[id]) { out.push(byte) }; is_open = false; continue }
+        if is_open { out.push(0) }
+        for byte in std.bytes.of_str(piece) { out.push(byte) }
+        is_open = true
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// TypeScript's own helpers.
+priv const TS_DECORATE: str = r##"function __decorate(d, t, k, r) { var c = arguments.length, o = c < 3 ? t : r === null ? r = Object.getOwnPropertyDescriptor(t, k) : r, f; if (typeof Reflect === "object" && typeof Reflect.decorate === "function") o = Reflect.decorate(d, t, k, r); else for (var i = d.length - 1; i >= 0; i--) if (f = d[i]) o = (c < 3 ? f(o) : c > 3 ? f(t, k, o) : f(t, k)) || o; return c > 3 && o && Object.defineProperty(t, k, o), o; }
+function __metadata(k, v) { if (typeof Reflect === "object" && typeof Reflect.metadata === "function") return Reflect.metadata(k, v); }
+function __param(i, d) { return function (t, k) { d(t, k, i); }; }"##
+
+priv fn ts_quoted(text: str) -> str { std.json.encode<str>(text).replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029") }
+
+// ---------------------------------------------------------------------------
+// Imports that only types use
+// ---------------------------------------------------------------------------
+
+/// TypeScript leaves out what is imported and used nowhere, or only as a type.
+priv fn ts_drop_imports(mut st: TsStripper) {
+    let gone: Map<str, bool> = Map.new()
+    for name in st.work.types { gone.insert(name.clone(), true) }
+    for name in st.work.values { let _ = gone.remove(name) }
+    for one in st.work.exported { if gone.contains(one.name) { ts_erase(mut st, one.lo, one.hi) } }
+    if st.work.imports.is_empty() { return }
+    let erased: Vec<bool> = Vec.filled(st.src.len() + 1, false)
+    for (lo, hi) in st.erasures { for at in lo.to_u64()..std.num.min(hi.to_u64(), st.src.len()) { erased[at] = true } }
+    for one in st.work.imports { for at in one.lo.to_u64()..one.hi.to_u64() { erased[at] = true } }
+    let used: Map<str, bool> = Map.new()
+    for name in st.work.used { used.insert(name.clone(), true) }
+    for (from, to) in st.work.names {
+        if !erased[from.to_u64()] && !ts_is_property(st.src, from.to_u64(), to.to_u64()) { used.insert(st.src[from.to_u64()..to.to_u64()].clone(), true) }
+    }
+    for i in 0..st.work.imports.len() {
+        let one = st.work.imports[i].clone()
+        let keeps_default = match one.default { .Some(it) => used.contains(it.name), .None => false }
+        let keeps_space = match one.space { .Some(name) => used.contains(name), .None => false }
+        let kept = 0u64
+        for it in one.named { if used.contains(it.name) { kept += 1 } }
+        if !keeps_default && !keeps_space && kept == 0 {
+            ts_erase(mut st, one.lo, one.hi)
+            if one.insert is .Some(at) { st.work.inserts[at].text = "" }
+            continue
+        }
+        if one.default is .Some(it) && !keeps_default { ts_erase(mut st, it.lo, it.hi) }
+        if one.space is .Some(_) && !keeps_space || one.named.len() > 0 && kept == 0 {
+            // The comma is with the default, which stays.
+            let (lo, hi) = one.braces
+            ts_erase(mut st, lo, hi)
+            if one.default is .Some(it) { let at = it.hi; while at > it.lo && st.src.byte((at - 1).to_u64()) != 44 { at -= 1 }; if at > it.lo { ts_erase(mut st, at - 1, at) } }
+            continue
+        }
+        for it in one.named { if !used.contains(it.name) { ts_erase(mut st, it.lo, it.hi) } }
+    }
+}
+
+/// Whether the name is one of a property: behind a dot, or in front of a colon in an object.
+priv fn ts_is_property(src: str, from: u64, to: u64) -> bool {
+    let before = from
+    while before > 0 && src.byte(before - 1) <= 32 { before -= 1 }
+    let last = if before > 0 { src.byte(before - 1) } else { 0u8 }
+    if last == 46 { return !(before >= 3 && src.byte(before - 2) == 46) }
+    if last != 123 && last != 44 { return false }
+    let after = to
+    while after < src.len() && src.byte(after) <= 32 { after += 1 }
+    after < src.len() && src.byte(after) == 58
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+/// `var E; (function (E) { … })(E || (E = {}))`, or that of a namespace whose other parts may have some of it. Its members
+/// are asked for what they are: text has no name back.
+priv fn ts_enum(mut st: TsStripper, start: u32, space: str) -> str {
+    if st.lex.cur.kind == TOK_KW_CONST { let _ = ts_advance(mut st) }
+    let _ = ts_advance(mut st) // `enum`
+    let name = ts_advance(mut st).str_val.clone()
+    if st.lex.cur.kind != TOK_LBRACE { ts_parse_err(mut st, "Expected '{' after the name of an enum", st.lex.cur.start); return name }
+    let is_known = ts_declare(mut st, name)
+    let open = ts_advance(mut st)
+    ts_replace(mut st, start, open.end, "${ts_opening(st, name, is_known)}")
+    // Also those that another part of the same enum has.
+    let around = std.mem.replace(mut st.work.members, [])
+    for (member, of) in st.work.enums { if of == name { st.work.members.push(member.clone()) } }
+    let own = std.mem.replace(mut st.work.enum_name, name.clone())
+    let last: Option<str> = .None
+    let kind = ""
+    while st.lex.cur.kind != TOK_RBRACE && !st.failed {
+        let is_computed = st.lex.cur.kind == TOK_LBRACKET
+        let lo = st.lex.cur.start
+        if is_computed { let _ = ts_advance(mut st) }
+        let token = ts_advance(mut st)
+        if !lex_tok_is_ident_like(token.kind) && token.kind != TOK_STR && token.kind != TOK_NO_SUB_TMPL { ts_parse_err(mut st, "Expected the name of a member of the enum", token.start); return name }
+        if is_computed { if st.lex.cur.kind != TOK_RBRACKET { ts_parse_err(mut st, "Expected ']'", st.lex.cur.start); return name }; let _ = ts_advance(mut st) }
+        let key = if token.kind == TOK_STR || token.kind == TOK_NO_SUB_TMPL { ts_source(st, token.start, token.end).clone() } else { ts_quoted(token.str_val) }
+        ts_replace(mut st, lo, st.prev_end, "typeof (${name}[${key}] =")
+        if st.lex.cur.kind == TOK_EQ {
+            let equals = ts_advance(mut st)
+            ts_erase(mut st, equals.start, equals.end)
+            let is_text = st.lex.cur.kind == TOK_STR || st.lex.cur.kind == TOK_NO_SUB_TMPL || st.lex.cur.kind == TOK_TMPL_HEAD
+            kind = if kind == "" || kind == (if is_text { "String" } else { "Number" }) { if is_text { "String" } else { "Number" } } else { "Object" }
+            let _ = ts_strip_expr(mut st, true, false)
+        } else {
+            kind = if kind == "" || kind == "Number" { "Number" } else { "Object" }
+            let _ = ts_insert(mut st, st.prev_end, match last { .Some(before) => " ${name}[${before}] + 1", .None => " 0" })
+        }
+        let _ = ts_insert(mut st, st.prev_end, ") === \"string\" || (${name}[${name}[${key}]] = ${key});")
+        if lex_tok_is_ident_like(token.kind) { st.work.members.push(token.str_val.clone()) }
+        last = .Some(key)
+        if st.lex.cur.kind != TOK_COMMA { break }
+        let comma = ts_advance(mut st)
+        ts_erase(mut st, comma.start, comma.end)
+    }
+    if st.lex.cur.kind != TOK_RBRACE { ts_parse_err(mut st, "Expected '}' at the end of the enum", st.lex.cur.start); return name }
+    let close = ts_advance(mut st)
+    ts_replace(mut st, close.start, close.end, if space == "" { "})(${name} || (${name} = {}));" } else { ts_closing(name, "${space}.${name}") })
+    st.work.kinds.push((name.clone(), kind))
+    for member in st.work.members { st.work.enums.push((member.clone(), name.clone())) }
+    st.work.members = around
+    st.work.enum_name = own
+    name
+}
+
+/// How a function for the parts of an object begins, which is declared if it was not yet.
+priv fn ts_opening(st: TsStripper, name: str, is_known: bool) -> str {
+    let kind = if st.work.scopes.len() > 1 { "let" } else { "var" }
+    "${if is_known { ";" } else { "${kind} ${name}; " }}(function (${name}) {"
+}
+
+// ---------------------------------------------------------------------------
+// Namespaces
+// ---------------------------------------------------------------------------
+
+priv fn ts_namespace(mut st: TsStripper, start: u32, export_lo: Option<u32>) {
+    let sv = ts_save(st)
+    let _ = ts_advance(mut st) // `namespace` or `module`
+    let first = st.lex.cur.str_val.clone()
+    if st.lex.cur.kind != TOK_STR && ts_skip_qualified_name(mut st) && ts_skip_type_only_ns_body(mut st, false) {
+        st.work.types.push(first)
+        ts_erase(mut st, export_lo ?? start, st.prev_end)
+        return
+    }
+    ts_restore(mut st, sv)
+    let _ = ts_advance(mut st)
+    if st.lex.cur.kind == TOK_STR { ts_unsupported(mut st, "Only a declaration can name a module like this; write 'declare module'.", start); return }
+    let names: Vec<str> = []
+    loop {
+        if !lex_tok_is_ident_like(st.lex.cur.kind) { ts_parse_err(mut st, "Expected the name of a namespace", st.lex.cur.start); return }
+        names.push(ts_advance(mut st).str_val.clone())
+        if st.lex.cur.kind != TOK_DOT { break }
+        let _ = ts_advance(mut st)
+    }
+    if st.lex.cur.kind != TOK_LBRACE { ts_parse_err(mut st, "Expected '{' after the name of a namespace", st.lex.cur.start); return }
+    let open = ts_advance(mut st)
+    let is_known = ts_declare(mut st, names[0])
+    let around = std.mem.replace(mut st.work.space, "")
+    let around_path = st.work.path.clone()
+    let place = if around != "" && export_lo is .Some(_) { "${around}.${names[0]}" } else { names[0].clone() }
+    let paths: Vec<str> = []
+    let spaces: Vec<str> = []
+    for i in 0..names.len() {
+        // What is not exported has nothing to do with one of that name in another part.
+        let above = if i == 0 && around != "" && export_lo is .None { "${around_path}.${around}" } else if i == 0 { around_path.clone() } else { paths[i - 1].clone() }
+        paths.push(if above == "" { names[i].clone() } else { "${above}.${names[i]}" })
+        spaces.push("\0${st.work.spaces.len()}\0")
+        st.work.spaces.push(if i + 1 < names.len() && names[i + 1] == names[i] { "${names[i]}_1" } else { names[i].clone() })
+    }
+    // A name that is there already cannot be exported twice, and in a namespace nothing is.
+    let lo = if is_known || around != "" { export_lo ?? start } else { start }
+    ts_erase(mut st, lo, open.end)
+    let head = ts_insert(mut st, lo, "")
+    st.work.space = spaces[spaces.len() - 1].clone()
+    st.work.path = paths[paths.len() - 1].clone()
+    st.work.scopes.push([])
+    let known = st.work.parts.len()
+    let read = st.work.names.len()
+    let used = st.work.used.len()
+    let values = st.work.values.len()
+    while st.lex.cur.kind != TOK_RBRACE && st.lex.cur.kind != TOK_EOF && !st.failed {
+        let before = st.lex.cur.start
+        ts_strip_stmt(mut st, false)
+        if !st.failed && st.lex.cur.start == before && st.lex.cur.kind != TOK_RBRACE { let _ = ts_advance(mut st) }
+    }
+    let own = st.work.scopes.pop() ?? []
+    st.work.space = around
+    st.work.path = around_path.clone()
+    if st.failed { return }
+    if st.lex.cur.kind != TOK_RBRACE { ts_parse_err(mut st, "Expected '}' at the end of the namespace", st.lex.cur.start); return }
+    let close = ts_advance(mut st)
+    let last = names.len() - 1
+    // The parameter must not hide what has the same name, here or further in.
+    let is_taken = false
+    for at in values..st.work.values.len() { if st.work.values[at] == names[last] { is_taken = true } }
+    if is_taken { st.work.spaces[st.work.spaces.len() - 1] = "${names[last]}_1" }
+
+    // What other parts have exported can be named here without the namespace.
+    let given = ""
+    let from = ""
+    if known > 0 {
+        let reads: Map<str, bool> = Map.new()
+        for i in read..st.work.names.len() { let (from, to) = st.work.names[i]; if !ts_is_property(st.src, from.to_u64(), to.to_u64()) { reads.insert(st.src[from.to_u64()..to.to_u64()].clone(), true) } }
+        for i in used..st.work.used.len() { reads.insert(st.work.used[i].clone(), true) }
+        for i in 0..names.len() {
+            let level = names.len() - 1 - i
+            let taken = ""
+            for at in 0..known {
+                let part = st.work.parts[at].clone()
+                if part.path != paths[level] || !reads.contains(part.name) || own.contains(part.name) { continue }
+                let _ = reads.remove(part.name)
+                let is_bound = false
+                for value in values..st.work.values.len() { if st.work.values[value] == part.name { is_bound = true } }
+                if !part.is_fixed && !is_bound { ts_unsupported(mut st, "'${part.name}' is a variable of another part of the namespace '${names[level]}'; write '${names[level]}.${part.name}'.", start); return }
+                taken = "${taken}${if taken == "" { "" } else { ", " }}${part.name}"
+            }
+            if taken == "" { continue }
+            let path = place.clone()
+            for up in 1..level + 1 { path = "${path}.${names[up]}" }
+            given = "${given}${if given == "" { "" } else { ", " }}{ ${taken} }"
+            from = "${from}${if from == "" { "" } else { ", " }}${path}"
+        }
+    }
+    let kind = if st.work.scopes.len() > 1 { "let" } else { "var" }
+    let opening = "${if is_known { ";" } else { "${kind} ${names[0]}; " }}${if given == "" { "" } else { "((${given}) => { " }}(function (${spaces[0]}) {"
+    let tail = if place == names[0] { "})(${place} || (${place} = {}));" } else { ts_closing(names[0], place) }
+    for i in 1..names.len() {
+        opening = "${opening} let ${names[i]}; (function (${spaces[i]}) {"
+        tail = "${ts_closing(names[i], "${spaces[i - 1]}.${names[i]}")} ${tail}"
+    }
+    st.work.inserts[head].text = opening
+    ts_replace(mut st, close.start, close.end, if given == "" { tail } else { "${tail} })(${from});" })
+    if export_lo is .Some(_) { st.work.parts.push(TsPart { path: around_path, name: names[0].clone(), is_fixed: true }) }
+    for i in 1..names.len() { st.work.parts.push(TsPart { path: paths[i - 1].clone(), name: names[i].clone(), is_fixed: true }) }
+}
+
+priv fn ts_closing(name: str, place: str) -> str { "})(${name} = ${place} || (${place} = {}));" }
+
+/// What a namespace exports goes on its object. `export` is still in front, and types were dealt with.
+priv fn ts_namespace_export(mut st: TsStripper, start: u32) -> bool {
+    let space = st.work.space.clone()
+    let sv = ts_save(st)
+    let word = ts_advance(mut st)
+    let kind = st.lex.cur.kind
+    if kind == TOK_KW_IMPORT { return ts_import_equals(mut st, st.lex.cur.start, .Some(start)) }
+    if ts_is_ctx(st, "namespace") || ts_is_ctx(st, "module") { ts_namespace(mut st, st.lex.cur.start, .Some(start)); return true }
+    let names: Vec<str> = []
+    let is_fixed = true
+    let is_enum = ts_is_ctx(st, "enum") || kind == TOK_KW_CONST && ts_peek_is(mut st, "enum")
+    let values = st.work.values.len()
+    if is_enum {
+        names.push(ts_enum(mut st, st.lex.cur.start, space))
+    } else if kind == TOK_KW_CONST || kind == TOK_KW_LET || kind == TOK_KW_VAR {
+        is_fixed = kind == TOK_KW_CONST
+        let _ = std.mem.replace(mut st.work.bound, [])
+        ts_strip_var_decl(mut st)
+        names = std.mem.replace(mut st.work.bound, [])
+    } else if kind == TOK_KW_FUNCTION || kind == TOK_KW_CLASS || ts_is_ctx(st, "async") || ts_is_ctx(st, "abstract") || ts_is_at_decorator(st) {
+        // A class says its name before what is in it, a function after.
+        let is_function = kind == TOK_KW_FUNCTION || ts_is_ctx(st, "async")
+        ts_strip_stmt(mut st, false)
+        // One without a body is only a type.
+        if !st.failed && st.src.byte(st.prev_end.to_u64() - 1) == 125 && st.work.values.len() > values { names.push(st.work.values[if is_function { st.work.values.len() - 1 } else { values }].clone()) }
+    } else {
+        ts_restore(mut st, sv)
+        return false
+    }
+    ts_erase(mut st, word.start, word.end)
+    if st.failed { return true }
+    let text = ""
+    for name in names {
+        st.work.parts.push(TsPart { path: st.work.path.clone(), name: name.clone(), is_fixed })
+        if is_enum { continue }
+        text = if is_fixed { "${text} ${space}.${name} = ${name};" } else { "${text} Object.defineProperty(${space}, ${ts_quoted(name)}, { get: () => ${name}, set: (v) => { ${name} = v; }, enumerable: true, configurable: true });" }
+    }
+    if text != "" { let _ = ts_insert(mut st, st.prev_end, ";${text}") }
+    true
+}
+
+priv fn ts_peek_is(mut st: TsStripper, word: str) -> bool {
+    let sv = ts_save(st)
+    let _ = ts_advance(mut st)
+    let is_it = !ts_has_lb(st) && ts_is_ctx(st, word)
+    ts_restore(mut st, sv)
+    is_it
+}
+
+// ---------------------------------------------------------------------------
+// `import x = …` and `export = …`
+// ---------------------------------------------------------------------------
+
+/// `import` is the current token. False if this is another kind of import.
+priv fn ts_import_equals(mut st: TsStripper, start: u32, export_lo: Option<u32>) -> bool {
+    let sv = ts_save(st)
+    let names = st.work.names.len()
+    let _ = ts_advance(mut st)
+    let is_type = false
+    if ts_is_ctx(st, "type") {
+        let at = ts_save(st)
+        let _ = ts_advance(mut st)
+        if lex_tok_is_ident_like(st.lex.cur.kind) && !ts_is_ctx(st, "from") { is_type = true } else { ts_restore(mut st, at) }
+    }
+    if !lex_tok_is_ident_like(st.lex.cur.kind) { ts_restore(mut st, sv); return false }
+    let name = ts_advance(mut st).str_val.clone()
+    if st.lex.cur.kind != TOK_EQ { ts_restore(mut st, sv); return false }
+    st.work.names.truncate(names)
+    let equals = ts_advance(mut st)
+    let is_require = ts_is_ctx(st, "require")
+    let place = st.lex.cur.start
+    // Of a namespace with nothing but types nothing is left.
+    if lex_tok_is_ident_like(st.lex.cur.kind) && st.work.types.contains(st.lex.cur.str_val) && !st.work.values.contains(st.lex.cur.str_val) { is_type = true }
+    let _ = ts_strip_expr(mut st, false, false)
+    let end = st.prev_end
+    ts_eat_semi_opt(mut st)
+    let lo = export_lo ?? start
+    if is_type { st.work.types.push(name); ts_erase(mut st, lo, st.prev_end); return true }
+    let _ = ts_declare(mut st, name)
+    let space = st.work.space.clone()
+    let is_exported = export_lo is .Some(_)
+    if is_require {
+        if st.work.options.module { st.work.helpers.require = true; ts_replace(mut st, place, place + 7, "_createRequire(import.meta.url)") }
+        ts_replace(mut st, if is_exported && space == "" { start } else { lo }, equals.end, "const ${name} =")
+    } else {
+        ts_erase(mut st, if is_exported && space == "" { start } else { lo }, equals.end)
+        let at = ts_insert(mut st, if is_exported && space == "" { start } else { lo }, "var ${name} =")
+        // It may be the name of a type.
+        if !is_exported { st.work.imports.push(TsImport { lo, hi: st.prev_end, default: .Some(TsImported { name: name.clone(), lo, hi: lo }), named: [], space: .None, braces: (0, 0), insert: .Some(at) }) }
+    }
+    if is_exported && space != "" {
+        st.work.parts.push(TsPart { path: st.work.path.clone(), name: name.clone(), is_fixed: true })
+        let _ = ts_insert(mut st, end, "; ${space}.${name} = ${name}")
+    }
+    true
+}
+
+/// `=` is the current token.
+priv fn ts_export_equals(mut st: TsStripper, start: u32) {
+    if st.work.options.module { ts_unsupported(mut st, "'export =' cannot be used in an ES module; write 'export default'.", start); return }
+    let equals = ts_advance(mut st)
+    ts_replace(mut st, start, equals.end, "module.exports =")
+    let _ = ts_strip_expr(mut st, false, false)
+    ts_eat_semi_opt(mut st)
+}
+
+// ---------------------------------------------------------------------------
+// Classes
+// ---------------------------------------------------------------------------
+
+/// The body of a constructor, which first keeps those of its parameters that are properties.
+priv fn ts_constructor(mut st: TsStripper, properties: Vec<str>, is_derived: bool, body: u32) {
+    if properties.is_empty() || st.lex.cur.kind != TOK_LBRACE { ts_strip_block(mut st); return }
+    let text = ""
+    let fields = ""
+    for name in properties { fields = "${fields} ${name};"; text = "${text} this.${name} = ${name};" }
+    // They come before the other fields.
+    let _ = ts_insert(mut st, body, fields)
+    let open = ts_advance(mut st)
+    st.work.scopes.push([])
+    let is_kept = !is_derived
+    if is_kept { let _ = ts_insert(mut st, open.end, text) }
+    while st.lex.cur.kind != TOK_RBRACE && st.lex.cur.kind != TOK_EOF && !st.failed {
+        let before = st.lex.cur.start
+        let is_super = st.lex.cur.kind == TOK_KW_SUPER
+        ts_strip_stmt(mut st, false)
+        if is_super && !is_kept { let _ = ts_insert(mut st, st.prev_end, ";${text}"); is_kept = true }
+        if !st.failed && st.lex.cur.start == before && st.lex.cur.kind != TOK_RBRACE { let _ = ts_advance(mut st) }
+    }
+    let _ = st.work.scopes.pop() ?? []
+    if !is_kept { ts_unsupported(mut st, "A constructor with parameter properties has to call 'super' as a statement of its own.", open.start); return }
+    if st.lex.cur.kind == TOK_RBRACE { let _ = ts_advance(mut st) }
+}
+
+/// Reads decorators, and keeps their text in `st.work.decorators`.
+priv fn ts_decorators(mut st: TsStripper) {
+    while ts_is_at_decorator(st) && !st.failed {
+        let at = st.lex.cur.start
+        if !st.makes || !st.work.options.decorators { ts_unsupported(mut st, if st.makes { "Decorators need \"experimentalDecorators\" in tsconfig.json." } else { "Decorators are not supported." }, at); return }
+        let marks = (st.erasures.len(), st.work.inserts.len(), st.work.names.len())
+        lex_rescan_at(mut st.lex, at.to_u64() + 1)
+        let from = st.lex.cur.start
+        if st.lex.cur.kind == TOK_LPAREN {
+            let _ = ts_strip_unary_or_primary(mut st, false)
+        } else {
+            let _ = ts_advance(mut st)
+            while !st.failed {
+                if st.lex.cur.kind == TOK_DOT { let _ = ts_advance(mut st); let _ = ts_advance(mut st); continue }
+                if ts_is_lt(st) { let lo = st.lex.cur.start; if ts_skip_type_args(mut st, false) { ts_erase(mut st, lo, st.prev_end); continue } }
+                if st.lex.cur.kind != TOK_LPAREN { break }
+                ts_strip_arguments(mut st)
+            }
+        }
+        if st.failed { return }
+        let text = ts_take(mut st, marks.0, marks.1, marks.2, from, st.prev_end)
+        ts_erase(mut st, at, from)
+        st.work.decorators.push(text)
+        st.work.helpers.decorate = true
+    }
+}
+
+/// The call for one member, whose key is written as an expression. A field has no descriptor.
+priv fn ts_member_call(class_name: str, key: str, is_static: bool, is_field: bool, decorators: Vec<str>) -> str {
+    let all = ""
+    for one in decorators { all = "${all}${if all == "" { "" } else { ", " }}${one}" }
+    " __decorate([${all}], ${class_name}${if is_static { "" } else { ".prototype" }}, ${key}, ${if is_field { "void 0" } else { "null" }});"
+}
+
+/// The parts of a type between `|`, `&` or the `=` of `=>`, where these are in no brackets.
+priv fn ts_type_parts(type: str, sign: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth = 0i64
+    let from = 0u64
+    let i = 0u64
+    while i < type.len() {
+        let byte = type.byte(i)
+        if byte == 34 || byte == 39 || byte == 96 {
+            i += 1
+            while i < type.len() && type.byte(i) != byte { i += 1 }
+        } else if byte == 60 || byte == 40 || byte == 91 || byte == 123 { depth += 1 } else if (byte == 62 && (i == 0 || type.byte(i - 1) != 61)) || byte == 41 || byte == 93 || byte == 125 { depth -= 1 } else if byte == sign && depth == 0 {
+            out.push(std.text.trim(type[from..i]))
+            from = i + 1
+        }
+        i += 1
+    }
+    out.push(std.text.trim(type[std.num.min(from, type.len())..type.len()]))
+    out
+}
+
+/// What a type is while the program runs, as `emitDecoratorMetadata` has it.
+priv fn ts_type_value(mut st: TsStripper, type: str) -> str {
+    let text = std.text.trim(type)
+    // `(A | B)`, and not `(a: A) => (B)`.
+    while text.starts_with("(") && text.ends_with(")") && ts_type_parts(text, 61).len() == 1 { text = std.text.trim(text[1..text.len() - 1]) }
+    if text == "" || ts_type_parts(text, 38).len() > 1 { return "Object" }
+    // `X | null` is X.
+    let all = ts_type_parts(text, 124)
+    if all.len() > 1 {
+        let same = ""
+        for part in all {
+            if part == "" || part == "null" || part == "undefined" { continue }
+            let value = ts_type_value(mut st, part)
+            if same != "" && value != same { return "Object" }
+            same = value
+        }
+        return if same == "" { "void 0" } else { same }
+    }
+    if ts_type_parts(text, 61).len() > 1 { return "Function" }
+    if text.ends_with("[]") || text.starts_with("[") { return "Array" }
+    if text.ends_with("]") { return "Object" }
+    let first = text.byte(0)
+    if first == 34 || first == 39 || first == 96 { return "String" }
+    if first == 123 { return "Object" }
+    if lex_is_digit(first) || first == 45 { return "Number" }
+    for (name, value) in [
+        ("string", "String"), ("number", "Number"), ("boolean", "Boolean"), ("true", "Boolean"), ("false", "Boolean"), ("bigint", "BigInt"), ("symbol", "Symbol"), ("void", "void 0"), ("undefined", "void 0"), ("null", "void 0"), ("never", "void 0"),
+        ("any", "Object"), ("unknown", "Object"), ("object", "Object"),
+    ] { if text == name { return value.clone() } }
+    let end = 0u64
+    while end < text.len() && (lex_is_ident_part(text.byte(end)) || text.byte(end) == 46 || text.byte(end) >= 128) { end += 1 }
+    if end == 0 || end < text.len() && text.byte(end) != 60 { return "Object" }
+    let name = text[0..end].clone()
+    for word in ["keyof", "typeof", "readonly", "unique", "infer", "asserts"] { if name == word { return "Object" } }
+    let root = name.split(".")[0].clone()
+    for (of, kind) in st.work.kinds { if of == root { return kind.clone() } }
+    st.work.used.push(root.clone())
+    if name == root { "typeof ${name} === \"undefined\" ? Object : ${name}" } else { "typeof ${root} === \"undefined\" || typeof ${name} === \"undefined\" ? Object : ${name}" }
+}
+
+priv fn ts_metadata(kind: str, value: str) -> str { "__metadata(\"design:${kind}\", ${value})" }
+
+/// Of each of the arguments that `...rest` takes.
+priv fn ts_element_type(type: str) -> str {
+    let text = std.text.trim(type)
+    if text.ends_with("[]") { return text[0..text.len() - 2].clone() }
+    if text.starts_with("Array<") && text.ends_with(">") { return text[6..text.len() - 1].clone() }
+    "any"
+}
+
+priv fn ts_types_value(mut st: TsStripper, types: Vec<str>) -> str {
+    let out = ""
+    for type in types { out = "${out}${if out == "" { "" } else { ", " }}${ts_type_value(mut st, type)}" }
+    "[${out}]"
+}
+
+// ---------------------------------------------------------------------------
+// JSX
+// ---------------------------------------------------------------------------
+
+/// Reads an element at `<`, and stands behind it afterwards.
+priv fn ts_jsx(mut st: TsStripper) {
+    let start = st.lex.cur.start.to_u64()
+    let end = ts_jsx_element(mut st, start)
+    if st.failed { return }
+    lex_rescan_at(mut st.lex, end)
+    st.prev_end = end.to_u32()
+    st.expr_allowed = false
+}
+
+priv fn ts_jsx_space(st: TsStripper, from: u64) -> u64 {
+    let i = from
+    while i < st.src.len() {
+        let byte = st.src.byte(i)
+        if byte <= 32 { i += 1; continue }
+        if byte == 47 && i + 1 < st.src.len() && st.src.byte(i + 1) == 42 { i += 2; while i + 1 < st.src.len() && !(st.src.byte(i) == 42 && st.src.byte(i + 1) == 47) { i += 1 }; i += 2; continue }
+        if byte == 47 && i + 1 < st.src.len() && st.src.byte(i + 1) == 47 { while i < st.src.len() && st.src.byte(i) != 10 { i += 1 }; continue }
+        break
+    }
+    std.num.min(i, st.src.len())
+}
+
+/// The end of a name, which may have dashes, a colon or dots in it.
+priv fn ts_jsx_name(st: TsStripper, from: u64) -> u64 {
+    let i = from
+    while i < st.src.len() && (lex_is_ident_part(st.src.byte(i)) || st.src.byte(i) >= 128 || i > from && (st.src.byte(i) == 45 || st.src.byte(i) == 58 || st.src.byte(i) == 46)) { i += 1 }
+    i
+}
+
+priv fn ts_jsx_byte(st: TsStripper, at: u64) -> u8 { if at < st.src.len() { st.src.byte(at) } else { 0 } }
+
+/// An element or a fragment at `at`; what is behind it.
+priv fn ts_jsx_element(mut st: TsStripper, at: u64) -> u64 {
+    if !ts_enter_depth(mut st) { return at }
+    let i = ts_jsx_space(st, at + 1)
+    let name_end = ts_jsx_name(st, i)
+    let name = st.src[i..name_end].clone()
+    let options = st.work.options.clone()
+    let tag = if name == "" {
+        if options.classic { ts_jsx_uses(mut st, options.fragment); options.fragment.clone() } else { st.work.helpers.fragment = true; "_Fragment" }
+    } else if name == "this" { "this" } else if name.contains("-") || name.contains(":") || !name.contains(".") && name.byte(0) >= 97 && name.byte(0) <= 122 { ts_quoted(name) } else { ts_jsx_uses(mut st, name); name.clone() }
+    if options.classic { ts_jsx_uses(mut st, options.factory) }
+    ts_erase(mut st, at.to_u32(), name_end.to_u32())
+    let opening = ts_insert(mut st, at.to_u32(), "")
+    i = name_end
+    if ts_jsx_byte(st, i) == 60 {
+        // `<Table<Row> …>`
+        lex_rescan_at(mut st.lex, i)
+        if ts_skip_type_args(mut st, false) { ts_erase(mut st, i.to_u32(), st.prev_end); i = st.prev_end.to_u64() }
+    }
+    let attributes = 0u64
+    let key = ""
+    let has_spread = false
+    // `<p {...props} key="k">`, whose key has to win over that of `props`, needs `createElement`.
+    let is_classic = options.classic
+    let is_closed = false
+    while !st.failed {
+        i = ts_jsx_space(st, i)
+        let byte = ts_jsx_byte(st, i)
+        if byte == 62 { break }
+        if byte == 47 { is_closed = true; ts_erase(mut st, i.to_u32(), i.to_u32() + 1); i = ts_jsx_space(st, i + 1); if ts_jsx_byte(st, i) != 62 { ts_parse_err(mut st, "Expected '>' at the end of an element", i.to_u32()) }; break }
+        let from = i.to_u32()
+        if byte == 123 {
+            if attributes > 0 { let _ = ts_insert(mut st, from, ", ") }
+            attributes += 1
+            lex_rescan_at(mut st.lex, i + 1)
+            if st.lex.cur.kind != TOK_ELLIPSIS { ts_parse_err(mut st, "Expected '...' in the attributes of an element", st.lex.cur.start); break }
+            let _ = ts_advance(mut st)
+            i = ts_jsx_expression(mut st, from)
+            has_spread = true
+            continue
+        }
+        let end = ts_jsx_name(st, i)
+        if end == i { ts_parse_err(mut st, "Unexpected character in the attributes of an element", from); break }
+        let attribute = st.src[i..end].clone()
+        if attribute == "key" && has_spread { is_classic = true }
+        let is_key = attribute == "key" && !is_classic
+        ts_erase(mut st, from, end.to_u32())
+        if !is_key {
+            let _ = ts_insert(mut st, from, "${if attributes > 0 { ", " } else { "" }}${if attribute.contains("-") || attribute.contains(":") { ts_quoted(attribute) } else { attribute.clone() }}: ")
+            attributes += 1
+        }
+        i = ts_jsx_space(st, end)
+        if ts_jsx_byte(st, i) != 61 {
+            if is_key { key = "true" } else { let _ = ts_insert(mut st, end.to_u32(), "true") }
+            continue
+        }
+        ts_erase(mut st, i.to_u32(), i.to_u32() + 1)
+        i = ts_jsx_space(st, i + 1)
+        let marks = (st.erasures.len(), st.work.inserts.len(), st.work.names.len())
+        let value = i
+        i = ts_jsx_value(mut st, i)
+        if is_key && !st.failed { key = std.text.trim(ts_take(mut st, marks.0, marks.1, marks.2, value.to_u32(), i.to_u32())) }
+    }
+    if st.failed { return at }
+    ts_erase(mut st, i.to_u32(), i.to_u32() + 1)
+    let middle = ts_insert(mut st, i.to_u32(), "")
+    i += 1
+    let children = 0u64
+    let last = i
+    while !is_closed && !st.failed {
+        let byte = ts_jsx_byte(st, i)
+        if byte == 0 { ts_parse_err(mut st, "Expected the end of the element '${name}'", at.to_u32()); break }
+        let from = i.to_u32()
+        if byte == 60 && ts_jsx_byte(st, ts_jsx_space(st, i + 1)) == 47 {
+            let begin = ts_jsx_space(st, ts_jsx_space(st, i + 1) + 1)
+            let end = ts_jsx_name(st, begin)
+            let close = ts_jsx_space(st, end)
+            if st.src[begin..end] != name || ts_jsx_byte(st, close) != 62 { ts_parse_err(mut st, "Expected the end of the element '${name}'", from); break }
+            last = i
+            i = close + 1
+            break
+        }
+        let separator = if children > 0 || is_classic { ", " } else { "" }
+        if byte == 60 {
+            let _ = ts_insert(mut st, from, separator)
+            children += 1
+            i = ts_jsx_element(mut st, i)
+            continue
+        }
+        if byte == 123 {
+            lex_rescan_at(mut st.lex, i + 1)
+            if st.lex.cur.kind == TOK_RBRACE { ts_erase(mut st, from, st.lex.cur.end); i = st.lex.cur.end.to_u64(); continue }
+            let _ = ts_insert(mut st, from, separator)
+            // Several are a list even if there is only this.
+            if st.lex.cur.kind == TOK_ELLIPSIS { let _ = ts_advance(mut st); children += 1 }
+            children += 1
+            i = ts_jsx_expression(mut st, from)
+            continue
+        }
+        while i < st.src.len() && st.src.byte(i) != 60 && st.src.byte(i) != 123 { i += 1 }
+        let text = ts_jsx_text(st.src[from.to_u64()..i])
+        ts_erase(mut st, from, i.to_u32())
+        if text != "" { let _ = ts_insert(mut st, from, "${separator}${ts_quoted(text)}"); children += 1 }
+    }
+    ts_leave_depth(mut st)
+    if st.failed { return at }
+    if !is_closed { ts_erase(mut st, last.to_u32(), i.to_u32()) }
+    let ending = if is_closed { i.to_u32() } else { last.to_u32() }
+    if is_classic {
+        if !options.classic { st.work.helpers.create = true }
+        st.work.inserts[opening].text = "${if options.classic { options.factory.clone() } else { "_createElement" }}(${tag}, ${if attributes > 0 { "{ " } else { "null" }}"
+        st.work.inserts[middle].text = if attributes > 0 { " }" } else { "" }
+        let _ = ts_insert(mut st, ending, ")")
+        return i
+    }
+    if children > 1 { st.work.helpers.jsxs = true } else { st.work.helpers.jsx = true }
+    st.work.inserts[opening].text = "${if children > 1 { "_jsxs" } else { "_jsx" }}(${tag}, { "
+    if children > 0 { st.work.inserts[middle].text = "${if attributes > 0 { ", " } else { "" }}children: ${if children > 1 { "[" } else { "" }}" }
+    let _ = ts_insert(mut st, ending, "${if children > 1 { "]" } else { "" }} }${if key == "" { "" } else { ", ${key}" }})")
+    i
+}
+
+/// The first name of `path` is used.
+priv fn ts_jsx_uses(mut st: TsStripper, path: str) { st.work.used.push(path.split(".")[0].clone()) }
+
+/// `{ … }` around an expression that the lexer is at; what is behind the brace.
+priv fn ts_jsx_expression(mut st: TsStripper, open: u32) -> u64 {
+    ts_erase(mut st, open, open + 1)
+    let _ = ts_strip_expr(mut st, false, false)
+    if st.failed { return open.to_u64() }
+    let brace = st.lex.cur
+    if brace.kind != TOK_RBRACE { ts_parse_err(mut st, "Expected '}' after an expression in an element", brace.start); return open.to_u64() }
+    ts_erase(mut st, brace.start, brace.end)
+    brace.end.to_u64()
+}
+
+/// The value of an attribute.
+priv fn ts_jsx_value(mut st: TsStripper, at: u64) -> u64 {
+    let byte = ts_jsx_byte(st, at)
+    if byte == 60 { return ts_jsx_element(mut st, at) }
+    if byte == 123 { lex_rescan_at(mut st.lex, at + 1); return ts_jsx_expression(mut st, at.to_u32()) }
+    if byte != 34 && byte != 39 { ts_parse_err(mut st, "Expected the value of an attribute", at.to_u32()); return at }
+    let end = at + 1
+    while end < st.src.len() && st.src.byte(end) != byte { end += 1 }
+    if end == st.src.len() { ts_parse_err(mut st, "Expected the end of the value of an attribute", at.to_u32()); return at }
+    let text = st.src[at + 1..end].clone()
+    ts_replace(mut st, at.to_u32(), end.to_u32() + 1, ts_quoted(ts_jsx_entities(text)))
+    end + 1
+}
+
+/// Text between elements: line breaks go with the space around them, and lines are kept apart by one space.
+priv fn ts_jsx_text(text: str) -> str {
+    let lines = text.split("\n")
+    let out = ""
+    for i in 0..lines.len() {
+        let line: str = lines[i].clone()
+        let from = 0u64
+        let to = line.len()
+        if i > 0 { while from < to && (line.byte(from) == 32 || line.byte(from) == 9) { from += 1 } }
+        if to > from && line.byte(to - 1) == 13 { to -= 1 }
+        if i + 1 < lines.len() { while to > from && (line.byte(to - 1) == 32 || line.byte(to - 1) == 9) { to -= 1 } }
+        if from < to { out = "${out}${if out == "" || i == 0 { "" } else { " " }}${ts_jsx_entities(line[from..to].clone())}" }
+    }
+    out
+}
+
+/// `&amp;`, `&#38;` and `&#x26;`. What is no such name stays as it is.
+priv fn ts_jsx_entities(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    let out = ""
+    let i = 0u64
+    let from = 0u64
+    while i < text.len() {
+        if text.byte(i) != 38 { i += 1; continue }
+        let end = i + 1
+        while end < text.len() && end - i < 12 && (lex_is_ident_part(text.byte(end)) || text.byte(end) == 35) { end += 1 }
+        if end >= text.len() || text.byte(end) != 59 { i += 1; continue }
+        let .Some(point) = ts_jsx_entity(text[i + 1..end]) else { i += 1; continue }
+        out = "${out}${text[from..i]}${point}"
+        i = end + 1
+        from = i
+    }
+    "${out}${text[from..text.len()]}"
+}
+
+priv fn ts_jsx_entity(name: str) -> Option<str> {
+    if name.starts_with("#") {
+        let is_hex = name.len() > 2 && (name.byte(1) == 120 || name.byte(1) == 88)
+        let point = 0u32
+        for i in (if is_hex { 2u64 } else { 1u64 })..name.len() {
+            let digit = bi_typed_hex_value(name.byte(i))
+            if digit == 255 || !is_hex && digit > 9 || point > 0x10ffff { return .None }
+            point = point * (if is_hex { 16 } else { 10 }) + digit.to_u32()
+        }
+        return if name.len() < 2 || point > 0x10ffff { .None } else { .Some(url_text([point])) }
+    }
+    // The names of XHTML 1.0, each with its character.
+    for one in TS_ENTITIES.split(" ") { if one.starts_with(name) && one.len() > name.len() && one.byte(name.len()) == 61 { return .Some(one[name.len() + 1..one.len()].clone()) } }
+    if name == "nbsp" { return .Some("\u{a0}") }
+    .None
+}
+
+priv const TS_ENTITIES: str = "quot=\u{22} amp=& apos=' lt=< gt=> iexcl=¡ cent=¢ pound=£ curren=¤ yen=¥ brvbar=¦ sect=§ uml=¨ copy=© ordf=ª laquo=« not=¬ shy=\u{ad} reg=® macr=¯ deg=° plusmn=± sup2=² sup3=³ acute=´ micro=µ para=¶ middot=· cedil=¸ sup1=¹ ordm=º raquo=» frac14=¼ frac12=½ frac34=¾ iquest=¿ Agrave=À Aacute=Á Acirc=Â Atilde=Ã Auml=Ä Aring=Å AElig=Æ Ccedil=Ç Egrave=È Eacute=É Ecirc=Ê Euml=Ë Igrave=Ì Iacute=Í Icirc=Î Iuml=Ï ETH=Ð Ntilde=Ñ Ograve=Ò Oacute=Ó Ocirc=Ô Otilde=Õ Ouml=Ö times=× Oslash=Ø Ugrave=Ù Uacute=Ú Ucirc=Û Uuml=Ü Yacute=Ý THORN=Þ szlig=ß agrave=à aacute=á acirc=â atilde=ã auml=ä aring=å aelig=æ ccedil=ç egrave=è eacute=é ecirc=ê euml=ë igrave=ì iacute=í icirc=î iuml=ï eth=ð ntilde=ñ ograve=ò oacute=ó ocirc=ô otilde=õ ouml=ö divide=÷ oslash=ø ugrave=ù uacute=ú ucirc=û uuml=ü yacute=ý thorn=þ yuml=ÿ OElig=Œ oelig=œ Scaron=Š scaron=š Yuml=Ÿ fnof=ƒ circ=ˆ tilde=˜ Alpha=Α Beta=Β Gamma=Γ Delta=Δ Epsilon=Ε Zeta=Ζ Eta=Η Theta=Θ Iota=Ι Kappa=Κ Lambda=Λ Mu=Μ Nu=Ν Xi=Ξ Omicron=Ο Pi=Π Rho=Ρ Sigma=Σ Tau=Τ Upsilon=Υ Phi=Φ Chi=Χ Psi=Ψ Omega=Ω alpha=α beta=β gamma=γ delta=δ epsilon=ε zeta=ζ eta=η theta=θ iota=ι kappa=κ lambda=λ mu=μ nu=ν xi=ξ omicron=ο pi=π rho=ρ sigmaf=ς sigma=σ tau=τ upsilon=υ phi=φ chi=χ psi=ψ omega=ω thetasym=ϑ upsih=ϒ piv=ϖ ensp=\u{2002} emsp=\u{2003} thinsp=\u{2009} zwnj=\u{200c} zwj=\u{200d} lrm=\u{200e} rlm=\u{200f} ndash=– mdash=— lsquo=‘ rsquo=’ sbquo=‚ ldquo=“ rdquo=” bdquo=„ dagger=† Dagger=‡ bull=• hellip=… permil=‰ prime=′ Prime=″ lsaquo=‹ rsaquo=› oline=‾ frasl=⁄ euro=€ image=ℑ weierp=℘ real=ℜ trade=™ alefsym=ℵ larr=← uarr=↑ rarr=→ darr=↓ harr=↔ crarr=↵ lArr=⇐ uArr=⇑ rArr=⇒ dArr=⇓ hArr=⇔ forall=∀ part=∂ exist=∃ empty=∅ nabla=∇ isin=∈ notin=∉ ni=∋ prod=∏ sum=∑ minus=− lowast=∗ radic=√ prop=∝ infin=∞ ang=∠ and=∧ or=∨ cap=∩ cup=∪ int=∫ there4=∴ sim=∼ cong=≅ asymp=≈ ne=≠ equiv=≡ le=≤ ge=≥ sub=⊂ sup=⊃ nsub=⊄ sube=⊆ supe=⊇ oplus=⊕ otimes=⊗ perp=⊥ sdot=⋅ lceil=⌈ rceil=⌉ lfloor=⌊ rfloor=⌋ lang=〈 rang=〉 loz=◊ spades=♠ clubs=♣ hearts=♥ diams=♦"

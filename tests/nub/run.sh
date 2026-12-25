@@ -17,6 +17,7 @@ all() {
     cd programs
     export HOME=$home PATH=$node:/usr/bin:/bin ASKED=yes
     "$nub" start.ts a b
+    "$nub" features.tsx
     "$nub" threads.ts
     "$nub" run --silent start
     "$nub" -p '1 + 1 as number'
