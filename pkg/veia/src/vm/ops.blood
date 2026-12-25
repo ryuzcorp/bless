@@ -4842,11 +4842,9 @@ priv fn ops_proxy_has(mut vm: Vm, proxy: Slot, pid: u32, key: u32, is_sym: bool)
         if desc is .Some(d) {
             if !d.configurable { blocked = true }
         }
-        if !blocked && val_is_obj(data.target) {
+        if !blocked && desc is .Some(_) && val_is_obj(data.target) {
             let tid: u32 = val_as_id(data.target)
-            if ops_obj_live(vm, tid) && ops_target_non_extensible(vm, tid) {
-                if desc is .None { blocked = true }
-            }
+            blocked = ops_obj_live(vm, tid) && ops_target_non_extensible(vm, tid)
         }
         if blocked {
             let name: str = ops_key_text(vm, key, is_sym)
@@ -4923,7 +4921,7 @@ priv fn ops_proxy_trap_keys(mut vm: Vm, proxy: Slot, target: Slot, handler: Slot
         if item is .None { vm.stack.truncate(mark); return .None }
         let s: Slot = if item is .Some(x) { x } else { SLOT_UNDEF }
         if val_is_str(s) {
-            out.push(PropKey { key: val_as_id(s), is_sym: false })
+            out.push(PropKey { key: str_intern_id(mut vm.strs, val_as_id(s)), is_sym: false })
         } else if val_is_sym(s) {
             out.push(PropKey { key: val_as_id(s), is_sym: true })
         } else {
@@ -4987,11 +4985,12 @@ priv fn ops_proxy_own_keys(mut vm: Vm, proxy: Slot, pid: u32, include_non_enum: 
         let r3: Option<Vec<PropKey>> = ops_proxy_trap_keys(mut vm, proxy, data.target, data.handler, t)
         return r3
     }
+    let keys: Option<Vec<PropKey>> = ops_proxy_trap_keys(mut vm, proxy, data.target, data.handler, t)
+    if keys is .None { ops_proxy_exit(mut vm); return .None }
+    // Only now: the trap may have changed the target.
     let target_keys: Option<Vec<PropKey>> = ops_own_keys_full(mut vm, tid, true, true)
     if target_keys is .None { ops_proxy_exit(mut vm); return .None }
     let tkeys: Vec<PropKey> = if target_keys is .Some(x) { x } else { Vec.new<PropKey>() }
-    let keys: Option<Vec<PropKey>> = ops_proxy_trap_keys(mut vm, proxy, data.target, data.handler, t)
-    if keys is .None { ops_proxy_exit(mut vm); return .None }
     let out: Vec<PropKey> = if keys is .Some(x) { x } else { Vec.new<PropKey>() }
     let extensible: bool = !ops_target_non_extensible(vm, tid)
     let i: u64 = 0u64
@@ -5193,6 +5192,12 @@ priv fn ops_proxy_get_desc(mut vm: Vm, proxy: Slot, pid: u32, key: u32, is_sym: 
         ops_proxy_exit(mut vm)
         return r
     }
+    let args: Vec<Slot> = []
+    args.push(data.target)
+    args.push(ops_proxy_key_slot(key, is_sym))
+    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, data.target, data.handler, t, args)
+    if r is .None { ops_proxy_exit(mut vm); return .None }
+    // Only now: the trap may have changed the target.
     let td: Option<Option<ProxyDesc>> = ops_target_desc(mut vm, data.target, key, is_sym)
     if td is .None { ops_proxy_exit(mut vm); return .None }
     let target_desc: Option<ProxyDesc> = if td is .Some(d) { d } else { .None }
@@ -5201,11 +5206,6 @@ priv fn ops_proxy_get_desc(mut vm: Vm, proxy: Slot, pid: u32, key: u32, is_sym: 
         let tid: u32 = val_as_id(data.target)
         if ops_obj_live(vm, tid) { extensible = !ops_target_non_extensible(vm, tid) }
     }
-    let args: Vec<Slot> = []
-    args.push(data.target)
-    args.push(ops_proxy_key_slot(key, is_sym))
-    let r: Option<Slot> = ops_proxy_call_trap(mut vm, proxy, data.target, data.handler, t, args)
-    if r is .None { ops_proxy_exit(mut vm); return .None }
     let raw: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
     if val_is_undef(raw) {
         if target_desc is .Some(d) {
@@ -5257,6 +5257,12 @@ priv fn ops_proxy_get_desc(mut vm: Vm, proxy: Slot, pid: u32, key: u32, is_sym: 
                 return .None
             }
             if !got.is_accessor {
+                if d.writable && !got.writable {
+                    let name: str = ops_key_text(vm, key, is_sym)
+                    vm_throw_type(mut vm, "'getOwnPropertyDescriptor' on proxy: trap reported writable property '${name}' as non-writable.")
+                    ops_proxy_exit(mut vm)
+                    return .None
+                }
                 if ops_proxy_desc_frozen(d) {
                     if !bi_core_same_value(vm, got.value, d.value) || got.writable {
                         let name: str = ops_key_text(vm, key, is_sym)

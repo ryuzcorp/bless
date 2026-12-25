@@ -1,0 +1,302 @@
+/// Compiles a module, or the body of a function, for a loader that puts programs together while they run.
+///
+/// The names that a unit shares with the world live in cells: what a module imports and exports, or the names that a
+/// function body finds around it, like `require`. For the compiler they are the locals of an enclosing function which
+/// never runs. So the unit reaches them as any closure does, and the loader makes two modules share a binding by giving
+/// both the same cell.
+///
+/// The unit of a module is a generator, because calling one makes its functions and stops there: modules that import
+/// each other can use those before any of them has run.
+namespace ps
+
+priv const UNIT_NONE: u8 = 0u8
+priv const UNIT_FUNCTION: u8 = 1u8
+priv const UNIT_MODULE: u8 = 2u8
+
+/// Names that no program can write.
+priv const UNIT_IMPORT: str = "import()"
+priv const UNIT_META: str = "import.meta"
+priv const UNIT_DEFAULT: str = "*default*"
+
+/// The key of the enclosing function that never runs, in the table of captured names.
+priv const UNIT_OUTER_KEY: u64 = 0x1fff_ffffu64
+
+/// A name that lives in a cell, and what the unit may do with it.
+priv struct UnitName {
+    name: str
+    id: u32
+    /// `COMP_LK_*`: an import is a constant that the unit does not declare.
+    kind: u8
+    is_import: bool
+    /// The unit has declared it.
+    declared: bool
+}
+
+priv struct UnitState {
+    kind: u8
+    names: Vec<UnitName>
+}
+
+priv fn unit_none() -> UnitState { UnitState { kind: UNIT_NONE, names: [] } }
+
+priv struct UnitImport { request: u64, name: str, cell: u64 }
+priv struct UnitExport { name: str, cell: u64 }
+priv struct UnitPassed { name: str, request: u64, from: str }
+priv struct UnitRequest { specifier: str, is_json: bool }
+
+/// What a loader has to know about a module. A `from` of `*` is all of the other module, as one object.
+priv struct UnitLinks {
+    requests: Vec<UnitRequest>
+    imports: Vec<UnitImport>
+    exports: Vec<UnitExport>
+    passed: Vec<UnitPassed>
+    stars: Vec<u64>
+}
+
+priv struct Unit {
+    program: ProgramData
+    links: UnitLinks
+    names: Vec<UnitName>
+    has_await: bool
+}
+
+// ---------------------------------------------------------------------------
+// While the body is compiled
+// ---------------------------------------------------------------------------
+
+/// Whether the declaration of `id` that the compiler is at is one of the unit's own, which has its cell already.
+priv fn unit_owns(mut c: Comp, id: u32, lexical: bool, pos: u32) -> bool {
+    if c.unit.kind == UNIT_NONE || c.cur_fn != 1u32 { return false }
+    // A lexical name of an inner block is another one.
+    if lexical && c.fns[1].scopes.len() != 2u64 { return false }
+    for i in 0..c.unit.names.len() {
+        if c.unit.names[i].id != id { continue }
+        let twice = c.unit.names[i].declared && (lexical || c.unit.names[i].kind != COMP_LK_VAR && c.unit.names[i].kind != COMP_LK_FUNC)
+        if c.unit.names[i].is_import || twice || (lexical && c.unit.kind == UNIT_FUNCTION) {
+            comp_set_err(mut c, "Identifier '${c.unit.names[i].name}' has already been declared", pos)
+        }
+        c.unit.names[i].declared = true
+        return true
+    }
+    false
+}
+
+/// Whether the function being compiled is `async`, which a module becomes at its first `await`.
+priv fn unit_may_await(mut c: Comp) -> bool {
+    if c.unit.kind == UNIT_MODULE && c.cur_fn == 1u32 { c.prog.protos[c.cur_proto].is_async = true }
+    c.prog.protos[c.cur_proto].is_async
+}
+
+/// `import(...)`: a call of what the loader gave.
+priv fn unit_import_call(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
+    let pos: u32 = a.exprs[eid].pos
+    let len: u32 = a.exprs[eid].d
+    comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+    comp_load_name(mut c, str_intern(mut strs, UNIT_IMPORT), pos)
+    for i in 0u32..len { comp_expr(mut c, a, mut strs, a.id_pool[a.exprs[eid].c + i]) }
+    comp_emit(mut c, OP_CALL, len, 0u32, pos)
+}
+
+/// An `import` or `export` statement, of which only `export default` with a value does something. Leaves one value.
+priv fn unit_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
+    let pos: u32 = a.stmts[sid].pos
+    if unit_default_value(a, sid) is .Some(value) && !unit_default_is_function(a, sid) { unit_bind_default(mut c, a, mut strs, value) }
+    comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+}
+
+/// Whether what follows `export default` declares a function without a name, which exists before the module runs.
+priv fn unit_default_is_function(a: AstArena, sid: u32) -> bool { a.stmts[sid].e != 0u32 && a.exprs[a.stmts[sid].a].kind == EXPR_FUNC }
+
+/// The expression of `export default expression`.
+priv fn unit_default_value(a: AstArena, sid: u32) -> Option<u32> {
+    let s = a.stmts[sid]
+    if s.kind == STMT_EXPORT && s.sub_kind == 1u8 && s.flag_a { .Some(s.a) } else { .None }
+}
+
+priv fn unit_bind_default(mut c: Comp, a: AstArena, mut strs: StrTable, value: u32) {
+    comp_expr_named(mut c, a, mut strs, value, "default")
+    comp_bind_name(mut c, mut strs, UNIT_DEFAULT, COMP_BIND_DECL, false, a.exprs[value].pos)
+}
+
+priv fn unit_body(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len: u32) {
+    if c.unit.kind == UNIT_MODULE || comp_body_has_use_strict(c, a, start, len) { c.fns[c.cur_fn].strict = true }
+    if c.unit.kind == UNIT_FUNCTION { comp_arguments_local(mut c, mut strs) }
+    comp_hoist_vars_list(mut c, a, mut strs, start, len)
+    comp_block_enter(mut c, a, mut strs, start, len)
+    if c.unit.kind == UNIT_MODULE {
+        for i in 0u32..len {
+            let sid = a.id_pool[start + i]
+            if unit_default_value(a, sid) is .Some(value) && unit_default_is_function(a, sid) { unit_bind_default(mut c, a, mut strs, value) }
+        }
+        comp_emit(mut c, OP_GEN_START, 0u32, 0u32, 0u32)
+    }
+    comp_stmt_list(mut c, a, mut strs, start, len, false)
+    comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32)
+    comp_emit(mut c, OP_RETURN, 0u32, 0u32, 0u32)
+    comp_scope_pop(mut c)
+}
+
+// ---------------------------------------------------------------------------
+// What a module imports and exports
+// ---------------------------------------------------------------------------
+
+priv fn UnitLinks.request(mut l: UnitLinks, specifier: str, is_json: bool) -> u64 {
+    for i in 0..l.requests.len() {
+        if l.requests[i].specifier == specifier && l.requests[i].is_json == is_json { return i }
+    }
+    l.requests.push(UnitRequest { specifier: specifier.clone(), is_json })
+    l.requests.len() - 1
+}
+
+priv fn unit_name(name: str, kind: u8, is_import: bool) -> UnitName { UnitName { name: name.clone(), id: 0, kind, is_import, declared: false } }
+
+priv fn unit_cell(names: [UnitName], name: str) -> Option<u64> {
+    for i in 0..names.len() { if names[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// How the statement declares the name of an export, or `var` when it does so somewhere inside a statement.
+priv fn unit_kind_of(a: AstArena, start: u32, len: u32, name: str) -> u8 {
+    for i in 0u32..len {
+        let s = a.stmts[a.id_pool[start + i]]
+        if s.kind != STMT_FUNC && s.kind != STMT_CLASS && s.kind != STMT_VAR { continue }
+        let found: Vec<str> = []
+        esm_collect_decl_names(a, a.id_pool[start + i], mut found)
+        if !found.contains(name.clone()) { continue }
+        if s.kind == STMT_FUNC { return COMP_LK_FUNC }
+        if s.kind == STMT_CLASS { return COMP_LK_CLASS }
+        if s.sub_kind == VAR_CONST { return COMP_LK_CONST }
+        if s.sub_kind != VAR_VAR { return COMP_LK_LET }
+    }
+    COMP_LK_VAR
+}
+
+/// Takes the imports and exports out of a module, leaving in its statement list what each `export` declares.
+priv fn unit_links(mut a: AstArena, start: u32, len: u32, mut names: Vec<UnitName>) -> Result<UnitLinks, (str, u32)> {
+    let links = UnitLinks { requests: [], imports: [], exports: [], passed: [], stars: [] }
+    let locals: Vec<(str, str, u32)> = []
+    for i in 0u32..len {
+        let sid: u32 = a.id_pool[start + i]
+        let s = a.stmts[sid].clone()
+        if s.kind == STMT_IMPORT {
+            let request = links.request(s.str_val, s.flag_a)
+            for j in 0u32..s.d {
+                let spec = a.import_specs[s.c + j].clone()
+                if unit_cell(names, spec.local) is .Some(_) { return .Err(("Identifier '${spec.local}' has already been declared", s.pos)) }
+                let from = if spec.kind == 1u8 { "*" } else if spec.kind == 0u8 { "default" } else { spec.imported.clone() }
+                links.imports.push(UnitImport { request, name: from, cell: names.len() })
+                names.push(unit_name(spec.local, COMP_LK_CONST, true))
+            }
+        } else if s.kind == STMT_EXPORT {
+            if s.sub_kind == 0u8 {
+                let found: Vec<str> = []
+                esm_collect_decl_names(a, s.a, mut found)
+                for name in found { locals.push((name.clone(), name.clone(), s.pos)) }
+                a.id_pool[start + i] = s.a
+            } else if s.sub_kind == 1u8 {
+                if s.flag_a {
+                    names.push(unit_name(UNIT_DEFAULT, COMP_LK_LET, false))
+                    names[names.len() - 1].declared = true
+                    links.exports.push(UnitExport { name: "default", cell: names.len() - 1 })
+                } else {
+                    locals.push(("default", a.stmts[s.a].str_val.clone(), s.pos))
+                    a.id_pool[start + i] = s.a
+                }
+            } else if s.sub_kind == 2u8 {
+                for j in 0u32..s.d { locals.push((a.import_specs[s.c + j].local.clone(), a.import_specs[s.c + j].imported.clone(), s.pos)) }
+            } else {
+                let request = links.request(s.str_val, s.flag_a)
+                if s.sub_kind == 4u8 { links.stars.push(request) }
+                for j in 0u32..s.d {
+                    let spec = a.import_specs[s.c + j].clone()
+                    links.passed.push(UnitPassed { name: spec.local, request, from: if s.sub_kind == 5u8 { "*" } else { spec.imported } })
+                }
+            }
+        }
+    }
+    for (name, local, pos) in locals {
+        let at = unit_cell(names, local)
+        if at is .Some(cell) && names[cell].is_import {
+            // What is imported and exported again is the other module's, unless it is all of it.
+            for import_ in links.imports {
+                if import_.cell == cell { links.passed.push(UnitPassed { name: name.clone(), request: import_.request, from: import_.name.clone() }) }
+            }
+            continue
+        }
+        if at is .None { names.push(unit_name(local, unit_kind_of(a, start, len, local), false)) }
+        links.exports.push(UnitExport { name: name.clone(), cell: at ?? (names.len() - 1) })
+    }
+    let seen: Set<str> = Set.new<str>()
+    for e in links.exports { if !seen.insert(e.name.clone()) { return .Err(("Duplicate export of '${e.name}'", 0)) } }
+    for e in links.passed { if !seen.insert(e.name.clone()) { return .Err(("Duplicate export of '${e.name}'", 0)) } }
+    .Ok(links)
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Compiles `src`. `given` are the names around the body of a function.
+priv fn unit_compile(src: str, file: str, kind: u8, given: Vec<str>, max_source_bytes: u64, mut strs: StrTable) -> Result<Unit, Diagnostic> {
+    let parsed: ParseResult = ps_parse_unit(src, max_source_bytes, kind == UNIT_MODULE)
+    if !parsed.ok { return .Err(parsed.error) }
+    let ParseResult { arena, body_start, body_len, .. } = move parsed
+    let names: Vec<UnitName> = [unit_name(UNIT_IMPORT, COMP_LK_CONST, true)]
+    if kind == UNIT_MODULE { names.push(unit_name(UNIT_META, COMP_LK_CONST, true)) }
+    for name in given { names.push(unit_name(name, COMP_LK_VAR, false)) }
+    let links = UnitLinks { requests: [], imports: [], exports: [], passed: [], stars: [] }
+    if kind == UNIT_MODULE {
+        match unit_links(mut arena, body_start, body_len, mut names) {
+            .Ok(found) => links = found,
+            .Err((why, pos)) => return .Err(diag_parse(why, src, pos)),
+        }
+    }
+    for i in 0..names.len() { names[i].id = str_intern(mut strs, names[i].name) }
+
+    let c: Comp = comp_empty(src, file, false, MAX_LOCALS, [])
+    c.unit = UnitState { kind, names }
+    comp_scan_program(mut c, arena, mut strs, body_start, body_len)
+    let name_id: u32 = str_intern(mut strs, file)
+    let _ = comp_fn_begin(mut c, UNIT_OUTER_KEY, name_id, false, false, false, CLASS_NONE, false, 0u32, 0u32)
+    for i in 0..c.unit.names.len() {
+        let n = c.unit.names[i].kind
+        let is_const = n == COMP_LK_CONST
+        let _ = comp_declare_slot(mut c, c.unit.names[i].id, n, is_const || n == COMP_LK_LET || n == COMP_LK_CLASS, is_const, true, i.to_u32())
+    }
+    let _ = comp_fn_begin(mut c, 0u64, ATOM_EMPTY, false, kind == UNIT_MODULE, false, CLASS_NONE, false, 0u32, src.len().to_u32())
+    // So that the cell of a name has the same number in the closure.
+    for i in 0..c.unit.names.len() { let _ = comp_upval_for(mut c, 0u32, i.to_u32()) }
+    unit_body(mut c, arena, mut strs, body_start, body_len)
+    let body: u32 = c.cur_proto
+    comp_fn_end(mut c)
+    comp_fn_end(mut c)
+    for n in c.unit.names {
+        if kind == UNIT_MODULE && !n.is_import && !n.declared { comp_set_err(mut c, "Export '${n.name}' is not defined in module", 0u32) }
+    }
+    if c.has_err { return .Err(diag_parse(c.err_msg, src, c.err_pos)) }
+    let has_await = c.prog.protos[body].is_async
+    let Comp { prog, unit, .. } = move c
+    .Ok(Unit { program: prog, links, names: unit.names, has_await })
+}
+
+/// The links as JSON, for the loader.
+priv fn unit_json(u: Unit) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[{\"async\":${u.has_await},\"names\":${u.names.len()},\"requests\":[")
+    let comma = ""
+    for r in u.links.requests { out.push_str("${comma}[${std.json.encode<str>(r.specifier)},${r.is_json}]"); comma = "," }
+    out.push_str("],\"imports\":[")
+    comma = ""
+    for i in u.links.imports { out.push_str("${comma}[${i.request},${std.json.encode<str>(i.name)},${i.cell}]"); comma = "," }
+    out.push_str("],\"exports\":[")
+    comma = ""
+    for e in u.links.exports { out.push_str("${comma}[${std.json.encode<str>(e.name)},${e.cell}]"); comma = "," }
+    out.push_str("],\"passed\":[")
+    comma = ""
+    for p in u.links.passed { out.push_str("${comma}[${std.json.encode<str>(p.name)},${p.request},${std.json.encode<str>(p.from)}]"); comma = "," }
+    out.push_str("],\"stars\":[")
+    comma = ""
+    for s in u.links.stars { out.push_str("${comma}${s}"); comma = "," }
+    out.push_str("]}]")
+    std.text.from_utf8_lossy(out)
+}

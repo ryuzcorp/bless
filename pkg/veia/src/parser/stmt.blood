@@ -608,6 +608,10 @@ priv fn ps_parse_class_members(mut p: Parser) -> (u32, u32) {
         return (0, 0)
     }
     ps_skip(mut p)
+    // A computed key belongs to the function around the class, and what it names does not.
+    let outer: (bool, bool) = (p.in_async, p.in_gen)
+    p.in_async = false
+    p.in_gen = false
     let members: Vec<ObjPropNode> = []
     while !ps_at(p, TOK_RBRACE) && !ps_at(p, TOK_EOF) && !p.has_err {
         let mpos: u32 = ps_pos(p)
@@ -645,7 +649,11 @@ priv fn ps_parse_class_members(mut p: Parser) -> (u32, u32) {
         } else if ps_take_modifier(mut p, "set") {
             guard = PROP_KIND_SET
         }
+        p.in_async = outer.0
+        p.in_gen = outer.1
         let (computed, key_str, key_expr) = ps_parse_member_key(mut p)
+        p.in_async = false
+        p.in_gen = false
         if p.has_err { break }
         let kind: u8 = PROP_KIND_FIELD
         let val: u32 = AST_NONE
@@ -688,6 +696,8 @@ priv fn ps_parse_class_members(mut p: Parser) -> (u32, u32) {
         }
         members.push(node)
     }
+    p.in_async = outer.0
+    p.in_gen = outer.1
     if p.has_err { return (0, 0) }
     if !ps_at(p, TOK_RBRACE) {
         pe_error(mut p, "Expected '}'.", ps_pos(p))
@@ -781,7 +791,10 @@ priv fn ps_parse_member_key(mut p: Parser) -> (bool, str, u32) {
 /// A method's parameter list and body, packaged as an anonymous EXPR_FUNC.
 priv fn ps_parse_method_value(mut p: Parser, is_async: bool, is_gen: bool) -> u32 {
     let pos: u32 = ps_pos(p)
+    // Only so that a default value may not use `await` as a name.
+    p.in_async = is_async
     let (params_start, params_len) = pe_parse_func_params(mut p)
+    p.in_async = false
     // params_len is implied by body_start - params_start (see the header note), so it is
     // consumed here and only the parameter start offset is recorded.
     if p.has_err { return AST_NONE }
@@ -889,7 +902,7 @@ priv fn ps_parse_for(mut p: Parser) -> u32 {
             s.d = init
         } else {
             let ik: u8 = p.arena.exprs[init].kind
-            if ik == EXPR_SEQ {
+            if ik != EXPR_ARRAY && ik != EXPR_OBJECT && !pe_is_reference(p, init) {
                 pe_error(mut p, "Invalid left-hand side in for-loop.", pos)
                 return AST_NONE
             }
@@ -1598,7 +1611,7 @@ priv fn ps_parse_export_all(mut p: Parser, pos: u32) -> u32 {
     if ps_word_is(p, "as") {
         has_ns = true
         ps_skip(mut p)
-        if !ps_at(p, TOK_IDENT) {
+        if !lex_tok_is_ident_like(p.lex.cur.kind) && !ps_at(p, TOK_STR) {
             pe_error(mut p, "Expected a namespace name.", ps_pos(p))
             return AST_NONE
         }
@@ -1716,7 +1729,10 @@ priv fn ps_parse_program(src: str, max_source_bytes: u64) -> ParseResult {
 
 /// Parse an ESM module: like `ps_parse_program`, but allows imports/exports and accepts an
 /// empty source as an empty module.
-priv fn ps_parse_module(src: str, max_source_bytes: u64) -> ParseResult {
+priv fn ps_parse_module(src: str, max_source_bytes: u64) -> ParseResult { ps_parse_unit(src, max_source_bytes, true) }
+
+/// A module, or the body of a function that is not `async`.
+priv fn ps_parse_unit(src: str, max_source_bytes: u64, esm: bool) -> ParseResult {
     if src.len() > max_source_bytes {
         let msg: str = "Program is larger than ${max_source_bytes} bytes."
         return ParseResult {
@@ -1743,12 +1759,12 @@ priv fn ps_parse_module(src: str, max_source_bytes: u64) -> ParseResult {
         depth: 0,
         has_err: false,
         err: ps_diag("", src, 0),
-        in_async: true,
+        in_async: esm,
         in_gen: false,
         in_loop: 0,
         in_switch: 0,
         allow_in: true,
-        allow_esm: true,
+        allow_esm: esm,
     }
     let (body_start, body_len) = ps_parse_stmt_list(mut p, TOK_EOF, true)
     let failed: bool = p.has_err

@@ -5,7 +5,7 @@
 // TEST262_BIN names the evaluator (default: the repo's bin/test262), TEST262_JOBS how many run at once.
 
 import { spawn } from "node:child_process";
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { availableParallelism } from "node:os";
 import { dirname, join, relative } from "node:path";
@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const suite = join(here, ".suite");
+const root = join(suite, "test");
 const listFile = join(here, "failing.txt");
 const binary = process.env.TEST262_BIN ?? join(here, "..", "..", "bin", "test262");
 const jobs = Number(process.env.TEST262_JOBS ?? availableParallelism());
@@ -38,11 +39,9 @@ const absent = new Set(["Temporal", "SharedArrayBuffer", "Atomics", "Atomics.wai
 /** Why no Worker can be asked for this test, or undefined. */
 const outOfScope = (path, meta, code) => {
   if (meta.flags.has("noStrict") || meta.flags.has("raw")) return "sloppy mode: a Worker is a module";
-  if (meta.flags.has("module")) return "modules: whoever embeds the engine links them";
   if (meta.flags.has("CanBlockIsTrue")) return "blocking";
   if (path.startsWith("intl402/") || path.startsWith("staging/")) return path.split("/")[0];
   if (meta.features.has("cross-realm") || /\$262\.(createRealm|evalScript|agent|AbstractModuleSource)|\$262\.IsHTMLDDA/.test(code)) return "a second realm";
-  if (meta.features.has("dynamic-import") || meta.features.has("import.meta")) return "modules: whoever embeds the engine links them";
   if (path.includes("/eval-code/") || /\(0, eval\)/.test(code) || /\b(eval|Function|FunctionConstructor|GeneratorFunction|AsyncFunction|AsyncGeneratorFunction)\s*\(/.test(code)) return "code from strings, which Workers refuse";
   for (const f of meta.features) {
     if (proposals.has(f)) return "proposals V8 does not ship";
@@ -89,7 +88,46 @@ _defineGlobals({ print, $262 });
 /** The test, called with the global object as `this` if it uses that at its top: these are scripts, and an app never is. */
 const body = (meta, text) => (/\bthis\b/.test(meta.code) && !meta.negative && !meta.flags.has("async") ? `(function () {${text}\n}).call(globalThis);` : text);
 
-const program = (meta, text) => [
+const loader = stripTypeScriptTypes(readFileSync(join(here, "../../js/command/graph.ts"), "utf8"));
+/** Every file that a test may import: what its strings name, and what those name. */
+const imported = (path, found = new Map()) => {
+  if (found.has(path)) return found;
+  const text = readFileSync(join(root, path), "utf8");
+  found.set(path, text);
+  for (const [, name] of text.matchAll(/['"`](\.\.?\/[^'"`\n]+)['"`]/g)) {
+    const file = join(dirname(path), name);
+    if (existsSync(join(root, file)) && statSync(join(root, file)).isFile()) imported(file, found);
+  }
+  return found;
+};
+/** A test that is a module or imports one: the same loader as in the command, on files that come along. */
+const moduleProgram = (path, meta) => {
+  const parts = [include("assert.js"), failures, ...(meta.flags.has("async") ? [include("doneprintHandle.js")] : []), ...meta.includes.map(include)].join("\n");
+  // Modules see only globals, and what the harness declares is none.
+  const names = [...parts.matchAll(/^(?:async )?(?:function\*?|var|let|const|class) +([\w$]+)/gm)].map(([, name]) => name);
+  return [
+    '"use strict";', `(() => {${language}${host}globalThis._defineGlobals = _defineGlobals;})();`, parts,
+    `_defineGlobals({${[...new Set(names)].join(",")}}); delete globalThis._defineGlobals;`,
+    `await (async () => {${loader}
+const _files = new Map(${JSON.stringify([...imported(path)])}), _all = new Map();
+const _resolve = (from, name) => { const parts = from.split("/").slice(0, -1); for (const part of \`\${name}\`.split("/")) part === ".." ? parts.pop() : part !== "." && parts.push(part); return parts.join("/"); };
+const _load = (from) => (name, isJson) => {
+  const file = _resolve(from, name), key = file + isJson;
+  if (_all.has(key)) return _all.get(key);
+  if (!_files.has(file)) throw new Error("no " + file);
+  if (isJson) { const record = _madeModule(file, ["default"], (set) => set("default", value)), value = JSON.parse(_files.get(file)); _all.set(key, record); return record; }
+  return _sourceModule(file, _files.get(file), file, Object.create(null), _import(file), _load(file), (record) => _all.set(key, record));
+};
+const _import = (from) => _dynamicImport((name, isJson) => _load(from)(name, isJson));
+const _main = ${JSON.stringify(path)};
+${meta.flags.has("module")
+    ? `const _record = _load(_main)("./" + _main.split("/").at(-1), false); _link(_record); await _evaluate(_record);`
+    : `const [_unit] = __ps_compile(${JSON.stringify(meta.flags.has("raw") ? meta.code : `"use strict";${meta.code}`)}, _main, []); __ps_cell_set(_unit, 0, _import(_main)); _unit.call(globalThis);`}
+})();`, "void 0;",
+  ].join("\n");
+};
+
+const program = (path, meta, text) => meta.flags.has("module") || meta.features.has("dynamic-import") ? moduleProgram(path, meta) : [
   '"use strict";', `(() => {${language}${host}})();`,
   include("assert.js"), failures, ...(meta.flags.has("async") ? [include("doneprintHandle.js")] : []),
   // The last value of a program is handed to its host, which takes no functions.
@@ -146,7 +184,6 @@ const verdict = (meta, out) => {
   return said.length === 1 && said[0] === "Test262:AsyncTestComplete" ? undefined : said.join(" ") || "never done";
 };
 
-const root = join(suite, "test");
 const files = readdirSync(root, { recursive: true, withFileTypes: true })
   .filter((e) => e.isFile() && e.name.endsWith(".js") && !e.name.includes("_FIXTURE"))
   .map((e) => relative(root, join(e.parentPath, e.name)))
@@ -163,7 +200,7 @@ await Promise.all(Array.from({ length: jobs }, async () => {
     const meta = parse(text);
     const why = outOfScope(path, meta, meta.code);
     if (why) { skipped.set(why, (skipped.get(why) ?? 0) + 1); continue; }
-    const problem = verdict(meta, await evaluator.run(program(meta, text)));
+    const problem = verdict(meta, await evaluator.run(program(path, meta, text)));
     if (problem === undefined) passed++;
     else failed.set(path, problem);
   }

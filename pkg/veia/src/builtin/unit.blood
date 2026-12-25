@@ -1,0 +1,113 @@
+/// What a loader builds programs with while they run. Only a runtime that allows it has these functions; see
+/// `compiler/unit.blood` for what a unit is.
+namespace ps
+
+/// `__ps_compile(source, file, names)`: a function to call, and what to link. `names` are those around the body of a
+/// function, or nothing for a module.
+priv const BI_UNIT_COMPILE: i64 = 0i64
+/// `__ps_cells(count)`: cells for a module that no JavaScript wrote, which are held as a unit holds its own.
+priv const BI_UNIT_CELLS: i64 = 1i64
+/// `__ps_bind(unit, cell, other, its_cell)`: `cell` of `unit` is from now on that of `other`. Only before `unit` is called.
+priv const BI_UNIT_BIND: i64 = 2i64
+priv const BI_UNIT_GET: i64 = 3i64
+priv const BI_UNIT_SET: i64 = 4i64
+
+/// Lets the programs of `rt` compile more code while they run. It is never given back.
+pub fn rt_allow_units(mut rt: Runtime) { rt.allows_units = true }
+
+priv fn bi_unit_install(mut vm: Vm) {
+    for (name, op, length) in [("__ps_compile", BI_UNIT_COMPILE, 3u8), ("__ps_cells", BI_UNIT_CELLS, 1u8), ("__ps_bind", BI_UNIT_BIND, 4u8), ("__ps_cell_get", BI_UNIT_GET, 2u8), ("__ps_cell_set", BI_UNIT_SET, 3u8)] {
+        vm_define_global(mut vm, name, bi_core_new_native(mut vm, name, BI_UNIT, op, length, false))
+    }
+}
+
+priv fn bi_unit_dispatch(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot {
+    if op == BI_UNIT_COMPILE { return bi_unit_compile(mut vm, args) }
+    if op == BI_UNIT_CELLS {
+        let id = heap_alloc_closure(mut vm.heap, vm.protos.function_proto.to_i32(), 0u32)
+        let at = vm.heap.objs[id].payload
+        for _ in 0..bi_unit_index(args, 0) { vm.heap.closures[at].upvals.push(vm_new_cell(mut vm, SLOT_UNDEF)) }
+        return val_obj(id)
+    }
+    let .Some(cell) = bi_unit_cell(vm, args, 0) else {
+        vm_throw_type(mut vm, "There is no such cell")
+        return SLOT_UNDEF
+    }
+    if op == BI_UNIT_GET {
+        let value = vm.cells[cell]
+        if val_is_uninit(value) { vm_throw_err(mut vm, "ReferenceError", "Cannot access an export before initialization") }
+        return if val_is_uninit(value) { SLOT_UNDEF } else { value }
+    }
+    if op == BI_UNIT_SET {
+        vm.cells[cell] = bi_core_arg(args, 2)
+        return SLOT_UNDEF
+    }
+    let .Some(other) = bi_unit_cell(vm, args, 2) else {
+        vm_throw_type(mut vm, "There is no such cell")
+        return SLOT_UNDEF
+    }
+    let at = vm.heap.objs[val_as_id(args[0])].payload
+    vm.heap.closures[at].upvals[bi_unit_index(args, 1)] = other
+    SLOT_UNDEF
+}
+
+priv fn bi_unit_index(args: Vec<Slot>, at: u64) -> u64 {
+    let arg = bi_core_arg(args, at)
+    if val_is_num(arg) && val_as_num(arg) >= 0.0 { val_as_num(arg).to_u64() } else { 0 }
+}
+
+/// The cell that the arguments `at` and the next one name.
+priv fn bi_unit_cell(vm: Vm, args: Vec<Slot>, at: u64) -> Option<u32> {
+    let unit = bi_core_arg(args, at)
+    if !val_is_obj(unit) || vm_obj_kind(vm, val_as_id(unit)) != KIND_CLOSURE { return .None }
+    let cells = vm.heap.closures[vm.heap.objs[val_as_id(unit)].payload].upvals
+    let index = bi_unit_index(args, at + 1)
+    if index < cells.len() { .Some(cells[index]) } else { .None }
+}
+
+priv fn bi_unit_compile(mut vm: Vm, args: Vec<Slot>) -> Slot {
+    if !val_is_str(bi_core_arg(args, 0)) || !val_is_str(bi_core_arg(args, 1)) {
+        vm_throw_type(mut vm, "A unit has a source and a file name")
+        return SLOT_UNDEF
+    }
+    let source = str_get_utf8(vm.strs, val_as_id(args[0]))
+    let file = str_get_utf8(vm.strs, val_as_id(args[1]))
+    let given: Vec<str> = []
+    let names = bi_core_arg(args, 2)
+    let is_function = val_is_obj(names) && vm_obj_kind(vm, val_as_id(names)) == KIND_ARRAY
+    if is_function {
+        for name in vm.heap.arrays[vm.heap.objs[val_as_id(names)].payload] { if val_is_str(name) { given.push(str_get_utf8(vm.strs, val_as_id(name))) } }
+    }
+    let unit = match unit_compile(source, file, if is_function { UNIT_FUNCTION } else { UNIT_MODULE }, given, vm.limits.max_source_bytes, mut vm.strs) {
+        .Ok(unit) => unit,
+        .Err(why) => {
+            let shown = diag_format_parse_error(why, source, file).message.replace(". Code must be plain JavaScript written as a program body.", "")
+            vm_throw_syntax(mut vm, if shown.starts_with("SyntaxError: ") { shown[13..shown.len()].clone() } else { shown })
+            return SLOT_UNDEF
+        }
+    }
+    let json = unit_json(unit)
+    let Unit { program, names: cells, has_await, .. } = move unit
+    // The enclosing function that never runs is the first, and the unit itself the second.
+    let proto = vm_merge_module_program(mut vm, move program, file, source) + 1
+    let parent = if is_function { vm.protos.function_proto } else if has_await { vm.protos.async_gen_fn_proto } else { vm.protos.gen_fn_proto }
+    let id = heap_alloc_closure(mut vm.heap, parent.to_i32(), proto)
+    let at = vm.heap.objs[id].payload
+    for cell in cells {
+        let is_lexical = cell.kind == COMP_LK_CONST || cell.kind == COMP_LK_LET || cell.kind == COMP_LK_CLASS
+        vm.heap.closures[at].upvals.push(vm_new_cell(mut vm, if is_lexical { SLOT_UNINIT } else { SLOT_UNDEF }))
+    }
+    if !is_function {
+        let made = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, (if has_await { vm.protos.async_gen_proto } else { vm.protos.gen_proto }).to_i32(), 0u32)
+        obj_define_prop(mut vm.heap, id, ATOM_PROTOTYPE, false, val_obj(made), PROP_WRIT | PROP_FIXED)
+    }
+    let mark = vm.stack.len()
+    vm.stack.push(val_obj(id))
+    let parts = rt_args_from_json(mut vm, json) ?? []
+    let out = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let list = vm.heap.objs[out].payload
+    vm.heap.arrays[list].push(val_obj(id))
+    for part in parts { vm.heap.arrays[list].push(part) }
+    vm.stack.truncate(mark)
+    val_obj(out)
+}

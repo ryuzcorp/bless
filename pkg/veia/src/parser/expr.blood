@@ -664,6 +664,8 @@ priv fn pe_parse_assign(mut p: Parser) -> u32 {
     let k: u8 = p.lex.cur.kind
     if !pe_is_assign_op(k) { return left }
     if pe_enter(mut p, pos) == false { return pe_bad_expr(mut p, pos) }
+    let is_pattern: bool = k == TOK_EQ && left != AST_NONE && (p.arena.exprs[left].kind == EXPR_ARRAY || p.arena.exprs[left].kind == EXPR_OBJECT)
+    if !is_pattern && !pe_is_reference(p, left) { pe_error(mut p, "Invalid left-hand side in assignment", pos) }
     let _ = pe_take(mut p)
     let target: u32 = pe_expr_to_pat(mut p, left)
     let value: u32 = pe_parse_assign(mut p)
@@ -676,6 +678,9 @@ priv fn pe_parse_assign(mut p: Parser) -> u32 {
     n.end_pos = p.lex.cur.start
     return ast_push_expr(mut p.arena, move n)
 }
+
+/// Whether an expression is something that can be assigned to: a name or a property.
+priv fn pe_is_reference(p: Parser, e: u32) -> bool { e != AST_NONE && (p.arena.exprs[e].kind == EXPR_IDENT || p.arena.exprs[e].kind == EXPR_MEMBER) }
 
 priv fn pe_is_assign_op(k: u8) -> bool {
     if k == TOK_EQ { return true }
@@ -984,6 +989,7 @@ priv fn pe_parse_unary(mut p: Parser) -> u32 {
         n.op = k
         n.flag_a = true
         n.a = arg
+        if !pe_is_reference(p, arg) { pe_error(mut p, "Invalid left-hand side expression in prefix operation", pos) }
         n.end_pos = p.lex.cur.start
         return ast_push_expr(mut p.arena, move n)
     }
@@ -1085,6 +1091,7 @@ priv fn pe_parse_postfix_body(mut p: Parser) -> u32 {
             n.flag_a = false
             n.a = expr
             n.end_pos = p.lex.cur.start
+            if !pe_is_reference(p, expr) { pe_error(mut p, "Invalid left-hand side expression in postfix operation", up_pos) }
             expr = ast_push_expr(mut p.arena, move n)
         } else {
             break
@@ -1578,15 +1585,9 @@ priv fn pe_parse_class_expr(mut p: Parser) -> u32 {
         let _ = pe_take(mut p)
         heritage = pe_parse_postfix(mut p)
     }
-    let old_async: bool = p.in_async
-    let old_gen: bool = p.in_gen
     let old_in: bool = p.allow_in
-    p.in_async = false
-    p.in_gen = false
     p.allow_in = true
     let members: (u32, u32) = ps_parse_class_members(mut p)
-    p.in_async = old_async
-    p.in_gen = old_gen
     p.allow_in = old_in
     let n: ExprNode = pe_expr_shell(EXPR_CLASS, pos)
     n.str_val = name.clone()
@@ -1711,7 +1712,14 @@ priv fn pe_parse_import(mut p: Parser) -> u32 {
         return ast_push_expr(mut p.arena, move n)
     }
     if p.lex.cur.kind == TOK_LPAREN {
+        // `in` is an operator here even in the head of a `for`.
+        let prev_allow_in: bool = p.allow_in
+        p.allow_in = true
         let args: (u32, u32) = pe_parse_args(mut p)
+        p.allow_in = prev_allow_in
+        let spreads: bool = false
+        for i in 0u32..args.1 { if p.arena.exprs[p.arena.id_pool[args.0 + i]].kind == EXPR_SPREAD { spreads = true } }
+        if !p.has_err && (args.1 == 0u32 || args.1 > 2u32 || spreads) { pe_error(mut p, "import() takes a specifier and options", pos) }
         let n: ExprNode = pe_expr_shell(EXPR_IMPORT_CALL, pos)
         n.c = args.0
         n.d = args.1
@@ -2044,6 +2052,7 @@ priv fn pe_expr_to_pat(mut p: Parser, expr_id: u32) -> u32 {
                 let h: PatNode = pe_pat_shell(PAT_HOLE, hpos)
                 ids.push(ast_push_pat(mut p.arena, move h))
             } else {
+                if e != AST_NONE && p.arena.exprs[e].kind == EXPR_SPREAD && i + 1u32 < ln { pe_error(mut p, "Rest element must be last element", p.arena.exprs[e].pos) }
                 ids.push(pe_expr_to_pat(mut p, e))
             }
             i = i + 1u32
@@ -2073,6 +2082,7 @@ priv fn pe_expr_to_pat(mut p: Parser, expr_id: u32) -> u32 {
     if kind == EXPR_ASSIGN {
         let left: u32 = p.arena.exprs[expr_id].a
         let right: u32 = p.arena.exprs[expr_id].b
+        if p.arena.exprs[expr_id].op != TOK_EQ { pe_error(mut p, "Invalid destructuring assignment target", pos) }
         let n: PatNode = pe_pat_shell(PAT_ASSIGN, pos)
         n.a = left
         n.b = right
@@ -2089,6 +2099,7 @@ priv fn pe_expr_to_pat(mut p: Parser, expr_id: u32) -> u32 {
         let n: PatNode = pe_pat_shell(PAT_HOLE, pos)
         return ast_push_pat(mut p.arena, move n)
     }
+    if !pe_is_reference(p, expr_id) { pe_error(mut p, "Invalid destructuring assignment target", pos) }
     let n: PatNode = pe_pat_shell(PAT_EXPR, pos)
     n.a = expr_id
     return ast_push_pat(mut p.arena, move n)

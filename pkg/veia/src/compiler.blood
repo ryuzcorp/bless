@@ -427,6 +427,8 @@ priv struct Comp {
     max_locals: u32
     /// Byte offsets of expression statements unwrapped from TS `as`/`satisfies`/`!` (never directives).
     no_directive_offsets: Vec<u32>
+    /// What is compiled, if it is no program: see `compiler/unit.blood`.
+    unit: UnitState
 }
 
 // ---------------------------------------------------------------------------
@@ -1068,6 +1070,10 @@ priv fn comp_scan_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, m
 priv fn comp_scan_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, mut ns: NameTable) {
     if sid == AST_NONE { return }
     let k: u8 = a.stmts[sid].kind
+    if unit_default_value(a, sid) is .Some(value) {
+        comp_scan_expr(mut c, a, mut strs, value, mut ns)
+        return
+    }
     if k == STMT_BLOCK {
         comp_scan_stmt_list(mut c, a, mut strs, a.stmts[sid].a, a.stmts[sid].b, mut ns)
         return
@@ -1428,9 +1434,8 @@ priv fn comp_declare_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32,
     if k == PAT_IDENT {
         if (kind == COMP_LK_LET || kind == COMP_LK_CONST) && a.pats[pid].str_val == "let" {
             comp_set_err(mut c, "let is disallowed as a lexically bound name", a.pats[pid].pos)
-        } else if c.fns[f].strict && a.pats[pid].str_val == "let" {
-            comp_set_err(mut c, "Unexpected strict mode reserved word", a.pats[pid].pos)
         }
+        comp_check_name(mut c, a.pats[pid].str_val, true, a.pats[pid].pos)
         let nm: u32 = str_intern(mut strs, a.pats[pid].str_val)
         if lexical {
             let scope_from: u32 = comp_scope_start(c)
@@ -1442,6 +1447,7 @@ priv fn comp_declare_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32,
                 }
             }
         }
+        if lexical && kind != COMP_LK_PARAM && unit_owns(mut c, nm, true, a.pats[pid].pos) { return }
         let cell: bool = comp_is_captured(c, key, nm)
         let slot: u32 = comp_declare(mut c, nm, kind, lexical, is_const, cell)
         if lexical && tdz {
@@ -2885,10 +2891,7 @@ priv fn comp_assign(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
 /// `name = value`, `name += value`, `name &&= value`, ...
 priv fn comp_assign_ident(mut c: Comp, a: AstArena, mut strs: StrTable, pat: u32, op: u8, val: u32, pos: u32) {
     let text: str = a.pats[pat].str_val.clone()
-    if c.fns[c.cur_fn].strict && text == "let" {
-        comp_set_err(mut c, "Unexpected strict mode reserved word", a.pats[pat].pos)
-        return
-    }
+    comp_check_name(mut c, text, true, a.pats[pat].pos)
     let nm: u32 = str_intern(mut strs, text)
     let hit: RefHit = comp_find(c, nm)
     if hit.found == false {
@@ -3068,10 +3071,7 @@ priv fn comp_update(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let op: u8 = if inc { OP_INC } else { OP_DEC }
     let tk: u8 = a.exprs[target].kind
     if tk == EXPR_IDENT {
-        if c.fns[c.cur_fn].strict && a.exprs[target].str_val == "let" {
-            comp_set_err(mut c, "Unexpected strict mode reserved word", a.exprs[target].pos)
-            return
-        }
+        comp_check_name(mut c, a.exprs[target].str_val, true, a.exprs[target].pos)
         let nm: u32 = str_intern(mut strs, a.exprs[target].str_val)
         let hit: RefHit = comp_find(c, nm)
         if hit.found == false {
@@ -3933,10 +3933,7 @@ priv fn comp_expr_inner(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) 
         }
     }
     else if k == EXPR_IDENT {
-        if c.fns[c.cur_fn].strict && a.exprs[eid].str_val == "let" {
-            comp_set_err(mut c, "Unexpected strict mode reserved word", pos)
-            return
-        }
+        comp_check_name(mut c, a.exprs[eid].str_val, false, pos)
         comp_load_name(mut c, str_intern(mut strs, a.exprs[eid].str_val), pos)
     }
     else if k == EXPR_ARRAY { comp_array(mut c, a, mut strs, eid) }
@@ -3958,7 +3955,7 @@ priv fn comp_expr_inner(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) 
     else if k == EXPR_ASSIGN { comp_assign(mut c, a, mut strs, eid) }
     else if k == EXPR_SEQ { comp_seq(mut c, a, mut strs, eid) }
     else if k == EXPR_AWAIT {
-        if !c.prog.protos[c.cur_proto].is_async {
+        if !unit_may_await(mut c) {
             comp_set_err(mut c, "Top-level `await` is not supported in synchronous modules.", pos)
             return
         }
@@ -3968,6 +3965,7 @@ priv fn comp_expr_inner(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) 
     else if k == EXPR_YIELD { comp_yield(mut c, a, mut strs, eid) }
     else if k == EXPR_SPREAD { comp_expr(mut c, a, mut strs, a.exprs[eid].a) }
     else if k == EXPR_IMPORT_CALL { comp_import_call(mut c, a, mut strs, eid) }
+    else if k == EXPR_IMPORT_META { comp_load_name(mut c, str_intern(mut strs, UNIT_META), pos) }
     else if k == EXPR_UNSUPPORTED { comp_throw_unsupported(mut c, mut strs, a.exprs[eid].str_val, pos) }
     else if k == EXPR_NEWTARGET {
         if c.fns[c.cur_fn].is_program {
@@ -4263,6 +4261,10 @@ priv fn comp_yield(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
 priv fn comp_import_call(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let pos: u32 = a.exprs[eid].pos
     let len: u32 = a.exprs[eid].d
+    if c.unit.kind != UNIT_NONE {
+        unit_import_call(mut c, a, mut strs, eid)
+        return
+    }
     if len > 0u32 {
         comp_expr(mut c, a, mut strs, a.id_pool[a.exprs[eid].c])
     } else {
@@ -4726,6 +4728,16 @@ priv fn comp_declare_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32
     }
 }
 
+/// Refuses the names that strict code may not use, and those that it may only read when `is_target`.
+priv fn comp_check_name(mut c: Comp, name: str, is_target: bool, pos: u32) {
+    if !c.fns[c.cur_fn].strict { return }
+    if name == "let" || name == "static" || name == "implements" || name == "interface" || name == "package" || name == "private" || name == "protected" || name == "public" || name == "yield" {
+        comp_set_err(mut c, "Unexpected strict mode reserved word", pos)
+    } else if is_target && (name == "eval" || name == "arguments") {
+        comp_set_err(mut c, "Unexpected eval or arguments in strict mode", pos)
+    }
+}
+
 /// Declares the `var` names bound by a pattern at function scope.
 priv fn comp_declare_var_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32) {
     if pid == AST_NONE { return }
@@ -4733,11 +4745,9 @@ priv fn comp_declare_var_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: 
     let key: u64 = c.fns[f].key
     let k: u8 = a.pats[pid].kind
     if k == PAT_IDENT {
-        if c.fns[f].strict && a.pats[pid].str_val == "let" {
-            comp_set_err(mut c, "Unexpected strict mode reserved word", a.pats[pid].pos)
-            return
-        }
+        comp_check_name(mut c, a.pats[pid].str_val, true, a.pats[pid].pos)
         let nm: u32 = str_intern(mut strs, a.pats[pid].str_val)
+        if unit_owns(mut c, nm, false, a.pats[pid].pos) { return }
         let cell: bool = comp_is_captured(c, key, nm)
         let known: bool = comp_find_scope(c, 0u32, nm) != COMP_NONE
         let slot: u32 = comp_declare_at(mut c, nm, COMP_LK_VAR, false, false, cell, 0u32)
@@ -4887,6 +4897,9 @@ priv fn comp_func_declare(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32
     let f: u32 = c.cur_fn
     let key: u64 = c.fns[f].key
     let nm: u32 = str_intern(mut strs, name)
+    comp_check_name(mut c, name, true, a.stmts[sid].pos)
+    comp_check_undeclared(mut c, nm, name, a.stmts[sid].pos)
+    if c.fns[f].scopes.len() == 2u64 && unit_owns(mut c, nm, false, a.stmts[sid].pos) { return }
     let cell: bool = comp_is_captured(c, key, nm)
     let existed: bool = comp_find_scope(c, comp_scope_start(c), nm) != COMP_NONE
     let slot: u32 = comp_declare(mut c, nm, COMP_LK_FUNC, false, false, cell)
@@ -4947,14 +4960,26 @@ priv fn comp_block_enter(mut c: Comp, a: AstArena, mut strs: StrTable, start: u3
             let nm: str = a.stmts[sid].str_val.clone()
             if nm.len() > 0u64 {
                 let id: u32 = str_intern(mut strs, nm)
-                let cell: bool = comp_is_captured(c, key, id)
-                let slot: u32 = comp_declare(mut c, id, COMP_LK_CLASS, true, false, cell)
-                comp_init_uninit(mut c, slot, cell)
+                comp_check_name(mut c, nm, true, a.stmts[sid].pos)
+                comp_check_undeclared(mut c, id, nm, a.stmts[sid].pos)
+                if !unit_owns(mut c, id, true, a.stmts[sid].pos) {
+                    let cell: bool = comp_is_captured(c, key, id)
+                    let slot: u32 = comp_declare(mut c, id, COMP_LK_CLASS, true, false, cell)
+                    comp_init_uninit(mut c, slot, cell)
+                }
             }
         }
         j = j + 1u32
     }
     comp_hoist_funcs(mut c, a, mut strs, start, len)
+}
+
+/// Refuses a class or function whose name is already a lexical one of the same block.
+priv fn comp_check_undeclared(mut c: Comp, id: u32, name: str, pos: u32) {
+    let known: u32 = comp_find_scope(c, comp_scope_start(c), id)
+    if known == COMP_NONE { return }
+    let kind: u8 = c.fns[c.cur_fn].locals[known].kind
+    if kind == COMP_LK_LET || kind == COMP_LK_CONST || kind == COMP_LK_CLASS { comp_set_err(mut c, "Identifier '${name}' has already been declared", pos) }
 }
 
 /// The `arguments` binding, only in a function that mentions it.
@@ -5078,10 +5103,7 @@ priv fn comp_check_params(mut c: Comp, a: AstArena, ps: u32, pl: u32, is_arrow: 
     let seen_params: Map<str, bool> = Map.new<str, bool>()
     let ni: u64 = 0u64
     while ni < names.len() {
-        if strict && names[ni] == "let" {
-            comp_set_err(mut c, "Unexpected strict mode reserved word", poses[ni])
-            return
-        }
+        comp_check_name(mut c, names[ni], true, poses[ni])
         if forbid_dups {
             if seen_params.lookup(names[ni]) is .Some(_) {
                 comp_set_err(mut c, "Argument name clash", poses[ni])
@@ -5650,7 +5672,7 @@ priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, k
     comp_expr(mut c, a, mut strs, right)
     let it: u32 = comp_new_tmp(mut c)
     if is_of && is_await {
-        if !c.prog.protos[c.cur_proto].is_async {
+        if !unit_may_await(mut c) {
             comp_set_err(mut c, "Top-level `await` is not supported in synchronous modules.", pos)
             return
         }
@@ -6282,8 +6304,10 @@ priv fn comp_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
         comp_break_stmt(mut c, a, mut strs, sid, false)
     } else if k == STMT_LABELED {
         comp_labelled_stmt(mut c, a, mut strs, sid)
-    } else if k == STMT_IMPORT {
-        if c.fns[c.cur_fn].is_program {
+    } else if k == STMT_IMPORT || k == STMT_EXPORT {
+        if c.unit.kind != UNIT_NONE {
+            unit_stmt(mut c, a, mut strs, sid)
+        } else if c.fns[c.cur_fn].is_program {
             comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
         } else {
             comp_import_stmt(mut c, a, mut strs, sid)
@@ -6330,14 +6354,14 @@ priv fn comp_compile_ast_mode(arena: AstArena, body_start: u32, body_len: u32, s
     comp_compile_ast_full(arena, body_start, body_len, src, module_name, labels_enabled, sync_module, [], mut strs)
 }
 
-priv fn comp_compile_ast_full(arena: AstArena, body_start: u32, body_len: u32, src: str, module_name: str, labels_enabled: bool, sync_module: bool, no_directive_offsets: Vec<u32>, mut strs: StrTable) -> CompileResult {
+/// A compiler that has not seen anything yet.
+priv fn comp_empty(src: str, module_name: str, labels_enabled: bool, max_locals: u32, no_directive_offsets: Vec<u32>) -> Comp {
     let program: ProgramData = bc_program_new(src, module_name)
     // A program may emit 64 instructions per source byte plus a base, never more than
     // the absolute ceiling: nested `try/finally` multiplies bytecode per source byte.
     let budget: u64 = src.len() * COMP_INSTS_PER_BYTE + COMP_INSTS_BASE
     let max_insts: u64 = if budget > COMP_MAX_INSTS { COMP_MAX_INSTS } else { budget }
-    let max_locals: u32 = if sync_module { MAX_LOCALS } else { 0xffff_ffffu32 }
-    let c: Comp = Comp {
+    Comp {
         prog: program
         fns: []
         cur_fn: 0u32
@@ -6361,7 +6385,12 @@ priv fn comp_compile_ast_full(arena: AstArena, body_start: u32, body_len: u32, s
         labels_enabled: labels_enabled
         max_locals: max_locals
         no_directive_offsets: no_directive_offsets.clone()
+        unit: unit_none()
     }
+}
+
+priv fn comp_compile_ast_full(arena: AstArena, body_start: u32, body_len: u32, src: str, module_name: str, labels_enabled: bool, sync_module: bool, no_directive_offsets: Vec<u32>, mut strs: StrTable) -> CompileResult {
+    let c: Comp = comp_empty(src, module_name, labels_enabled, if sync_module { MAX_LOCALS } else { 0xffff_ffffu32 }, no_directive_offsets)
     comp_scan_program(mut c, arena, mut strs, body_start, body_len)
     if c.has_err {
         let msg: str = c.err_msg.clone()
