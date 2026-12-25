@@ -1,4 +1,6 @@
-# Bless
+<p align="center"><img src="docs/cover.jpg" alt="BLESS, Blood Lang ECMAScript Substrate: a star in a golden ring of blades and wings, from which a drop falls"></p>
+<h1 align="center">BLESS</h1>
+<p align="center"><b>B</b>lood <b>L</b>ang <b>E</b>CMA<b>S</b>cript <b>S</b>ubstrate</p>
 
 A JavaScript engine and runtime in pure [Blood](https://github.com/anomalyco/blood). No V8, no JavaScriptCore, no JIT, and
 no foreign code.
