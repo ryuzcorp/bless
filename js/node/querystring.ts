@@ -1,112 +1,388 @@
-// `node:querystring`, after Node's own: parsing and printing URL query strings. Parsed objects
-// have no prototype, like Node's; `+` is a space in values, and `%` alone passes through.
+// @ts-nocheck: this is Node's own lib/querystring.js, which has no types.
+//
+// Copyright Joyent, Inc. and other Node contributors.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+// documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+// persons to whom the Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+// Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+// WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 import { Buffer } from "node:buffer";
-import { validateFunction, validateNumber, validateString } from "node:internal/errors";
+import { encodeStr, hexTable, isHexTable } from "node:internal/querystring";
 
-const _plus = (text: string): string => text.replace(/\+/g, " ");
 
-const _decode = (text: string): string => {
+const unhexTable = new Int8Array([
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, // 0 - 15
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, // 16 - 31
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, // 32 - 47
+  +0, +1, +2, +3, +4, +5, +6, +7, +8, +9, -1, -1, -1, -1, -1, -1, // 48 - 63
+  -1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, // 64 - 79
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, // 80 - 95
+  -1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, // 96 - 111
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, // 112 - 127
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, // 128 ...
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,  // ... 255
+]);
+function unescapeBuffer(s, decodeSpaces) {
+  const out = Buffer.allocUnsafe(s.length);
+  let index = 0;
+  let outIndex = 0;
+  let currentChar;
+  let nextChar;
+  let hexHigh;
+  let hexLow;
+  const maxLength = s.length - 2;
+  // Flag to know if some hex chars have been decoded
+  let hasHex = false;
+  while (index < s.length) {
+    currentChar = s.charCodeAt(index);
+    if (currentChar === 43 /* '+' */ && decodeSpaces) {
+      out[outIndex++] = 32; // ' '
+      index++;
+      continue;
+    }
+    if (currentChar === 37 /* '%' */ && index < maxLength) {
+      currentChar = s.charCodeAt(++index);
+      hexHigh = unhexTable[currentChar];
+      if (!(hexHigh >= 0)) {
+        out[outIndex++] = 37; // '%'
+        continue;
+      } else {
+        nextChar = s.charCodeAt(++index);
+        hexLow = unhexTable[nextChar];
+        if (!(hexLow >= 0)) {
+          out[outIndex++] = 37; // '%'
+          index--;
+        } else {
+          hasHex = true;
+          currentChar = hexHigh * 16 + hexLow;
+        }
+      }
+    }
+    out[outIndex++] = currentChar;
+    index++;
+  }
+  return hasHex ? out.slice(0, outIndex) : out;
+}
+
+function qsUnescape(s, decodeSpaces) {
   try {
-    return decodeURIComponent(_plus(text));
+    return decodeURIComponent(s);
   } catch {
-    return text;
+    return QueryString.unescapeBuffer(s, decodeSpaces).toString();
   }
-};
+}
 
-const _encode = (text: string): string => encodeURIComponent(text);
+// These characters do not need escaping when generating query strings:
+// ! - . _ ~
+// ' ( ) *
+// digits
+// alpha (uppercase)
+// alpha (lowercase)
+const noEscape = new Int8Array([
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0 - 15
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 16 - 31
+  0, 1, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, // 32 - 47
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, // 48 - 63
+  0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 64 - 79
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, // 80 - 95
+  0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 96 - 111
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0,  // 112 - 127
+]);
 
-export const escape = (text: unknown): string => {
-  if (typeof text !== "string") return "";
-  return _encode(text);
-};
+function qsEscape(str) {
+  if (typeof str !== 'string') {
+    if (typeof str === 'object')
+      str = String(str);
+    else
+      str += '';
+  }
 
-export const unescape = (text: unknown): string => {
-  if (typeof text !== "string") return "";
+  return encodeStr(str, noEscape, hexTable);
+}
+
+function stringifyPrimitive(v) {
+  if (typeof v === 'string')
+    return v;
+  if (typeof v === 'number' && Number.isFinite(v))
+    return '' + v;
+  if (typeof v === 'bigint')
+    return '' + v;
+  if (typeof v === 'boolean')
+    return v ? 'true' : 'false';
+  return '';
+}
+
+function encodeStringified(v, encode) {
+  if (typeof v === 'string')
+    return (v.length ? encode(v) : '');
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    // Values >= 1e21 automatically switch to scientific notation which requires
+    // escaping due to the inclusion of a '+' in the output
+    return (Math.abs(v) < 1e21 ? '' + v : encode('' + v));
+  }
+  if (typeof v === 'bigint')
+    return '' + v;
+  if (typeof v === 'boolean')
+    return v ? 'true' : 'false';
+  return '';
+}
+
+function encodeStringifiedCustom(v, encode) {
+  return encode(stringifyPrimitive(v));
+}
+
+function stringify(obj, sep, eq, options) {
+  sep ||= '&';
+  eq ||= '=';
+
+  let encode = QueryString.escape;
+  if (options && typeof options.encodeURIComponent === 'function') {
+    encode = options.encodeURIComponent;
+  }
+  const convert =
+    (encode === qsEscape ? encodeStringified : encodeStringifiedCustom);
+
+  if (obj !== null && typeof obj === 'object') {
+    const keys = Object.keys(obj);
+    const len = keys.length;
+    let fields = '';
+    for (let i = 0; i < len; ++i) {
+      const k = keys[i];
+      const v = obj[k];
+      let ks = convert(k, encode);
+      ks += eq;
+
+      if (Array.isArray(v)) {
+        const vlen = v.length;
+        if (vlen === 0) continue;
+        if (fields)
+          fields += sep;
+        for (let j = 0; j < vlen; ++j) {
+          if (j)
+            fields += sep;
+          fields += ks;
+          fields += convert(v[j], encode);
+        }
+      } else {
+        if (fields)
+          fields += sep;
+        fields += ks;
+        fields += convert(v, encode);
+      }
+    }
+    return fields;
+  }
+  return '';
+}
+
+function charCodes(str) {
+  if (str.length === 0) return [];
+  if (str.length === 1) return [str.charCodeAt(0)];
+  const ret = new Array(str.length);
+  for (let i = 0; i < str.length; ++i)
+    ret[i] = str.charCodeAt(i);
+  return ret;
+}
+const defSepCodes = [38]; // &
+const defEqCodes = [61]; // =
+
+function addKeyVal(obj, key, value, keyEncoded, valEncoded, decode) {
+  if (key.length > 0 && keyEncoded)
+    key = decodeStr(key, decode);
+  if (value.length > 0 && valEncoded)
+    value = decodeStr(value, decode);
+
+  if (obj[key] === undefined) {
+    obj[key] = value;
+  } else {
+    const curValue = obj[key];
+    // A simple Array-specific property check is enough here to
+    // distinguish from a string value and is faster and still safe
+    // since we are generating all of the values being assigned.
+    if (curValue.pop)
+      curValue[curValue.length] = value;
+    else
+      obj[key] = [curValue, value];
+  }
+}
+
+function parse(qs, sep, eq, options) {
+  const obj = { __proto__: null };
+
+  if (typeof qs !== 'string' || qs.length === 0) {
+    return obj;
+  }
+
+  const sepCodes = (!sep ? defSepCodes : charCodes(String(sep)));
+  const eqCodes = (!eq ? defEqCodes : charCodes(String(eq)));
+  const sepLen = sepCodes.length;
+  const eqLen = eqCodes.length;
+
+  let pairs = 1000;
+  if (options && typeof options.maxKeys === 'number') {
+    // -1 is used in place of a value like Infinity for meaning
+    // "unlimited pairs" because of additional checks V8 (at least as of v5.4)
+    // has to do when using variables that contain values like Infinity. Since
+    // `pairs` is always decremented and checked explicitly for 0, -1 works
+    // effectively the same as Infinity, while providing a significant
+    // performance boost.
+    pairs = (options.maxKeys > 0 ? options.maxKeys : -1);
+  }
+
+  let decode = QueryString.unescape;
+  if (options && typeof options.decodeURIComponent === 'function') {
+    decode = options.decodeURIComponent;
+  }
+  const customDecode = (decode !== qsUnescape);
+
+  let lastPos = 0;
+  let sepIdx = 0;
+  let eqIdx = 0;
+  let key = '';
+  let value = '';
+  let keyEncoded = customDecode;
+  let valEncoded = customDecode;
+  const plusChar = (customDecode ? '%20' : ' ');
+  let encodeCheck = 0;
+  for (let i = 0; i < qs.length; ++i) {
+    const code = qs.charCodeAt(i);
+
+    // Try matching key/value pair separator (e.g. '&')
+    if (code === sepCodes[sepIdx]) {
+      if (++sepIdx === sepLen) {
+        // Key/value pair separator match!
+        const end = i - sepIdx + 1;
+        if (eqIdx < eqLen) {
+          // We didn't find the (entire) key/value separator
+          if (lastPos < end) {
+            // Treat the substring as part of the key instead of the value
+            key += qs.slice(lastPos, end);
+          } else if (key.length === 0) {
+            // We saw an empty substring between separators
+            if (--pairs === 0)
+              return obj;
+            lastPos = i + 1;
+            sepIdx = eqIdx = 0;
+            continue;
+          }
+        } else if (lastPos < end) {
+          value += qs.slice(lastPos, end);
+        }
+
+        addKeyVal(obj, key, value, keyEncoded, valEncoded, decode);
+
+        if (--pairs === 0)
+          return obj;
+        keyEncoded = valEncoded = customDecode;
+        key = value = '';
+        encodeCheck = 0;
+        lastPos = i + 1;
+        sepIdx = eqIdx = 0;
+      }
+    } else {
+      sepIdx = 0;
+      // Try matching key/value separator (e.g. '=') if we haven't already
+      if (eqIdx < eqLen) {
+        if (code === eqCodes[eqIdx]) {
+          if (++eqIdx === eqLen) {
+            // Key/value separator match!
+            const end = i - eqIdx + 1;
+            if (lastPos < end)
+              key += qs.slice(lastPos, end);
+            encodeCheck = 0;
+            lastPos = i + 1;
+          }
+          continue;
+        } else {
+          eqIdx = 0;
+          if (!keyEncoded) {
+            // Try to match an (valid) encoded byte once to minimize unnecessary
+            // calls to string decoding functions
+            if (code === 37/* % */) {
+              encodeCheck = 1;
+              continue;
+            } else if (encodeCheck > 0) {
+              if (isHexTable[code] === 1) {
+                if (++encodeCheck === 3)
+                  keyEncoded = true;
+                continue;
+              } else {
+                encodeCheck = 0;
+              }
+            }
+          }
+        }
+        if (code === 43/* + */) {
+          if (lastPos < i)
+            key += qs.slice(lastPos, i);
+          key += plusChar;
+          lastPos = i + 1;
+          continue;
+        }
+      }
+      if (code === 43/* + */) {
+        if (lastPos < i)
+          value += qs.slice(lastPos, i);
+        value += plusChar;
+        lastPos = i + 1;
+      } else if (!valEncoded) {
+        // Try to match an (valid) encoded byte (once) to minimize unnecessary
+        // calls to string decoding functions
+        if (code === 37/* % */) {
+          encodeCheck = 1;
+        } else if (encodeCheck > 0) {
+          if (isHexTable[code] === 1) {
+            if (++encodeCheck === 3)
+              valEncoded = true;
+          } else {
+            encodeCheck = 0;
+          }
+        }
+      }
+    }
+  }
+
+  // Deal with any leftover key or value data
+  if (lastPos < qs.length) {
+    if (eqIdx < eqLen)
+      key += qs.slice(lastPos);
+    else if (sepIdx < sepLen)
+      value += qs.slice(lastPos);
+  } else if (eqIdx === 0 && key.length === 0) {
+    // We ended on an empty substring
+    return obj;
+  }
+
+  addKeyVal(obj, key, value, keyEncoded, valEncoded, decode);
+
+  return obj;
+}
+
+function decodeStr(s, decoder) {
   try {
-    return decodeURIComponent(text as string);
+    return decoder(s);
   } catch {
-    return text as string;
+    return QueryString.unescape(s, true);
   }
+}
+
+/// `escape` and `unescape` can be replaced on it, and then the others use the new ones.
+const QueryString = {
+  unescapeBuffer, unescape: qsUnescape, escape: qsEscape, stringify, encode: stringify, parse, decode: parse,
 };
-
-export const unescapeBuffer = (text: unknown): Uint8Array => {
-  if (typeof text !== "string") return Buffer.from([]);
-  const out: number[] = [];
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === "%" && /^[0-9a-fA-F]{2}$/.test(text.slice(i + 1, i + 3))) {
-      out.push(parseInt(text.slice(i + 1, i + 3), 16));
-      i += 2;
-    } else {
-      out.push(text.charCodeAt(i) & 255);
-    }
-  }
-  return Buffer.from(out);
-};
-
-export const stringify = (
-  obj?: Record<string, unknown> | null, sep: string | null = "&", eq: string | null = "=", options?: { encodeURIComponent?: (text: string) => string },
-): string => {
-  const encode = options?.encodeURIComponent ?? _encode;
-  validateFunction(encode, "encodeURIComponent");
-  if (obj === null || obj === undefined) return "";
-  if (sep === null || sep === undefined) sep = "&";
-  if (eq === null || eq === undefined) eq = "=";
-  const parts: string[] = [];
-  const encodeKey = (key: string): string => encode(key);
-  for (const key of Object.keys(Object(obj))) {
-    const value = (obj as Record<string, unknown>)[key];
-    const encoded = encodeKey(key);
-    if (Array.isArray(value)) {
-      for (const item of value) parts.push(encoded + eq + encode(_stringifyPrimitive(item)));
-    } else {
-      parts.push(encoded + eq + encode(_stringifyPrimitive(value)));
-    }
-  }
-  return parts.join(sep);
-};
-
-const _stringifyPrimitive = (value: unknown): string => {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return String(value);
-  return "";
-};
-
-export const encode = stringify;
-
-export const parse = (
-  text?: string, sep: string | null = "&", eq: string | null = "=", options?: { decodeURIComponent?: (text: string) => string; maxKeys?: number },
-): Record<string, string | string[]> => {
-  const decode = options?.decodeURIComponent ?? _decode;
-  if (options?.decodeURIComponent !== undefined) validateFunction(decode, "decodeURIComponent");
-  const maxKeys = options?.maxKeys ?? 1000;
-  validateNumber(maxKeys, "maxKeys");
-  const out = Object.create(null) as Record<string, string | string[]>;
-  if (typeof text !== "string" || text === "") return out;
-  if (sep === null || sep === undefined) sep = "&";
-  if (eq === null || eq === undefined) eq = "=";
-  validateString(sep, "sep");
-  validateString(eq, "eq");
-  const pairs = text.split(sep);
-  const limit = maxKeys > 0 ? Math.min(pairs.length, maxKeys) : pairs.length;
-  for (let i = 0; i < limit; i++) {
-    const pair = pairs[i];
-    const at = pair.indexOf(eq);
-    const key = at < 0 ? pair : pair.slice(0, at);
-    const value = at < 0 ? "" : pair.slice(at + eq.length);
-    const decodedKey = decode(key);
-    const decoded = decode(value);
-    if (Object.hasOwn(out, decodedKey)) {
-      const prior = out[decodedKey];
-      if (Array.isArray(prior)) prior.push(decoded);
-      else out[decodedKey] = [prior as string, decoded];
-    } else {
-      out[decodedKey] = decoded;
-    }
-  }
-  return out;
-};
-
-export const decode = parse;
-
-const _namespace = { decode, encode, escape, parse, stringify, unescape, unescapeBuffer };
-export default _namespace;
+export { unescapeBuffer, qsUnescape as unescape, qsEscape as escape, stringify, stringify as encode, parse, parse as decode };
+export default QueryString;

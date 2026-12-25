@@ -155,6 +155,20 @@ for (const [name, value] of Object.entries({
   __lookupSetter__(this: object, key: PropertyKey) { return _accessor(this, key, "set"); },
 })) Object.defineProperty(Object.prototype, name, { value, writable: true, configurable: true });
 
+// Pages once relied on assigning these to an iterator of their own, although they are on the prototype: so they are accessors.
+for (const [key, value] of [["constructor", Iterator], [Symbol.toStringTag, "Iterator"]] as [PropertyKey, unknown][]) {
+  const accessor = {
+    get [key]() { return value; },
+    set [key](given: unknown) {
+      const self = this as object;
+      if (Object(self) !== self || self === Iterator.prototype) throw new TypeError(`Cannot assign to '${String(key)}' of ${String(self)}`);
+      if (Object.hasOwn(self, key)) (self as Record<PropertyKey, unknown>)[key] = given;
+      else Object.defineProperty(self, key, { value: given, writable: true, enumerable: true, configurable: true });
+    },
+  };
+  Object.defineProperty(Iterator.prototype, key, { ...Object.getOwnPropertyDescriptor(accessor, key), enumerable: false });
+}
+
 // What `with` must not take from an array, because old programs have variables of these names.
 Object.defineProperty(Array.prototype, Symbol.unscopables, {
   value: Object.assign(Object.create(null), Object.fromEntries(["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"].map((name) => [name, true]))),

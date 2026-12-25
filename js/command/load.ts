@@ -71,14 +71,17 @@ const _sourceExpression = (stack: string): string | undefined => {
   return line.slice(start);
 };
 
+const _VmURL = URL;
+
 /// The modules that are made here.
 const _made: Record<string, () => Record<string, unknown>> = {
   "async_hooks": () => _ASYNC_HOOKS_MODULE as unknown as Record<string, unknown>,
   "internal/timers": () => ({ setTimeout, setInterval, clearTimeout, setRef: (id: number, on: boolean) => { __bless_system("ref", id, on); } }),
-  "internal/command": () => ({ loader: { Module: _Module, exportsOf: _builtinExports, names: _builtinNames, formatOf: _formatOfCode, registerHooks: _registerHooks, syncBuiltins: _syncBuiltins, clearUncaught: (handler: ((e: unknown) => void) | null) => { _capture = handler; }, events: _events, cwd: () => _cwd, encode: _encode, decode: _decode, ports: _ports } }),
-  "internal/source": () => ({
+  "internal/command": () => ({ loader: { VmURL: _VmURL, Module: _Module, exportsOf: _builtinExports, names: _builtinNames, formatOf: _formatOfCode, registerHooks: _registerHooks, syncBuiltins: _syncBuiltins, clearUncaught: (handler: ((e: unknown) => void) | null) => { _capture = handler; }, events: _events, cwd: () => _cwd, encode: _encode, decode: _decode, ports: _ports } }),
+  "internal/host": () => ({
     sourceExpression: _sourceExpression,
     isInsidePackage: (stack: string) => _FRAME.exec(stack)?.[1].includes("/node_modules/") === true,
+    areSymbolKeysInBrackets: true,
   }),
   // js/node/net.ts asks for it, and says that there are no connections when one is made.
   "sockets": () => ({ connect: () => { throw new Error("Connections are not supported by Bless"); } }),

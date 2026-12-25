@@ -257,18 +257,18 @@ const _prepare = ({ env, execPath, argv0, pid }: Started): void => {
     setTimeout: timers.setTimeout, setInterval: timers.setInterval, setImmediate: timers.setImmediate,
     clearTimeout: timers.clearTimeout, clearInterval: timers.clearInterval, clearImmediate: timers.clearImmediate,
   });
-  // Loading it gives the ports what they have in Node.
-  for (const name of ["MessageChannel", "MessagePort", "BroadcastChannel"]) {
-    const plain = _globalThis[name];
+  // Most programs start without them.
+  const lazy = { MessageChannel: "internal/threads", MessagePort: "internal/threads", BroadcastChannel: "internal/threads", URL: "internal/whatwg_url", URLSearchParams: "internal/whatwg_url" };
+  for (const [name, from] of Object.entries(lazy)) {
+    const plain = _globalThis[name], set = (value: unknown): void => { Object.defineProperty(_globalThis, name, { value, writable: true, enumerable: false, configurable: true }); };
     Object.defineProperty(_globalThis, name, {
       get() {
-        const value = plain ?? (_builtinExports("internal/threads") as Record<string, unknown>)[name];
-        Object.defineProperty(_globalThis, name, { value, writable: true, enumerable: false, configurable: true });
-        _builtinExports("internal/threads");
+        // Loading it gives the ports what they have in Node.
+        const value = (_builtinExports(from) as Record<string, unknown>)[name] ?? plain;
+        set(value);
         return value;
       },
-      set(value: unknown) { Object.defineProperty(_globalThis, name, { value, writable: true, enumerable: false, configurable: true }); },
-      enumerable: false, configurable: true,
+      set, enumerable: false, configurable: true,
     });
   }
 };
@@ -297,6 +297,11 @@ const _runCode = (given: string, isPrinted: boolean, inputType: string): Promise
   Object.assign(module, { filename: from, paths: _Module._nodeModulePaths(_cwd) });
   // The names of a file, although this is a script: so it may declare them anew.
   Object.assign(globalThis, { require: _requireFor(module), module, exports: module.exports, __filename: _EVAL, __dirname: "." });
+  for (const name of _builtinNames) {
+    if (/^\w+$/.test(name) && !(name in globalThis)) {
+      Object.defineProperty(globalThis, name, { get: () => _builtinExports(name), set(value: unknown) { Object.defineProperty(globalThis, name, { value, writable: true }); }, configurable: true, enumerable: false });
+    }
+  }
   const [unit] = __ps_compile(code, _EVAL, 0) as [Unit];
   __ps_cell_set(unit, 0, _importInto(from));
   const value = unit.call(globalThis);

@@ -223,8 +223,14 @@ priv fn iter_setup(mut vm: Vm) {
     vm.heap.objs[helper_proto.to_u64()].proto = iter_proto.to_i32()
     vm.heap.objs[async_gen_proto.to_u64()].proto = async_iter_proto.to_i32()
 
-    // Iterator.prototype: the built-in cursor step, the eleven helpers and @@iterator.
-    vm_define_native_method(mut vm, iter_proto, "next", ITER_NATIVE_ITER_NEXT, 0i64, 0u8)
+    // The steps of the built-in cursors, then Iterator.prototype: the eleven helpers and @@iterator.
+    for (proto, name, kind) in [
+        (vm.protos.array_iter_proto, "Array Iterator", ITER_ARRAY), (vm.protos.string_iter_proto, "String Iterator", ITER_STRING), (vm.protos.map_iter_proto, "Map Iterator", ITER_MAP),
+        (vm.protos.set_iter_proto, "Set Iterator", ITER_SET), (vm.protos.regexp_iter_proto, "RegExp String Iterator", ITER_ARRAY), (vm.protos.pairs_iter_proto, "", ITER_PAIRS),
+    ] {
+        vm_define_native_method(mut vm, proto, "next", ITER_NATIVE_ITER_NEXT, kind.to_i64(), 0u8)
+        if name != "" { obj_define_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true, val_str(str_intern(mut vm.strs, name)), 0u8) }
+    }
     vm_define_native_method(mut vm, iter_proto, "map", ITER_NATIVE_MAP, 0i64, 1u8)
     vm_define_native_method(mut vm, iter_proto, "filter", ITER_NATIVE_FILTER, 0i64, 1u8)
     vm_define_native_method(mut vm, iter_proto, "take", ITER_NATIVE_TAKE, 0i64, 1u8)
@@ -314,7 +320,7 @@ priv fn iter_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, arg
     if native_id == ITER_NATIVE_SOME { return iter_method_test(mut vm, this_val, args, 1u8, "Iterator.prototype.some") }
     if native_id == ITER_NATIVE_EVERY { return iter_method_test(mut vm, this_val, args, 2u8, "Iterator.prototype.every") }
     if native_id == ITER_NATIVE_FIND { return iter_method_test(mut vm, this_val, args, 3u8, "Iterator.prototype.find") }
-    if native_id == ITER_NATIVE_ITER_NEXT { return iter_cursor_next(mut vm, this_val) }
+    if native_id == ITER_NATIVE_ITER_NEXT { return iter_cursor_next(mut vm, this_val, data.to_u8()) }
     if native_id == ITER_NATIVE_THIS { return this_val }
     if native_id == ITER_NATIVE_GEN_NEXT { return iter_gen_method(mut vm, this_val, ITER_REQ_NEXT, iter_arg(args, 0u64), false) }
     if native_id == ITER_NATIVE_GEN_RETURN { return iter_gen_method(mut vm, this_val, ITER_REQ_RETURN, iter_arg(args, 0u64), false) }
@@ -434,7 +440,7 @@ priv fn iter_get_ctx(mut vm: Vm, iterable: Slot, ctx: u32) -> Option<Slot> needs
         if id.to_u64() < vm.heap.objs.len() && vm.heap.objs[id.to_u64()].alive {
             let kind: u8 = vm.heap.objs[id.to_u64()].kind
             if kind == KIND_ARGUMENTS && obj_get_own(vm.heap, id, SYM_ITERATOR, true) is .None {
-                let it: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_ARRAY, iterable)
+                let it: u32 = heap_alloc_iter(mut vm.heap, vm.protos.array_iter_proto.to_i32(), ITER_ARRAY, iterable)
                 let p: u64 = iter_payload(vm, it)
                 vm.heap.iters[p].sub_kind = 0u8
                 return .Some(val_obj(it))
@@ -454,7 +460,8 @@ priv fn iter_get_ctx(mut vm: Vm, iterable: Slot, ctx: u32) -> Option<Slot> needs
                         ITER_TYPED
                     }
                     let sub: u8 = if kind == KIND_MAP { 2u8 } else { 0u8 }
-                    let it: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), okind, iterable)
+                    let proto: i32 = iter_cursor_proto(vm, okind)
+                    let it: u32 = heap_alloc_iter(mut vm.heap, proto, okind, iterable)
                     let p: u64 = iter_payload(vm, it)
                     vm.heap.iters[p].sub_kind = sub
                     return .Some(val_obj(it))
@@ -467,7 +474,7 @@ priv fn iter_get_ctx(mut vm: Vm, iterable: Slot, ctx: u32) -> Option<Slot> needs
         if method is .None { return .None }
         let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
         if iter_is_builtin_native(vm, fn_slot) {
-            let it: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_STRING, iterable)
+            let it: u32 = heap_alloc_iter(mut vm.heap, vm.protos.string_iter_proto.to_i32(), ITER_STRING, iterable)
             return .Some(val_obj(it))
         }
     }
@@ -1006,9 +1013,16 @@ priv fn iter_known_array_len(vm: Vm, iter: Slot) -> Option<u64> {
 }
 
 /// Whether `oid` is a `KIND_ITER` cursor that `iter_next` can step without a method call.
-/// True when `%IteratorPrototype%.next` is still the untouched built-in cursor stepper.
-priv fn iter_proto_next_intact(vm: Vm) -> bool {
-    if obj_get_own(vm.heap, vm.protos.iter_proto, ATOM_NEXT, false) is .Some(p) {
+/// What the cursors of a kind inherit from.
+priv fn iter_cursor_proto(vm: Vm, kind: u8) -> i32 {
+    let proto = if kind == ITER_MAP { vm.protos.map_iter_proto } else if kind == ITER_SET { vm.protos.set_iter_proto } else { vm.protos.array_iter_proto }
+    proto.to_i32()
+}
+
+/// True when the `next` of `proto` is still the untouched built-in cursor stepper.
+priv fn iter_next_intact(vm: Vm, proto: i32) -> bool {
+    if proto < 0i32 { return false }
+    if obj_get_own(vm.heap, proto.to_u32(), ATOM_NEXT, false) is .Some(p) {
         if (p.flags & PROP_ACCESSOR) == 0u8 && val_is_obj(p.val) {
             let nid: u32 = val_as_id(p.val)
             if nid.to_u64() < vm.heap.objs.len() && vm.heap.objs[nid.to_u64()].kind == KIND_NATIVE {
@@ -1020,14 +1034,14 @@ priv fn iter_proto_next_intact(vm: Vm) -> bool {
     false
 }
 
-/// True when `arr` inherits the untouched built-in `Array.prototype[Symbol.iterator]` and `iter_proto.next`.
+/// True when `arr` inherits the untouched built-in `Array.prototype[Symbol.iterator]` and its iterator's `next`.
 priv fn iter_array_iter_intact(vm: Vm, arr: Slot) -> bool {
     if !val_is_obj(arr) { return false }
     let aid: u32 = val_as_id(arr)
     if aid.to_u64() >= vm.heap.objs.len() { return false }
     if vm.heap.objs[aid.to_u64()].proto != vm.protos.array_proto.to_i32() { return false }
     if obj_get_own(vm.heap, aid, SYM_ITERATOR, true) is .Some(_) { return false }
-    if !iter_proto_next_intact(vm) { return false }
+    if !iter_next_intact(vm, vm.protos.array_iter_proto.to_i32()) { return false }
     if obj_get_own(vm.heap, vm.protos.array_proto, SYM_ITERATOR, true) is .Some(p) {
         if (p.flags & PROP_ACCESSOR) == 0u8 && val_is_obj(p.val) {
             let nid: u32 = val_as_id(p.val)
@@ -1051,7 +1065,7 @@ priv fn iter_is_plain_cursor(vm: Vm, oid: u32) -> bool {
     if k == ITER_KEYS { return true }
     if k == ITER_ARRAY && val_is_obj(vm.heap.iters[p].target) && ops_obj_kind(vm, val_as_id(vm.heap.iters[p].target)) == KIND_ARGUMENTS { return true }
     if obj_get_own(vm.heap, oid, ATOM_NEXT, false) is .Some(_) { return false }
-    iter_proto_next_intact(vm)
+    iter_next_intact(vm, vm.heap.objs[oid.to_u64()].proto)
 }
 
 /// One step of a built-in cursor.
@@ -1297,7 +1311,7 @@ priv fn iter_step_keys(mut vm: Vm, p: u64) -> Option<(Slot, bool)> {
 // -- Iterator.prototype methods ------------------------------------------------------------
 
 /// The cursor step behind `Iterator.prototype.next`.
-priv fn iter_cursor_next(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn iter_cursor_next(mut vm: Vm, this_val: Slot, wanted: u8) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !iter_is_kind(vm, this_val, KIND_ITER) {
         let desc: str = ops_describe(vm, this_val)
         vm_throw_type(mut vm, "Iterator.prototype.next called on incompatible receiver ${desc}.")
@@ -1307,13 +1321,9 @@ priv fn iter_cursor_next(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps
     let p: u64 = iter_payload(vm, oid)
     if p >= vm.heap.iters.len() { return iter_make_result(mut vm, SLOT_UNDEF, true) }
     let kind: u8 = vm.heap.iters[p].kind
-    if kind == ITER_ASYNC_FROM_SYNC {
-        vm_throw_type(mut vm, "Iterator.prototype.next called on an async iterator.")
+    if kind != wanted && !(wanted == ITER_ARRAY && kind == ITER_TYPED) {
+        vm_throw_type(mut vm, "next method called on incompatible receiver [object ${ops_iter_tag(kind)}]")
         return SLOT_UNDEF
-    }
-    if kind == ITER_HELPER {
-        let step: Option<(Slot, bool)> = iter_helper_step(mut vm, oid)
-        return iter_step_result(mut vm, step)
     }
     let step: Option<(Slot, bool)> = iter_plain_step(mut vm, oid)
     iter_step_result(mut vm, step)

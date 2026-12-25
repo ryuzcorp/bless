@@ -23,6 +23,7 @@ declare function __bless_system(operation: "exit" | "hostname" | "clock" | "kill
 /// What the command knows of itself, for the modules of Node that are its own.
 declare module "node:internal/command" {
   export const loader: {
+    VmURL: typeof URL;
     Module: unknown;
     exportsOf: (name: string) => unknown;
     names: string[];

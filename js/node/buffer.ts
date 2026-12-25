@@ -23,7 +23,7 @@ import {
   indexOfBuffer, indexOfNumber, indexOfString, isAsciiBytes as bindingIsAscii, isUtf8Bytes as bindingIsUtf8, latin1Encode, transcodeBytes, utf16leEncode, utf8Encode,
 } from "node:internal/buffer_bytes";
 import { inspect as utilInspect, ownNamedProperties } from "node:internal/inspect";
-import { isInsidePackage } from "node:internal/source";
+import { isInsidePackage } from "node:internal/host";
 import { types } from "node:internal/types";
 
 const { ERR_BUFFER_OUT_OF_BOUNDS, ERR_INVALID_ARG_TYPE, ERR_INVALID_ARG_VALUE, ERR_INVALID_BUFFER_SIZE, ERR_OUT_OF_RANGE, ERR_UNKNOWN_ENCODING } = codes;

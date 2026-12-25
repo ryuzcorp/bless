@@ -18,7 +18,7 @@ import { codes, validateFunction, validateOneOf } from "node:internal/codes";
 import { AssertionError, isError } from "node:internal/assert_error";
 import { deepEqual as compare, partialEqual } from "node:internal/equal";
 import { inspect } from "node:internal/inspect";
-import { sourceExpression } from "node:internal/source";
+import { sourceExpression } from "node:internal/host";
 import { types } from "node:internal/types";
 
 const { ERR_AMBIGUOUS_ARGUMENT, ERR_CONSTRUCT_CALL_REQUIRED, ERR_INVALID_ARG_TYPE, ERR_INVALID_ARG_VALUE, ERR_INVALID_RETURN_VALUE, ERR_MISSING_ARGS } = codes;

@@ -20,13 +20,22 @@ bin/bless app.js
 ```
 
 It takes CommonJS, ES modules, packages from `node_modules` and TypeScript whose types can be left out, and has Node's
-timers, streams, events, files, exit codes and messages. What it does not have yet: sockets, `child_process`, threads,
-watching files, `node:vm` and `node:test`. It compiles nothing to machine code, so work that keeps the processor busy is many times slower
+timers, streams, events, files, child processes, exit codes and messages. It starts in about 10 ms. A worker thread is a
+process of its own, so messages go between them, and no shared memory. What it does not have yet: sockets, watching files,
+`node:vm` and `node:test`. It compiles nothing to machine code, so work that keeps the processor busy is many times slower
 than in Node.
+
+Under the name `node` it answers as Node 22, for tools that look for one:
+
+```sh
+mkdir -p ~/bin && ln -s "$PWD/bin/bless" ~/bin/node
+PATH=~/bin:$PATH nub app.ts
+```
 
 ## Where it goes
 
-A small `node`, close enough that [Nub](https://nubjs.com) can drive it like the real one. Nub has the scripts and the
+A small `node`, close enough that [Nub](https://nubjs.com) can drive it like the real one. It does for scripts, workers and
+TypeScript whose types can be left out; enums, JSX and decorators wait for a compiler in Blood. Nub has the scripts and the
 packages. So Bless has no package manager, bundler or test runner, and no interfaces of its own that a program could come
 to depend on.
 
@@ -37,8 +46,8 @@ interpreter.
 
 | | |
 |---|---|
-| [test262](https://github.com/tc39/test262), the language | 36,849 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
-| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), for the modules that Bless has | 382 of 984 pass; `tests/node/passing.txt` lists them |
+| [test262](https://github.com/tc39/test262), the language | 37,027 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
+| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), for the modules that Bless has | 633 of 1,230 pass; `tests/node/passing.txt` lists them |
 | [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |
 
 About 12,000 files of test262 are not run: `Temporal`, shared memory and a few
@@ -53,6 +62,7 @@ Needs Blood 0.0.22, clang, git and Node 24.
 npm ci && npm run check     # types of js/
 ./tests/command/run.sh      # programs, against what Node prints for them
 ./tests/node/run.sh         # Node's own tests; --update rewrites the list of what passes
+./tests/nub/run.sh          # Nub, with Bless in the place of Node
 ./tests/wasm/run.sh         # WebAssembly's
 ./tests/test262/run.sh      # the language's; --update rewrites the list of what fails
 ```
@@ -78,4 +88,4 @@ leaves out on purpose, such as `Proxy`, private members and WebAssembly, and tha
 ## License
 
 [Apache-2.0](LICENSE). PsychoScript (`pkg/bless`) is under the [MIT license](pkg/bless/LICENSE), and so are the two libraries in
-`js/lib` and the files of [Node](https://github.com/nodejs/node) that `js/node/internal` names as such. `pkg/regex` and `pkg/rsa` come from [Blood](pkg/regex/LICENSE).
+`js/lib` and the files of [Node](https://github.com/nodejs/node) under `js/`, which say so. `pkg/regex` and `pkg/rsa` come from [Blood](pkg/regex/LICENSE).

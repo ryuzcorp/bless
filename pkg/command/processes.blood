@@ -69,7 +69,7 @@ priv fn Processes.gather(mut p: Processes, until_ns: Option<u64>) needs { World 
         if wait is .Some(ns) && ns > 0 { std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() }) }
         return
     }
-    let _ = try { std.sys.Poll.wait(mut p.poller[0], mut p.seen, wait)? } catch { _ => 0u64 }
+    let _ = std.sys.Poll.wait(mut p.poller[0], mut p.seen, wait) ?? 0u64
     for seen in p.seen {
         let fd = seen.token.raw.to_i32()
         for watch in p.watches {
@@ -80,7 +80,7 @@ priv fn Processes.gather(mut p: Processes, until_ns: Option<u64>) needs { World 
     }
     p.reap()
     for i in 0..p.signals.len() {
-        while (try { std.sys.Signals.try_recv(p.signals[i])? } catch { _ => .None }) is .Some(signal) { p.events.push(.Signal { number: signal.number() }) }
+        while (std.sys.Signals.try_recv(p.signals[i]) ?? .None) is .Some(signal) { p.events.push(.Signal { number: signal.number() }) }
     }
 }
 
@@ -98,7 +98,7 @@ priv fn Processes.reap(mut p: Processes) needs { World } {
 /// How a child ended: its code, or the number of the signal.
 priv fn ended(pid: i32, options: i32) -> Option<(i32, i32)> needs { World } {
     let status = std.sys.SpawnStatus { value: 0 }
-    let got = try { std.sys.ProcSys.wait(pid, mut status, options)? } catch { _ => -1i32 }
+    let got = std.sys.ProcSys.wait(pid, mut status, options) ?? -1i32
     if got != pid { return .None }
     match std.sys.wait_exit(status.value) {
         .Code(code) => .Some((code.to_i32(), 0)),
@@ -114,13 +114,13 @@ priv fn Processes.forget(mut p: Processes, fd: i32) needs { World } {
 
 /// Whether the system can say when `fd` is ready. It says no for files, which always are.
 priv fn Processes.poll(mut p: Processes, fd: i32, readable: bool, writable: bool) -> bool needs { World } {
-    if p.poller.is_empty() { p.poller.push(try { std.sys.Poll.open()? } catch { _ => return false }) }
+    if p.poller.is_empty() { p.poller.push(std.sys.Poll.open() ?? return false) }
     let flags = if readable && writable { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(if writable { .Writable } else { .Readable }) }
-    try {
+    let changed = try {
         std.sys.Poll.deregister(mut p.poller[0], fd)?
         if readable || writable { std.sys.Poll.register(mut p.poller[0], fd, std.sys.Token { raw: fd.to_u64() }, flags)? }
-        true
-    } catch { _ => false }
+    }
+    changed.is_ok()
 }
 
 /// `args` are those of the call behind the bytes and the operation.
@@ -181,7 +181,7 @@ priv fn Processes.watch(mut p: Processes, fd: i32, readable: bool, writable: boo
 }
 
 priv fn Processes.listen(mut p: Processes, names: Vec<str>) needs { World } {
-    while !p.signals.is_empty() { let _ = try std.sys.Signals.close(move (p.signals.swap_remove(0) catch { _ => return })) }
+    while !p.signals.is_empty() { let _ = try std.sys.Signals.close(move (p.signals.swap_remove(0) ?? return)) }
     let wanted: Vec<std.sys.Signal> = []
     for name in names {
         for (known, signal) in [("SIGINT", std.sys.Signal.Int), ("SIGTERM", std.sys.Signal.Term), ("SIGHUP", std.sys.Signal.Hup), ("SIGQUIT", std.sys.Signal.Quit), ("SIGUSR1", std.sys.Signal.Usr1), ("SIGUSR2", std.sys.Signal.Usr2)] {
@@ -189,7 +189,7 @@ priv fn Processes.listen(mut p: Processes, names: Vec<str>) needs { World } {
         }
     }
     if wanted.is_empty() { return }
-    let watcher = std.sys.Signals.open(wanted) catch { _ => return }
+    let watcher = std.sys.Signals.open(wanted) ?? return
     let fd = match std.sys.Signals.poll_fd(watcher) { .Some(fd) => fd.raw_fd(), .None => -1 }
     p.signals.push_linear(move watcher)
     if fd >= 0 { let _ = p.poll(fd, true, false) }
@@ -210,7 +210,7 @@ priv fn wait_for(wanted: std.json.Value, pid: i32, most_ms: Option<u64>) -> Repl
         let writable = match one.at_view(1) { .Some(v) => v.as_bool() ?? false, .None => false }
         std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(if writable { .Writable } else { .Readable }))?
     }
-    let watch = if pid > 0 { try { System.watch_process(PIDFD_OPEN, pid.to_i64(), 0)?.to_i32() } catch { _ => -1i32 } } else { -1 }
+    let watch = if pid > 0 { (System.watch_process(PIDFD_OPEN, pid.to_i64(), 0) ?? -1).to_i32() } else { -1 }
     if watch >= 0 { std.sys.Poll.register(mut poller, watch, std.sys.Token { raw: watch.to_u64() }, std.sys.Interest.of(.Readable))? }
     let ns: Option<u64> = match most_ms { .Some(ms) => .Some(ms * 1_000_000), .None => .None }
     if pid > 0 && watch < 0 { ns = .Some(std.num.min(ns ?? LOOK_NS, LOOK_NS)) }
@@ -292,7 +292,7 @@ priv fn Processes.spawn(mut p: Processes, how: std.json.Value) -> Reply needs { 
         for fd in ours { if fd >= 0 { let _ = try System.close(fd) } }
         fail std.os.Errno { code }
     }
-    let watch = try { System.watch_process(PIDFD_OPEN, pid.value.to_i64(), 0)?.to_i32() } catch { _ => -1i32 }
+    let watch = (System.watch_process(PIDFD_OPEN, pid.value.to_i64(), 0) ?? -1).to_i32()
     if watch >= 0 && !p.poll(watch, true, false) { let _ = try System.close(watch); watch = -1 }
     p.children.push(Child { pid: pid.value, watch, awaited: true })
     .Json { text: "[${pid.value},${std.json.encode<Vec<i32>>(ours)}]" }
