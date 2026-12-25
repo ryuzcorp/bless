@@ -55,7 +55,7 @@ const _IMPORT_CELL = 0, _META_CELL = 1;
 
 /// A module of JavaScript. `load` finds the module that a request means.
 const _sourceModule = (
-  url: string, source: string, file: string, meta: object, dynamicImport: unknown, load: (specifier: string, isJson: boolean) => ModuleRecord, add: (record: ModuleRecord) => void,
+  url: string, source: string | Uint8Array, file: string, meta: object, dynamicImport: unknown, load: (specifier: string, isJson: boolean) => ModuleRecord, add: (record: ModuleRecord) => void,
 ): ModuleRecord => {
   const [unit, links] = __ps_compile(source, file) as [Unit, UnitLinks];
   const record = new ModuleRecord(url);

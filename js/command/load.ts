@@ -62,7 +62,7 @@ const _builtin = (name: string): ModuleRecord => {
   const url = `node:${name}`, known = _records.get(url);
   if (known) return known;
   let record: ModuleRecord;
-  const text = name in _made ? null : __bless_module("source", url) as string | null;
+  const text = name in _made ? null : __bless_module("compiled", url) as Uint8Array | null;
   if (name in _made) record = _valuesModule(url, _made[name]());
   else if (text === null) record = _absent(name);
   else {

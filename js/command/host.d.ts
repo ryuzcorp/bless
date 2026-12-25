@@ -1,7 +1,7 @@
 // What only the command has: an engine that compiles while a program runs (pkg/bless/src/builtin/unit.blood), and the
 // functions of pkg/command/host.blood.
 
-declare function __ps_compile(source: string, file: string, names?: string[] | 0): unknown;
+declare function __ps_compile(source: string | Uint8Array, file: string, names?: string[] | 0): unknown;
 declare function __ps_cells(count: number): unknown;
 declare function __ps_bind(unit: unknown, cell: number, other: unknown, itsCell: number): void;
 declare function __ps_cell_get(unit: unknown, cell: number): unknown;
@@ -15,7 +15,7 @@ interface HostRefusal { code: string; message?: string }
 /// Operations on the disk, see pkg/command/files.blood.
 declare function __bless_file(bytes: Uint8Array | null, operation: string, ...args: unknown[]): unknown;
 /// Finding modules, see pkg/command/resolve.blood, and the text of those that are part of Bless.
-declare function __bless_module(operation: "resolve" | "format" | "strip" | "source", ...args: unknown[]): string | null | HostRefusal;
+declare function __bless_module(operation: "resolve" | "format" | "strip" | "compiled", ...args: unknown[]): string | Uint8Array | null | HostRefusal;
 declare function __bless_system(operation: "exit" | "hostname" | "clock" | "kill" | "sleep" | "ref", ...args: unknown[]): unknown;
 
 /// What the command knows of itself, for the modules of Node that are its own.

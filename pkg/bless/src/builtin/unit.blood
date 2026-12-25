@@ -163,6 +163,13 @@ priv fn bi_unit_cell(vm: Vm, args: Vec<Slot>, at: u64) -> Option<u32> {
 }
 
 priv fn bi_unit_compile(mut vm: Vm, args: Vec<Slot>) -> Slot {
+    if val_is_obj(bi_core_arg(args, 0)) {
+        let .Some(bytes) = bi_typed_any_bytes(mut vm, args[0]) else { return SLOT_UNDEF }
+        let made = unpack_module(bytes, mut vm.strs)
+        let source = std.mem.replace(mut made.program.source, "")
+        let (id, json) = bi_unit_place(mut vm, move made, source, str_get_utf8(vm.strs, val_as_id(args[1])), UNIT_MODULE)
+        return bi_unit_answer(mut vm, id, json)
+    }
     if !val_is_str(bi_core_arg(args, 0)) || !val_is_str(bi_core_arg(args, 1)) {
         vm_throw_type(mut vm, "A unit has a source and a file name")
         return SLOT_UNDEF
@@ -178,6 +185,11 @@ priv fn bi_unit_compile(mut vm: Vm, args: Vec<Slot>) -> Slot {
     }
     let kind = if is_script { UNIT_SCRIPT } else if is_function { UNIT_FUNCTION } else { UNIT_MODULE }
     let .Some((id, json)) = bi_unit_make(mut vm, source, file, kind, given) else { return SLOT_UNDEF }
+    bi_unit_answer(mut vm, id, json)
+}
+
+/// `[function, links]`.
+priv fn bi_unit_answer(mut vm: Vm, id: u32, json: str) -> Slot {
     let mark = vm.stack.len()
     vm.stack.push(val_obj(id))
     let parts = rt_args_from_json(mut vm, json) ?? []
@@ -200,22 +212,28 @@ priv fn bi_unit_make(mut vm: Vm, source: str, file: str, kind: u8, given: Vec<st
             return .None
         }
     }
+    let lexical: Vec<bool> = []
+    for name in unit.names { lexical.push(unit_is_lexical(name)) }
     let json = unit_json(unit)
-    let Unit { program, names: cells, has_await, .. } = move unit
+    let Unit { program, has_await, .. } = move unit
+    .Some(bi_unit_place(mut vm, UnitMade { program: move program, lexical, has_await, json }, source, file, kind))
+}
+
+priv fn bi_unit_place(mut vm: Vm, move unit: UnitMade, source: str, file: str, kind: u8) -> (u32, str) {
+    let UnitMade { program, lexical, has_await, json } = move unit
     // The enclosing function that never runs is the first, and the unit itself the second.
     let proto = vm_merge_module_program(mut vm, move program, file, source) + 1
     let parent = if kind != UNIT_MODULE { vm.protos.function_proto } else if has_await { vm.protos.async_gen_fn_proto } else { vm.protos.gen_fn_proto }
     let id = heap_alloc_closure(mut vm.heap, parent.to_i32(), proto)
     let at = vm.heap.objs[id].payload
-    for cell in cells {
-        let is_lexical = cell.kind == COMP_LK_CONST || cell.kind == COMP_LK_LET || cell.kind == COMP_LK_CLASS
+    for is_lexical in lexical {
         vm.heap.closures[at].upvals.push(vm_new_cell(mut vm, if is_lexical { SLOT_UNINIT } else { SLOT_UNDEF }))
     }
     if kind == UNIT_MODULE {
         let made = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, (if has_await { vm.protos.async_gen_proto } else { vm.protos.gen_proto }).to_i32(), 0u32)
         obj_define_prop(mut vm.heap, id, ATOM_PROTOTYPE, false, val_obj(made), PROP_WRIT | PROP_FIXED)
     }
-    .Some((id, json))
+    (id, json)
 }
 
 /// `eval(source)`, which here never sees the names around the call: only the global ones.

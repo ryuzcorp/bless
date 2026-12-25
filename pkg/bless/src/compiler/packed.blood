@@ -1,0 +1,287 @@
+/// Compiled programs as text, so that a binary can hold them as a constant and start without its compiler. Only for the
+/// engine that wrote them: nothing is checked that this engine would not write.
+///
+/// A number is its lowest bits first: five of them in a character from 32 on while there are more, and the last six in one
+/// from 64 on. A string is its length and its text. So all of it can stand in a raw string of Blood's.
+namespace ps
+
+/// The kinds of a string in the table.
+priv const PACK_ALONE: u64 = 0
+priv const PACK_INTERNED: u64 = 1
+/// As numbers, for a raw string cannot hold what is in it.
+priv const PACK_BYTES: u64 = 2
+/// UTF-16, with halves of pairs.
+priv const PACK_UNITS: u64 = 3
+
+@inline
+priv fn pack_num(mut out: std.bytes.Bytes, n: u64) {
+    let rest = n
+    while rest >= 64 { out.push_byte((32 + (rest & 31)).to_u8()); rest = rest >> 5 }
+    out.push_byte((64 + rest).to_u8())
+}
+
+@inline
+priv fn pack_signed(mut out: std.bytes.Bytes, v: i64) { pack_num(mut out, if v < 0 { ((-v - 1).to_u64() << 1) | 1 } else { v.to_u64() << 1 }) }
+
+priv fn pack_text(mut out: std.bytes.Bytes, s: str) { pack_num(mut out, s.len()); out.push_str(s) }
+
+priv fn pack_strings(mut out: std.bytes.Bytes, strings: Vec<StrEntry>) {
+    pack_num(mut out, strings.len())
+    for i in 0..strings.len() {
+        if strings[i].has_lone_surrogates {
+            pack_num(mut out, PACK_UNITS)
+            pack_num(mut out, strings[i].utf16.len())
+            for unit in strings[i].utf16 { pack_num(mut out, unit.to_u64()) }
+            continue
+        }
+        let is_plain = true
+        for at in 0..strings[i].utf8.len() { if strings[i].utf8.byte(at) < 32 { is_plain = false } }
+        if is_plain {
+            pack_num(mut out, if strings[i].interned { PACK_INTERNED } else { PACK_ALONE })
+            pack_text(mut out, strings[i].utf8)
+        } else {
+            pack_num(mut out, PACK_BYTES)
+            pack_num(mut out, strings[i].utf8.len())
+            for at in 0..strings[i].utf8.len() { pack_num(mut out, strings[i].utf8.byte(at).to_u64()) }
+        }
+    }
+}
+
+priv fn pack_ids(mut out: std.bytes.Bytes, ids: Vec<u32>) {
+    pack_num(mut out, ids.len())
+    for id in ids { pack_num(mut out, id.to_u64()) }
+}
+
+priv fn pack_function(mut out: std.bytes.Bytes, f: FuncProto) {
+    pack_num(mut out, f.name.to_u64())
+    let bits = 0u64
+    for on in [f.has_arguments, f.is_async, f.is_generator, f.is_arrow, f.is_method, f.sloppy, f.home, f.is_program, f.implicit] { bits = (bits << 1) | (if on { 1 } else { 0 }) }
+    pack_num(mut out, bits)
+    for n in [f.class_kind.to_u32(), f.nparams, f.nlocals, f.rest_pos, f.length, f.source_start, f.source_end - f.source_start] { pack_num(mut out, n.to_u64()) }
+    pack_signed(mut out, f.rest_slot.to_i64())
+    pack_num(mut out, f.callees.len())
+    for (pc, name) in f.callees { pack_num(mut out, pc.to_u64()); pack_num(mut out, name.to_u64()) }
+    pack_num(mut out, f.captures.len())
+    for c in f.captures { pack_num(mut out, (c.idx.to_u64() << 1) | (if c.is_local { 1 } else { 0 })) }
+    pack_num(mut out, f.code.len())
+    let before = 0i64
+    for i in 0..f.code.len() {
+        pack_num(mut out, f.code[i].op.to_u64())
+        pack_num(mut out, f.code[i].a.to_u64())
+        pack_num(mut out, f.code[i].b.to_u64())
+        pack_signed(mut out, f.pos[i].to_i64() - before)
+        before = f.pos[i].to_i64()
+    }
+}
+
+priv fn pack_program(mut out: std.bytes.Bytes, p: ProgramData, strings: Vec<StrEntry>) {
+    pack_text(mut out, p.source)
+    pack_text(mut out, p.module_name)
+    pack_strings(mut out, strings)
+    pack_num(mut out, p.consts.len())
+    for slot in p.consts { pack_num(mut out, slot.raw) }
+    pack_ids(mut out, p.const_strs)
+    pack_ids(mut out, p.globals)
+    pack_num(mut out, p.const_bigints.len())
+    for big in p.const_bigints { pack_num(mut out, if big.neg { 1 } else { 0 }); pack_ids(mut out, big.limbs) }
+    pack_num(mut out, p.templates.len())
+    for site in p.templates {
+        pack_ids(mut out, site.raw)
+        for id in site.cooked { pack_signed(mut out, id.to_i64()) }
+    }
+    pack_ids(mut out, p.regex_pats)
+    for flags in p.regex_flags { pack_num(mut out, flags.to_u64()) }
+    pack_num(mut out, p.protos.len())
+    for i in 0..p.protos.len() { pack_function(mut out, p.protos[i]) }
+}
+
+/// The strings of `strs` that not every VM has.
+priv fn pack_own_strings(strs: StrTable) -> Vec<StrEntry> {
+    let own: Vec<StrEntry> = []
+    for i in ATOM_BASE_COUNT.to_u64()..strs.entries.len() { own.push(strs.entries[i].clone()) }
+    own
+}
+
+/// The program of a session, for `rt_session_start_packed`.
+pub fn ps.pack_session(source: str) -> Result<str, str> {
+    let strs = str_table_new()
+    let comp = comp_compile_opts(source, "<program>", source.len() + 1, false, false, false, mut strs)
+    if !comp.ok { return .Err(diag_format_parse_error(comp.error, source, "<program>").message) }
+    let out = std.bytes.Bytes.new()
+    pack_program(mut out, comp.program, pack_own_strings(strs))
+    .Ok(std.text.from_utf8_lossy(out))
+}
+
+/// A module for `__ps_compile`, which takes the bytes of this in place of the source.
+pub fn ps.pack_module(source: str, file: str) -> Result<str, str> {
+    let strs = str_table_new()
+    match unit_compile(source, file, UNIT_MODULE, [], source.len() + 1, mut strs) {
+        .Err(why) => .Err(diag_format_parse_error(why, source, file).message),
+        .Ok(unit) => {
+            let out = std.bytes.Bytes.new()
+            pack_program(mut out, unit.program, pack_own_strings(strs))
+            pack_num(mut out, if unit.has_await { 1 } else { 0 })
+            pack_num(mut out, unit.names.len())
+            for name in unit.names { pack_num(mut out, if unit_is_lexical(name) { 1 } else { 0 }) }
+            pack_text(mut out, unit_json(unit))
+            .Ok(std.text.from_utf8_lossy(out))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn unpack_num(from: [u8], mut at: u64) -> u64 {
+    let v = 0u64
+    let shift = 0u64
+    while from[at] < 64 {
+        v |= (from[at] - 32).to_u64() << shift
+        shift += 5
+        at += 1
+    }
+    at += 1
+    v | ((from[at - 1] - 64).to_u64() << shift)
+}
+
+@inline
+priv fn unpack_signed(from: [u8], mut at: u64) -> i64 {
+    let v = unpack_num(from, mut at)
+    if v & 1 == 1 { -(v >> 1).to_i64() - 1 } else { (v >> 1).to_i64() }
+}
+
+priv fn unpack_text(from: [u8], mut at: u64) -> str {
+    let len = unpack_num(from, mut at)
+    at += len
+    std.text.from_utf8_lossy(from[at - len..at])
+}
+
+priv fn unpack_ids(from: [u8], mut at: u64) -> Vec<u32> {
+    let len = unpack_num(from, mut at)
+    let ids: Vec<u32> = Vec.with_capacity(len)
+    for _ in 0..len { ids.push(unpack_num(from, mut at).to_u32()) }
+    ids
+}
+
+/// The same, as the ids of strings in the table that they went into.
+priv fn unpack_strs(from: [u8], mut at: u64, remap: Vec<u32>) -> Vec<u32> {
+    let ids = unpack_ids(from, mut at)
+    for i in 0..ids.len() { ids[i] = compiled_remap_sid(remap, ids[i]) }
+    ids
+}
+
+/// Puts the strings into `strs`, and says where each one went.
+priv fn unpack_strings(from: [u8], mut at: u64, mut strs: StrTable) -> Vec<u32> {
+    let len = unpack_num(from, mut at)
+    let remap: Vec<u32> = Vec.with_capacity(len)
+    for _ in 0..len {
+        let kind = unpack_num(from, mut at)
+        if kind == PACK_INTERNED { remap.push(str_intern(mut strs, unpack_text(from, mut at))); continue }
+        if kind == PACK_ALONE { remap.push(str_alloc(mut strs, unpack_text(from, mut at))); continue }
+        let units: Vec<u16> = []
+        for n in unpack_ids(from, mut at) { units.push(n.to_u16()) }
+        if kind == PACK_UNITS { remap.push(str_intern_id(mut strs, str_alloc_utf16(mut strs, units))); continue }
+        let bytes: Vec<u8> = []
+        for unit in units { bytes.push(unit.to_u8()) }
+        remap.push(str_intern(mut strs, std.text.from_utf8_lossy(bytes)))
+    }
+    remap
+}
+
+priv fn unpack_function(from: [u8], mut at: u64, remap: Vec<u32>, operands: [u8]) -> FuncProto {
+    let name = compiled_remap_sid(remap, unpack_num(from, mut at).to_u32())
+    let bits = unpack_num(from, mut at)
+    let f = bc_proto_new(name, bits & 128 != 0, bits & 64 != 0, bits & 32 != 0, bits & 2 != 0)
+    f.has_arguments = bits & 256 != 0
+    f.is_method = bits & 16 != 0
+    f.sloppy = bits & 8 != 0
+    f.home = bits & 4 != 0
+    f.implicit = bits & 1 != 0
+    f.class_kind = unpack_num(from, mut at).to_u8()
+    f.nparams = unpack_num(from, mut at).to_u32()
+    f.nlocals = unpack_num(from, mut at).to_u32()
+    f.rest_pos = unpack_num(from, mut at).to_u32()
+    f.length = unpack_num(from, mut at).to_u32()
+    f.source_start = unpack_num(from, mut at).to_u32()
+    f.source_end = f.source_start + unpack_num(from, mut at).to_u32()
+    f.rest_slot = unpack_signed(from, mut at).to_i32()
+    for _ in 0..unpack_num(from, mut at) {
+        let pc = unpack_num(from, mut at).to_u32()
+        f.callees.push((pc, compiled_remap_sid(remap, unpack_num(from, mut at).to_u32())))
+    }
+    for _ in 0..unpack_num(from, mut at) {
+        let n = unpack_num(from, mut at)
+        f.captures.push(Capture { is_local: n & 1 == 1, idx: (n >> 1).to_u32() })
+    }
+    let len = unpack_num(from, mut at)
+    f.code.reserve(len)
+    f.pos.reserve(len)
+    let pos = 0i64
+    for _ in 0..len {
+        let op = unpack_num(from, mut at).to_u8()
+        let a = unpack_num(from, mut at).to_u32()
+        let b = unpack_num(from, mut at).to_u32()
+        let names = operands[op]
+        f.code.push(if names == 0 { Inst { op, a, b } } else if names == 1 { Inst { op, a: compiled_remap_sid(remap, a), b } } else { compiled_remap_inst_strs(Inst { op, a, b }, remap) })
+        pos += unpack_signed(from, mut at)
+        f.pos.push(pos.to_u32())
+    }
+    f
+}
+
+/// Which operand of each opcode names a string: 1 is `a`, 2 is `b`, as `compiled_remap_inst_strs` has it, and 3 for the
+/// few where that depends on the other one.
+priv fn unpack_operands() -> Vec<u8> {
+    let probe: Vec<u32> = [ATOM_BASE_COUNT + 1]
+    let kinds: Vec<u8> = Vec.with_capacity(256)
+    for op in 0..256 {
+        let one = compiled_remap_inst_strs(Inst { op: op.to_u8(), a: ATOM_BASE_COUNT, b: ATOM_BASE_COUNT }, probe)
+        let two = compiled_remap_inst_strs(Inst { op: op.to_u8(), a: ATOM_BASE_COUNT, b: ATOM_BASE_COUNT + 1 }, probe)
+        let kind = (if one.a != ATOM_BASE_COUNT { 1u8 } else { 0 }) | (if one.b != ATOM_BASE_COUNT { 2u8 } else { 0 })
+        kinds.push(if one.a != two.a { 3 } else { kind })
+    }
+    kinds
+}
+
+/// The program, with its strings in `strs`.
+priv fn unpack_program(from: [u8], mut at: u64, mut strs: StrTable) -> ProgramData {
+    let p = ProgramData { source: unpack_text(from, mut at), module_name: unpack_text(from, mut at) }
+    let remap = unpack_strings(from, mut at, mut strs)
+    for _ in 0..unpack_num(from, mut at) {
+        let slot = Slot { raw: unpack_num(from, mut at) }
+        p.consts.push(if val_is_str(slot) { val_str(compiled_remap_sid(remap, val_as_id(slot))) } else { slot })
+    }
+    p.const_strs = unpack_strs(from, mut at, remap)
+    p.globals = unpack_strs(from, mut at, remap)
+    for _ in 0..unpack_num(from, mut at) {
+        let neg = unpack_num(from, mut at) == 1
+        p.const_bigints.push(BigIntVal { neg, limbs: unpack_ids(from, mut at) })
+    }
+    for _ in 0..unpack_num(from, mut at) {
+        let site = TemplateSite { raw: unpack_strs(from, mut at, remap), cooked: [] }
+        for _ in 0..site.raw.len() {
+            let id = unpack_signed(from, mut at)
+            site.cooked.push(if id < 0 { -1 } else { compiled_remap_sid(remap, id.to_u32()).to_i32() })
+        }
+        p.templates.push(move site)
+    }
+    p.regex_pats = unpack_strs(from, mut at, remap)
+    for _ in 0..p.regex_pats.len() { p.regex_flags.push(unpack_num(from, mut at).to_u8()) }
+    let len = unpack_num(from, mut at)
+    let operands = unpack_operands()
+    p.protos.reserve(len)
+    for _ in 0..len { p.protos.push(unpack_function(from, mut at, remap, operands)) }
+    p
+}
+
+/// What `bi_unit_place` needs, from the bytes of a module.
+priv fn unpack_module(from: [u8], mut strs: StrTable) -> UnitMade {
+    let at = 0u64
+    let program = unpack_program(from, mut at, mut strs)
+    let has_await = unpack_num(from, mut at) == 1
+    let lexical: Vec<bool> = []
+    for _ in 0..unpack_num(from, mut at) { lexical.push(unpack_num(from, mut at) == 1) }
+    UnitMade { program: move program, lexical, has_await, json: unpack_text(from, mut at) }
+}

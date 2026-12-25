@@ -65,7 +65,7 @@ npm ci && npm run check     # types of js/
 | `pkg/intl` | What `Intl` knows, in packed tables, with sort keys and text segmentation |
 | `pkg/crypto`, `pkg/rsa` | The arithmetic of `crypto.subtle` |
 | `pkg/compress` | gzip and deflate in pieces |
-| `pkg/command`, `pkg/embed` | `bless`: files, timers and the loop. `embed` puts `js/` into it |
+| `pkg/command`, `pkg/embed` | `bless`: files, timers and the loop. `embed` puts `js/` into it, compiled |
 | `js/` | The runtime. `command/` is what only `bless` has, such as the module loader; `node/` has the `node:` modules, `intl/` the classes of `Intl`, `lib/` two finished libraries, and `host.d.ts` the functions that whoever embeds Bless provides |
 | `scripts/upstream.sh` | Merges what is new in PsychoScript |
 

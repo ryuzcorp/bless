@@ -11,7 +11,7 @@ const _moduleError = ({ code, message }: HostRefusal, from?: string): Error => {
   return Object.assign(error, { code });
 };
 
-const _askModule = (operation: "resolve" | "format" | "strip" | "source", ...args: unknown[]): string => {
+const _askModule = (operation: "resolve" | "format" | "strip", ...args: unknown[]): string => {
   const answer = __bless_module(operation, ...args);
   if (_isRefusal(answer)) throw _moduleError(answer, args[1] as string);
   return answer as string;

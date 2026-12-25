@@ -1,4 +1,4 @@
-/// Turns js/ into a Blood file that holds it, without its types, so that they cost nothing when a program starts.
+/// Turns js/ into a Blood file that holds it as compiled code, so that a program starts without waiting for the compiler.
 namespace embed
 
 priv fn script(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotStripped } {
@@ -7,8 +7,14 @@ priv fn script(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, s
     match ps.ps_strip_types(text) { .Ok(js) => js, .Err(why) => fail NotStripped { why: "${name}: ${why}" } }
 }
 priv struct NotStripped { why: str }
+priv struct NotCompiled { why: str }
 
-priv fn constant(name: str, text: str) -> str { "priv const ${name}: str = r####\"\n${text}\n\"####\n" }
+priv fn constant(name: str, compiled: Result<str, str>) -> str fails { NotCompiled } {
+    match compiled {
+        .Err(why) => fail NotCompiled { why: "${name}: ${why}" },
+        .Ok(text) => if text.contains("\"####") { fail NotCompiled { why: "${name} has the end of a raw string in it" } } else { "priv const ${name}: str = r####\"${text}\"####\n" },
+    }
+}
 
 /// `node:stream/web` as NODE_STREAM_WEB.
 priv fn constant_name(module: str) -> str { std.text.upper(module.replace(":", "_").replace("/", "_")) }
@@ -35,16 +41,17 @@ pub fn main() -> u8 {
             let runtime = ""
             for name in std.os.args() { runtime = "${runtime}${script(if name.ends_with("library") { "js/${name}.js" } else { "js/${name}.ts" })?}\n" }
             let out = "/// Written by scripts/js.sh. Do not edit.\nnamespace command\n\n"
-            out = "${out}${constant("RUNTIME_JS", "const __runtime = (() => {\n${runtime}\nreturn _entry;\n})();\n__runtime;")}"
+            out = "${out}${constant("RUNTIME", ps.pack_session("const __runtime = (() => {\n${runtime}\nreturn _entry;\n})();\n__runtime;"))?}"
             let table = ""
             for (module, file) in modules()? {
-                out = "${out}${constant(constant_name(module), script(file)?)}"
+                out = "${out}${constant(constant_name(module), ps.pack_module(script(file)?, module))?}"
                 table = "${table}    if name == \"${module}\" { return .Some(${constant_name(module)}) }\n"
             }
-            std.sys.Stdio.write_out(std.bytes.of_str("${out}\npriv fn module_source(name: str) -> Option<str> {\n${table}    .None\n}\n"))?
+            std.sys.Stdio.write_out(std.bytes.of_str("${out}\npriv fn compiled_module(name: str) -> Option<str> {\n${table}    .None\n}\n"))?
             0
         } catch {
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("embed: cannot read ${path}"); 1 },
+            NotCompiled { why } => { std.sys.Stdio.eprintln("embed: ${why}"); 1 },
             NotStripped { why } => { std.sys.Stdio.eprintln("embed: ${why}"); 1 },
             _ => { std.sys.Stdio.eprintln("embed: tsconfig.json has no paths"); 1 },
         }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Embeds js/ in the command, without its types: Blood has no way to include a file, so this writes pkg/command/js.blood.
+# Embeds js/ in the command, compiled: Blood has no way to include a file, so this writes pkg/command/js.blood.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -9,7 +9,7 @@ runtime=(wasm web clone base encoding lib/web-streams-polyfill/library streams f
 
 out=pkg/command/js.blood
 # Blood reads all of the packages to build one of them.
-[[ -e $out ]] || printf 'namespace command\npriv const RUNTIME_JS: str = ""\npriv fn module_source(_name: str) -> Option<str> { .None }\n' >"$out"
+[[ -e $out ]] || printf 'namespace command\npriv const RUNTIME: str = ""\npriv fn compiled_module(_name: str) -> Option<str> { .None }\n' >"$out"
 blood build embed.main -o bin/embed >/dev/null
 new=$(mktemp)
 trap 'rm -f "$new"' EXIT
