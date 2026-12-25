@@ -1,0 +1,285 @@
+/// Argument parser for `util.parseArgs`.
+namespace ps
+
+priv struct ParseCfg {
+    strict: bool
+    allow_pos: bool
+    want_tokens: bool
+    options: Slot
+    shorts: u64
+    values: u32
+    positionals: Slot
+    tokens: Slot
+}
+
+priv fn pa_throw(mut vm: Vm, code: str, msg: str) -> Slot {
+    let id = error_make(mut vm, vm.protos.type_error_proto, msg, "TypeError [${code}]")
+    let c = js_text(mut vm, code)
+    lib_put(mut vm, id, "code", c)
+    vm_throw(mut vm, val_obj(id))
+    SLOT_UNDEF
+}
+
+priv fn pa_opt_field(mut vm: Vm, opt: Slot, key: str) -> Option<Slot> needs { Js } {
+    if !val_is_obj(opt) { return .Some(SLOT_UNDEF) }
+    js_get(mut vm, opt, key)
+}
+
+priv fn pa_push_token(mut vm: Vm, tokens: Slot, kind: str, index: u64, name: Slot, raw: Slot, value: Slot, inline: Option<bool>) {
+    let obj = js_object(mut vm)
+    lib_put(mut vm, obj, "kind", js_text(mut vm, kind))
+    lib_put(mut vm, obj, "index", val_num(index.to_f64()))
+    if !val_is_undef(name) { lib_put(mut vm, obj, "name", name) }
+    if !val_is_undef(raw) { lib_put(mut vm, obj, "rawName", raw) }
+    if !val_is_undef(value) { lib_put(mut vm, obj, "value", value) }
+    if inline is .Some(b) { lib_put(mut vm, obj, "inlineValue", val_bool(b)) }
+    let at = vm.heap.objs[val_as_id(tokens).to_u64()].payload.to_u64()
+    vm.heap.arrays[at].push(val_obj(obj))
+}
+
+priv fn pa_push_pos(mut vm: Vm, cfg: ParseCfg, index: u64, arg: Slot) {
+    let at = vm.heap.objs[val_as_id(cfg.positionals).to_u64()].payload.to_u64()
+    vm.heap.arrays[at].push(arg)
+    pa_push_token(mut vm, cfg.tokens, "positional", index, SLOT_UNDEF, SLOT_UNDEF, arg, .None)
+}
+
+priv fn pa_short_lookup(mut vm: Vm, shorts: u64, s: str) -> Option<Slot> {
+    let key = js_text(mut vm, s)
+    omap_get(vm.heap.maps[shorts], vm.strs, vm.heap, key)
+}
+
+priv fn pa_set_value(mut vm: Vm, cfg: ParseCfg, name: str, value: Slot) -> bool needs { Js } {
+    let opt = js_get(mut vm, cfg.options, name) ?? return false
+    let mult = pa_opt_field(mut vm, opt, "multiple") ?? return false
+    if mult == SLOT_TRUE {
+        let cur = js_get(mut vm, val_obj(cfg.values), name) ?? return false
+        if !bi_arr_is_array(vm, cur) {
+            cur = js_array(mut vm, [])
+            if !js_set(mut vm, val_obj(cfg.values), name, cur) { return false }
+        }
+        let at = vm.heap.objs[val_as_id(cur).to_u64()].payload.to_u64()
+        vm.heap.arrays[at].push(value)
+        return true
+    }
+    js_set(mut vm, val_obj(cfg.values), name, value)
+}
+
+priv fn pa_read_option(mut vm: Vm, cfg: ParseCfg, name: str, raw: str, index: u64, inline: Option<str>, next_arg: Option<Slot>) -> Option<u64> needs { Js } {
+    let opt = js_get(mut vm, cfg.options, name) ?? return .None
+    if val_is_undef(opt) {
+        if cfg.strict {
+            let _ = pa_throw(mut vm, "ERR_PARSE_ARGS_UNKNOWN_OPTION", "Unknown option '${raw}'")
+            return .None
+        }
+        pa_push_token(mut vm, cfg.tokens, "option", index, js_text(mut vm, name), js_text(mut vm, raw), SLOT_UNDEF, .Some(inline is .Some(_)))
+        return .Some(0)
+    }
+    let kind = pa_opt_field(mut vm, opt, "type") ?? return .None
+    if val_is_undef(kind) || (val_is_str(kind) && lib_text(vm, kind) == "boolean") {
+        if val_is_str(kind) && lib_text(vm, kind) == "boolean" {
+            if inline is .Some(v) {
+                let _ = lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [js_text(mut vm, raw), js_text(mut vm, v), js_text(mut vm, "does not take a value")])
+                return .None
+            }
+        }
+        if !pa_set_value(mut vm, cfg, name, SLOT_TRUE) { return .None }
+        pa_push_token(mut vm, cfg.tokens, "option", index, js_text(mut vm, name), js_text(mut vm, raw), SLOT_TRUE, .Some(inline is .Some(_)))
+        return .Some(0)
+    }
+    if inline is .Some(v) {
+        let vs = js_text(mut vm, v)
+        if !pa_set_value(mut vm, cfg, name, vs) { return .None }
+        pa_push_token(mut vm, cfg.tokens, "option", index, js_text(mut vm, name), js_text(mut vm, raw), vs, .Some(true))
+        return .Some(0)
+    }
+    let .Some(next) = next_arg else {
+        let _ = pa_throw(mut vm, "ERR_PARSE_ARGS_MISSING_OPTION_VALUE", "Option '${raw}' argument missing")
+        return .None
+    }
+    if !pa_set_value(mut vm, cfg, name, next) { return .None }
+    pa_push_token(mut vm, cfg.tokens, "option", index, js_text(mut vm, name), js_text(mut vm, raw), next, .Some(false))
+    .Some(1)
+}
+
+priv fn pa_is_str_opt(mut vm: Vm, cfg: ParseCfg, name: str) -> Option<bool> needs { Js } {
+    let opt = js_get(mut vm, cfg.options, name) ?? return .None
+    let kind = pa_opt_field(mut vm, opt, "type") ?? return .None
+    .Some(val_is_str(kind) && lib_text(vm, kind) == "string")
+}
+
+priv fn pa_slice(s: str, a: u64, b: u64) -> str {
+    let bytes = std.bytes.of_str(s)
+    std.text.from_utf8_lossy(bytes.view_range(a, b))
+}
+
+priv fn pa_find(s: str, needle: str) -> Option<u64> {
+    (try s.find(needle)).ok()
+}
+
+priv fn pa_read_long(mut vm: Vm, cfg: ParseCfg, arg: str, index: u64, next_arg: Option<Slot>) -> Option<u64> needs { Js } {
+    let body = pa_slice(arg, 2, arg.len())
+    let eq = pa_find(body, "=")
+    if body.starts_with("no-") && eq is .None {
+        let name = pa_slice(body, 3, body.len())
+        let opt = js_get(mut vm, cfg.options, name) ?? return .None
+        let is_bool = val_is_obj(opt) && lib_text(vm, pa_opt_field(mut vm, opt, "type") ?? return .None) == "boolean"
+        if is_bool || (cfg.strict && val_is_undef(opt)) {
+            if val_is_undef(opt) {
+                let _ = pa_throw(mut vm, "ERR_PARSE_ARGS_UNKNOWN_OPTION", "Unknown option '${arg}'")
+                return .None
+            }
+            if !pa_set_value(mut vm, cfg, name, SLOT_FALSE) { return .None }
+            pa_push_token(mut vm, cfg.tokens, "option", index, js_text(mut vm, name), js_text(mut vm, arg), SLOT_FALSE, .Some(false))
+            return .Some(1)
+        }
+    }
+    let name = match eq { .Some(at) => pa_slice(body, 0, at), .None => body.clone() }
+    let inline: Option<str> = match eq { .Some(at) => .Some(pa_slice(body, at + 1, body.len())), .None => .None }
+    let extra = pa_read_option(mut vm, cfg, name, arg, index, inline, next_arg) ?? return .None
+    .Some(1 + extra)
+}
+
+priv fn pa_read_short(mut vm: Vm, cfg: ParseCfg, arg: str, index: u64, next_arg: Option<Slot>) -> Option<u64> needs { Js } {
+    let letters = pa_slice(arg, 1, arg.len())
+    if pa_find(letters, "=") is .Some(eq) {
+        let short = pa_slice(letters, 0, eq)
+        let .Some(name_slot) = pa_short_lookup(mut vm, cfg.shorts, short) else {
+            if cfg.strict {
+                let _ = pa_throw(mut vm, "ERR_PARSE_ARGS_UNKNOWN_OPTION", "Unknown option '-${short}'")
+                return .None
+            }
+            pa_push_token(mut vm, cfg.tokens, "option", index, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, .None)
+            return .Some(1)
+        }
+        let extra = pa_read_option(mut vm, cfg, lib_text(vm, name_slot), arg, index, .Some(pa_slice(letters, eq + 1, letters.len())), next_arg) ?? return .None
+        return .Some(1 + extra)
+    }
+    let units = str_utf8_to_utf16(letters)
+    if units.len() == 1 {
+        if pa_short_lookup(mut vm, cfg.shorts, letters) is .Some(name_slot) {
+            let name = lib_text(vm, name_slot)
+            let is_str = pa_is_str_opt(mut vm, cfg, name) ?? return .None
+            let extra = pa_read_option(mut vm, cfg, name, arg, index, .None, if is_str { next_arg } else { .None }) ?? return .None
+            return .Some(1 + extra)
+        }
+    }
+    let all_bool = true
+    let chars: Vec<str> = []
+    for u in units {
+        let ch = str_utf16_to_utf8_lossy([u])
+        let found = pa_short_lookup(mut vm, cfg.shorts, ch)
+        if found is .None { all_bool = false; break }
+        let name = lib_text(vm, found ?? SLOT_UNDEF)
+        if pa_is_str_opt(mut vm, cfg, name) ?? return .None { all_bool = false; break }
+        chars.push(name)
+    }
+    if all_bool && !chars.is_empty() {
+        for name in chars {
+            let _ = pa_read_option(mut vm, cfg, name, arg, index, .None, .None) ?? return .None
+        }
+        return .Some(1)
+    }
+    let first_ch = if units.len() > 0 { str_utf16_to_utf8_lossy([units[0]]) } else { "" }
+    if pa_short_lookup(mut vm, cfg.shorts, first_ch) is .Some(name_slot) {
+        let name = lib_text(vm, name_slot)
+        if pa_is_str_opt(mut vm, cfg, name) ?? return .None {
+            let inline: Option<str> = if units.len() > 1 { .Some(str_utf16_to_utf8_lossy(units.slice(1, units.len()))) } else { .None }
+            let extra = pa_read_option(mut vm, cfg, name, arg, index, inline, next_arg) ?? return .None
+            return .Some(1 + extra)
+        }
+    }
+    if cfg.strict {
+        let _ = pa_throw(mut vm, "ERR_PARSE_ARGS_UNKNOWN_OPTION", "Unknown option '${arg}'")
+        return .None
+    }
+    pa_push_token(mut vm, cfg.tokens, "option", index, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, .None)
+    .Some(1)
+}
+
+priv fn pa_init_options(mut vm: Vm, cfg: ParseCfg) -> bool needs { Js } {
+    if !val_is_obj(cfg.options) { return true }
+    let keys = bi_core_own_keys_vec(mut vm, cfg.options, false, false) ?? return false
+    for k in keys {
+        let name = str_get_utf8(vm.strs, k.key)
+        let opt = js_get_key(mut vm, cfg.options, k.key, false) ?? return false
+        if !val_is_obj(opt) { continue }
+        let short = pa_opt_field(mut vm, opt, "short") ?? return false
+        if !val_is_undef(short) {
+            let s = js_to_text(mut vm, short) ?? return false
+            if str_utf8_to_utf16(s).len() != 1 {
+                let _ = lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [js_text(mut vm, "short"), short, js_text(mut vm, "must be a single character")])
+                return false
+            }
+            omap_set(mut vm.heap.maps[cfg.shorts], vm.strs, vm.heap, short, js_text(mut vm, name))
+        }
+        let def = pa_opt_field(mut vm, opt, "default") ?? return false
+        if !val_is_undef(def) {
+            if !js_set(mut vm, val_obj(cfg.values), name, def) { return false }
+        } else {
+            let mult = pa_opt_field(mut vm, opt, "multiple") ?? return false
+            if mult == SLOT_TRUE {
+                if !js_set(mut vm, val_obj(cfg.values), name, js_array(mut vm, [])) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn util_parse_args(mut vm: Vm, config: Slot) -> Slot needs { Js } {
+    let args_val = js_option(mut vm, config, "args") ?? return SLOT_UNDEF
+    let args = if val_is_undef(args_val) { [] } else { js_list(mut vm, args_val) ?? return SLOT_UNDEF }
+    let strict_val = js_option(mut vm, config, "strict") ?? return SLOT_UNDEF
+    let strict = if val_is_undef(strict_val) { true } else { ops_truthy(vm, strict_val) }
+    let allow_val = js_option(mut vm, config, "allowPositionals") ?? return SLOT_UNDEF
+    let allow_pos = if val_is_undef(allow_val) { !strict } else { ops_truthy(vm, allow_val) }
+    let tokens_val = js_option(mut vm, config, "tokens") ?? return SLOT_UNDEF
+    let want_tokens = tokens_val == SLOT_TRUE
+    let options_val = js_option(mut vm, config, "options") ?? return SLOT_UNDEF
+    let options = if val_is_undef(options_val) { val_obj(js_object(mut vm)) } else { options_val }
+    let shorts_id = heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32())
+    vm_hold(mut vm, val_obj(shorts_id))
+    let cfg = ParseCfg {
+        strict, allow_pos, want_tokens, options,
+        shorts: vm.heap.objs[shorts_id.to_u64()].payload.to_u64(),
+        values: js_object(mut vm),
+        positionals: js_array(mut vm, []),
+        tokens: js_array(mut vm, []),
+    }
+    vm_hold(mut vm, val_obj(cfg.values))
+    vm_hold(mut vm, cfg.positionals)
+    vm_hold(mut vm, cfg.tokens)
+    if !pa_init_options(mut vm, cfg) { return SLOT_UNDEF }
+    let i = 0u64
+    let ended = false
+    while i < args.len() {
+        let arg_slot = args[i]
+        let arg = js_to_text(mut vm, arg_slot) ?? return SLOT_UNDEF
+        let next_arg: Option<Slot> = if i + 1 < args.len() { .Some(args[i + 1]) } else { .None }
+        if !ended && arg == "--" {
+            ended = true
+            pa_push_token(mut vm, cfg.tokens, "option-terminator", i, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, .None)
+            i += 1
+            continue
+        }
+        if !ended && arg.starts_with("--") {
+            let step = pa_read_long(mut vm, cfg, arg, i, next_arg) ?? return SLOT_UNDEF
+            i += step
+            continue
+        }
+        if !ended && arg.starts_with("-") && arg.len() > 1 {
+            let step = pa_read_short(mut vm, cfg, arg, i, next_arg) ?? return SLOT_UNDEF
+            i += step
+            continue
+        }
+        if !cfg.allow_pos && cfg.strict {
+            return pa_throw(mut vm, "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL", "Unexpected argument '${arg}'. This command does not take positional arguments")
+        }
+        pa_push_pos(mut vm, cfg, i, arg_slot)
+        i += 1
+    }
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "values", val_obj(cfg.values))
+    lib_put(mut vm, out, "positionals", cfg.positionals)
+    if cfg.want_tokens { lib_put(mut vm, out, "tokens", cfg.tokens) }
+    val_obj(out)
+}
