@@ -1,0 +1,879 @@
+/// URLs, after the basic URL parser of the WHATWG URL Standard. Each function takes over a group of its states. A path
+/// is kept as text: an empty list of segments is "", and "/a/" has the segments "a" and "". The query and the fragment
+/// keep their mark, so that a lone `?` or `#` is not lost.
+namespace ps
+
+priv struct Url {
+    scheme: str,
+    username: str,
+    password: str,
+    host: Option<str>,
+    port: str,
+    path: str,
+    opaque: bool,
+    query: str,
+    fragment: str,
+}
+
+// Which bytes stay as they are; each set keeps less than the one before it.
+priv const URL_KEEP_C0: u8 = 0u8
+priv const URL_KEEP_FRAGMENT: u8 = 1u8
+priv const URL_KEEP_QUERY: u8 = 2u8
+priv const URL_KEEP_SPECIAL_QUERY: u8 = 3u8
+priv const URL_KEEP_PATH: u8 = 4u8
+priv const URL_KEEP_USERINFO: u8 = 5u8
+
+priv fn url_keeps(b: u8, set: u8) -> bool {
+    if b < 32u8 || b > 126u8 { return false }
+    if set == URL_KEEP_C0 { return true }
+    // Space " < >
+    if b == 32u8 || b == 34u8 || b == 60u8 || b == 62u8 { return false }
+    if set == URL_KEEP_FRAGMENT { return b != 96u8 }
+    if b == 35u8 { return false }
+    if set == URL_KEEP_QUERY { return true }
+    if set == URL_KEEP_SPECIAL_QUERY { return b != 39u8 }
+    // ? ^ ` { }
+    if b == 63u8 || b == 94u8 || b == 96u8 || b == 123u8 || b == 125u8 { return false }
+    if set == URL_KEEP_PATH { return true }
+    // / : ; = @ [ \ ] |
+    b != 47u8 && b != 58u8 && b != 59u8 && b != 61u8 && b != 64u8 && b != 91u8 && b != 92u8 && b != 93u8 && b != 124u8
+}
+
+priv fn url_push_encoded(mut out: str, s: str, set: u8) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        // What needs no escape goes over in one piece.
+        let from: u64 = i
+        while i < s.len() && url_keeps(s.byte(i), set) { i += 1u64 }
+        if i > from { out.push(s[from..i]) }
+        if i < s.len() {
+            bi_web_push_pct(mut out, s.byte(i))
+            i += 1u64
+        }
+    }
+}
+
+priv fn url_encoded(s: str, set: u8) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    url_push_encoded(mut out, s, set)
+    out
+}
+
+priv fn url_new(move scheme: str) -> Url {
+    Url { scheme: scheme, username: "", password: "", host: .None, port: "", path: "", opaque: false, query: "", fragment: "" }
+}
+
+/// `/`, or `\` in a URL whose scheme is special.
+priv fn url_is_slash(b: u8, special: bool) -> bool {
+    b == 47u8 || (special && b == 92u8)
+}
+
+/// Where the path of the text from `at` ends: at its first `?` or `#`.
+priv fn url_path_end(s: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i < s.len() && s.byte(i) != 63u8 && s.byte(i) != 35u8 { i += 1u64 }
+    i
+}
+
+/// Whether two bytes at `at` name a drive of Windows, as `C:` or `C|`, and end a segment there.
+priv fn url_starts_with_drive(s: str, at: u64) -> bool {
+    if at + 2u64 > s.len() || !bi_web_is_alpha(s.byte(at)) { return false }
+    if s.byte(at + 1u64) != 58u8 && s.byte(at + 1u64) != 124u8 { return false }
+    if at + 2u64 == s.len() { return true }
+    let next: u8 = s.byte(at + 2u64)
+    next == 47u8 || next == 92u8 || next == 63u8 || next == 35u8
+}
+
+/// Whether the path is `/C:`, which `..` does not leave.
+priv fn url_is_drive_path(path: str) -> bool {
+    path.len() == 3u64 && path.byte(0u64) == 47u8 && bi_web_is_alpha(path.byte(1u64)) && path.byte(2u64) == 58u8
+}
+
+/// Removes the last segment.
+priv fn url_shorten(mut u: Url) {
+    if u.scheme == "file" && url_is_drive_path(u.path) { return }
+    let at: i64 = bi_web_find_last(u.path, 47u8)
+    if at >= 0i64 { u.path = u.path[0u64..at.to_u64()].clone() }
+}
+
+/// 1 for a segment `.`, 2 for `..`, written with escapes or not, else 0.
+priv fn url_dots(segment: str) -> u64 {
+    let i: u64 = 0u64
+    let dots: u64 = 0u64
+    while i < segment.len() {
+        if segment.byte(i) == 46u8 {
+            i += 1u64
+        } else if i + 3u64 <= segment.len() && segment.byte(i) == 37u8 && segment.byte(i + 1u64) == 50u8 && (segment.byte(i + 2u64) | 32u8) == 101u8 {
+            i += 3u64
+        } else {
+            return 0u64
+        }
+        dots += 1u64
+        if dots > 2u64 { return 0u64 }
+    }
+    dots
+}
+
+/// Appends the segments of `s[at..end]`, whose leading slash is already behind.
+priv fn url_push_path(mut u: Url, s: str, at: u64, end: u64) {
+    let special: bool = bi_web_is_special(u.scheme)
+    let i: u64 = at
+    loop {
+        let stop: u64 = i
+        while stop < end && !url_is_slash(s.byte(stop), special) { stop += 1u64 }
+        let last: bool = stop >= end
+        let segment: str = s[i..stop]
+        let dots: u64 = url_dots(segment)
+        if dots > 0u64 {
+            if dots == 2u64 { url_shorten(mut u) }
+            if last { u.path.push("/") }
+        } else {
+            let drive: bool = u.path.len() == 0u64 && segment.len() == 2u64 && u.scheme == "file" && url_starts_with_drive(segment, 0u64)
+            u.path.push("/")
+            if drive {
+                u.path.push(segment[0u64..1u64])
+                u.path.push(":")
+            } else {
+                url_push_encoded(mut u.path, segment, URL_KEEP_PATH)
+            }
+        }
+        if last { return }
+        i = stop + 1u64
+    }
+}
+
+/// What follows the authority: a path, a query and a fragment.
+priv fn url_push_rest(mut u: Url, s: str, at: u64) {
+    let end: u64 = url_path_end(s, at)
+    let special: bool = bi_web_is_special(u.scheme)
+    if special || at < end {
+        let first: u64 = if at < end && url_is_slash(s.byte(at), special) { at + 1u64 } else { at }
+        url_push_path(mut u, s, first, end)
+    }
+    url_push_marks(mut u, s, end)
+}
+
+/// The query and the fragment, from the mark at `at`.
+priv fn url_push_marks(mut u: Url, s: str, at: u64) {
+    let hash: u64 = at
+    while hash < s.len() && s.byte(hash) != 35u8 { hash += 1u64 }
+    if at < hash {
+        u.query = "?"
+        url_push_encoded(mut u.query, s[(at + 1u64)..hash], if bi_web_is_special(u.scheme) { URL_KEEP_SPECIAL_QUERY } else { URL_KEEP_QUERY })
+    }
+    if hash < s.len() {
+        u.fragment = "#"
+        url_push_encoded(mut u.fragment, s[(hash + 1u64)..s.len()], URL_KEEP_FRAGMENT)
+    }
+}
+
+/// The first `:` of `s[at..end]` that is not inside brackets, or `end`.
+priv fn url_port_colon(s: str, at: u64, end: u64) -> u64 {
+    let i: u64 = at
+    let inside: bool = false
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b == 91u8 { inside = true } else if b == 93u8 { inside = false } else if b == 58u8 && !inside { return i }
+        i += 1u64
+    }
+    end
+}
+
+/// The digits at the start of `s`, without zeros before them and as nothing when the scheme has that port anyway.
+/// `None` when there are none or the number is too large.
+priv fn url_port(scheme: str, s: str) -> Option<str> {
+    let i: u64 = 0u64
+    let port: u64 = 0u64
+    while i < s.len() && bi_web_is_digit(s.byte(i)) {
+        port = port * 10u64 + (s.byte(i) - 48u8).to_u64()
+        if port > 65535u64 { return .None }
+        i += 1u64
+    }
+    if i == 0u64 { return .None }
+    let text: str = "${port}"
+    .Some(if text == bi_web_default_port(scheme) { "" } else { text })
+}
+
+/// Everything after `//`: names, host and port, then the rest.
+priv fn url_authority(mut vm: Vm, move u: Url, s: str, at: u64) -> Option<Url> needs { std.sys.Clock } {
+    let special: bool = bi_web_is_special(u.scheme)
+    let end: u64 = at
+    while end < s.len() && !url_is_slash(s.byte(end), special) && s.byte(end) != 63u8 && s.byte(end) != 35u8 { end += 1u64 }
+    let from: u64 = at
+    let sign: i64 = bi_web_find_last(s[at..end], 64u8)
+    if sign >= 0i64 {
+        from = at + sign.to_u64() + 1u64
+        if from == end { return .None }
+        let names: str = s[at..(from - 1u64)]
+        let colon: i64 = bi_web_find_byte(names, 58u8, 0u64)
+        let split: u64 = if colon >= 0i64 { colon.to_u64() } else { names.len() }
+        u.username = url_encoded(names[0u64..split], URL_KEEP_USERINFO)
+        if split < names.len() { u.password = url_encoded(names[(split + 1u64)..names.len()], URL_KEEP_USERINFO) }
+    }
+    let colon: u64 = url_port_colon(s, from, end)
+    if colon == from && (special || colon < end) { return .None }
+    let host: Option<str> = url_host(mut vm, s[from..colon], special)
+    if host is .None { return .None }
+    u.host = host
+    if colon + 1u64 < end {
+        let digits: str = s[(colon + 1u64)..end]
+        let i: u64 = 0u64
+        while i < digits.len() {
+            if !bi_web_is_digit(digits.byte(i)) { return .None }
+            i += 1u64
+        }
+        let port: Option<str> = url_port(u.scheme, digits)
+        if port is .None { return .None }
+        if port is .Some(p) { u.port = p }
+    }
+    url_push_rest(mut u, s, end)
+    .Some(u)
+}
+
+/// What follows `file:`, or a reference against a base of that scheme.
+priv fn url_file(mut vm: Vm, s: str, base: Option<Url>) -> Option<Url> needs { std.sys.Clock } {
+    let u: Url = url_new("file")
+    u.host = .Some("")
+    if s.len() > 0u64 && url_is_slash(s.byte(0u64), true) {
+        if s.len() > 1u64 && url_is_slash(s.byte(1u64), true) {
+            let end: u64 = 2u64
+            while end < s.len() && !url_is_slash(s.byte(end), true) && s.byte(end) != 63u8 && s.byte(end) != 35u8 { end += 1u64 }
+            if end == 4u64 && url_starts_with_drive(s, 2u64) {
+                // The drive is the first segment.
+                url_push_rest(mut u, s, 2u64)
+                return .Some(u)
+            }
+            if end > 2u64 {
+                let host: Option<str> = url_file_host(mut vm, s[2u64..end])
+                if host is .None { return .None }
+                u.host = host
+            }
+            url_push_rest(mut u, s, end)
+            return .Some(u)
+        }
+        if base is .Some(b) {
+            u.host = b.host.clone()
+            if !url_starts_with_drive(s, 1u64) && b.path.len() >= 3u64 && url_is_drive_path(b.path[0u64..3u64]) && (b.path.len() == 3u64 || b.path.byte(3u64) == 47u8) {
+                u.path = b.path[0u64..3u64].clone()
+            }
+        }
+        let end: u64 = url_path_end(s, 1u64)
+        url_push_path(mut u, s, 1u64, end)
+        url_push_marks(mut u, s, end)
+        return .Some(u)
+    }
+    if base is .Some(b) {
+        let end: u64 = url_path_end(s, 0u64)
+        u.host = b.host.clone()
+        u.path = b.path.clone()
+        if end > 0u64 {
+            if url_starts_with_drive(s, 0u64) { u.path = "" } else { url_shorten(mut u) }
+            url_push_path(mut u, s, 0u64, end)
+        } else if end == s.len() || s.byte(end) == 35u8 {
+            u.query = b.query.clone()
+        }
+        url_push_marks(mut u, s, end)
+        return .Some(u)
+    }
+    url_push_rest(mut u, s, 0u64)
+    .Some(u)
+}
+
+priv fn url_file_host(mut vm: Vm, s: str) -> Option<str> needs { std.sys.Clock } {
+    let host: Option<str> = url_host(mut vm, s, true)
+    if host is .Some(name) {
+        if name == "localhost" { return .Some("") }
+    }
+    host
+}
+
+/// A reference without a scheme, or with the special one that its base has.
+priv fn url_relative(mut vm: Vm, s: str, base: Url) -> Option<Url> needs { std.sys.Clock } {
+    let u: Url = url_new(base.scheme.clone())
+    let special: bool = bi_web_is_special(base.scheme)
+    let slash: bool = s.len() > 0u64 && url_is_slash(s.byte(0u64), special)
+    if slash && s.len() > 1u64 && url_is_slash(s.byte(1u64), special) {
+        let at: u64 = 2u64
+        if special { while at < s.len() && url_is_slash(s.byte(at), true) { at += 1u64 } }
+        return url_authority(mut vm, u, s, at)
+    }
+    u.username = base.username.clone()
+    u.password = base.password.clone()
+    u.host = base.host.clone()
+    u.port = base.port.clone()
+    let end: u64 = url_path_end(s, 0u64)
+    if slash {
+        url_push_path(mut u, s, 1u64, end)
+    } else {
+        u.path = base.path.clone()
+        if end > 0u64 {
+            url_shorten(mut u)
+            url_push_path(mut u, s, 0u64, end)
+        } else if end == s.len() || s.byte(end) == 35u8 {
+            u.query = base.query.clone()
+        }
+    }
+    url_push_marks(mut u, s, end)
+    .Some(u)
+}
+
+priv fn url_parse(mut vm: Vm, input: str, base: Option<Url>) -> Option<Url> needs { std.sys.Clock } {
+    let s: str = bi_web_clean(input)
+    let colon: i64 = bi_web_scheme_colon(s)
+    if colon < 0i64 {
+        let .Some(b) = base else { return .None }
+        if b.opaque {
+            if s.len() == 0u64 || s.byte(0u64) != 35u8 { return .None }
+            let u: Url = b.clone()
+            u.fragment = ""
+            url_push_marks(mut u, s, 0u64)
+            return .Some(u)
+        }
+        return if b.scheme == "file" { url_file(mut vm, s, base) } else { url_relative(mut vm, s, b) }
+    }
+    let scheme: str = bi_web_lower_ascii(s[0u64..colon.to_u64()])
+    let rest: str = s[(colon.to_u64() + 1u64)..s.len()]
+    let same: bool = if base is .Some(b) { b.scheme == scheme } else { false }
+    if scheme == "file" { return url_file(mut vm, rest, if same { base } else { .None }) }
+    let slashes: u64 = 0u64
+    while slashes < rest.len() && rest.byte(slashes) == 47u8 { slashes += 1u64 }
+    if bi_web_is_special(scheme) {
+        if same && slashes < 2u64 {
+            if base is .Some(b) { return url_relative(mut vm, rest, b) }
+        }
+        while slashes < rest.len() && url_is_slash(rest.byte(slashes), true) { slashes += 1u64 }
+        return url_authority(mut vm, url_new(scheme), rest, slashes)
+    }
+    let u: Url = url_new(scheme)
+    if slashes >= 2u64 { return url_authority(mut vm, u, rest, 2u64) }
+    if slashes == 1u64 {
+        url_push_rest(mut u, rest, 0u64)
+        return .Some(u)
+    }
+    let end: u64 = url_path_end(rest, 0u64)
+    u.opaque = true
+    url_push_encoded(mut u.path, rest[0u64..end], URL_KEEP_C0)
+    if end < rest.len() && end > 0u64 && rest.byte(end - 1u64) == 32u8 {
+        // The last space would be lost without what follows it.
+        u.path = u.path[0u64..(u.path.len() - 1u64)].clone()
+        u.path.push("%20")
+    }
+    url_push_marks(mut u, rest, end)
+    .Some(u)
+}
+
+priv fn url_href(u: Url) -> str {
+    let out: str = std.text.with_capacity(u.scheme.len() + u.path.len() + u.query.len() + u.fragment.len() + 32u64)
+    out.push(u.scheme)
+    out.push(":")
+    if u.host is .Some(host) {
+        out.push("//")
+        if u.username.len() > 0u64 || u.password.len() > 0u64 {
+            out.push(u.username)
+            if u.password.len() > 0u64 {
+                out.push(":")
+                out.push(u.password)
+            }
+            out.push("@")
+        }
+        out.push(host)
+        if u.port.len() > 0u64 {
+            out.push(":")
+            out.push(u.port)
+        }
+    } else if !u.opaque && u.path.len() > 1u64 && u.path.byte(1u64) == 47u8 {
+        // Else the path would read as an authority.
+        out.push("/.")
+    }
+    out.push(u.path)
+    out.push(u.query)
+    out.push(u.fragment)
+    out
+}
+
+/// The parts that a URL object holds.
+priv fn url_of_object(o: UrlObj) -> Url {
+    let after: u64 = o.protocol.len()
+    let hosted: bool = o.href.len() >= after + 2u64 && o.href.byte(after) == 47u8 && o.href.byte(after + 1u64) == 47u8
+    Url {
+        scheme: o.protocol[0u64..(after - 1u64)].clone(),
+        username: o.username.clone(),
+        password: o.password.clone(),
+        host: if hosted { .Some(o.hostname.clone()) } else { .None },
+        port: o.port.clone(),
+        path: o.pathname.clone(),
+        opaque: !hosted && (o.pathname.len() == 0u64 || o.pathname.byte(0u64) != 47u8),
+        query: o.search.clone(),
+        fragment: o.hash.clone(),
+    }
+}
+
+priv fn url_origin(mut vm: Vm, u: Url) -> str needs { std.sys.Clock } {
+    if u.scheme == "blob" {
+        if url_parse(mut vm, u.path, .None) is .Some(inner) {
+            if inner.scheme == "http" || inner.scheme == "https" { return url_origin(mut vm, inner) }
+        }
+        return "null"
+    }
+    if !bi_web_is_special(u.scheme) || u.scheme == "file" { return "null" }
+    let host: str = if u.host is .Some(name) { name.clone() } else { "" }
+    if u.port.len() == 0u64 { "${u.scheme}://${host}" } else { "${u.scheme}://${host}:${u.port}" }
+}
+
+/// Assigns one part, as its setter does. False when the URL stays as it is.
+priv fn url_assign(mut vm: Vm, mut u: Url, part: u64, value: str) -> bool needs { std.sys.Clock } {
+    let special: bool = bi_web_is_special(u.scheme)
+    if part == BI_WEB_U_USERNAME || part == BI_WEB_U_PASSWORD || part == BI_WEB_U_PORT {
+        let named: bool = if u.host is .Some(host) { host.len() > 0u64 } else { false }
+        if !named || u.scheme == "file" { return false }
+        if part == BI_WEB_U_USERNAME { u.username = url_encoded(value, URL_KEEP_USERINFO); return true }
+        if part == BI_WEB_U_PASSWORD { u.password = url_encoded(value, URL_KEEP_USERINFO); return true }
+    }
+    let s: str = bi_web_drop_breaks(value)
+    if part == BI_WEB_U_PORT {
+        if value.len() == 0u64 { u.port = ""; return true }
+        let port: Option<str> = url_port(u.scheme, s)
+        if port is .Some(p) { u.port = p; return true }
+        return false
+    }
+    if part == BI_WEB_U_PROTOCOL {
+        s.push(":")
+        let colon: i64 = bi_web_scheme_colon(s)
+        if colon < 0i64 { return false }
+        let scheme: str = bi_web_lower_ascii(s[0u64..colon.to_u64()])
+        if bi_web_is_special(scheme) != special { return false }
+        if scheme == "file" && (u.username.len() > 0u64 || u.password.len() > 0u64 || u.port.len() > 0u64) { return false }
+        if u.scheme == "file" {
+            if u.host is .Some(host) { if host.len() == 0u64 { return false } }
+        }
+        u.scheme = scheme
+        if u.port == bi_web_default_port(u.scheme) { u.port = "" }
+        return true
+    }
+    if part == BI_WEB_U_SEARCH || part == BI_WEB_U_HASH {
+        let mark: u8 = if part == BI_WEB_U_SEARCH { 63u8 } else { 35u8 }
+        let from: u64 = if s.len() > 0u64 && s.byte(0u64) == mark { 1u64 } else { 0u64 }
+        let text: str = s[from..s.len()]
+        if part == BI_WEB_U_SEARCH {
+            u.query = if value.len() == 0u64 { "" } else { "?" }
+            url_push_encoded(mut u.query, text, if special { URL_KEEP_SPECIAL_QUERY } else { URL_KEEP_QUERY })
+        } else {
+            u.fragment = if value.len() == 0u64 { "" } else { "#" }
+            url_push_encoded(mut u.fragment, text, URL_KEEP_FRAGMENT)
+        }
+        return true
+    }
+    if u.opaque { return false }
+    if part == BI_WEB_U_PATHNAME {
+        u.path = ""
+        if special || s.len() > 0u64 {
+            url_push_path(mut u, s, if s.len() > 0u64 && url_is_slash(s.byte(0u64), special) { 1u64 } else { 0u64 }, s.len())
+        } else if u.host is .None {
+            u.path = "/"
+        }
+        return true
+    }
+    // The host, alone or with its port.
+    let end: u64 = 0u64
+    while end < s.len() && !url_is_slash(s.byte(end), special) && s.byte(end) != 63u8 && s.byte(end) != 35u8 { end += 1u64 }
+    if u.scheme == "file" {
+        let host: Option<str> = if end == 0u64 { .Some("") } else { url_file_host(mut vm, s[0u64..end]) }
+        if host is .None { return false }
+        u.host = host
+        return true
+    }
+    let colon: u64 = url_port_colon(s, 0u64, end)
+    if colon < end && (colon == 0u64 || part == BI_WEB_U_HOSTNAME) { return false }
+    if colon == 0u64 && (special || u.username.len() > 0u64 || u.password.len() > 0u64 || u.port.len() > 0u64) { return false }
+    let host: Option<str> = url_host(mut vm, s[0u64..colon], special)
+    if host is .None { return false }
+    u.host = host
+    if colon < end {
+        if url_port(u.scheme, s[(colon + 1u64)..end]) is .Some(port) { u.port = port }
+    }
+    true
+}
+
+/// A host as it stands in `href`, or `None` for what is none.
+priv fn url_host(mut vm: Vm, s: str, special: bool) -> Option<str> needs { std.sys.Clock } {
+    if s.len() > 0u64 && s.byte(0u64) == 91u8 {
+        if s.byte(s.len() - 1u64) != 93u8 { return .None }
+        return url_ipv6(s[1u64..(s.len() - 1u64)])
+    }
+    if !special {
+        let i: u64 = 0u64
+        while i < s.len() {
+            if url_forbidden_in_host(s.byte(i)) { return .None }
+            i += 1u64
+        }
+        return .Some(url_encoded(s, URL_KEEP_C0))
+    }
+    let domain: Option<str> = url_domain(mut vm, url_unescaped(s))
+    let .Some(name) = domain else { return .None }
+    if name.len() == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b: u8 = name.byte(i)
+        if b < 32u8 || b == 37u8 || b == 127u8 || url_forbidden_in_host(b) { return .None }
+        i += 1u64
+    }
+    if url_ends_in_number(name) { url_ipv4(name) } else { .Some(name) }
+}
+
+priv fn url_forbidden_in_host(b: u8) -> bool {
+    // NUL, tab, line breaks, space, # / : < > ? @ [ \ ] ^ |
+    b == 0u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 32u8 || b == 35u8 || b == 47u8 || b == 58u8 || b == 60u8
+        || b == 62u8 || b == 63u8 || b == 64u8 || b == 91u8 || b == 92u8 || b == 93u8 || b == 94u8 || b == 124u8
+}
+
+priv fn url_unescaped(s: str) -> str {
+    if bi_web_find_byte(s, 37u8, 0u64) < 0i64 { return s.clone() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let escape: Option<(u8, u64)> = if s.byte(i) == 37u8 { bi_web_pct_byte(s, i) } else { .None }
+        let (b, next): (u8, u64) = escape ?? (s.byte(i), i + 1u64)
+        out.push(b)
+        i = next
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The last part of a name decides whether it is an address.
+priv fn url_ends_in_number(name: str) -> bool {
+    let end: u64 = if name.byte(name.len() - 1u64) == 46u8 { name.len() - 1u64 } else { name.len() }
+    let dot: i64 = bi_web_find_last(name[0u64..end], 46u8)
+    let last: str = name[(if dot >= 0i64 { dot.to_u64() + 1u64 } else { 0u64 })..end]
+    if last.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < last.len() && bi_web_is_digit(last.byte(i)) { i += 1u64 }
+    if i == last.len() { return true }
+    url_ipv4_number(last) is .Some(_)
+}
+
+/// A decimal, octal (`0`) or hexadecimal (`0x`) number; those too large for an address are 2^32.
+priv fn url_ipv4_number(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let base: u64 = 10u64
+    let i: u64 = 0u64
+    if s.len() >= 2u64 && s.byte(0u64) == 48u8 {
+        if s.byte(1u64) == 120u8 || s.byte(1u64) == 88u8 { base = 16u64; i = 2u64 } else { base = 8u64; i = 1u64 }
+    }
+    let n: u64 = 0u64
+    while i < s.len() {
+        let digit: i32 = bi_web_hex_val(s.byte(i))
+        if digit < 0i32 || digit.to_u64() >= base { return .None }
+        n = n * base + digit.to_u64()
+        if n > 4294967295u64 { n = 4294967296u64 }
+        i += 1u64
+    }
+    .Some(n)
+}
+
+priv fn url_ipv4(name: str) -> Option<str> {
+    let parts: Vec<str> = bi_web_split(name, 46u8)
+    if parts.len() > 1u64 && parts[parts.len() - 1u64].len() == 0u64 { parts.truncate(parts.len() - 1u64) }
+    if parts.len() > 4u64 { return .None }
+    let address: u64 = 0u64
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let .Some(n) = url_ipv4_number(parts[i]) else { return .None }
+        if i + 1u64 == parts.len() {
+            // The last part fills what the ones before it left.
+            if n >= (1u64 << (8u64 * (4u64 - i))) { return .None }
+            address += n
+        } else {
+            if n > 255u64 { return .None }
+            address += n << (8u64 * (3u64 - i))
+        }
+        i += 1u64
+    }
+    .Some("${address >> 24u64}.${(address >> 16u64) & 255u64}.${(address >> 8u64) & 255u64}.${address & 255u64}")
+}
+
+/// An address of version 6, with the longest run of zeros left out.
+priv fn url_ipv6(s: str) -> Option<str> {
+    let pieces: Vec<u64> = Vec.with_capacity<u64>(8u64)
+    // Where `::` stands.
+    let gap: i64 = -1i64
+    let i: u64 = 0u64
+    if s.len() >= 1u64 && s.byte(0u64) == 58u8 {
+        if s.len() < 2u64 || s.byte(1u64) != 58u8 { return .None }
+        gap = 0i64
+        i = 2u64
+    }
+    while i < s.len() {
+        if pieces.len() == 8u64 { return .None }
+        if s.byte(i) == 58u8 {
+            if gap >= 0i64 { return .None }
+            gap = pieces.len().to_i64()
+            i += 1u64
+            continue
+        }
+        let from: u64 = i
+        let value: u64 = 0u64
+        while i < s.len() && i < from + 4u64 && bi_web_hex_val(s.byte(i)) >= 0i32 {
+            value = value * 16u64 + bi_web_hex_val(s.byte(i)).to_u64()
+            i += 1u64
+        }
+        if i < s.len() && s.byte(i) == 46u8 {
+            if i == from || pieces.len() > 6u64 { return .None }
+            let .Some(tail) = url_dotted(s[from..s.len()]) else { return .None }
+            pieces.push(tail >> 16u64)
+            pieces.push(tail & 65535u64)
+            i = s.len()
+            break
+        }
+        if i < s.len() {
+            if s.byte(i) != 58u8 { return .None }
+            i += 1u64
+            if i == s.len() { return .None }
+        }
+        pieces.push(value)
+    }
+    if gap < 0i64 && pieces.len() != 8u64 { return .None }
+    if gap >= 0i64 {
+        // It stands for one zero or more.
+        if pieces.len() == 8u64 { return .None }
+        let tail: Vec<u64> = Vec.new<u64>()
+        while pieces.len() > gap.to_u64() { tail.push(pieces.pop() ?? 0u64) }
+        while pieces.len() + tail.len() < 8u64 { pieces.push(0u64) }
+        while tail.len() > 0u64 { pieces.push(tail.pop() ?? 0u64) }
+    }
+    let best: u64 = 8u64
+    let longest: u64 = 1u64
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let run: u64 = 0u64
+        while k + run < 8u64 && pieces[k + run] == 0u64 { run += 1u64 }
+        if run > longest { best = k; longest = run }
+        k += run + 1u64
+    }
+    let out: str = std.text.with_capacity(41u64)
+    out.push("[")
+    k = 0u64
+    while k < 8u64 {
+        if k == best {
+            out.push("::")
+            k += longest
+            continue
+        }
+        if k > 0u64 && (best == 8u64 || k != best + longest) { out.push(":") }
+        url_push_hex(mut out, pieces[k])
+        k += 1u64
+    }
+    out.push("]")
+    .Some(out)
+}
+
+priv fn url_push_hex(mut out: str, n: u64) {
+    let shift: u64 = 12u64
+    while shift > 0u64 && (n >> shift) == 0u64 { shift -= 4u64 }
+    loop {
+        let digit: u8 = ((n >> shift) & 15u64).to_u8()
+        out.push_byte((if digit < 10u8 { 48u8 + digit } else { 87u8 + digit }) & 127u8)
+        if shift == 0u64 { return }
+        shift -= 4u64
+    }
+}
+
+/// The end of an address of version 6 in the notation of version 4: four decimal numbers.
+priv fn url_dotted(s: str) -> Option<u64> {
+    let parts: Vec<str> = bi_web_split(s, 46u8)
+    if parts.len() != 4u64 { return .None }
+    let address: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let part: str = parts[i]
+        if part.len() == 0u64 || part.len() > 3u64 || (part.len() > 1u64 && part.byte(0u64) == 48u8) { return .None }
+        let n: u64 = 0u64
+        let k: u64 = 0u64
+        while k < part.len() {
+            if !bi_web_is_digit(part.byte(k)) { return .None }
+            n = n * 10u64 + (part.byte(k) - 48u8).to_u64()
+            k += 1u64
+        }
+        if n > 255u64 { return .None }
+        address = address * 256u64 + n
+        i += 1u64
+    }
+    .Some(address)
+}
+
+/// A domain in ASCII: lower case, with Punycode for what is not.
+priv fn url_domain(mut vm: Vm, name: str) -> Option<str> needs { std.sys.Clock } {
+    if url_is_ascii(name) { return .Some(bi_web_lower_ascii(name)) }
+    let .Some(mapped) = url_mapped(mut vm, name) else { return .None }
+    let labels: Vec<str> = bi_web_split(mapped, 46u8)
+    let i: u64 = 0u64
+    while i < labels.len() {
+        if !url_is_ascii(labels[i]) {
+            let points: Vec<u32> = url_points(labels[i])
+            if labels[i].starts_with("xn--") || !url_is_label(points) { return .None }
+            let .Some(code) = url_punycode_encode(points) else { return .None }
+            labels[i] = "xn--${code}"
+        }
+        i += 1u64
+    }
+    .Some(bi_web_join(labels, "."))
+}
+
+priv fn url_is_ascii(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) > 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// What UTS 46 maps a name to, by the rules its table was made with: compatibility forms and capitals are replaced,
+/// what does not show is dropped. `None` for what no name may hold.
+priv fn url_mapped(mut vm: Vm, name: str) -> Option<str> needs { std.sys.Clock } {
+    let points: Vec<u32> = url_points(name)
+    let kept: Vec<u32> = Vec.with_capacity<u32>(points.len())
+    let i: u64 = 0u64
+    while i < points.len() {
+        let c: u32 = points[i]
+        i += 1u64
+        if c == 0xADu32 || c == 0x34Fu32 || (c >= 0x180Bu32 && c <= 0x180Fu32) || c == 0x200Bu32 || c == 0x2060u32 || c == 0x2064u32
+            || (c >= 0xFE00u32 && c <= 0xFE0Fu32) || c == 0xFEFFu32 || (c >= 0xE0100u32 && c <= 0xE01EFu32) { continue }
+        if (c >= 0x80u32 && c <= 0x9Fu32) || (c >= 0x200Eu32 && c <= 0x200Fu32) || (c >= 0x2028u32 && c <= 0x202Eu32) || (c >= 0x2061u32 && c <= 0x206Fu32)
+            || (c >= 0xE000u32 && c <= 0xF8FFu32) || (c >= 0xFDD0u32 && c <= 0xFDEFu32) || (c >= 0xFFF9u32 && c <= 0xFFFFu32) || (c & 0xFFFEu32) == 0xFFFEu32
+            || c >= 0xE0000u32 { return .None }
+        // A capital sigma is no final one, and the capital sharp s has a small one.
+        kept.push(if c == 0x3002u32 { 46u32 } else if c == 0x3A3u32 { 0x3C3u32 } else if c == 0x1E9Eu32 { 0xDFu32 } else { c })
+    }
+    let id: u32 = str_alloc(mut vm.strs, url_text(kept))
+    let .Some(folded) = bi_str_normalize_id(mut vm, id, 2u8) else { return .None }
+    let .Some(lower) = bi_str_case_id(mut vm, folded, false) else { return .None }
+    let .Some(done) = bi_str_normalize_id(mut vm, lower, 2u8) else { return .None }
+    .Some(str_get_utf8(vm.strs, done))
+}
+
+/// Whether a label may start as this one does, and joins letters only where that shows.
+priv fn url_is_label(points: Vec<u32>) -> bool {
+    if points.len() > 0u64 && bi_norm_ccc(points[0u64]) != 0u32 { return false }
+    let i: u64 = 0u64
+    while i < points.len() {
+        if points[i] == 0x200Du32 || points[i] == 0x200Cu32 {
+            // After a virama.
+            if i == 0u64 || bi_norm_ccc(points[i - 1u64]) != 9u32 { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn url_points(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u32 = s.byte(i).to_u32()
+        let width: u64 = if b < 0x80u32 { 1u64 } else { bi_web_utf8_width(s.byte(i)) }
+        let c: u32 = if width == 1u64 { b } else if width == 2u64 { b & 31u32 } else if width == 3u64 { b & 15u32 } else { b & 7u32 }
+        let k: u64 = 1u64
+        while k < width {
+            c = (c << 6u32) | (s.byte(i + k).to_u32() & 63u32)
+            k += 1u64
+        }
+        out.push(c)
+        i += width
+    }
+    out
+}
+
+priv fn url_text(points: Vec<u32>) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(points.len() * 2u64)
+    let i: u64 = 0u64
+    while i < points.len() {
+        let c: u32 = points[i]
+        if c < 0x80u32 {
+            out.push(c.to_u8())
+        } else if c < 0x800u32 {
+            out.push((0xC0u32 | (c >> 6u32)).to_u8())
+            out.push((0x80u32 | (c & 63u32)).to_u8())
+        } else if c < 0x10000u32 {
+            out.push((0xE0u32 | (c >> 12u32)).to_u8())
+            out.push((0x80u32 | ((c >> 6u32) & 63u32)).to_u8())
+            out.push((0x80u32 | (c & 63u32)).to_u8())
+        } else {
+            out.push((0xF0u32 | (c >> 18u32)).to_u8())
+            out.push((0x80u32 | ((c >> 12u32) & 63u32)).to_u8())
+            out.push((0x80u32 | ((c >> 6u32) & 63u32)).to_u8())
+            out.push((0x80u32 | (c & 63u32)).to_u8())
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The next bias of Punycode (RFC 3492).
+priv fn url_adapt(delta: u64, count: u64, first: bool) -> u64 {
+    let d: u64 = if first { delta / 700u64 } else { delta / 2u64 }
+    d += d / count
+    let k: u64 = 0u64
+    while d > 455u64 {
+        d /= 35u64
+        k += 36u64
+    }
+    k + 36u64 * d / (d + 38u64)
+}
+
+priv fn url_threshold(k: u64, bias: u64) -> u64 {
+    if k <= bias { 1u64 } else if k >= bias + 26u64 { 26u64 } else { k - bias }
+}
+
+/// `None` for a label too long for any name, which would take ever longer.
+priv fn url_punycode_encode(points: Vec<u32>) -> Option<str> {
+    if points.len() > 1000u64 { return .None }
+    let out: str = std.text.with_capacity(points.len() * 2u64)
+    let i: u64 = 0u64
+    while i < points.len() {
+        if points[i] < 128u32 { out.push_byte(points[i].to_u8() & 127u8) }
+        i += 1u64
+    }
+    let basic: u64 = out.len()
+    let done: u64 = basic
+    if basic > 0u64 { out.push("-") }
+    let n: u32 = 128u32
+    let delta: u64 = 0u64
+    let bias: u64 = 72u64
+    while done < points.len() {
+        let next: u32 = 0x10FFFFu32
+        i = 0u64
+        while i < points.len() {
+            if points[i] >= n && points[i] < next { next = points[i] }
+            i += 1u64
+        }
+        delta += (next - n).to_u64() * (done + 1u64)
+        n = next
+        i = 0u64
+        while i < points.len() {
+            if points[i] < n { delta += 1u64 }
+            if points[i] == n {
+                let q: u64 = delta
+                let k: u64 = 36u64
+                loop {
+                    let t: u64 = url_threshold(k, bias)
+                    if q < t { break }
+                    url_push_digit(mut out, t + (q - t) % (36u64 - t))
+                    q = (q - t) / (36u64 - t)
+                    k += 36u64
+                }
+                url_push_digit(mut out, q)
+                bias = url_adapt(delta, done + 1u64, done == basic)
+                delta = 0u64
+                done += 1u64
+            }
+            i += 1u64
+        }
+        delta += 1u64
+        n += 1u32
+    }
+    .Some(out)
+}
+
+priv fn url_push_digit(mut out: str, digit: u64) {
+    out.push_byte((if digit < 26u64 { 97u64 + digit } else { 22u64 + digit }).to_u8() & 127u8)
+}
