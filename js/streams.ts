@@ -6,6 +6,6 @@ const { disturbed: _disturbed, bytesStream: _bytesStream, closeBytes: _closeByte
 }) as {
   disturbed: (stream: ReadableStream) => boolean;
   bytesStream: (bytes: Uint8Array) => ReadableStream;
-  closeBytes: (controller: ReadableByteStreamController) => void;
+  closeBytes: (controller: ReadableByteStreamController | ReadableStreamDefaultController) => void;
   chunkBytes: (chunk: unknown) => Uint8Array;
 };
