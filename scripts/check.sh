@@ -7,5 +7,5 @@ blood pkg fetch
 ./scripts/js.sh
 blood check
 # A warning fails, advice does not. The packages that came from elsewhere keep their own style.
-blood lint command embed wasm intl crypto compress wasm_spec test262
+blood lint command guest embed wasm intl crypto compress wasm_spec test262
 blood test --engine native pkg/bless pkg/regex pkg/rsa pkg/wasm pkg/intl pkg/crypto pkg/compress

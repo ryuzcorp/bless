@@ -46,6 +46,21 @@ manager, bundler or test runner, and no interfaces of its own that a program cou
 Native addons (`.node`) need foreign code, so Bless will not load them. Those that also come as WebAssembly can run in its
 interpreter.
 
+## In a browser, a worker or another engine
+
+`./scripts/wasm.sh` builds Bless as one WebAssembly file (2.4 MB compressed). A program in it reaches only what it is given:
+
+```js
+import { Bless } from './js/guest/bless.mjs';
+
+const bless = await Bless.open(await (await fetch('bless.wasm')).arrayBuffer(), {
+    functions: { greeting: async (name) => `Hello, ${name}` },
+});
+await bless.run('export default await greeting("you")'); // 'Hello, you'
+```
+
+It takes about twice as long for a program as `bin/bless` does.
+
 ## Conformance
 
 | | |
@@ -69,6 +84,8 @@ npm ci && npm run check     # types of js/
 ./tests/node/run.sh         # Node's own tests; --update rewrites the list of what passes
 ./tests/nub/run.sh          # Nub, with Bless in the place of Node
 ./tests/typescript/run.sh   # programs and TypeScript's own tests, against its compiler; --update rewrites the list of what differs
+./scripts/wasm.sh           # bin/bless.wasm; needs wasm-ld, which is part of lld
+./tests/guest/run.sh        # programs in that, in Node and in Bless itself
 ./tests/wasm/run.sh         # WebAssembly's
 ./tests/test262/run.sh      # the language's; --update rewrites the list of what fails
 ```
@@ -82,7 +99,8 @@ npm ci && npm run check     # types of js/
 | `pkg/crypto`, `pkg/rsa` | The arithmetic of `crypto.subtle` |
 | `pkg/compress` | gzip and deflate in pieces |
 | `pkg/command`, `pkg/embed` | `bless`: files, timers and the loop. `embed` puts `js/` into it, compiled |
-| `js/` | The runtime. `command/` is what only `bless` has, such as the module loader; `node/` has the `node:` modules, `intl/` the classes of `Intl`, `lib/` two finished libraries, and `host.d.ts` the functions that whoever embeds Bless provides |
+| `pkg/guest` | The same engine as a WebAssembly library, without files, modules of Node and `Intl` |
+| `js/` | The runtime. `command/` is what only `bless` has, such as the module loader; `guest/` belongs to the WebAssembly library; `node/` has the `node:` modules, `intl/` the classes of `Intl`, `lib/` two finished libraries, and `host.d.ts` the functions that whoever embeds Bless provides |
 | `scripts/upstream.sh` | Merges what is new in PsychoScript |
 
 ## Where it comes from

@@ -1,0 +1,135 @@
+/// What js/guest/bless.mjs calls, and what it calls of that. All values are JSON.
+namespace guest
+
+shareable extern service Outside {
+    /// Milliseconds, from an arbitrary point and from 1970.
+    fn now() -> f64 = "bless_now"
+    fn wall() -> f64 = "bless_wall"
+    fn random(mut into: [u8]) = "bless_random"
+    /// `what` is one of the functions below, and `args` what a program gave it.
+    fn tell(what: u32, args: [u8]) = "bless_tell"
+}
+
+/// The first of these are for the host to answer, js/guest/bless.mjs has them in this order.
+priv const FN_LOG: u64 = 1
+priv const FN_TIMER: u64 = 2
+priv const FN_SETTLED: u64 = 3
+priv const FN_ASK: u64 = 4
+priv const FN_HOLD: u64 = 5
+priv const FN_RANDOM: u64 = 6
+priv const FN_CRYPTO: u64 = 7
+priv const FN_COMPRESS: u64 = 8
+
+/// Bless never calls a `cb_fn` below 4096 as a pointer: `Inside.invoke` tells the functions apart by `user_data`.
+priv const HOST_CB: u64 = 4096
+priv const CB_REPLY: i64 = -102
+
+priv struct State {
+    /// An answer until the VM fetches it.
+    reply: str
+    codecs: compress.Table
+    digests: crypto.Md5Table
+}
+
+priv linear struct Guest { rt: ps.Runtime, state: std.sync.Shared<std.sync.Mutex<State>>, answer: str }
+
+priv fn Guest.drop(move g: Guest) {
+    let Guest { state, .. } = move g
+    let _ = std.sync.Shared.release_mutex<State>(move state)
+}
+
+priv layer HostClock: std.sys.Clock needs { Outside } {
+    fn now() -> u64 { (Outside.now() * 1e6).to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (Outside.wall() * 1e6).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn arg_text(args: [std.json.Value], i: u64) -> str { if i < args.len() { args[i].as_str() ?? "" } else { "" } }
+
+priv fn State.call(mut s: State, op: u64, args_json: [u8], lent: [u8]) -> str needs { Outside } {
+    if op < FN_HOLD { Outside.tell(op.to_u32(), args_json); return "null" }
+    if op == FN_HOLD { return "null" }
+    let parsed = std.json.Value.parse_bytes(args_json) ?? std.json.Value.Null
+    let args: Vec<std.json.Value> = []
+    for i in 0..parsed.len() { if parsed.at_view(i) is .Some(v) { args.push(v.to_owned()) } }
+    if op == FN_RANDOM {
+        let bytes = std.Vec.filled<u8>(args[0].as_u64() ?? 0, 0)
+        Outside.random(mut bytes)
+        return std.json.encode<str>(std.enc.base64_str(bytes, .Standard))
+    }
+    // The first of `args` stands for the lent bytes.
+    let name = arg_text(args, 1)
+    if op == FN_COMPRESS { return compress.call(mut s.codecs, name, arg_text(args, 2), arg_text(args, 3), lent) }
+    let rest = args[2..args.len()]
+    if name.starts_with("md5") { crypto.call_md5(mut s.digests, name, rest, lent) ?? "null" } else { crypto.call(name, rest, lent) }
+}
+
+priv layer Inside(state: std.sync.Shared<std.sync.Mutex<State>>): ps.OsAbi needs { ps.OsAbi, Outside } {
+    fn invoke(_fp: u64, user_data: u64, _call_id: u64, _path: [u8], args_json: [u8], lent: [u8], _kind: u32, mut _out_buf: [u8]) -> i64 {
+        std.sync.Shared.with_mutex<State, ()>(state, |mut s: State| { s.reply = s.call(user_data, args_json, lent) })
+        CB_REPLY
+    }
+    fn reply_len() -> i64 { std.sync.Shared.with_mutex<State, i64>(state, |mut s: State| -> i64 { s.reply.len().to_i64() }) }
+    fn take_reply(mut out_buf: [u8]) -> i64 {
+        let reply = std.sync.Shared.with_mutex<State, str>(state, |mut s: State| -> str { std.mem.replace(mut s.reply, "") })
+        std.slice.copy_bytes(mut out_buf, std.bytes.of_str(reply)).to_i64()
+    }
+    ..
+}
+
+priv fn new_runtime() -> ps.Runtime needs { std.sys.Clock } {
+    let rt = ps.rt_new()
+    let limits = ps.diag_limits_default()
+    limits.has_timeout_ms = false
+    limits.has_max_heap_bytes = false
+    limits.has_max_output_bytes = false
+    limits.max_source_bytes = 268_435_456
+    limits.max_array_length = 4_294_967_295
+    assert ps.rt_set_limits(mut rt, limits) is .None
+    ps.rt_allow_units(mut rt)
+    for (name, arity, id) in [
+        ("__bless_log", 2u32, FN_LOG), ("__bless_timer", 2u32, FN_TIMER), ("__bless_settled", 3u32, FN_SETTLED), ("__bless_ask", 3u32, FN_ASK), ("__bless_hold", 1u32, FN_HOLD),
+        ("__bless_random", 1u32, FN_RANDOM), ("__bless_crypto", 7u32, FN_CRYPTO), ("__bless_compress", 4u32, FN_COMPRESS),
+    ] {
+        ps.rt_register_host_fn(mut rt, name, arity, ps.HOST_FLAG_SYNC, HOST_CB, id)
+    }
+    rt
+}
+
+/// A new engine: its handle, or 0 if it does not start.
+@export("bless_open")
+pub fn open() -> u64 {
+    provide { HostClock, ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+        let state = std.sync.Shared.new_mutex<State>(State { reply: "", codecs: compress.Table.new(1), digests: crypto.Md5Table.new() })
+        let rt = new_runtime()
+        let out = provide { Inside(state) } { ps.rt_session_start_packed(mut rt, RUNTIME) }
+        match std.hot.try_box_new<Guest>(Guest { rt, state, answer: "" }) {
+            .Ok(handle) => if out.ok { handle } else { close(handle); 0 },
+            .Err(guest) => { Guest.drop(move guest); 0 },
+        }
+    }
+}
+
+/// Calls a function of js/guest/start.ts. The length of the answer, or that of why there is none, less than 0.
+@export("bless_call")
+pub fn call(handle: u64, name: [u8], args: [u8]) -> i64 {
+    provide { HostClock, ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+        std.hot.with_box_mut<Guest, i64>(handle, |mut g: Guest| -> i64 {
+            let out = provide { Inside(g.state) } { ps.rt_session_call(mut g.rt, std.text.from_utf8_lossy(name), std.text.from_utf8_lossy(args)) }
+            g.answer = if out.ok { out.value_json } else { out.error.message }
+            let size = g.answer.len().to_i64()
+            if out.ok { size } else { -1 - size }
+        })
+    }
+}
+
+/// The answer of the last call.
+@export("bless_answer")
+pub fn answer(handle: u64, mut into: [u8]) {
+    let text = std.hot.with_box_mut<Guest, str>(handle, |mut g: Guest| -> str { std.mem.replace(mut g.answer, "") })
+    let _ = std.slice.copy_bytes(mut into, std.bytes.of_str(text))
+}
+
+@export("bless_close")
+pub fn close(handle: u64) { Guest.drop(std.hot.box_into_inner<Guest>(handle)) }
