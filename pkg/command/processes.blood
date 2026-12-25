@@ -1,0 +1,322 @@
+/// Other processes, the pipes to them, and signals: what `node:child_process` and `node:worker_threads` are made of
+/// (js/command/node). And the loop's waiting for any of it.
+namespace command
+
+/// How often to look for the end of a child where the system has no descriptor for it.
+priv const LOOK_NS: u64 = 10_000_000
+
+/// What the program hears of.
+@derive(Copy)
+pub enum Event {
+    Timer { id: u64 },
+    Ready { fd: i32, readable: bool, writable: bool },
+    Ended { pid: i32, code: i32, signal: i32 },
+    Signal { number: i32 },
+}
+
+@derive(Copy)
+priv struct Child { pid: i32, watch: i32, awaited: bool }
+
+/// A descriptor that the program waits for. `polled` is false for one that is always ready, as a file is.
+@derive(Copy)
+priv struct Watch { fd: i32, readable: bool, writable: bool, awaited: bool, polled: bool }
+
+pub linear struct Processes {
+    priv children: Vec<Child>
+    priv watches: Vec<Watch>
+    /// None until something is watched, and then one.
+    priv poller: Vec<std.sys.Poller>
+    priv seen: Vec<std.sys.PollEvent>
+    priv events: Vec<Event>
+    priv signals: Vec<std.sys.SignalWatcher>
+}
+
+pub fn Processes.new() -> Processes {
+    Processes { children: [], watches: [], poller: [], seen: [], events: [], signals: Vec.new_linear<std.sys.SignalWatcher>() }
+}
+
+pub fn Processes.close(move p: Processes) needs { std.sys.Signals } {
+    let Processes { signals, .. } = move p
+    std.Vec.drain_with<std.sys.SignalWatcher>(move signals) { move one => { let _ = try std.sys.Signals.close(move one) } }
+}
+
+/// Whether the program waits for something other than its timers.
+pub fn Processes.is_awaited(p: Processes) -> bool {
+    for child in p.children { if child.awaited { return true } }
+    for watch in p.watches { if watch.awaited { return true } }
+    !p.events.is_empty()
+}
+
+/// The next event that is there. Waits for one until `until_ns`, or without an end.
+pub fn Processes.next(mut p: Processes, until_ns: Option<u64>) -> Option<Event> needs { World } {
+    if p.events.is_empty() {
+        p.gather(until_ns)
+        if p.events.is_empty() { return .None }
+    }
+    let first = p.events[0]
+    let _ = try p.events.remove(0)
+    .Some(first)
+}
+
+priv fn Processes.gather(mut p: Processes, until_ns: Option<u64>) needs { World } {
+    let now = std.sys.Clock.now()
+    let wait: Option<u64> = match until_ns { .Some(at) => .Some(if at > now { at - now } else { 0 }), .None => .None }
+    for watch in p.watches {
+        if !watch.polled { p.events.push(.Ready { fd: watch.fd, readable: watch.readable, writable: watch.writable }); wait = .Some(0) }
+    }
+    for child in p.children { if child.watch < 0 { wait = .Some(std.num.min(wait ?? LOOK_NS, LOOK_NS)) } }
+    if p.poller.is_empty() {
+        if wait is .Some(ns) && ns > 0 { std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() }) }
+        return
+    }
+    let _ = try { std.sys.Poll.wait(mut p.poller[0], mut p.seen, wait)? } catch { _ => 0u64 }
+    for seen in p.seen {
+        let fd = seen.token.raw.to_i32()
+        for watch in p.watches {
+            if watch.fd != fd { continue }
+            let is_over = seen.hangup || seen.error
+            p.events.push(.Ready { fd, readable: watch.readable && (seen.readable || is_over), writable: watch.writable && (seen.writable || is_over) })
+        }
+    }
+    p.reap()
+    for i in 0..p.signals.len() {
+        while (try { std.sys.Signals.try_recv(p.signals[i])? } catch { _ => .None }) is .Some(signal) { p.events.push(.Signal { number: signal.number() }) }
+    }
+}
+
+/// Children that have ended since. Their number is free again after this.
+priv fn Processes.reap(mut p: Processes) needs { World } {
+    let left: Vec<Child> = []
+    for child in p.children {
+        let .Some((code, signal)) = ended(child.pid, std.sys.WNOHANG) else { left.push(child); continue }
+        p.events.push(.Ended { pid: child.pid, code, signal })
+        if child.watch >= 0 { p.forget(child.watch) }
+    }
+    p.children = left
+}
+
+/// How a child ended: its code, or the number of the signal.
+priv fn ended(pid: i32, options: i32) -> Option<(i32, i32)> needs { World } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let got = try { std.sys.ProcSys.wait(pid, mut status, options)? } catch { _ => -1i32 }
+    if got != pid { return .None }
+    match std.sys.wait_exit(status.value) {
+        .Code(code) => .Some((code.to_i32(), 0)),
+        .Signal(number) => .Some((0, number.to_i32())),
+        .Unknown => .None,
+    }
+}
+
+priv fn Processes.forget(mut p: Processes, fd: i32) needs { World } {
+    if !p.poller.is_empty() { let _ = try std.sys.Poll.deregister(mut p.poller[0], fd) }
+    let _ = try System.close(fd)
+}
+
+/// Whether the system can say when `fd` is ready. It says no for files, which always are.
+priv fn Processes.poll(mut p: Processes, fd: i32, readable: bool, writable: bool) -> bool needs { World } {
+    if p.poller.is_empty() { p.poller.push(try { std.sys.Poll.open()? } catch { _ => return false }) }
+    let flags = if readable && writable { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(if writable { .Writable } else { .Readable }) }
+    try {
+        std.sys.Poll.deregister(mut p.poller[0], fd)?
+        if readable || writable { std.sys.Poll.register(mut p.poller[0], fd, std.sys.Token { raw: fd.to_u64() }, flags)? }
+        true
+    } catch { _ => false }
+}
+
+/// `args` are those of the call behind the bytes and the operation.
+pub fn Processes.run(mut p: Processes, op: str, args: [std.json.Value], lent: [u8]) -> Reply needs { World } fails { Refused } {
+    try {
+        if op == "spawn" { return p.spawn(args[0])? }
+        let fd = (arg_number(args, 0) ?? 0).to_i32()
+        if op == "read" {
+            let into: Vec<u8> = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(arg_number(args, 1) ?? 65536))
+            let len = System.read(fd, mut into)?
+            into.truncate(len.to_u64())
+            return .Raw { bytes: into }
+        }
+        if op == "write" { return .Json { text: "${System.write(fd, lent)?}" } }
+        if op == "close" { p.watch(fd, false, false, false); p.forget(fd); return done() }
+        if op == "shutdown" { let _ = std.os.Libc.shutdown(fd, std.os.SHUT_WR)?; return done() }
+        if op == "watch" { p.watch(fd, args[1].as_bool() ?? false, args[2].as_bool() ?? false, args[3].as_bool() ?? true); return done() }
+        if op == "awaitChild" {
+            for child in mut p.children { if child.pid == fd { child.awaited = args[1].as_bool() ?? true } }
+            return done()
+        }
+        // What a program that waits for a child needs, while nothing else happens.
+        if op == "waitFor" { return wait_for(args[0], (arg_number(args, 1) ?? 0).to_i32(), arg_number(args, 2))? }
+        if op == "end" {
+            let .Some((code, signal)) = ended(fd, std.sys.WNOHANG) else { return done() }
+            let left: Vec<Child> = []
+            for child in p.children { if child.pid == fd { if child.watch >= 0 { p.forget(child.watch) } } else { left.push(child) } }
+            p.children = left
+            return .Json { text: "[${code},${signal}]" }
+        }
+        if op == "blocking" { set_blocking(fd, args[1].as_bool() ?? true)?; return done() }
+        if op == "signals" { p.listen(arg_list(args, 0)); return done() }
+        fail Refused { code: "EINVAL" }
+    } catch {
+        std.os.Errno { code } => fail Refused { code: number_name(code) },
+        std.sys.IoError { kind, path } => fail refusal(std.sys.IoError { kind, path }),
+        Refused { code } => fail Refused { code },
+    }
+}
+
+priv fn Processes.watch(mut p: Processes, fd: i32, readable: bool, writable: bool, awaited: bool) needs { World } {
+    let before: Option<Watch> = .None
+    let left: Vec<Watch> = []
+    for watch in p.watches { if watch.fd == fd { before = .Some(watch) } else { left.push(watch) } }
+    p.watches = left
+    // What was seen before may be over by the time the program would hear of it.
+    let events: Vec<Event> = []
+    for event in p.events { if event is .Ready { fd: other, .. } && other == fd { continue }; events.push(event) }
+    p.events = events
+    if !readable && !writable {
+        if before is .Some(watch) && watch.polled { let _ = p.poll(fd, false, false) }
+        return
+    }
+    let is_same = match before { .Some(watch) => watch.readable == readable && watch.writable == writable, .None => false }
+    let polled = if is_same { match before { .Some(watch) => watch.polled, .None => true } } else { p.poll(fd, readable, writable) }
+    p.watches.push(Watch { fd, readable, writable, awaited, polled })
+}
+
+priv fn Processes.listen(mut p: Processes, names: Vec<str>) needs { World } {
+    while !p.signals.is_empty() { let _ = try std.sys.Signals.close(move (p.signals.swap_remove(0) catch { _ => return })) }
+    let wanted: Vec<std.sys.Signal> = []
+    for name in names {
+        for (known, signal) in [("SIGINT", std.sys.Signal.Int), ("SIGTERM", std.sys.Signal.Term), ("SIGHUP", std.sys.Signal.Hup), ("SIGQUIT", std.sys.Signal.Quit), ("SIGUSR1", std.sys.Signal.Usr1), ("SIGUSR2", std.sys.Signal.Usr2)] {
+            if name == known { wanted.push(signal) }
+        }
+    }
+    if wanted.is_empty() { return }
+    let watcher = std.sys.Signals.open(wanted) catch { _ => return }
+    let fd = match std.sys.Signals.poll_fd(watcher) { .Some(fd) => fd.raw_fd(), .None => -1 }
+    p.signals.push_linear(move watcher)
+    if fd >= 0 { let _ = p.poll(fd, true, false) }
+}
+
+priv fn set_blocking(fd: i32, on: bool) needs { World } fails { std.os.Errno } {
+    let flags = System.control(fd, F_GETFL, 0)?
+    let _ = System.control(fd, F_SETFL, if on { flags & ~std.os.O_NONBLOCK } else { flags | std.os.O_NONBLOCK })?
+}
+
+/// Waits until one of `[fd, readable, writable]` is ready, or `pid` has ended, for at most so many milliseconds.
+priv fn wait_for(wanted: std.json.Value, pid: i32, most_ms: Option<u64>) -> Reply needs { World } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let is_ready = "["
+    for i in 0..wanted.len() {
+        let .Some(one) = wanted.at_view(i) else { continue }
+        let fd = (match one.at_view(0) { .Some(v) => v.as_u64() ?? 0, .None => 0 }).to_i32()
+        let writable = match one.at_view(1) { .Some(v) => v.as_bool() ?? false, .None => false }
+        std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(if writable { .Writable } else { .Readable }))?
+    }
+    let watch = if pid > 0 { try { System.watch_process(PIDFD_OPEN, pid.to_i64(), 0)?.to_i32() } catch { _ => -1i32 } } else { -1 }
+    if watch >= 0 { std.sys.Poll.register(mut poller, watch, std.sys.Token { raw: watch.to_u64() }, std.sys.Interest.of(.Readable))? }
+    let ns: Option<u64> = match most_ms { .Some(ms) => .Some(ms * 1_000_000), .None => .None }
+    if pid > 0 && watch < 0 { ns = .Some(std.num.min(ns ?? LOOK_NS, LOOK_NS)) }
+    let seen: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut seen, ns)?
+    std.sys.Poll.close(mut poller)?
+    if watch >= 0 { let _ = try System.close(watch) }
+    for one in seen { is_ready = "${is_ready}${if is_ready.len() > 1 { "," } else { "" }}${one.token.raw}" }
+    .Json { text: "${is_ready}]" }
+}
+
+/// `{ file, args, env, cwd, detached, stdio }`, where `stdio` has for each descriptor of the child "ignore", "pipe",
+/// "duplex", or the number of a file. The answer is `[pid, ours]`, with our end of each pipe.
+priv fn Processes.spawn(mut p: Processes, how: std.json.Value) -> Reply needs { World } fails { Refused, std.os.Errno, std.sys.IoError } {
+    let env = texts(how, "env")
+    let cwd = text(how, "cwd")
+    let program = find_program(text(how, "file"), cwd, env)?
+    let theirs: Vec<i32> = []
+    let ours: Vec<i32> = []
+    let to_close: Vec<i32> = []
+    let stdio = how.get("stdio") ?? std.json.Value.Null
+    let count = stdio.len()
+    let failure: Option<i32> = .None
+    try {
+        for i in 0..count {
+            let .Some(one) = stdio.at_view(i) else { continue }
+            let from = -1i32
+            let mine = -1i32
+            if one.as_str() is .Some(kind) {
+                if kind != "ignore" {
+                    let ends = std.sys.PipePair { read: -1, write: -1 }
+                    if kind == "duplex" || i > 2 {
+                        let _ = System.pair(std.os.AF_UNIX, std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC, 0, mut ends)?
+                    } else { let _ = std.sys.ProcSys.pipe2(mut ends, std.os.O_CLOEXEC)? }
+                    from = if i == 0 { ends.read } else { ends.write }
+                    mine = if i == 0 { ends.write } else { ends.read }
+                    set_blocking(mine, false)?
+                    to_close.push(from)
+                }
+            } else if one.as_u64() is .Some(number) {
+                from = number.to_i32()
+                // It may be a pipe of ours, and the child does not expect to hear that nothing is there yet.
+                if i < 3 { let _ = try set_blocking(from, true) }
+            }
+            // A file must not be in the place of another one of the child when that is put there.
+            if from >= 0 && from.to_u64() < count {
+                from = System.control(from, F_DUPFD_CLOEXEC, count.to_i32())?
+                to_close.push(from)
+            }
+            theirs.push(from)
+            ours.push(mine)
+        }
+    } catch { std.os.Errno { code } => { failure = .Some(code) } }
+    let pid = std.sys.SpawnPid { value: 0 }
+    if failure is .None {
+        let actions = std.sys.SpawnActions { words: [0; 12] }
+        let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+        let _ = std.sys.ProcSys.actions_init(mut actions)
+        let _ = std.sys.ProcSys.attrs_init(mut attrs)
+        for i in 0..theirs.len() {
+            let _ = if theirs[i] >= 0 { std.sys.ProcSys.actions_dup(mut actions, theirs[i], i.to_i32()) } else if i < 3 { std.sys.ProcSys.actions_open(mut actions, i.to_i32(), "/dev/null", std.os.O_RDWR, 0) } else { 0 }
+        }
+        if cwd != "" { provide { std.mem.Arena } { let _ = System.enter(mut actions, std.ffi.CStr.from_str(cwd) catch { _ => fail Refused { code: "EINVAL" } }) } }
+        // Neither the signals that we watch nor those that we ignore are the child's business.
+        let none = std.sys.SigSet { words: [0; 16] }
+        let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none)
+        let usual = std.sys.SigSet { words: [0; 16] }
+        usual.words[0] = 1 << (std.sys.SIGPIPE - 1).to_u64()
+        let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut usual)
+        let is_detached = (how.get("detached") ?? std.json.Value.Null).as_bool() ?? false
+        let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSIGDEF | (if is_detached { std.sys.SPAWN_SETSID } else { 0 }))
+        let code = try { std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attrs), texts(how, "args"), env)? } catch { std.os.Errno { code } => code }
+        if code != 0 { failure = .Some(code) }
+        let _ = std.sys.ProcSys.actions_destroy(mut actions)
+        let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    }
+    for fd in to_close { let _ = try System.close(fd) }
+    if failure is .Some(code) {
+        for fd in ours { if fd >= 0 { let _ = try System.close(fd) } }
+        fail std.os.Errno { code }
+    }
+    let watch = try { System.watch_process(PIDFD_OPEN, pid.value.to_i64(), 0)?.to_i32() } catch { _ => -1i32 }
+    if watch >= 0 && !p.poll(watch, true, false) { let _ = try System.close(watch); watch = -1 }
+    p.children.push(Child { pid: pid.value, watch, awaited: true })
+    .Json { text: "[${pid.value},${std.json.encode<Vec<i32>>(ours)}]" }
+}
+
+priv fn text(v: std.json.Value, key: str) -> str { (v.get(key) ?? std.json.Value.Null).as_str() ?? "" }
+
+priv fn texts(whole: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = whole.get(key) ?? std.json.Value.Null
+    for i in 0..v.len() { if v.at_view(i) is .Some(one) { out.push(one.as_str() ?? "") } }
+    out
+}
+
+/// Looks through the `PATH` of the child, where the system would take ours.
+priv fn find_program(file: str, cwd: str, env: Vec<str>) -> str needs { World } fails { Refused } {
+    if file.contains("/") { return file.clone() }
+    let path = "/usr/local/bin:/usr/bin:/bin"
+    for entry in env { if entry.starts_with("PATH=") { path = entry[5..entry.len()].clone() } }
+    let is_denied = false
+    for dir in path.split(":") {
+        let base = if dir == "" { "." } else { dir }
+        let name = if base.starts_with("/") || cwd == "" { "${base}/${file}" } else { "${cwd}/${base}/${file}" }
+        let stat = try std.sys.Fs.stat_follow_os(os(name))
+        if stat is .Ok(found) && found.kind == .File { if found.mode & 73 != 0 { return name }; is_denied = true }
+    }
+    fail Refused { code: if is_denied { "EACCES" } else { "ENOENT" } }
+}

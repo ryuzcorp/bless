@@ -191,11 +191,15 @@ const _environment = (env: Record<string, string>): Record<string, string> => ne
   },
 });
 
+/// The name that the program was started by.
+const _argv0 = (): string => (_builtinExports("fs") as { readFileSync: (path: string, encoding: string) => string }).readFileSync("/proc/self/cmdline", "utf8").split("\0")[0];
+
 const _prepare = ({ env, execPath, pid }: Started): void => {
   _process = _builtinExports("process") as CommandProcess;
   const stream = _builtinExports("internal/stdio") as { stdin: unknown; stdout: unknown; stderr: unknown };
   Object.assign(_process, {
-    ..._wanted, env: _environment(env), execPath, pid, title: "bless", argv0: "bless",
+    ..._wanted, env: _environment(env), execPath, pid, title: "bless",
+    openStdin: () => (_process.stdin as { resume: () => unknown }).resume(),
     cwd: () => _cwd,
     chdir: (to: string) => {
       const answer = __bless_file(null, "realpath", to.startsWith("/") ? to : `${_cwd}/${to}`);
@@ -224,7 +228,7 @@ const _prepare = ({ env, execPath, pid }: Started): void => {
     hasUncaughtExceptionCaptureCallback: () => _capture !== null,
   });
   (_process.versions as Record<string, string>).bless = _VERSION;
-  Object.defineProperties(_process, Object.getOwnPropertyDescriptors(stream));
+  Object.defineProperties(_process, { ...Object.getOwnPropertyDescriptors(stream), argv0: { get: () => _argv0(), enumerable: true, configurable: true } });
   const timers = _builtinExports("timers") as Record<string, unknown>;
   const { Buffer } = _builtinExports("buffer") as Record<string, unknown>;
   _defineGlobals({
@@ -288,6 +292,15 @@ const _start = (started: Started): void => {
     _process.execArgv = options.own;
     if (options.code === undefined && file === undefined) { _write(2, _HELP); __bless_system("exit", 9); }
     _process.argv = [started.execPath, ...(options.code === undefined ? [file.startsWith("/") ? file : _normalized(`${_cwd}/${file}`), ...args] : options.rest)];
+    _listenForSignals();
+    // This is a child of `fork`, which has a channel to it.
+    const { NODE_CHANNEL_FD: channel, NODE_CHANNEL_SERIALIZATION_MODE: mode } = started.env;
+    if (channel !== undefined) {
+      const env = _process.env as Record<string, string>;
+      delete env.NODE_CHANNEL_FD;
+      delete env.NODE_CHANNEL_SERIALIZATION_MODE;
+      (_builtinExports("child_process") as { _forkChild: (fd: number, mode: string) => void })._forkChild(Number(channel), mode);
+    }
     const run = (): Promise<unknown> | undefined => options.code === undefined ? _runFile(file) : _runCode(options.code, options.isPrinted, options.inputType);
     const before = new _Module(`${_cwd}/_`);
     before.filename = `${_cwd}/_`;

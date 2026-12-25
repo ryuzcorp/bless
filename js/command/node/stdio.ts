@@ -1,5 +1,6 @@
 // The three standard streams of a process. Each is made when it is first asked for: most programs only print.
-import { Readable, Writable } from "node:stream";
+import { Writable } from "node:stream";
+import { Pipe, PipeStream } from "node:internal/pipe";
 
 const _failed = (code: string, syscall: string): Error => Object.assign(new Error(`${code}: ${syscall}`), { code, syscall });
 const _isTerminal = (fd: number): boolean => __bless_file(null, "isTerminal", fd) === true;
@@ -33,18 +34,15 @@ const _output = (fd: 1 | 2): Writable => {
   });
 };
 
-const _input = (): Readable => {
-  const stream = new Readable({
-    // Waiting for input keeps everything else waiting as well.
-    read(this: Readable) {
-      const chunk = __bless_file(null, "readFile", 0, 65536);
-      if (!(chunk instanceof Uint8Array)) this.destroy(_failed((chunk as HostRefusal).code, "read"));
-      else this.push(chunk.length === 0 ? null : Buffer.from(chunk.buffer as ArrayBuffer));
-    },
-  } as never);
-  return Object.assign(stream, { fd: 0, ...(_isTerminal(0) ? { isTTY: true, setRawMode() { return stream; } } : {}) });
+const _input = (): PipeStream => {
+  const stream = new PipeStream(new Pipe(0), { writable: false, start: false });
+  // A program that has stopped listening does not wait for more.
+  stream.on("pause", () => {
+    stream._handle?.readStop();
+    (stream as unknown as { _readableState: { reading: boolean } })._readableState.reading = false;
+  });
+  return Object.assign(stream, { fd: 0, ...(_isTerminal(0) ? { isTTY: true, isRaw: false, setRawMode: () => stream } : {}) });
 };
-declare const Buffer: { from: (buffer: ArrayBuffer) => Uint8Array };
 
 const _lazy = (make: () => unknown): PropertyDescriptor => {
   let made: unknown;

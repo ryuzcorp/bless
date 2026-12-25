@@ -1,5 +1,6 @@
 // `node:fs` over the operations of pkg/command/files.blood. Those are done when they return: the variants with a callback
 // or a promise only bring the news later, so that a program sees the order that it expects.
+import { errors } from "node:internal/system";
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { invalidArgType, outOfRange, validateFunction, validateInteger } from "node:internal/errors";
@@ -27,16 +28,10 @@ export const { F_OK, R_OK, W_OK, X_OK } = constants;
 // Arguments and errors
 // ---------------------------------------------------------------------------
 
-const _MEANING: Record<string, [text: string, errno: number]> = {
-  EPERM: ["operation not permitted", 1], ENOENT: ["no such file or directory", 2], EIO: ["i/o error", 5], EBADF: ["bad file descriptor", 9], EAGAIN: ["resource temporarily unavailable", 11],
-  EACCES: ["permission denied", 13], EBUSY: ["resource busy or locked", 16], EEXIST: ["file already exists", 17], EXDEV: ["cross-device link not permitted", 18], ENOTDIR: ["not a directory", 20],
-  EISDIR: ["illegal operation on a directory", 21], EINVAL: ["invalid argument", 22], EMFILE: ["too many open files", 24], ENOSPC: ["no space left on device", 28],
-  EROFS: ["read-only file system", 30], EPIPE: ["broken pipe", 32], ENAMETOOLONG: ["name too long", 36], ENOSYS: ["function not implemented", 38], ENOTEMPTY: ["directory not empty", 39], ELOOP: ["too many symbolic links encountered", 40],
-};
 const _fail = (code: string, syscall: string, path?: string, dest?: string): never => {
-  const [text, errno] = _MEANING[code] ?? ["unknown error", 0];
+  const [errno, text] = errors[code] ?? [0, "unknown error"];
   const shown = path === undefined ? "" : ` '${path}'${dest === undefined ? "" : ` -> '${dest}'`}`;
-  throw Object.assign(new Error(`${code}: ${text}, ${syscall}${shown}`), { errno: -errno, code, syscall, ...(path === undefined ? {} : { path }), ...(dest === undefined ? {} : { dest }) });
+  throw Object.assign(new Error(`${code}: ${text}, ${syscall}${shown}`), { errno, code, syscall, ...(path === undefined ? {} : { path }), ...(dest === undefined ? {} : { dest }) });
 };
 const _path = (given: unknown, name = "path"): string => {
   let path: unknown = given;

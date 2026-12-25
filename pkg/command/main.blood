@@ -15,7 +15,7 @@ priv fn started() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
 }
 
 /// Calls a function of js/command/start.ts. It deals with what the program throws, so a failure is one of the interpreter.
-priv fn call(mut rt: ps.Runtime, state: std.sync.Shared<std.sync.Mutex<Host>>, name: str, args: str) -> Option<std.json.Value> needs { Modes, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env } {
+priv fn call(mut rt: ps.Runtime, state: std.sync.Shared<std.sync.Mutex<Host>>, name: str, args: str) -> Option<std.json.Value> needs { World } {
     let out = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, Outside(state) } { ps.rt_session_call(mut rt, name, args) }
     if !out.ok {
         std.sys.Stdio.eprintln(out.error.message)
@@ -25,7 +25,7 @@ priv fn call(mut rt: ps.Runtime, state: std.sync.Shared<std.sync.Mutex<Host>>, n
 }
 
 /// The exit code.
-priv fn run(state: std.sync.Shared<std.sync.Mutex<Host>>) -> u8 needs { Modes, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env } {
+priv fn run(state: std.sync.Shared<std.sync.Mutex<Host>>) -> u8 needs { World } {
     let rt = new_runtime()
     let out = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, Outside(state) } { ps.rt_session_start_packed(mut rt, RUNTIME) }
     if !out.ok {
@@ -37,22 +37,26 @@ priv fn run(state: std.sync.Shared<std.sync.Mutex<Host>>) -> u8 needs { Modes, s
         // A rejection counts as unhandled when a turn has ended without anyone listening.
         let .Some(has_more) = call(mut rt, state, "settle", "[]") else { return 70 }
         if has_more.as_bool() ?? false { continue }
-        let next = std.sync.Shared.with_mutex<Host, Option<(u64, u64)>>(state, |mut h: Host| -> Option<(u64, u64)> { h.next_timer() })
-        let .Some((id, at_ns)) = next else {
+        let next = std.sync.Shared.with_mutex<Host, Option<Event>>(state, |mut h: Host| -> Option<Event> { h.next_event() })
+        let .Some(event) = next else {
             // The program may find more to do when it hears that this is the end.
             let .Some(code) = call(mut rt, state, "idle", "[]") else { return 70 }
             if code.as_u64() is .Some(number) { return (number & 255).to_u8() }
             continue
         }
-        let now = std.sys.Clock.now()
-        if at_ns > now { std.sys.Clock.sleep(std.time.Duration { ns: (at_ns - now).to_i64() }) }
-        if call(mut rt, state, "timer", "[${id}]") is .None { return 70 }
+        let told = match event {
+            .Timer { id } => call(mut rt, state, "timer", "[${id}]"),
+            .Ready { fd, readable, writable } => call(mut rt, state, "ready", "[${fd},${readable},${writable}]"),
+            .Ended { pid, code, signal } => call(mut rt, state, "ended", "[${pid},${code},${signal}]"),
+            .Signal { number } => call(mut rt, state, "signal", "[${number}]"),
+        }
+        if told is .None { return 70 }
     }
     70
 }
 
 pub fn main() -> u8 {
-    provide { Modes, std.sys.Host } {
+    provide { System, std.os.Libc, std.sys.ProcSys, std.sys.Host } {
         std.sys.Process.ignore_sigpipe()
         let state = std.sync.Shared.new_mutex<Host>(Host.new())
         let code = run(state)

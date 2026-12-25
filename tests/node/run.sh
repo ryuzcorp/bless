@@ -16,7 +16,7 @@ if [[ ! -d $suite ]]; then
     echo '{}' >"$suite/package.json"
 fi
 
-areas=(assert buffer console event events fs microtask module next-tick os path process promise promises querystring require
+areas=(assert buffer child-process console event events fs microtask module next-tick os path process promise promises querystring require
     stream string-decoder timers tty url util whatwg-encoding whatwg-events whatwg-url whatwg-webstreams zlib)
 bless=$PWD/bin/bless results=$(mktemp -d)
 export bless results suite

@@ -6,20 +6,13 @@
 // with its `node-internal:` natives replaced by the checks beside them. Like workerd's, an
 // exceedingly minimal implementation: every value a worker may see, nothing of the machine.
 
+import { signals } from "node:internal/system";
 import { Buffer as _Buffer } from "node:buffer";
 import { invalidArgType, invalidArgValue } from "node:internal/errors";
 
 // We always assume POSIX in the workers environment
 export const EOL = "\n";
 export const devNull = "/dev/null";
-
-const signals = {
-  SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGIOT: 6, SIGBUS: 7,
-  SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14,
-  SIGTERM: 15, SIGCHLD: 17, SIGSTKFLT: 16, SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21,
-  SIGTTOU: 22, SIGURG: 23, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28,
-  SIGIO: 29, SIGPOLL: 29, SIGPWR: 30, SIGSYS: 31,
-};
 
 export function availableParallelism(): number {
   return 1;

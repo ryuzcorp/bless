@@ -1,10 +1,10 @@
 // `node:util`, after Node's own: formatting, inspection, callbacks and parsing. What workerd
 // has but needs the platform for stays a named error; everything listed here runs anywhere.
+import { systemErrors } from "node:internal/system";
 import { deepEqual as _deepEqual } from "node:internal/equal";
 import { format, formatWithOptions, inspect, stripVTControlCharacters } from "node:internal/inspect";
 import { nextTick } from "node:internal/next_tick";
 import { types } from "node:internal/types";
-import { constants as _osConstants } from "node:os";
 import { Buffer as _Buffer } from "node:buffer";
 import {
   coded, invalidArgType, invalidArgValue, notImplemented, outOfRange, validateFunction, validateInteger, validateString,
@@ -202,9 +202,8 @@ export const _extend = (target: Record<string, unknown>, ...sources: Array<Recor
 
 export const getSystemErrorName = (code: unknown): string => {
   if (typeof code !== "number") throw invalidArgType("code", "of type number", code);
-  for (const [name, value] of Object.entries(_osConstants.errno)) {
-    if (value === code || value === -code) return name;
-  }
+  const known = systemErrors.get(code) ?? systemErrors.get(-code);
+  if (known) return known[0];
   throw outOfRange("code", "a known error code", code);
 };
 
@@ -410,9 +409,7 @@ export const getCallSites = (count: unknown = 8, _options?: unknown): Site[] => 
     return { functionName: name === "<anonymous>" ? "" : name, scriptId: "0", scriptName, lineNumber: Number(lineNumber), columnNumber: Number(column), column: Number(column) };
   });
 };
-export const getSystemErrorMap = (): never => {
-  throw notImplemented("getSystemErrorMap");
-};
+export const getSystemErrorMap = (): Map<number, [string, string]> => new Map(systemErrors);
 export const getSystemErrorMessage = (): never => {
   throw notImplemented("getSystemErrorMessage");
 };

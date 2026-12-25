@@ -16,6 +16,8 @@ interface HostRefusal { code: string; message?: string }
 declare function __bless_file(bytes: Uint8Array | null, operation: string, ...args: unknown[]): unknown;
 /// Finding modules, see pkg/command/resolve.blood, and the text of those that are part of Bless.
 declare function __bless_module(operation: "resolve" | "format" | "strip" | "compiled", ...args: unknown[]): string | Uint8Array | null | HostRefusal;
+/// Processes, pipes and signals, see pkg/command/processes.blood.
+declare function __bless_process(bytes: Uint8Array | null, operation: string, ...args: unknown[]): unknown;
 declare function __bless_system(operation: "exit" | "hostname" | "clock" | "kill" | "sleep" | "ref", ...args: unknown[]): unknown;
 
 /// What the command knows of itself, for the modules of Node that are its own.
@@ -25,5 +27,13 @@ declare module "node:internal/command" {
     exportsOf: (name: string) => unknown;
     names: string[];
     clearUncaught: (handler: ((e: unknown) => void) | null) => void;
+    events: {
+      watch: (fd: number, readable: boolean, writable: boolean, isAwaited: boolean, run: (readable: boolean, writable: boolean) => void) => void;
+      unwatch: (fd: number) => void;
+      child: (pid: number, run: (code: number, signal: number) => void) => void;
+    };
+    cwd: () => string;
+    encode: (value: unknown) => string;
+    decode: (text: string) => unknown;
   };
 }
