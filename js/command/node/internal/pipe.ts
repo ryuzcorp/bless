@@ -171,11 +171,11 @@ export const spawnSync = (options: SyncOptions): SyncResult => {
     isKilled = true;
   };
   pipes.forEach((pipe, i) => { if (i === 0 && !left[0]?.length) pipe.close(); });
-  while (end === null) {
+  while (true) {
     const open = pipes.map((pipe, i) => [pipe.fd, i === 0] as const).filter(([fd]) => fd >= 0);
     const wait = until === Infinity ? undefined : Math.max(0, Math.ceil(until - performance.now()));
-    if (wait === 0) kill("ETIMEDOUT");
-    const ready = new Set(_ask(null, "waitFor", open, pid, isKilled ? undefined : wait) as number[]);
+    if (wait === 0 && end === null) kill("ETIMEDOUT");
+    const ready = new Set(_ask(null, "waitFor", open, end ? 0 : pid, end ? 0 : isKilled ? undefined : wait) as number[]);
     pipes.forEach((pipe, i) => {
       if (!ready.has(pipe.fd)) return;
       if (i === 0) {
@@ -190,8 +190,10 @@ export const spawnSync = (options: SyncOptions): SyncResult => {
       sizes[i] += bytes.length;
       if (sizes[i] > most) { kill("ENOBUFS"); pipe.close(); }
     });
-    // A child may be gone while what it wrote is still in the pipe, or while others hold the pipe open.
+    // A child may be gone while others hold its pipes open. And what it wrote last may have come since we looked, so there
+    // is one more look after its end.
     const isQuiet = pipes.every((pipe, i) => i === 0 || !ready.has(pipe.fd));
+    if (isQuiet && end) break;
     if (isQuiet) end = _ask(null, "end", pid) as [number, number] | null;
   }
   for (const pipe of pipes) pipe.close();

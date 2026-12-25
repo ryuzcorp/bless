@@ -52,6 +52,7 @@ if [[ ${1-} == --update ]]; then
     echo "$(wc -l <"$list") of $(wc -l <"$results/all")"
     rm -rf "$results"
 elif ! diff "$list" "$results/passed"; then
+    for name in $(comm -23 "$list" "$results/passed"); do tail -n 40 "$results/$name.log"; done
     echo "the logs are in $results"
     exit 1
 else
