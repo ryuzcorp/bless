@@ -255,10 +255,12 @@ priv fn native_base_empty() -> NativeBase {
 /// Every entry has zero pending deletes.
 priv struct PropIdxBase {
     entries: Vec<Map<u64, u32>>,
+    /// The object that each index was made for.
+    objs: Vec<u32>,
 }
 
 priv fn prop_idx_base_empty() -> PropIdxBase {
-    PropIdxBase { entries: [] }
+    PropIdxBase { entries: [], objs: [] }
 }
 
 /// What a function object holds. `bound_this` is `SLOT_UNINIT` unless the function is an arrow,
@@ -617,6 +619,8 @@ priv struct Heap {
     /// each delete that `prop_idx_deletes` counts.
     prop_idx_base_len: u32,
     prop_idx_base: PropIdxBase,
+    /// While a snapshot is read, wide objects have no index: most can take a shared one at the end.
+    unindexed: bool,
     prop_idxs: Vec<Map<u64, u32>>,
     prop_idx_deletes: Vec<u32>,
     /// Recycled absolute indices (`>= prop_idx_base_len`) into `prop_idxs`.
@@ -693,6 +697,7 @@ priv fn heap_new() -> Heap {
         builtin_extra: [],
         prop_idx_base_len: 0u32,
         prop_idx_base: prop_idx_base_empty(),
+        unindexed: false,
         prop_idxs: [],
         prop_idx_deletes: [],
         free_prop_idxs: [],
@@ -823,6 +828,7 @@ priv fn heap_freeze_base(mut heap: Heap) {
     }
     if heap.prop_idx_base_len == 0u32 && !heap.prop_idxs.is_empty() {
         let compact: Vec<Map<u64, u32>> = []
+        let owners: Vec<u32> = []
         let n: u64 = heap.objs.len()
         let oid: u64 = 0u64
         while oid < n {
@@ -845,13 +851,14 @@ priv fn heap_freeze_base(mut heap: Heap) {
                     }
                     let new_px: u32 = compact.len().to_u32()
                     compact.push(move m)
+                    owners.push(oid.to_u32())
                     obj_set_prop_idx(mut heap.objs[oid], new_px)
                 }
             }
             oid += 1u64
         }
         heap.prop_idx_base_len = compact.len().to_u32()
-        heap.prop_idx_base = PropIdxBase { entries: move compact }
+        heap.prop_idx_base = PropIdxBase { entries: move compact, objs: move owners }
         heap.prop_idxs = []
         heap.prop_idx_deletes = []
         heap.free_prop_idxs = []
@@ -892,29 +899,47 @@ priv fn heap_attach_native_base(mut heap: Heap, move base: NativeBase, base_len:
     true
 }
 
-/// Attaches a frozen `PropIdxBase`, shifting any existing own `prop_idx` values above `base_len`.
+/// Attaches a frozen `PropIdxBase` before `vm_init_builtins`. No object gets an index of its own until
+/// `heap_settle_restored`.
 priv fn heap_attach_prop_idx_base(mut heap: Heap, move base: PropIdxBase, base_len: u32) {
-    if base_len == 0u32 {
-        heap.prop_idx_base = move base
-        heap.prop_idx_base_len = 0u32
-        return
-    }
-    let n: u64 = heap.objs.len()
-    let i: u64 = 0u64
-    while i < n {
-        let px: u32 = obj_prop_idx_of(heap.objs[i])
-        if px != OBJ_NO_PROP_IDX {
-            obj_set_prop_idx(mut heap.objs[i], px + base_len)
-        }
-        i += 1u64
-    }
-    let fi: u64 = 0u64
-    while fi < heap.free_prop_idxs.len() {
-        heap.free_prop_idxs[fi] = heap.free_prop_idxs[fi] + base_len
-        fi += 1u64
-    }
     heap.prop_idx_base = move base
     heap.prop_idx_base_len = base_len
+    heap.unindexed = true
+}
+
+/// Ends a restore: the large tables give back the room they grew by, and every wide object gets its index: the shared one if the object still has the
+/// properties that it had in the started program, in the same places, and one of its own otherwise.
+priv fn heap_settle_restored(mut heap: Heap) {
+    heap.unindexed = false
+    let objs: u64 = heap.objs.len()
+    if objs < heap.objs.cap() { heap_resize(mut heap.objs, objs) }
+    let closures: u64 = heap.closures.len()
+    if closures < heap.closures.cap() { heap_resize(mut heap.closures, closures) }
+    for k in 0..heap.prop_idx_base.objs.len() {
+        let oid: u64 = heap.prop_idx_base.objs[k].to_u64()
+        if oid < heap.objs.len() && heap.objs[oid].alive && heap_idx_fits(heap.objs[oid], heap.prop_idx_base.entries[k]) {
+            obj_set_prop_idx(mut heap.objs[oid], k.to_u32())
+        }
+    }
+    for oid in 0..heap.objs.len() {
+        if heap.objs[oid].alive && heap.objs[oid].props.len() > OBJ_PROP_LINEAR_MAX && obj_prop_idx_of(heap.objs[oid]) == OBJ_NO_PROP_IDX {
+            heap_rebuild_prop_idx(mut heap, oid.to_u32())
+        }
+    }
+}
+
+/// Whether `index` names the place of every property of `obj`, and nothing else.
+priv fn heap_idx_fits(obj: Obj, index: Map<u64, u32>) -> bool {
+    let n: u64 = obj.props.len()
+    if n <= OBJ_PROP_LINEAR_MAX || index.len() != n { return false }
+    for i in 0..n {
+        let p: Prop = obj.props[i]
+        match index.lookup(obj_prop_key_u64(p.key, p.is_sym)) {
+            .Some(at) => if at.to_u64() != i { return false },
+            .None => return false,
+        }
+    }
+    true
 }
 
 /// Releases an object's out-of-line property hash index back to `free_prop_idxs`, if it owns one.
@@ -1108,15 +1133,32 @@ priv fn heap_find_free_slots(mut heap: Heap, stores: Vec<u32>) {
 }
 
 /// Puts `value` in a free slot of the arena of `kind`, or in a new one, and returns which.
-priv fn heap_place<T>(mut arena: Vec<T>, mut free_slots: Vec<Vec<u32>>, kind: u8, move value: T) -> u32 {
+priv fn heap_place<T: std.Storable>(mut arena: Vec<T>, mut free_slots: Vec<Vec<u32>>, kind: u8, move value: T) -> u32 {
     if !free_slots.is_empty() {
         if (try free_slots[kind.to_u64()].pop()) is .Ok(slot) {
             arena[slot.to_u64()] = value
             return slot
         }
     }
+    heap_make_room(mut arena)
     arena.push(value)
     (arena.len() - 1u64).to_u32()
+}
+
+/// A large table grows by a quarter and not to twice its size: the objects of a started program already
+/// fill it, and most programs add few.
+@inline
+priv fn heap_make_room<T: std.Storable>(mut table: Vec<T>) {
+    let n: u64 = table.len()
+    if n >= 256u64 && n == table.cap() { heap_resize(mut table, n + n / 4u64) }
+}
+
+/// Moves `table` to a block for `cap` items, which `reserve` would round up.
+priv fn heap_resize<T: std.Storable>(mut table: Vec<T>, cap: u64) {
+    let next: Vec<T> = Vec.with_capacity(cap)
+    let old: Vec<T> = std.mem.replace(mut table, [])
+    for item in move old { next.push(move item) }
+    table = next
 }
 
 // -- allocators ---------------------------------------------------------------------------
@@ -1142,6 +1184,7 @@ priv fn heap_alloc_obj(mut heap: Heap, kind: u8, proto: i32, payload: u32) -> u3
         return id
     }
     let id: u32 = heap.objs.len().to_u32()
+    heap_make_room(mut heap.objs)
     heap.objs.push(heap_obj_new(kind, proto, payload))
     heap.held.push(id)
     id
@@ -1821,6 +1864,7 @@ priv fn heap_builtin_changed(heap: Heap, at: u64) -> bool { heap_print(heap, at)
 /// is small enough to scan linearly. Called when the list crosses the linear limit, and now and
 /// then after deletes.
 priv fn heap_rebuild_prop_idx(mut heap: Heap, id: u32) {
+    if heap.unindexed { return }
     let oid: u64 = id.to_u64()
     let n: u64 = heap.objs[oid].props.len()
     if n <= OBJ_PROP_LINEAR_MAX {
