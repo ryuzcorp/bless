@@ -14,3 +14,5 @@ for (const run of [() => os.getPriority("1"), () => os.setPriority(99), () => os
 // The time of a program starts with it, and is finer than milliseconds.
 const times = Array.from({ length: 200 }, () => performance.now());
 console.log(times[0] > 0 && times[0] < 60_000, times.some((time) => time % 1 !== 0), Math.abs(performance.timeOrigin + performance.now() - Date.now()) < 50, times.every((time, i) => i === 0 || time >= times[i - 1]));
+const memory = process.memoryUsage(), kept = [Buffer.alloc(5_000_000), Array.from({ length: 50_000 }, () => ({}))]; const after = process.memoryUsage();
+console.log(memory.heapUsed > 100_000, memory.heapUsed <= memory.heapTotal, after.heapUsed > memory.heapUsed, kept.length);
