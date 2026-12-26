@@ -10,8 +10,11 @@ const { events } = loader;
 export const host: Record<string, unknown> = {
   net: __bless_net,
   process: __bless_process,
+  system: __bless_system,
   watch: events.watch,
   unwatch: events.unwatch,
+  child: events.child,
+  cwd: loader.cwd,
   bufferPrototype: Buffer.prototype,
   bytesOf: (text: string) => Buffer.from(text),
   random: Math.random,

@@ -217,7 +217,6 @@ const _isFile = (path: string): boolean => Array.isArray(__bless_file(null, "sta
 
 const _prepare = ({ env, execPath, argv0, arch, pid }: Started): void => {
   _process = _builtinExports("process") as CommandProcess;
-  const stream = _builtinExports("internal/stdio") as { stdin: unknown; stdout: unknown; stderr: unknown };
   Object.assign(_process, {
     ..._wanted, ...__ps_lib("node/os/host", undefined, __bless_system) as object, env: _environment(env), execPath, argv0, arch, pid, title: "bless",
     openStdin: () => (_process.stdin as { resume: () => unknown }).resume(),
@@ -250,7 +249,6 @@ const _prepare = ({ env, execPath, argv0, arch, pid }: Started): void => {
     allowedNodeEnvironmentFlags: new Set(_FLAGS),
   });
   (_process.versions as Record<string, string>).bless = _VERSION;
-  Object.defineProperties(_process, Object.getOwnPropertyDescriptors(stream));
   const timers = _builtinExports("timers") as Record<string, unknown>;
   const { Buffer } = _builtinExports("buffer") as Record<string, unknown>;
   _defineGlobals({
@@ -258,6 +256,8 @@ const _prepare = ({ env, execPath, argv0, arch, pid }: Started): void => {
     setTimeout: timers.setTimeout, setInterval: timers.setInterval, setImmediate: timers.setImmediate,
     clearTimeout: timers.clearTimeout, clearInterval: timers.clearInterval, clearImmediate: timers.clearImmediate,
   });
+  const stream = _builtinExports("internal/stdio") as { stdin: unknown; stdout: unknown; stderr: unknown };
+  Object.defineProperties(_process, Object.getOwnPropertyDescriptors(stream));
   // How Node shows them, and its errors.
   __ps_lib("url/globals", undefined, () => (_builtinExports("internal/inspect") as { inspect: unknown }).inspect);
   // Most programs start without them.

@@ -3,6 +3,7 @@ import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { invalidArgType, invalidArgValue, outOfRange, validateInteger } from "node:internal/errors";
 import { Readable, Writable } from "node:stream";
+import { setImmediate } from "node:timers";
 
 type Path = string | Uint8Array | URL;
 type Any = (...args: never[]) => unknown;
@@ -20,7 +21,6 @@ interface Fs extends Record<string, Any> {
   closeSync: (fd: number) => void;
 }
 declare const process: { cwd: () => string; arch: string };
-declare const setImmediate: Any;
 
 const _fs = __ps_lib("node/fs", undefined, {
   file: __bless_file, later: setImmediate, cwd: () => process.cwd(), bufferPrototype: Buffer.prototype, EventEmitter,

@@ -36,6 +36,7 @@ priv const NET_CLOSE_HANDLE: i64 = 32
 priv const NET_HANDLE_FD: i64 = 33
 priv const NET_ATTEMPT_OVER: i64 = 34
 priv const NET_DESTROY_NOW: i64 = 35
+priv const NET_HANDLE_READ_STOP: i64 = 36
 
 /// How long one address has before the next is tried, unless the program says otherwise.
 priv const ATTEMPT_MS: f64 = 250.0
@@ -61,6 +62,7 @@ priv fn lib_net_open(mut vm: Vm, host: Slot) -> Slot needs { Js } {
     ] { js_method(mut vm, proto, name, net_data(op, detail), length, true) }
     for i in 0..SOCKET_GETTERS.len() { js_accessor(mut vm, proto, SOCKET_GETTERS[i], net_data(NET_GET, i.to_i64()), 0, true) }
     lib_put(mut vm, out, "Socket", socket)
+    js_keep(mut vm, "Socket", socket)
 
     let (server, server_proto) = js_class(mut vm, "Server", CLASS_SERVER, net_data(NET_NEW_SERVER, 0), 2u8, js_own(mut vm, host, "EventEmitter") ?? SLOT_UNDEF)
     let _ = obj_delete_prop(mut vm.heap, server_proto, SYM_TO_STRING_TAG, true)
@@ -72,6 +74,7 @@ priv fn lib_net_open(mut vm: Vm, host: Slot) -> Slot needs { Js } {
     obj_define_prop(mut vm.heap, server_proto, rejection, true, rejected, PROP_HIDDEN)
     let (_, handle_proto) = js_class(mut vm, "TCP", CLASS_HANDLE, net_data(NET_CLOSE_HANDLE, 1), 0u8, SLOT_UNDEF)
     js_method(mut vm, handle_proto, "close", net_data(NET_CLOSE_HANDLE, 0), 0u8, false)
+    js_method(mut vm, handle_proto, "readStop", net_data(NET_HANDLE_READ_STOP, 0), 0u8, false)
     js_accessor(mut vm, handle_proto, "fd", net_data(NET_HANDLE_FD, 0), 0, false)
     js_accessor(mut vm, server_proto, "listening", net_data(NET_IS_LISTENING, 0), 0, true)
     lib_put(mut vm, out, "Server", server)
@@ -99,9 +102,14 @@ priv fn lib_net(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot
         return SLOT_UNDEF
     }
     if op == NET_LISTENS { return if handle_phase(vm, first) == PHASE_LISTENS { js_emit_answer(mut vm, handle_get(vm, first, HANDLE_OWNER), "listening") } else { SLOT_UNDEF } }
-    if op == NET_CLOSE_HANDLE || op == NET_HANDLE_FD {
+    if op == NET_CLOSE_HANDLE || op == NET_HANDLE_FD || op == NET_HANDLE_READ_STOP {
         if js_record(vm, this_val, CLASS_HANDLE) is .None { return SLOT_UNDEF }
         if op == NET_HANDLE_FD { let fd = handle_get(vm, this_val, HANDLE_FD); return if val_is_num(fd) { fd } else { val_int(-1) } }
+        if op == NET_HANDLE_READ_STOP {
+            handle_set(mut vm, this_val, HANDLE_READS, SLOT_FALSE)
+            let _ = handle_watch(mut vm, this_val)
+            return SLOT_UNDEF
+        }
         let _ = handle_close(mut vm, this_val)
         return SLOT_UNDEF
     }
@@ -289,11 +297,13 @@ priv fn socket_make(mut vm: Vm, class: u32, given: Slot, on: Slot) -> Slot needs
     let ended = bi_core_new_native(mut vm, "onReadableStreamEnd", BI_LIB, net_data(NET_ENDED, 0), 0u8, false)
     let _ = js_call_method(mut vm, made, "on", [val_str(js_key(mut vm, "end")), ended]) ?? return SLOT_UNDEF
     if val_is_num(fd) {
-        let _ = host_ask(mut vm, "process", SLOT_NULL, "blocking", [fd, SLOT_FALSE]) ?? return SLOT_UNDEF
+        let nonblock = js_own(mut vm, val_obj(options), "nonblock") ?? SLOT_TRUE
+        if nonblock != SLOT_FALSE { let _ = host_ask(mut vm, "process", SLOT_NULL, "blocking", [fd, SLOT_FALSE]) ?? return SLOT_UNDEF }
         let paused = js_own(mut vm, val_obj(options), "pauseOnCreate") ?? SLOT_UNDEF
+        let no_start = js_own(mut vm, val_obj(options), "noStart") ?? SLOT_FALSE
         let reads = js_get(mut vm, made, "readable") ?? return SLOT_UNDEF
         if ops_truthy(vm, paused) { let _ = js_set(mut vm, made, "readableFlowing", SLOT_FALSE) }
-        if !ops_truthy(vm, paused) && ops_truthy(vm, reads) && handle_phase(vm, handle) == PHASE_OPEN { let _ = js_call_method(mut vm, made, "read", [val_int(0)]) ?? return SLOT_UNDEF }
+        if !ops_truthy(vm, paused) && !ops_truthy(vm, no_start) && ops_truthy(vm, reads) && handle_phase(vm, handle) == PHASE_OPEN { let _ = js_call_method(mut vm, made, "read", [val_int(0)]) ?? return SLOT_UNDEF }
     }
     made
 }
@@ -712,9 +722,16 @@ priv fn socket_final(mut vm: Vm, socket: Slot, done: Slot) -> Slot needs { Js } 
         return js_call_method(mut vm, socket, "once", [val_str(js_key(mut vm, "connect")), on]) ?? SLOT_UNDEF
     }
     let fd = handle_get(vm, handle, HANDLE_FD)
+    let is_pipe = false
     // TLS ends the same way, for its own goodbye would end the reading as well. That goes out when the socket is closed.
-    if val_is_num(fd) { let _ = host_ask(mut vm, "process", SLOT_NULL, "shutdown", [fd]) ?? return SLOT_UNDEF }
+    if val_is_num(fd) {
+        let answer = host_ask(mut vm, "process", SLOT_NULL, "shutdown", [fd]) ?? return SLOT_UNDEF
+        if host_refused(mut vm, answer) is .Some(code) && code == "ENOTSOCK" { is_pipe = true }
+    }
     let _ = js_call(mut vm, done, SLOT_UNDEF, [])
+    if is_pipe && !ops_truthy(vm, js_get(mut vm, socket, "readable") ?? return SLOT_UNDEF) {
+        let _ = js_call_method(mut vm, socket, "destroy", [])
+    }
     SLOT_UNDEF
 }
 

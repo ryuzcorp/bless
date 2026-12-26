@@ -1,0 +1,922 @@
+/// `node:internal/threads`: Node `MessagePort` emitter methods, cross-process `Link`, `BroadcastChannel`, worker `begin`/`fail`.
+namespace ps
+
+// Ops 0..59 inside LIB_THREADS.
+priv const THR_PORT_ADD: i64 = 0
+priv const THR_PORT_REM: i64 = 1
+priv const THR_PORT_GET_ONMSG: i64 = 2
+priv const THR_PORT_SET_ONMSG: i64 = 3
+priv const THR_PORT_CLOSE: i64 = 4
+priv const THR_PORT_ON: i64 = 5
+priv const THR_PORT_ONCE: i64 = 6
+priv const THR_PORT_OFF: i64 = 7
+priv const THR_PORT_REM_ALL: i64 = 8
+priv const THR_PORT_EMIT: i64 = 9
+priv const THR_PORT_COUNT: i64 = 10
+priv const THR_PORT_NAMES: i64 = 11
+priv const THR_PORT_REF: i64 = 12
+priv const THR_PORT_UNREF: i64 = 13
+priv const THR_PORT_HAS_REF: i64 = 14
+priv const THR_PORT_WRAP: i64 = 15
+priv const THR_PORT_CLOSE_EV: i64 = 16
+priv const THR_LINK_NEW: i64 = 20
+priv const THR_LINK_START: i64 = 21
+priv const THR_LINK_PUMP: i64 = 22
+priv const THR_LINK_SAY: i64 = 23
+priv const THR_LINK_PORT: i64 = 24
+priv const THR_LINK_HOLD: i64 = 25
+priv const THR_LINK_LEAVE: i64 = 26
+priv const THR_LINK_WAIT: i64 = 27
+priv const THR_LINK_DRAIN: i64 = 28
+priv const THR_LINK_READY: i64 = 29
+priv const THR_LINK_FLUSH: i64 = 30
+priv const THR_LINK_SEND_PORT: i64 = 31
+priv const THR_LINK_ENC_PORT: i64 = 32
+priv const THR_LINK_DEC_PORT: i64 = 33
+priv const THR_TAKE_MSG: i64 = 34
+priv const THR_JOIN: i64 = 35
+priv const THR_PART: i64 = 36
+priv const THR_CAST: i64 = 37
+priv const THR_CAST_HEAR: i64 = 38
+priv const THR_BC_NEW: i64 = 39
+priv const THR_BC_HEAR: i64 = 40
+priv const THR_BC_POST: i64 = 41
+priv const THR_BC_CLOSE: i64 = 42
+priv const THR_BC_SELF: i64 = 43
+priv const THR_BC_NAME: i64 = 44
+priv const THR_BEGIN: i64 = 45
+priv const THR_BEGIN_SAID: i64 = 46
+priv const THR_BEGIN_END: i64 = 47
+priv const THR_FAIL: i64 = 48
+priv const THR_TURN: i64 = 49
+priv const THR_NOOP: i64 = 50
+
+// Link fields.
+priv const LK_FD: u64 = 0
+priv const LK_NEXT: u64 = 1
+priv const LK_BRIDGES: u64 = 2
+priv const LK_HELD: u64 = 3
+priv const LK_WAITING: u64 = 4
+priv const LK_LEFT: u64 = 5
+priv const LK_READS: u64 = 6
+priv const LK_WRITES: u64 = 7
+priv const LK_AWAITED: u64 = 8
+priv const LK_WATCHED: u64 = 9
+priv const LK_READY_CB: u64 = 10
+priv const LK_FLUSH_CB: u64 = 11
+
+// BroadcastChannel fields (after TARGET_LISTENERS = 0).
+priv const BC_NAME: u64 = 1
+priv const BC_CLOSED: u64 = 2
+
+priv fn thr_data(op: i64, detail: i64) -> i64 { lib_data(LIB_THREADS, op, detail) }
+
+priv fn thr_wm(mut vm: Vm, name: str) -> u64 {
+    let held = js_kept(mut vm, name)
+    let id = if val_is_obj(held) { val_as_id(held) } else {
+        let made = heap_alloc_weakmap(mut vm.heap, vm.protos.weakmap_proto.to_i32())
+        js_keep(mut vm, name, val_obj(made))
+        made
+    }
+    vm.heap.objs[id.to_u64()].payload.to_u64()
+}
+
+priv fn thr_wm_get(mut vm: Vm, name: str, key: Slot) -> Slot {
+    let t = thr_wm(mut vm, name)
+    omap_get(vm.heap.maps[t], vm.strs, vm.heap, key) ?? SLOT_UNDEF
+}
+
+priv fn thr_wm_set(mut vm: Vm, name: str, key: Slot, val: Slot) {
+    let t = thr_wm(mut vm, name)
+    omap_set(mut vm.heap.maps[t], vm.strs, vm.heap, key, val)
+}
+
+priv fn thr_awaited_of(mut vm: Vm, port: Slot) -> Slot {
+    let known = thr_wm_get(mut vm, "thr awaited", port)
+    if val_is_obj(known) { return known }
+    let made = js_object(mut vm)
+    lib_put(mut vm, made, "listeners", val_int(0))
+    lib_put(mut vm, made, "isRef", SLOT_TRUE)
+    thr_wm_set(mut vm, "thr awaited", port, val_obj(made))
+    val_obj(made)
+}
+
+priv fn thr_count(mut vm: Vm, port: Slot, delta_l: i32, set_ref: i32) needs { Js } {
+    let known = thr_awaited_of(mut vm, port)
+    if delta_l != 0 {
+        let cur = val_as_num(js_own(mut vm, known, "listeners") ?? val_int(0)).to_i32() + delta_l
+        let _ = js_set(mut vm, known, "listeners", val_int(if cur < 0 { 0 } else { cur }))
+    }
+    if set_ref >= 0 { let _ = js_set(mut vm, known, "isRef", val_bool(set_ref == 1)) }
+    let state = port_state(mut vm, port) ?? return
+    let peer = js_own(mut vm, state, "peer") ?? SLOT_NULL
+    if val_is_obj(peer) {
+        let link = thr_wm_get(mut vm, "thr links", peer)
+        if val_is_obj(link) {
+            let is_ref = js_own(mut vm, known, "isRef") == .Some(SLOT_TRUE)
+            let cnt = val_as_num(js_own(mut vm, known, "listeners") ?? val_int(0)).to_i32()
+            lk_hold(mut vm, link, peer, is_ref && cnt > 0)
+        }
+    }
+}
+
+priv fn thr_wrapped_of(mut vm: Vm, port: Slot, name: str) -> Slot {
+    let names = thr_wm_get(mut vm, "thr wrapped", port)
+    if !val_is_obj(names) {
+        names = val_obj(heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32()))
+        thr_wm_set(mut vm, "thr wrapped", port, names)
+    }
+    let nat = vm.heap.objs[val_as_id(names)].payload.to_u64()
+    let k = js_text(mut vm, name)
+    let known = omap_get(vm.heap.maps[nat], vm.strs, vm.heap, k) ?? SLOT_UNDEF
+    if !val_is_obj(known) {
+        known = val_obj(heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32()))
+        let nat2 = vm.heap.objs[val_as_id(names)].payload.to_u64()
+        omap_set(mut vm.heap.maps[nat2], vm.strs, vm.heap, k, known)
+    }
+    known
+}
+
+priv fn thr_tell_closed(mut vm: Vm, state: Slot) needs { Js } {
+    if thr_wm_get(mut vm, "thr closed", state) == SLOT_TRUE { return }
+    thr_wm_set(mut vm, "thr closed", state, SLOT_TRUE)
+    let _ = js_set(mut vm, state, "peer", SLOT_NULL)
+    let cb = js_closure(mut vm, "", thr_data(THR_PORT_CLOSE_EV, 0), [state], 0u8)
+    let _ = js_host_call(mut vm, "later", [cb])
+}
+
+priv fn thr_listen(mut vm: Vm, port: Slot, name: str, listener: Slot, is_once: bool) -> Slot needs { Js } {
+    let known = thr_wrapped_of(mut vm, port, name)
+    let kat = vm.heap.objs[val_as_id(known)].payload.to_u64()
+    if omap_get(vm.heap.maps[kat], vm.strs, vm.heap, listener) is .Some(_) { return port }
+    let run = js_closure(mut vm, "", thr_data(THR_PORT_WRAP, if is_once { 1 } else { 0 }), [port, js_text(mut vm, name), listener], 1u8)
+    let kat2 = vm.heap.objs[val_as_id(known)].payload.to_u64()
+    omap_set(mut vm.heap.maps[kat2], vm.strs, vm.heap, listener, run)
+    let _ = thr_port_add(mut vm, port, [js_text(mut vm, name), run])
+    port
+}
+
+priv fn thr_port_add(mut vm: Vm, port: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let res = target_listen(mut vm, port, args, true)
+    if vm.has_exception { return SLOT_UNDEF }
+    if lib_text(vm, bi_core_arg(args, 0)) == "message" {
+        thr_count(mut vm, port, 1, -1)
+        let _ = port_do(mut vm, port, PORT_START, [])
+    }
+    res
+}
+
+priv fn thr_port_rem(mut vm: Vm, port: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let res = target_listen(mut vm, port, args, false)
+    if vm.has_exception { return SLOT_UNDEF }
+    if lib_text(vm, bi_core_arg(args, 0)) == "message" {
+        thr_count(mut vm, port, -1, -1)
+    }
+    res
+}
+
+priv fn thr_augment_port(mut vm: Vm) {
+    if js_kept(mut vm, "thr augmented") == SLOT_TRUE { return }
+    js_keep(mut vm, "thr augmented", SLOT_TRUE)
+    let proto_slot = js_kept(mut vm, "class ${CLASS_PORT}")
+    if !val_is_obj(proto_slot) { return }
+    let proto = val_as_id(proto_slot)
+    let kind_msg = js_key(mut vm, "message")
+    for (name, op, len, seen) in [
+        ("addEventListener", THR_PORT_ADD, 2u8, false),
+        ("removeEventListener", THR_PORT_REM, 2u8, false),
+        ("close", THR_PORT_CLOSE, 1u8, true),
+        ("on", THR_PORT_ON, 2u8, false),
+        ("once", THR_PORT_ONCE, 2u8, false),
+        ("off", THR_PORT_OFF, 2u8, false),
+        ("addListener", THR_PORT_ON, 2u8, false),
+        ("removeListener", THR_PORT_OFF, 2u8, false),
+        ("removeAllListeners", THR_PORT_REM_ALL, 1u8, false),
+        ("emit", THR_PORT_EMIT, 2u8, false),
+        ("listenerCount", THR_PORT_COUNT, 1u8, false),
+        ("eventNames", THR_PORT_NAMES, 0u8, false),
+        ("ref", THR_PORT_REF, 0u8, false),
+        ("unref", THR_PORT_UNREF, 0u8, false),
+        ("hasRef", THR_PORT_HAS_REF, 0u8, false),
+    ] { js_method(mut vm, proto, name, thr_data(op, 0), len, seen) }
+    js_accessor(mut vm, proto, "onmessage", thr_data(THR_PORT_GET_ONMSG, 0), thr_data(THR_PORT_SET_ONMSG, 0), true)
+    let _ = kind_msg
+    // Ensure MessagePort messages dispatch via setImmediate.
+    let turn = bi_core_new_native(mut vm, "", BI_LIB, thr_data(THR_TURN, 0), 1u8, false)
+    let chost = js_kept(mut vm, "clone host")
+    if val_is_obj(chost) { obj_define_prop(mut vm.heap, val_as_id(chost), js_key(mut vm, "inTurn"), false, turn, PROP_DEFAULT) }
+}
+
+priv fn lib_threads_open(mut vm: Vm, host: Slot) -> Slot needs { Js } {
+    if val_is_obj(host) { js_keep(mut vm, "host", host) }
+    thr_augment_port(mut vm)
+    let _ = proc_ensure_class(mut vm)
+    if !val_is_obj(js_kept(mut vm, "thr around")) {
+        js_keep(mut vm, "thr around", val_obj(heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32())))
+        js_keep(mut vm, "thr channels", val_obj(heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32())))
+    }
+    let here = js_kept(mut vm, "thr here")
+    if !val_is_obj(here) {
+        let h = js_object(mut vm)
+        lib_put(mut vm, h, "link", SLOT_NULL)
+        lib_put(mut vm, h, "port", SLOT_NULL)
+        lib_put(mut vm, h, "workerData", SLOT_NULL)
+        lib_put(mut vm, h, "id", val_int(0))
+        lib_put(mut vm, h, "name", js_text(mut vm, ""))
+        lib_put(mut vm, h, "shared", val_obj(heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32())))
+        here = val_obj(h)
+        js_keep(mut vm, "thr here", here)
+    }
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    let (lk_ctor, lk_proto) = js_class(mut vm, "Link", CLASS_THREAD_LINK, thr_data(THR_LINK_NEW, 0), 2u8, SLOT_UNDEF)
+    let _ = obj_delete_prop(mut vm.heap, lk_proto, SYM_TO_STRING_TAG, true)
+    for (name, op, len) in [
+        ("start", THR_LINK_START, 0u8), ("pump", THR_LINK_PUMP, 0u8), ("say", THR_LINK_SAY, 2u8),
+        ("port", THR_LINK_PORT, 1u8), ("hold", THR_LINK_HOLD, 2u8), ("leave", THR_LINK_LEAVE, 1u8),
+        ("wait", THR_LINK_WAIT, 0u8), ("drain", THR_LINK_DRAIN, 0u8),
+    ] { js_method(mut vm, lk_proto, name, thr_data(op, 0), len, false) }
+    lib_put(mut vm, out, "Link", lk_ctor)
+
+    let target = vm.globals.lookup(js_key(mut vm, "EventTarget")) ?? SLOT_UNDEF
+    let (bc_ctor, bc_proto) = js_class(mut vm, "BroadcastChannel", CLASS_BROADCAST_CHANNEL, thr_data(THR_BC_NEW, 0), 1u8, target)
+    js_accessor(mut vm, bc_proto, "name", thr_data(THR_BC_NAME, 0), 0, true)
+    for (name, op, len) in [
+        ("hear", THR_BC_HEAR, 1u8), ("postMessage", THR_BC_POST, 1u8),
+        ("close", THR_BC_CLOSE, 0u8), ("ref", THR_BC_SELF, 0u8), ("unref", THR_BC_SELF, 0u8),
+    ] { js_method(mut vm, bc_proto, name, thr_data(op, 0), len, true) }
+    lib_put(mut vm, out, "BroadcastChannel", bc_ctor)
+    lib_put(mut vm, out, "here", here)
+    for (name, op, len) in [
+        ("takeMessage", THR_TAKE_MSG, 1u8), ("join", THR_JOIN, 1u8), ("part", THR_PART, 1u8),
+        ("cast", THR_CAST, 3u8), ("begin", THR_BEGIN, 1u8), ("fail", THR_FAIL, 1u8),
+    ] { lib_put_function(mut vm, out, name, thr_data(op, 0), len) }
+    val_obj(out)
+}
+
+// ---------------------------------------------------------------------------
+// `Link`: multiplexes any number of MessagePorts over one pipe/socketpair
+// ---------------------------------------------------------------------------
+
+priv fn lk_new(mut vm: Vm, fd: Slot, is_worker: bool) -> Slot needs { Js } {
+    let bridges = val_obj(heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32()))
+    let held = val_obj(heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32()))
+    let waiting = js_array(mut vm, [])
+    let fields: Vec<Slot> = [
+        fd, val_int(if is_worker { 3 } else { 2 }), bridges, held, waiting, SLOT_UNDEF,
+        SLOT_FALSE, SLOT_FALSE, SLOT_FALSE, val_int(0), SLOT_UNDEF, SLOT_UNDEF,
+    ]
+    let made = js_new(mut vm, CLASS_THREAD_LINK, false, fields) ?? return SLOT_UNDEF
+    let at = listener_at(vm, made)
+    js_set_field(mut vm, at, LK_READY_CB, js_closure(mut vm, "", thr_data(THR_LINK_READY, 0), [made], 2u8))
+    js_set_field(mut vm, at, LK_FLUSH_CB, js_closure(mut vm, "", thr_data(THR_LINK_FLUSH, 0), [made], 0u8))
+    lib_put_function(mut vm, val_as_id(made), "onsaid", thr_data(THR_NOOP, 0), 1u8)
+    lib_put_function(mut vm, val_as_id(made), "onend", thr_data(THR_NOOP, 0), 0u8)
+    made
+}
+
+priv fn lk_update(mut vm: Vm, link: Slot) needs { Js } {
+    let at = listener_at(vm, link)
+    let fd = val_as_num(js_field(vm, at, LK_FD)).to_i32()
+    if fd < 0 { return }
+    let r = js_field(vm, at, LK_READS) == SLOT_TRUE
+    let w = js_field(vm, at, LK_WRITES) == SLOT_TRUE
+    let a = js_field(vm, at, LK_AWAITED) == SLOT_TRUE
+    let want = val_int((if r { 1 } else { 0 }) + (if w { 2 } else { 0 }) + (if a { 4 } else { 0 }))
+    if js_field(vm, at, LK_WATCHED) == want { return }
+    js_set_field(mut vm, at, LK_WATCHED, want)
+    let cb = js_field(vm, at, LK_READY_CB)
+    let _ = js_host_call(mut vm, "watch", [val_int(fd), val_bool(r), val_bool(w), val_bool(a), cb])
+}
+
+priv fn lk_hold(mut vm: Vm, link: Slot, bridge: Slot, is_held: bool) needs { Js } {
+    let at = listener_at(vm, link)
+    let held_obj = js_field(vm, at, LK_HELD)
+    let hat = vm.heap.objs[val_as_id(held_obj)].payload.to_u64()
+    if is_held {
+        omap_set(mut vm.heap.maps[hat], vm.strs, vm.heap, bridge, SLOT_TRUE)
+    } else {
+        let _ = omap_delete(mut vm.heap.maps[hat], vm.strs, vm.heap, bridge)
+    }
+    let hat2 = vm.heap.objs[val_as_id(held_obj)].payload.to_u64()
+    let has = vm.heap.maps[hat2].live_count > 0
+    js_set_field(mut vm, at, LK_AWAITED, val_bool(has))
+    lk_update(mut vm, link)
+}
+
+priv fn lk_bridge(mut vm: Vm, link: Slot, id: f64, state: Slot) needs { Js } {
+    let at = listener_at(vm, link)
+    let bridges = js_field(vm, at, LK_BRIDGES)
+    let bat = vm.heap.objs[val_as_id(bridges)].payload.to_u64()
+    omap_set(mut vm.heap.maps[bat], vm.strs, vm.heap, val_num(id), state)
+    thr_wm_set(mut vm, "thr links", state, link)
+    let send = js_closure(mut vm, "", thr_data(THR_LINK_SEND_PORT, 0), [link, val_num(id)], 1u8)
+    let _ = js_set(mut vm, state, "send", send)
+}
+
+priv fn lk_port(mut vm: Vm, link: Slot, id: f64) -> Slot needs { Js } {
+    let here = port_state_new(mut vm)
+    let there = port_state_new(mut vm)
+    let _ = js_set(mut vm, here, "peer", there)
+    let _ = js_set(mut vm, there, "peer", here)
+    lk_bridge(mut vm, link, id, there)
+    port_new(mut vm, here) ?? SLOT_UNDEF
+}
+
+priv fn lk_take(mut vm: Vm, link: Slot, port: Slot) -> Option<f64> needs { Js } {
+    let at = listener_at(vm, link)
+    let id = val_as_num(js_field(vm, at, LK_NEXT))
+    js_set_field(mut vm, at, LK_NEXT, val_num(id + 2.0))
+    let state = port_state(mut vm, port)?
+    let _ = js_set(mut vm, state, "port", SLOT_NULL)
+    lk_bridge(mut vm, link, id, state)
+    .Some(id)
+}
+
+priv fn lk_send(mut vm: Vm, link: Slot, id: f64, msg: Slot) -> bool needs { Js } {
+    let data = js_own(mut vm, msg, "data") ?? SLOT_UNDEF
+    let ports_slot = js_own(mut vm, msg, "ports") ?? SLOT_UNDEF
+    let port_ids: Vec<f64> = []
+    let ids_map = val_obj(heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32()))
+    vm_hold(mut vm, ids_map)
+    if val_is_obj(ports_slot) {
+        for p in js_list(mut vm, ports_slot) ?? return false {
+            let pid = lk_take(mut vm, link, p) ?? return false
+            port_ids.push(pid)
+            let mat = vm.heap.objs[val_as_id(ids_map)].payload.to_u64()
+            omap_set(mut vm.heap.maps[mat], vm.strs, vm.heap, p, val_num(pid))
+        }
+    }
+    let special = if port_ids.is_empty() { SLOT_UNDEF } else { js_closure(mut vm, "", thr_data(THR_LINK_ENC_PORT, 0), [ids_map], 1u8) }
+    let text = clone_encode(mut vm, data, special)
+    if vm.has_exception { return false }
+    let prefix = "${id.to_i64()} "
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(std.bytes.of_str(prefix))
+    bytes.push_bytes(std.bytes.of_str(str_get_utf8(vm.strs, val_as_id(text))))
+    bytes.push(10u8)
+    let buf = buf_made(mut vm, move bytes)
+    let waiting = js_field(vm, listener_at(vm, link), LK_WAITING)
+    array_push(mut vm, waiting, buf)
+    let wat = vm.heap.objs[val_as_id(waiting)].payload.to_u64()
+    if vm.heap.arrays[wat].len() == 1 { let _ = lk_flush(mut vm, link) }
+
+    // Flush messages queued on transferred ports before they were sent.
+    for pid in port_ids {
+        let bridges = js_field(vm, listener_at(vm, link), LK_BRIDGES)
+        let bat = vm.heap.objs[val_as_id(bridges)].payload.to_u64()
+        let state = omap_get(vm.heap.maps[bat], vm.strs, vm.heap, val_num(pid)) ?? continue
+        let pw = js_own(mut vm, state, "waiting") ?? continue
+        let queued = js_list(mut vm, pw) ?? continue
+        if queued.is_empty() { continue }
+        let pwat = vm.heap.objs[val_as_id(pw)].payload.to_u64()
+        vm.heap.arrays[pwat] = []
+        let send = js_own(mut vm, state, "send") ?? continue
+        for m in queued { let _ = js_call(mut vm, send, state, [m]) }
+    }
+    true
+}
+
+priv fn lk_flush(mut vm: Vm, link: Slot) -> bool needs { Js } {
+    while true {
+        let at = listener_at(vm, link)
+        let waiting = js_field(vm, at, LK_WAITING)
+        let wat = vm.heap.objs[val_as_id(waiting)].payload.to_u64()
+        if vm.heap.arrays[wat].is_empty() { break }
+        let buf = vm.heap.arrays[wat][0]
+        let fd = val_as_num(js_field(vm, at, LK_FD)).to_i32()
+        let range = buf_range(mut vm, buf) ?? return false
+        let total = range.to - range.from
+        let count = total
+        if fd >= 0 {
+            let ans = host_ask(mut vm, "process", buf, "write", [val_int(fd)]) ?? return false
+            if host_refused(mut vm, ans) is .Some(code) {
+                if code == "EAGAIN" { count = 0 } else { count = total }
+            } else if val_is_num(ans) {
+                count = val_as_num(ans).to_u64()
+            }
+        }
+        if count < total {
+            let rest = js_call_method(mut vm, buf, "subarray", [val_num(count.to_f64())]) ?? return false
+            let wat2 = vm.heap.objs[val_as_id(waiting)].payload.to_u64()
+            vm.heap.arrays[wat2][0] = rest
+            js_set_field(mut vm, listener_at(vm, link), LK_WRITES, SLOT_TRUE)
+            lk_update(mut vm, link)
+            return true
+        }
+        let _ = array_shift(mut vm, waiting)
+    }
+    let at = listener_at(vm, link)
+    if js_field(vm, at, LK_WRITES) == SLOT_TRUE {
+        js_set_field(mut vm, at, LK_WRITES, SLOT_FALSE)
+        lk_update(mut vm, link)
+    }
+    true
+}
+
+priv fn lk_receive(mut vm: Vm, link: Slot, line: [u8]) -> bool needs { Js } {
+    let space = 0u64
+    while space < line.len() && line[space] != 32u8 { space += 1 }
+    let id: f64 = 0.0
+    for i in 0..space {
+        let d = line[i]
+        if d >= 48u8 && d <= 57u8 { id = id * 10.0 + (d - 48u8).to_f64() }
+    }
+    let ports = js_array(mut vm, [])
+    let payload_id = ch_bytes_to_str(mut vm, line[space + 1..line.len()])
+    let dec_cb = js_closure(mut vm, "", thr_data(THR_LINK_DEC_PORT, 0), [link, ports], 1u8)
+    let data = clone_decode(mut vm, val_str(payload_id), dec_cb)
+    if vm.has_exception { return false }
+    vm_hold(mut vm, data)
+    if id == 0.0 {
+        if val_is_obj(data) && lib_text(vm, js_get(mut vm, data, "type") ?? SLOT_UNDEF) == "closed" {
+            let cid = js_get(mut vm, data, "id") ?? SLOT_UNDEF
+            let bridges = js_field(vm, listener_at(vm, link), LK_BRIDGES)
+            let bat = vm.heap.objs[val_as_id(bridges)].payload.to_u64()
+            if omap_get(vm.heap.maps[bat], vm.strs, vm.heap, cid) is .Some(bridge) {
+                let bat2 = vm.heap.objs[val_as_id(bridges)].payload.to_u64()
+                let _ = omap_delete(mut vm.heap.maps[bat2], vm.strs, vm.heap, cid)
+                let held_obj = js_field(vm, listener_at(vm, link), LK_HELD)
+                let hat = vm.heap.objs[val_as_id(held_obj)].payload.to_u64()
+                let _ = omap_delete(mut vm.heap.maps[hat], vm.strs, vm.heap, bridge)
+                let peer = js_own(mut vm, bridge, "peer") ?? SLOT_NULL
+                if val_is_obj(peer) { thr_tell_closed(mut vm, peer) }
+                return true
+            }
+        }
+        let onsaid = js_get(mut vm, link, "onsaid") ?? return false
+        if js_is_function(vm, onsaid) { let _ = js_call(mut vm, onsaid, link, [data]) ?? return false }
+        return true
+    }
+    let bridges = js_field(vm, listener_at(vm, link), LK_BRIDGES)
+    let bat = vm.heap.objs[val_as_id(bridges)].payload.to_u64()
+    if omap_get(vm.heap.maps[bat], vm.strs, vm.heap, val_num(id)) is .Some(bridge) {
+        let to = js_own(mut vm, bridge, "peer") ?? SLOT_NULL
+        if val_is_obj(to) {
+            let msg = js_object(mut vm)
+            lib_put(mut vm, msg, "data", data)
+            lib_put(mut vm, msg, "ports", ports)
+            return port_pass(mut vm, to, val_obj(msg))
+        }
+    }
+    true
+}
+
+priv fn lk_pump(mut vm: Vm, link: Slot) -> bool needs { Js } {
+    let at = listener_at(vm, link)
+    let fd = val_as_num(js_field(vm, at, LK_FD)).to_i32()
+    if fd < 0 { return true }
+    let ans = host_ask(mut vm, "process", SLOT_NULL, "read", [val_int(fd), val_int(READ_AT_ONCE)]) ?? return false
+    if host_refused(mut vm, ans) is .Some(code) {
+        if code == "EAGAIN" { return true }
+        if code != "ECONNRESET" { vm_throw(mut vm, net_error(mut vm, "read", code, SLOT_UNDEF)); return false }
+        return lk_end(mut vm, link)
+    }
+    let range = buf_range(mut vm, ans) ?? return false
+    if range.to == range.from { return lk_end(mut vm, link) }
+
+    let left_slot = js_field(vm, at, LK_LEFT)
+    let buf: Vec<u8> = []
+    if val_is_obj(left_slot) {
+        let lr = buf_range(mut vm, left_slot) ?? return false
+        buf.push_bytes(buf_view(vm, lr))
+    }
+    let ir = buf_range(mut vm, ans) ?? return false
+    buf.push_bytes(buf_view(vm, ir))
+
+    let start = 0u64
+    let spans: Vec<(u64, u64)> = []
+    for i in 0..buf.len() {
+        if buf[i] == 10u8 { spans.push((start, i)); start = i + 1 }
+    }
+    if start < buf.len() {
+        let rem: Vec<u8> = []
+        rem.push_bytes(buf.view_range(start, buf.len()))
+        js_set_field(mut vm, at, LK_LEFT, buf_made(mut vm, move rem))
+    } else {
+        js_set_field(mut vm, at, LK_LEFT, SLOT_UNDEF)
+    }
+    for (from, to) in spans {
+        if !lk_receive(mut vm, link, buf.view_range(from, to)) { return false }
+    }
+    true
+}
+
+priv fn lk_end(mut vm: Vm, link: Slot) -> bool needs { Js } {
+    let at = listener_at(vm, link)
+    let fd = val_as_num(js_field(vm, at, LK_FD)).to_i32()
+    if fd >= 0 {
+        js_set_field(mut vm, at, LK_FD, val_int(-1))
+        js_set_field(mut vm, at, LK_READS, SLOT_FALSE)
+        js_set_field(mut vm, at, LK_WRITES, SLOT_FALSE)
+        js_set_field(mut vm, at, LK_WATCHED, val_int(0))
+        let _ = js_host_call(mut vm, "unwatch", [val_int(fd)])
+        let _ = host_ask(mut vm, "process", SLOT_NULL, "close", [val_int(fd)])
+    }
+    let bridges = js_field(vm, at, LK_BRIDGES)
+    let bat = vm.heap.objs[val_as_id(bridges)].payload.to_u64()
+    for (_, bridge) in clone_entries(vm, val_as_id(bridges)) {
+        let peer = js_own(mut vm, bridge, "peer") ?? SLOT_NULL
+        if val_is_obj(peer) { thr_tell_closed(mut vm, peer) }
+    }
+    let _ = bat
+    let onend = js_get(mut vm, link, "onend") ?? return false
+    if js_is_function(vm, onend) { let _ = js_call(mut vm, onend, link, []) }
+    false
+}
+
+priv fn lk_leave(mut vm: Vm, link: Slot, bridge: Slot) needs { Js } {
+    lk_hold(mut vm, link, bridge, false)
+    let bridges = js_field(vm, listener_at(vm, link), LK_BRIDGES)
+    let entries = clone_entries(vm, val_as_id(bridges))
+    for (k, one) in entries {
+        if ops_strict_eq(vm, one, bridge) {
+            let bat = vm.heap.objs[val_as_id(bridges)].payload.to_u64()
+            let _ = omap_delete(mut vm.heap.maps[bat], vm.strs, vm.heap, k)
+            let said = js_object(mut vm)
+            lib_put(mut vm, said, "type", js_text(mut vm, "closed"))
+            lib_put(mut vm, said, "id", k)
+            let msg = js_object(mut vm)
+            lib_put(mut vm, msg, "data", val_obj(said))
+            lib_put(mut vm, msg, "ports", js_array(mut vm, []))
+            let _ = lk_send(mut vm, link, 0.0, val_obj(msg))
+        }
+    }
+}
+
+priv fn lk_drain(mut vm: Vm, link: Slot) needs { Js } {
+    while true {
+        let fd = val_as_num(js_field(vm, listener_at(vm, link), LK_FD)).to_i32()
+        if fd < 0 { break }
+        let pair = js_array(mut vm, [val_int(fd), SLOT_FALSE])
+        let ready = host_ask(mut vm, "process", SLOT_NULL, "waitFor", [js_array(mut vm, [pair]), val_int(0), val_int(0)]) ?? break
+        if !val_is_obj(ready) || vm_obj_kind(vm, val_as_id(ready)) != KIND_ARRAY { break }
+        let rat = vm.heap.objs[val_as_id(ready)].payload.to_u64()
+        if vm.heap.arrays[rat].is_empty() { break }
+        if !lk_pump(mut vm, link) { break }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `BroadcastChannel`
+// ---------------------------------------------------------------------------
+
+priv fn thr_cast(mut vm: Vm, name: Slot, data: Slot, from: Slot) needs { Js } {
+    let around = js_kept(mut vm, "thr around")
+    if val_is_obj(around) {
+        for (link, _) in clone_entries(vm, val_as_id(around)) {
+            if ops_strict_eq(vm, link, from) { continue }
+            let said = js_object(mut vm)
+            lib_put(mut vm, said, "type", js_text(mut vm, "cast"))
+            lib_put(mut vm, said, "name", name)
+            lib_put(mut vm, said, "data", data)
+            let msg = js_object(mut vm)
+            lib_put(mut vm, msg, "data", val_obj(said))
+            lib_put(mut vm, msg, "ports", js_array(mut vm, []))
+            let _ = lk_send(mut vm, link, 0.0, val_obj(msg))
+        }
+    }
+    let channels = js_kept(mut vm, "thr channels")
+    if val_is_obj(channels) {
+        let cat = vm.heap.objs[val_as_id(channels)].payload.to_u64()
+        if omap_get(vm.heap.maps[cat], vm.strs, vm.heap, name) is .Some(set_slot) {
+            for (ch, _) in clone_entries(vm, val_as_id(set_slot)) {
+                if ops_strict_eq(vm, ch, from) { continue }
+                let run = js_closure(mut vm, "", thr_data(THR_CAST_HEAR, 0), [ch, data], 0u8)
+                let _ = js_host_call(mut vm, "later", [run])
+            }
+        }
+    }
+}
+
+priv fn bc_new(mut vm: Vm, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "BroadcastChannel") { return SLOT_UNDEF }
+    if args.is_empty() {
+        return lib_fail(mut vm, "ERR_MISSING_ARGS", [js_text(mut vm, "name")])
+    }
+    let name = js_string_of(mut vm, args[0]) ?? return SLOT_UNDEF
+    let listeners = js_array(mut vm, [])
+    let made = js_new(mut vm, CLASS_BROADCAST_CHANNEL, true, [listeners, name, SLOT_FALSE]) ?? return SLOT_UNDEF
+    lib_put(mut vm, val_as_id(made), "onmessage", SLOT_NULL)
+    lib_put(mut vm, val_as_id(made), "onmessageerror", SLOT_NULL)
+    let channels = js_kept(mut vm, "thr channels")
+    let cat = vm.heap.objs[val_as_id(channels)].payload.to_u64()
+    let set_slot = omap_get(vm.heap.maps[cat], vm.strs, vm.heap, name) ?? SLOT_UNDEF
+    if !val_is_obj(set_slot) {
+        set_slot = val_obj(heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32()))
+        let cat2 = vm.heap.objs[val_as_id(channels)].payload.to_u64()
+        omap_set(mut vm.heap.maps[cat2], vm.strs, vm.heap, name, set_slot)
+    }
+    let sat = vm.heap.objs[val_as_id(set_slot)].payload.to_u64()
+    omap_set(mut vm.heap.maps[sat], vm.strs, vm.heap, made, SLOT_TRUE)
+    made
+}
+
+priv fn bc_hear(mut vm: Vm, bc: Slot, data: Slot) -> Slot needs { Js } {
+    let at = js_this(mut vm, bc, CLASS_BROADCAST_CHANNEL) ?? return SLOT_UNDEF
+    if js_field(vm, at, BC_CLOSED) == SLOT_TRUE { return SLOT_UNDEF }
+    let (cloned, _) = clone_for(mut vm, data, [], SLOT_UNDEF) ?? return SLOT_UNDEF
+    let ev = message_event(mut vm, cloned, js_array(mut vm, [])) ?? return SLOT_UNDEF
+    let _ = target_dispatch(mut vm, bc, ev, listener_at(vm, ev))
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+priv fn lib_threads(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    if op >= 60 { return lib_worker(mut vm, op, detail, this_val, args, is_new) }
+    match op {
+        THR_PORT_ADD => thr_port_add(mut vm, this_val, args)
+        THR_PORT_REM => thr_port_rem(mut vm, this_val, args)
+        THR_PORT_GET_ONMSG => target_handler(mut vm, this_val, js_text(mut vm, "message"), .None)
+        THR_PORT_SET_ONMSG => {
+            let before = val_is_obj(target_handler(mut vm, this_val, js_text(mut vm, "message"), .None))
+            let _ = port_do(mut vm, this_val, PORT_SET_HANDLER, args)
+            let after = val_is_obj(target_handler(mut vm, this_val, js_text(mut vm, "message"), .None))
+            let delta: i32 = (if after { 1 } else { 0 }) - (if before { 1 } else { 0 })
+            if delta != 0 { thr_count(mut vm, this_val, delta, -1) }
+            SLOT_UNDEF
+        }
+        THR_PORT_CLOSE => {
+            if js_is_function(vm, first) { let _ = thr_listen(mut vm, this_val, "close", first, true) }
+            let state = port_state(mut vm, this_val) ?? return SLOT_UNDEF
+            let peer = js_own(mut vm, state, "peer") ?? SLOT_NULL
+            let _ = port_do(mut vm, this_val, PORT_CLOSE, [])
+            thr_tell_closed(mut vm, state)
+            if val_is_obj(peer) {
+                if js_is_function(vm, js_own(mut vm, peer, "send") ?? SLOT_UNDEF) {
+                    let link = thr_wm_get(mut vm, "thr links", peer)
+                    if val_is_obj(link) { lk_leave(mut vm, link, peer) }
+                } else {
+                    thr_tell_closed(mut vm, peer)
+                }
+            }
+            SLOT_UNDEF
+        }
+        THR_PORT_ON => thr_listen(mut vm, this_val, lib_text(vm, first), bi_core_arg(args, 1), false)
+        THR_PORT_ONCE => thr_listen(mut vm, this_val, lib_text(vm, first), bi_core_arg(args, 1), true)
+        THR_PORT_OFF => {
+            let name = lib_text(vm, first)
+            let listener = bi_core_arg(args, 1)
+            let known = thr_wrapped_of(mut vm, this_val, name)
+            let kat = vm.heap.objs[val_as_id(known)].payload.to_u64()
+            if omap_get(vm.heap.maps[kat], vm.strs, vm.heap, listener) is .Some(run) {
+                let kat2 = vm.heap.objs[val_as_id(known)].payload.to_u64()
+                let _ = omap_delete(mut vm.heap.maps[kat2], vm.strs, vm.heap, listener)
+                let _ = thr_port_rem(mut vm, this_val, [first, run])
+            }
+            this_val
+        }
+        THR_PORT_REM_ALL => {
+            let names: Vec<str> = if val_is_undef(first) {
+                let m = thr_wm_get(mut vm, "thr wrapped", this_val)
+                let out: Vec<str> = []
+                if val_is_obj(m) {
+                    for (k, v) in clone_entries(vm, val_as_id(m)) {
+                        if vm.heap.maps[vm.heap.objs[val_as_id(v)].payload.to_u64()].live_count > 0 { out.push(lib_text(vm, k)) }
+                    }
+                }
+                out
+            } else { [lib_text(vm, first)] }
+            for name in names {
+                let known = thr_wrapped_of(mut vm, this_val, name)
+                for (listener, _) in clone_entries(vm, val_as_id(known)) {
+                    let _ = js_call_method(mut vm, this_val, "off", [js_text(mut vm, name), listener])
+                }
+            }
+            this_val
+        }
+        THR_PORT_EMIT => {
+            let name = lib_text(vm, first)
+            let known = thr_wrapped_of(mut vm, this_val, name)
+            let is_heard = vm.heap.maps[vm.heap.objs[val_as_id(known)].payload.to_u64()].live_count > 0
+            let ev = if name == "message" {
+                message_event(mut vm, bi_core_arg(args, 1), js_array(mut vm, [])) ?? return SLOT_UNDEF
+            } else {
+                event_simple(mut vm, name)
+            }
+            if js_record(vm, ev, CLASS_EVENT) is .Some(eat) { let _ = target_dispatch(mut vm, this_val, ev, eat) }
+            val_bool(is_heard)
+        }
+        THR_PORT_COUNT => {
+            let known = thr_wrapped_of(mut vm, this_val, lib_text(vm, first))
+            val_num(vm.heap.maps[vm.heap.objs[val_as_id(known)].payload.to_u64()].live_count.to_f64())
+        }
+        THR_PORT_NAMES => {
+            let m = thr_wm_get(mut vm, "thr wrapped", this_val)
+            let out: Vec<Slot> = []
+            if val_is_obj(m) {
+                for (k, v) in clone_entries(vm, val_as_id(m)) {
+                    if vm.heap.maps[vm.heap.objs[val_as_id(v)].payload.to_u64()].live_count > 0 { out.push(k) }
+                }
+            }
+            js_array(mut vm, out)
+        }
+        THR_PORT_REF => { thr_count(mut vm, this_val, 0, 1); SLOT_UNDEF }
+        THR_PORT_UNREF => { thr_count(mut vm, this_val, 0, 0); SLOT_UNDEF }
+        THR_PORT_HAS_REF => {
+            let k = thr_awaited_of(mut vm, this_val)
+            val_bool(js_own(mut vm, k, "isRef") == .Some(SLOT_TRUE) && val_as_num(js_own(mut vm, k, "listeners") ?? val_int(0)) > 0.0)
+        }
+        THR_PORT_WRAP => {
+            let port = first
+            let name = lib_text(vm, bi_core_arg(args, 1))
+            let listener = bi_core_arg(args, 2)
+            let ev = bi_core_arg(args, 3)
+            if detail == 1 { let _ = js_call_method(mut vm, port, "off", [bi_core_arg(args, 1), listener]) }
+            let call_args: Vec<Slot> = if name == "message" || name == "messageerror" { [js_get(mut vm, ev, "data") ?? SLOT_UNDEF] } else { [] }
+            let _ = js_call(mut vm, listener, port, call_args)
+            SLOT_UNDEF
+        }
+        THR_PORT_CLOSE_EV => {
+            let port = js_own(mut vm, first, "port") ?? SLOT_NULL
+            if val_is_obj(port) {
+                let ev = event_simple(mut vm, "close")
+                if js_record(vm, ev, CLASS_EVENT) is .Some(eat) { let _ = target_dispatch(mut vm, port, ev, eat) }
+            }
+            SLOT_UNDEF
+        }
+        THR_LINK_NEW => {
+            let fd = if val_is_num(first) { first } else { js_get(mut vm, first, "fd") ?? val_int(-1) }
+            lk_new(mut vm, fd, ops_truthy(vm, bi_core_arg(args, 1)))
+        }
+        THR_LINK_START => {
+            let at = js_this(mut vm, this_val, CLASS_THREAD_LINK) ?? return SLOT_UNDEF
+            js_set_field(mut vm, at, LK_READS, SLOT_TRUE)
+            lk_update(mut vm, this_val)
+            SLOT_UNDEF
+        }
+        THR_LINK_PUMP => val_bool(lk_pump(mut vm, this_val))
+        THR_LINK_SAY => {
+            let msg = js_object(mut vm)
+            lib_put(mut vm, msg, "data", first)
+            lib_put(mut vm, msg, "ports", if val_is_obj(bi_core_arg(args, 1)) { args[1] } else { js_array(mut vm, []) })
+            let _ = lk_send(mut vm, this_val, 0.0, val_obj(msg))
+            SLOT_UNDEF
+        }
+        THR_LINK_PORT => lk_port(mut vm, this_val, val_as_num(first))
+        THR_LINK_HOLD => { lk_hold(mut vm, this_val, first, ops_truthy(vm, bi_core_arg(args, 1))); SLOT_UNDEF }
+        THR_LINK_LEAVE => { lk_leave(mut vm, this_val, first); SLOT_UNDEF }
+        THR_LINK_WAIT => {
+            let fd = val_as_num(js_field(vm, listener_at(vm, this_val), LK_FD)).to_i32()
+            let pair = js_array(mut vm, [val_int(fd), SLOT_FALSE])
+            let _ = host_ask(mut vm, "process", SLOT_NULL, "waitFor", [js_array(mut vm, [pair]), val_int(0)])
+            let _ = lk_pump(mut vm, this_val)
+            SLOT_UNDEF
+        }
+        THR_LINK_DRAIN => { lk_drain(mut vm, this_val); SLOT_UNDEF }
+        THR_LINK_READY => {
+            if ops_truthy(vm, bi_core_arg(args, 1)) { let _ = lk_pump(mut vm, first) }
+            if ops_truthy(vm, bi_core_arg(args, 2)) { let _ = lk_flush(mut vm, first) }
+            SLOT_UNDEF
+        }
+        THR_LINK_FLUSH => { let _ = lk_flush(mut vm, first); SLOT_UNDEF }
+        THR_LINK_SEND_PORT => { let _ = lk_send(mut vm, first, val_as_num(bi_core_arg(args, 1)), bi_core_arg(args, 2)); SLOT_UNDEF }
+        THR_LINK_ENC_PORT => {
+            let mat = vm.heap.objs[val_as_id(first)].payload.to_u64()
+            if omap_get(vm.heap.maps[mat], vm.strs, vm.heap, bi_core_arg(args, 1)) is .Some(id) {
+                let node = js_object(mut vm)
+                lib_put(mut vm, node, "$$", js_text(mut vm, "port"))
+                lib_put(mut vm, node, "id", id)
+                val_obj(node)
+            } else { SLOT_UNDEF }
+        }
+        THR_LINK_DEC_PORT => {
+            let node = bi_core_arg(args, 2)
+            if lib_text(vm, js_get(mut vm, node, "$$") ?? SLOT_UNDEF) != "port" { return SLOT_UNDEF }
+            let id = val_as_num(js_get(mut vm, node, "id") ?? val_int(0))
+            let port = lk_port(mut vm, first, id)
+            array_push(mut vm, bi_core_arg(args, 1), port)
+            port
+        }
+        THR_TAKE_MSG => {
+            let state = port_state(mut vm, first) ?? return SLOT_UNDEF
+            let peer = js_own(mut vm, state, "peer") ?? SLOT_NULL
+            if val_is_obj(peer) {
+                let link = thr_wm_get(mut vm, "thr links", peer)
+                if val_is_obj(link) { lk_drain(mut vm, link) }
+            }
+            let waiting = js_own(mut vm, state, "waiting") ?? return SLOT_UNDEF
+            let next = array_shift(mut vm, waiting)
+            if val_is_undef(next) { return SLOT_UNDEF }
+            let out = js_object(mut vm)
+            lib_put(mut vm, out, "message", js_own(mut vm, next, "data") ?? SLOT_UNDEF)
+            val_obj(out)
+        }
+        THR_JOIN => {
+            let around = js_kept(mut vm, "thr around")
+            omap_set(mut vm.heap.maps[vm.heap.objs[val_as_id(around)].payload.to_u64()], vm.strs, vm.heap, first, SLOT_TRUE)
+            SLOT_UNDEF
+        }
+        THR_PART => {
+            let around = js_kept(mut vm, "thr around")
+            let _ = omap_delete(mut vm.heap.maps[vm.heap.objs[val_as_id(around)].payload.to_u64()], vm.strs, vm.heap, first)
+            SLOT_UNDEF
+        }
+        THR_CAST => { thr_cast(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2)); SLOT_UNDEF }
+        THR_CAST_HEAR => bc_hear(mut vm, first, bi_core_arg(args, 1))
+        THR_BC_NEW => bc_new(mut vm, args, is_new)
+        THR_BC_HEAR => bc_hear(mut vm, this_val, first)
+        THR_BC_POST => {
+            let at = js_this(mut vm, this_val, CLASS_BROADCAST_CHANNEL) ?? return SLOT_UNDEF
+            if args.is_empty() { return lib_fail(mut vm, "ERR_MISSING_ARGS", [js_text(mut vm, "message")]) }
+            if js_field(vm, at, BC_CLOSED) == SLOT_TRUE {
+                vm_throw(mut vm, js_dom_error(mut vm, "InvalidStateError", "BroadcastChannel is closed."))
+                return SLOT_UNDEF
+            }
+            let (cloned, _) = clone_for(mut vm, first, [], SLOT_UNDEF) ?? return SLOT_UNDEF
+            thr_cast(mut vm, js_field(vm, at, BC_NAME), cloned, this_val)
+            SLOT_UNDEF
+        }
+        THR_BC_CLOSE => {
+            let at = js_this(mut vm, this_val, CLASS_BROADCAST_CHANNEL) ?? return SLOT_UNDEF
+            js_set_field(mut vm, at, BC_CLOSED, SLOT_TRUE)
+            let name = js_field(vm, at, BC_NAME)
+            let channels = js_kept(mut vm, "thr channels")
+            let cat = vm.heap.objs[val_as_id(channels)].payload.to_u64()
+            if omap_get(vm.heap.maps[cat], vm.strs, vm.heap, name) is .Some(set_slot) {
+                let sat = vm.heap.objs[val_as_id(set_slot)].payload.to_u64()
+                let _ = omap_delete(mut vm.heap.maps[sat], vm.strs, vm.heap, this_val)
+            }
+            SLOT_UNDEF
+        }
+        THR_BC_SELF => this_val
+        THR_BC_NAME => js_field(vm, js_this(mut vm, this_val, CLASS_BROADCAST_CHANNEL) ?? return SLOT_UNDEF, BC_NAME)
+        THR_BEGIN => {
+            let _ = host_ask(mut vm, "process", SLOT_NULL, "endWithParent", [])
+            let link = lk_new(mut vm, first, true)
+            let port = lk_port(mut vm, link, 1.0)
+            let holder = js_object(mut vm)
+            lib_put(mut vm, holder, "beginning", SLOT_UNDEF)
+            let on_said = js_closure(mut vm, "", thr_data(THR_BEGIN_SAID, 0), [val_obj(holder), link], 1u8)
+            let on_end = bi_core_new_native(mut vm, "", BI_LIB, thr_data(THR_BEGIN_END, 0), 0u8, false)
+            let _ = js_set(mut vm, link, "onsaid", on_said)
+            let _ = js_set(mut vm, link, "onend", on_end)
+            while val_is_undef(js_own(mut vm, val_obj(holder), "beginning") ?? SLOT_UNDEF) {
+                let fd = val_as_num(js_field(vm, listener_at(vm, link), LK_FD)).to_i32()
+                let pair = js_array(mut vm, [val_int(fd), SLOT_FALSE])
+                let _ = host_ask(mut vm, "process", SLOT_NULL, "waitFor", [js_array(mut vm, [pair]), val_int(0)])
+                if !lk_pump(mut vm, link) { break }
+            }
+            let beg = js_own(mut vm, val_obj(holder), "beginning") ?? SLOT_UNDEF
+            let around = js_kept(mut vm, "thr around")
+            omap_set(mut vm.heap.maps[vm.heap.objs[val_as_id(around)].payload.to_u64()], vm.strs, vm.heap, link, SLOT_TRUE)
+            js_set_field(mut vm, listener_at(vm, link), LK_READS, SLOT_TRUE)
+            lk_update(mut vm, link)
+            let here = js_kept(mut vm, "thr here")
+            let _ = js_set(mut vm, here, "link", link)
+            let _ = js_set(mut vm, here, "port", port)
+            let _ = js_set(mut vm, here, "workerData", js_get(mut vm, beg, "workerData") ?? SLOT_NULL)
+            let _ = js_set(mut vm, here, "id", js_get(mut vm, beg, "id") ?? val_int(0))
+            let _ = js_set(mut vm, here, "name", js_get(mut vm, beg, "name") ?? js_text(mut vm, ""))
+            let _ = js_set(mut vm, here, "shared", js_get(mut vm, beg, "shared") ?? val_obj(heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32())))
+            let online = js_object(mut vm)
+            lib_put(mut vm, online, "type", js_text(mut vm, "online"))
+            let msg = js_object(mut vm)
+            lib_put(mut vm, msg, "data", val_obj(online))
+            lib_put(mut vm, msg, "ports", js_array(mut vm, []))
+            let _ = lk_send(mut vm, link, 0.0, val_obj(msg))
+            beg
+        }
+        THR_BEGIN_SAID => {
+            let said = bi_core_arg(args, 2)
+            let t = lib_text(vm, js_get(mut vm, said, "type") ?? SLOT_UNDEF)
+            if t == "start" { let _ = js_set(mut vm, first, "beginning", said) }
+            else if t == "cast" { thr_cast(mut vm, js_get(mut vm, said, "name") ?? SLOT_UNDEF, js_get(mut vm, said, "data") ?? SLOT_UNDEF, bi_core_arg(args, 1)) }
+            SLOT_UNDEF
+        }
+        THR_BEGIN_END => { let _ = proc_sys_call(mut vm, "exit", [val_int(1)]); SLOT_UNDEF }
+        THR_FAIL => {
+            let here = js_kept(mut vm, "thr here")
+            let link = js_own(mut vm, here, "link") ?? SLOT_NULL
+            let stack = if val_is_obj(first) && clone_is_error(vm, first) { js_to_text(mut vm, js_get(mut vm, first, "stack") ?? SLOT_UNDEF) ?? "" } else { "" }
+            let stack_slot = if stack == "" { SLOT_UNDEF } else { js_text(mut vm, stack) }
+            let said = js_object(mut vm)
+            lib_put(mut vm, said, "type", js_text(mut vm, "error"))
+            lib_put(mut vm, said, "error", first)
+            lib_put(mut vm, said, "stack", stack_slot)
+            let msg = js_object(mut vm)
+            lib_put(mut vm, msg, "data", val_obj(said))
+            lib_put(mut vm, msg, "ports", js_array(mut vm, []))
+            if !lk_send(mut vm, link, 0.0, val_obj(msg)) {
+                let _ = js_catch(mut vm)
+                let fallback_msg = if val_is_obj(first) && clone_is_error(vm, first) { js_to_text(mut vm, js_get(mut vm, first, "message") ?? SLOT_UNDEF) ?? "" } else { js_to_text(mut vm, first) ?? "" }
+                let err = val_obj(error_make(mut vm, vm.protos.error_proto, fallback_msg, "Error"))
+                let said2 = js_object(mut vm)
+                lib_put(mut vm, said2, "type", js_text(mut vm, "error"))
+                lib_put(mut vm, said2, "error", err)
+                lib_put(mut vm, said2, "stack", stack_slot)
+                let msg2 = js_object(mut vm)
+                lib_put(mut vm, msg2, "data", val_obj(said2))
+                lib_put(mut vm, msg2, "ports", js_array(mut vm, []))
+                let _ = lk_send(mut vm, link, 0.0, val_obj(msg2))
+            }
+            SLOT_UNDEF
+        }
+        THR_TURN => { let _ = js_host_call(mut vm, "later", [first]); SLOT_UNDEF }
+        _ => SLOT_UNDEF
+    }
+}

@@ -1,0 +1,174 @@
+/// The three standard streams of a process, made lazily on first access, and terminal color helpers.
+namespace ps
+
+// Ops 120..139 inside LIB_PROCESS.
+priv const STDIO_COLOR_DEPTH: i64 = 120
+priv const STDIO_HAS_COLORS: i64 = 121
+priv const STDIO_GET_STREAM: i64 = 122
+priv const STDIO_WRITE: i64 = 123
+priv const STDIO_NOOP: i64 = 124
+priv const STDIO_DESTROY: i64 = 125
+priv const STDIO_WIN_SIZE: i64 = 126
+priv const STDIO_PAUSE: i64 = 127
+priv const STDIO_SET_RAW: i64 = 128
+
+priv fn lib_stdio_open(mut vm: Vm, host: Slot) -> Slot needs { Js } {
+    if val_is_obj(host) { js_keep(mut vm, "stdio host", host) }
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    lib_put_function(mut vm, out, "getColorDepth", proc_data(STDIO_COLOR_DEPTH, 0), 1u8)
+    lib_put_function(mut vm, out, "hasColors", proc_data(STDIO_HAS_COLORS, 0), 2u8)
+    let cache = js_object(mut vm)
+    for (name, fd) in [("stdin", 0i64), ("stdout", 1), ("stderr", 2)] {
+        let getter = js_closure(mut vm, name, proc_data(STDIO_GET_STREAM, fd), [val_obj(cache)], 0u8)
+        let pair = heap_alloc_accessor(mut vm.heap, getter, SLOT_UNDEF)
+        let key = js_key(mut vm, name)
+        obj_define_prop(mut vm.heap, out, key, false, Slot { raw: pair.to_u64() }, PROP_ACCESSOR | PROP_ENUM)
+    }
+    val_obj(out)
+}
+
+priv fn stdio_is_tty(mut vm: Vm, fd: i64) -> bool needs { Js } {
+    let host = js_kept(mut vm, "stdio host")
+    let file_fn = js_own(mut vm, host, "file") ?? return false
+    let ans = js_call(mut vm, file_fn, SLOT_UNDEF, [SLOT_NULL, js_text(mut vm, "isTerminal"), val_num(fd.to_f64())]) ?? return false
+    ans == SLOT_TRUE
+}
+
+priv fn stdio_lower_starts(text: str, prefixes: Vec<str>) -> bool {
+    let low = bi_web_lower_ascii(text)
+    for p in prefixes { if low.starts_with(p) { return true } }
+    false
+}
+
+priv fn stdio_color_depth(mut vm: Vm, env_in: Slot) -> Slot needs { Js } {
+    let env = if val_is_undef(env_in) {
+        let proc = vm_global_prop(mut vm, js_key(mut vm, "process")) ?? SLOT_UNDEF
+        js_get(mut vm, proc, "env") ?? return SLOT_UNDEF
+    } else { env_in }
+    let forced = js_get(mut vm, env, "FORCE_COLOR") ?? return SLOT_UNDEF
+    if !val_is_undef(forced) {
+        let f = lib_text(vm, forced)
+        let depth = match f { "" => 4i32, "1" => 4, "true" => 4, "2" => 8, "3" => 24, _ => 1 }
+        return val_int(depth)
+    }
+    let disable = js_get(mut vm, env, "NODE_DISABLE_COLORS") ?? return SLOT_UNDEF
+    let no_color = js_get(mut vm, env, "NO_COLOR") ?? return SLOT_UNDEF
+    let term_v = js_get(mut vm, env, "TERM") ?? return SLOT_UNDEF
+    let term = lib_text(vm, term_v)
+    if ops_truthy(vm, disable) || ops_truthy(vm, no_color) || term == "dumb" { return val_int(1) }
+    let tmux = js_get(mut vm, env, "TMUX") ?? return SLOT_UNDEF
+    let colorterm_v = js_get(mut vm, env, "COLORTERM") ?? return SLOT_UNDEF
+    let colorterm = lib_text(vm, colorterm_v)
+    let tp_v = js_get(mut vm, env, "TERM_PROGRAM") ?? return SLOT_UNDEF
+    if ops_truthy(vm, tmux) || colorterm == "truecolor" || colorterm == "24bit"
+        || stdio_lower_starts(lib_text(vm, tp_v), ["iterm", "ghostty", "wezterm", "vscode"]) {
+        return val_int(24)
+    }
+    let tlow = bi_web_lower_ascii(term)
+    if tlow.ends_with("-256") || tlow.ends_with("-256color") { return val_int(8) }
+    if ops_truthy(vm, colorterm_v)
+        || stdio_lower_starts(term, ["screen", "xterm", "vt100", "vt220", "rxvt", "color", "ansi", "cygwin", "linux"]) {
+        return val_int(4)
+    }
+    val_int(1)
+}
+
+priv fn stdio_has_colors(mut vm: Vm, count_in: Slot, env_in: Slot) -> Slot needs { Js } {
+    if !val_is_null(count_in) && val_is_obj(count_in) {
+        return stdio_has_colors(mut vm, val_int(16), count_in)
+    }
+    let count = if val_is_undef(count_in) { 16.0 } else { ops_to_number(mut vm, count_in) ?? return SLOT_UNDEF }
+    let depth = val_as_num(stdio_color_depth(mut vm, env_in))
+    let max_colors = 1.0f64
+    let i = 0i32
+    while i < depth.to_i32() { max_colors = max_colors * 2.0; i += 1 }
+    val_bool(max_colors >= count)
+}
+
+priv fn stdio_make_output(mut vm: Vm, fd: i64) -> Slot needs { Js } {
+    let host = js_kept(mut vm, "stdio host")
+    let writable_ctor = js_own(mut vm, host, "Writable") ?? return SLOT_UNDEF
+    let opts = js_object(mut vm)
+    lib_put(mut vm, opts, "decodeStrings", SLOT_TRUE)
+    let write_fn = bi_core_new_native(mut vm, "write", BI_LIB, proc_data(STDIO_WRITE, fd), 3u8, false)
+    lib_put(mut vm, opts, "write", write_fn)
+    let stream = vm_construct(mut vm, writable_ctor, [val_obj(opts)]) ?? return SLOT_UNDEF
+    vm_hold(mut vm, stream)
+    let id = val_as_id(stream)
+    lib_put(mut vm, id, "fd", val_num(fd.to_f64()))
+    lib_put(mut vm, id, "_type", js_text(mut vm, "fs"))
+    lib_put_function(mut vm, id, "destroySoon", proc_data(STDIO_NOOP, 0), 0u8)
+    lib_put_function(mut vm, id, "_destroy", proc_data(STDIO_DESTROY, 0), 2u8)
+    if stdio_is_tty(mut vm, fd) {
+        lib_put(mut vm, id, "isTTY", SLOT_TRUE)
+        lib_put(mut vm, id, "columns", val_int(80))
+        lib_put(mut vm, id, "rows", val_int(24))
+        lib_put_function(mut vm, id, "getColorDepth", proc_data(STDIO_COLOR_DEPTH, 0), 1u8)
+        lib_put_function(mut vm, id, "hasColors", proc_data(STDIO_HAS_COLORS, 0), 2u8)
+        lib_put_function(mut vm, id, "getWindowSize", proc_data(STDIO_WIN_SIZE, 0), 0u8)
+    }
+    stream
+}
+
+priv fn stdio_make_input(mut vm: Vm) -> Slot needs { Js } {
+    let stream = proc_make_socket(mut vm, val_int(0), true, false, false)
+    if vm.has_exception { return SLOT_UNDEF }
+    vm_hold(mut vm, stream)
+    let on_pause = js_closure(mut vm, "", proc_data(STDIO_PAUSE, 0), [stream], 0u8)
+    let _ = js_call_method(mut vm, stream, "on", [js_text(mut vm, "pause"), on_pause])
+    let id = val_as_id(stream)
+    lib_put(mut vm, id, "fd", val_int(0))
+    if stdio_is_tty(mut vm, 0) {
+        lib_put(mut vm, id, "isTTY", SLOT_TRUE)
+        lib_put(mut vm, id, "isRaw", SLOT_FALSE)
+        let set_raw = js_closure(mut vm, "setRawMode", proc_data(STDIO_SET_RAW, 0), [stream], 1u8)
+        lib_put(mut vm, id, "setRawMode", set_raw)
+    }
+    stream
+}
+
+priv fn lib_stdio(mut vm: Vm, op: i64, detail: i64, _this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    match op {
+        STDIO_COLOR_DEPTH => stdio_color_depth(mut vm, first)
+        STDIO_HAS_COLORS => stdio_has_colors(mut vm, first, bi_core_arg(args, 1))
+        STDIO_GET_STREAM => {
+            let key = if detail == 0 { "stdin" } else if detail == 1 { "stdout" } else { "stderr" }
+            if js_own(mut vm, first, key) is .Some(cached) { return cached }
+            let made = if detail == 0 { stdio_make_input(mut vm) } else { stdio_make_output(mut vm, detail) }
+            if vm.has_exception { return SLOT_UNDEF }
+            lib_put(mut vm, val_as_id(first), key, made)
+            made
+        }
+        STDIO_WRITE => {
+            let done = bi_core_arg(args, 2)
+            let host = js_kept(mut vm, "stdio host")
+            let file_fn = js_own(mut vm, host, "file") ?? return SLOT_UNDEF
+            let ans = js_call(mut vm, file_fn, SLOT_UNDEF, [first, js_text(mut vm, "writeFile"), val_num(detail.to_f64())]) ?? return SLOT_UNDEF
+            let err = if host_refused(mut vm, ans) is .Some(code) {
+                let id = error_make(mut vm, vm.protos.error_proto, "${code}: write", "Error")
+                lib_put(mut vm, id, "code", js_text(mut vm, code))
+                lib_put(mut vm, id, "syscall", js_text(mut vm, "write"))
+                val_obj(id)
+            } else { SLOT_NULL }
+            let _ = js_call(mut vm, done, SLOT_UNDEF, [err])
+            SLOT_UNDEF
+        }
+        STDIO_DESTROY => {
+            let done = bi_core_arg(args, 1)
+            let _ = js_call(mut vm, done, SLOT_UNDEF, [])
+            SLOT_UNDEF
+        }
+        STDIO_WIN_SIZE => js_array(mut vm, [val_int(80), val_int(24)])
+        STDIO_PAUSE => {
+            let h = js_get(mut vm, first, "_handle") ?? SLOT_UNDEF
+            if val_is_obj(h) { let _ = js_call_method(mut vm, h, "readStop", []) }
+            let rs = js_get(mut vm, first, "_readableState") ?? SLOT_UNDEF
+            if val_is_obj(rs) { let _ = js_set(mut vm, rs, "reading", SLOT_FALSE) }
+            SLOT_UNDEF
+        }
+        STDIO_SET_RAW => first
+        _ => SLOT_UNDEF
+    }
+}

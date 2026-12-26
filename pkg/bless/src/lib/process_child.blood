@@ -1,0 +1,480 @@
+/// `node:internal/child_process`: `ChildProcess` (old-style constructor over `EventEmitter`), `getValidStdio`, `stdioStringToArray`, `spawnSync`.
+namespace ps
+
+// Ops 50..79 inside LIB_PROCESS.
+priv const ICP_NEW: i64 = 50
+priv const ICP_SPAWN: i64 = 51
+priv const ICP_KILL: i64 = 52
+priv const ICP_DISPOSE: i64 = 53
+priv const ICP_REF: i64 = 54
+priv const ICP_UNREF: i64 = 55
+priv const ICP_ON_EXIT: i64 = 56
+priv const ICP_FLUSH_STDIO: i64 = 57
+priv const ICP_MAYBE_CLOSE: i64 = 58
+priv const ICP_ON_ERROR_NT: i64 = 59
+priv const ICP_ON_SPAWN_NT: i64 = 60
+priv const ICP_STDIO_ARR: i64 = 61
+priv const ICP_VALID_STDIO: i64 = 62
+priv const ICP_SPAWN_SYNC: i64 = 63
+
+priv fn lib_child_process_open(mut vm: Vm, host: Slot) -> Slot needs { Js } {
+    if val_is_obj(host) { js_keep(mut vm, "host", host) }
+    let _ = proc_ensure_class(mut vm)
+    let ee = js_own(mut vm, host, "EventEmitter") ?? SLOT_UNDEF
+    let out = js_object(mut vm)
+    let _ = ch_install(mut vm, out, ee)
+
+    // ChildProcess is an old-style constructor so packages can do `ChildProcess.call(this)`.
+    let ctor = bi_core_new_native(mut vm, "ChildProcess", BI_LIB, proc_data(ICP_NEW, 0), 0u8, true)
+    let ee_proto = js_own(mut vm, ee, "prototype") ?? SLOT_UNDEF
+    let proto = bi_core_new_object(mut vm, if val_is_obj(ee_proto) { val_as_id(ee_proto).to_i32() } else { vm.protos.object_proto.to_i32() })
+    if val_is_obj(ee) { vm.heap.objs[val_as_id(ctor)].proto = val_as_id(ee).to_i32() }
+    obj_define_prop(mut vm.heap, val_as_id(ctor), ATOM_PROTOTYPE, false, val_obj(proto), PROP_FIXED)
+    obj_define_prop(mut vm.heap, proto, ATOM_CONSTRUCTOR, false, ctor, PROP_HIDDEN)
+    js_keep(mut vm, "class ${CLASS_CHILD_PROCESS}", val_obj(proto))
+
+    for (name, op, len) in [
+        ("spawn", ICP_SPAWN, 1u8), ("kill", ICP_KILL, 1u8), ("ref", ICP_REF, 0u8), ("unref", ICP_UNREF, 0u8),
+    ] { js_method(mut vm, proto, name, proc_data(op, 0), len, true) }
+    let dispose = bi_core_new_native(mut vm, "[Symbol.dispose]", BI_LIB, proc_data(ICP_DISPOSE, 0), 0u8, false)
+    obj_define_prop(mut vm.heap, proto, SYM_DISPOSE, true, dispose, PROP_DEFAULT)
+
+    lib_put(mut vm, out, "ChildProcess", ctor)
+    lib_put_function(mut vm, out, "stdioStringToArray", proc_data(ICP_STDIO_ARR, 0), 2u8)
+    lib_put_function(mut vm, out, "getValidStdio", proc_data(ICP_VALID_STDIO, 0), 2u8)
+    lib_put_function(mut vm, out, "spawnSync", proc_data(ICP_SPAWN_SYNC, 0), 1u8)
+    val_obj(out)
+}
+
+priv fn icp_new(mut vm: Vm, this_val: Slot, is_new: bool) -> Slot needs { Js } {
+    let nt = ops_take_new_target(mut vm)
+    let proto_slot = js_kept(mut vm, "class ${CLASS_CHILD_PROCESS}")
+    let proto = if val_is_obj(proto_slot) { val_as_id(proto_slot) } else { vm.protos.object_proto }
+    let child = if is_new {
+        let p = ops_over_target_proto(mut vm, nt, proto) ?? return SLOT_UNDEF
+        val_obj(bi_core_new_object(mut vm, p.to_i32()))
+    } else if val_is_obj(this_val) {
+        this_val
+    } else {
+        val_obj(bi_core_new_object(mut vm, proto.to_i32()))
+    }
+    vm_hold(mut vm, child)
+    let ee = js_own(mut vm, js_kept(mut vm, "host"), "EventEmitter") ?? SLOT_UNDEF
+    let _ = js_call(mut vm, ee, child, []) ?? return SLOT_UNDEF
+    let id = val_as_id(child)
+    lib_put(mut vm, id, "_closesNeeded", val_int(1))
+    lib_put(mut vm, id, "_closesGot", val_int(0))
+    lib_put(mut vm, id, "connected", SLOT_FALSE)
+    lib_put(mut vm, id, "signalCode", SLOT_NULL)
+    lib_put(mut vm, id, "exitCode", SLOT_NULL)
+    lib_put(mut vm, id, "killed", SLOT_FALSE)
+    lib_put(mut vm, id, "spawnfile", SLOT_NULL)
+    let handle = js_new(mut vm, CLASS_PROCESS, false, [SLOT_UNDEF, SLOT_NULL, SLOT_TRUE]) ?? return SLOT_UNDEF
+    lib_put(mut vm, val_as_id(handle), "pid", SLOT_UNDEF)
+    let onexit = js_closure(mut vm, "", proc_data(ICP_ON_EXIT, 0), [child], 2u8)
+    lib_put(mut vm, val_as_id(handle), "onexit", onexit)
+    lib_put(mut vm, id, "_handle", handle)
+    let dc = js_own(mut vm, js_kept(mut vm, "host"), "childProcessChannel") ?? SLOT_UNDEF
+    if val_is_obj(dc) && ops_truthy(vm, js_get(mut vm, dc, "hasSubscribers") ?? SLOT_FALSE) {
+        let info = js_object(mut vm)
+        lib_put(mut vm, info, "process", child)
+        let _ = js_call_method(mut vm, dc, "publish", [val_obj(info)])
+    }
+    child
+}
+
+priv fn ops_over_target_proto(mut vm: Vm, nt: Slot, fallback: u32) -> Option<u32> needs { Js } {
+    if !val_is_obj(nt) { return .Some(fallback) }
+    let p = js_get(mut vm, nt, "prototype")?
+    .Some(if val_is_obj(p) { val_as_id(p) } else { fallback })
+}
+
+priv fn icp_on_exit(mut vm: Vm, child: Slot, exit_code: Slot, signal_code: Slot) -> Slot needs { Js } {
+    if ops_truthy(vm, signal_code) {
+        let _ = js_set(mut vm, child, "signalCode", signal_code)
+    } else {
+        let _ = js_set(mut vm, child, "exitCode", exit_code)
+    }
+    let stdin = js_get(mut vm, child, "stdin") ?? return SLOT_UNDEF
+    if ops_truthy(vm, stdin) { let _ = js_call_method(mut vm, stdin, "destroy", []) }
+    let handle = js_get(mut vm, child, "_handle") ?? return SLOT_UNDEF
+    if val_is_obj(handle) { let _ = js_call_method(mut vm, handle, "close", []) }
+    let _ = js_set(mut vm, child, "_handle", SLOT_NULL)
+
+    let code_num = if val_is_num(exit_code) { val_as_num(exit_code) } else { 0.0 }
+    if code_num < 0.0 {
+        let sf = js_get(mut vm, child, "spawnfile") ?? SLOT_UNDEF
+        let syscall = if ops_truthy(vm, sf) { "spawn ${lib_text(vm, sf)}" } else { "spawn" }
+        let err = errno_error(mut vm, [exit_code, js_text(mut vm, syscall)])
+        if vm.has_exception { return SLOT_UNDEF }
+        if ops_truthy(vm, sf) { lib_put(mut vm, val_as_id(err), "path", sf) }
+        let sa = js_get(mut vm, child, "spawnargs") ?? SLOT_UNDEF
+        let sliced = if val_is_obj(sa) { js_call_method(mut vm, sa, "slice", [val_int(1)]) ?? js_array(mut vm, []) } else { js_array(mut vm, []) }
+        lib_put(mut vm, val_as_id(err), "spawnargs", sliced)
+        let _ = js_emit(mut vm, child, "error", [err])
+    } else {
+        let ec = js_get(mut vm, child, "exitCode") ?? SLOT_NULL
+        let sc = js_get(mut vm, child, "signalCode") ?? SLOT_NULL
+        let _ = js_emit(mut vm, child, "exit", [ec, sc])
+    }
+    let flush = js_closure(mut vm, "", proc_data(ICP_FLUSH_STDIO, 0), [child], 0u8)
+    let _ = js_host_call(mut vm, "nextTick", [flush])
+    icp_maybe_close(mut vm, child)
+    SLOT_UNDEF
+}
+
+priv fn icp_maybe_close(mut vm: Vm, child: Slot) needs { Js } {
+    let got = val_as_num(js_get(mut vm, child, "_closesGot") ?? return).to_i32() + 1
+    let _ = js_set(mut vm, child, "_closesGot", val_int(got))
+    let needed = val_as_num(js_get(mut vm, child, "_closesNeeded") ?? return).to_i32()
+    if got == needed {
+        let ec = js_get(mut vm, child, "exitCode") ?? SLOT_NULL
+        let sc = js_get(mut vm, child, "signalCode") ?? SLOT_NULL
+        let _ = js_emit(mut vm, child, "close", [ec, sc])
+    }
+}
+
+priv fn icp_flush_stdio(mut vm: Vm, child: Slot) needs { Js } {
+    let stdio = js_get(mut vm, child, "stdio") ?? return
+    if val_is_nullish(stdio) { return }
+    let list = js_list(mut vm, stdio) ?? return
+    let k_used = ch_sym(mut vm, "kIsUsedAsStdio")
+    for stream in list {
+        if !ops_truthy(vm, stream) { continue }
+        let readable = js_get(mut vm, stream, "readable") ?? return
+        if !ops_truthy(vm, readable) { continue }
+        let used = js_get_key(mut vm, stream, k_used, true) ?? return
+        if ops_truthy(vm, used) { continue }
+        let _ = js_call_method(mut vm, stream, "resume", [])
+    }
+}
+
+priv fn icp_stdio_str_to_arr(mut vm: Vm, stdio: Slot, channel: Slot) -> Slot needs { Js } {
+    let kind = lib_text(vm, stdio)
+    if kind != "ignore" && kind != "overlapped" && kind != "pipe" && kind != "inherit" {
+        return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [js_text(mut vm, "stdio"), stdio])
+    }
+    let out: Vec<Slot> = if kind == "inherit" {
+        [val_int(0), val_int(1), val_int(2)]
+    } else {
+        [stdio, stdio, stdio]
+    }
+    if ops_truthy(vm, channel) { out.push(channel) }
+    js_array(mut vm, out)
+}
+
+priv fn icp_cleanup_acc(mut vm: Vm, acc: Vec<Slot>) needs { Js } {
+    for entry in acc {
+        let kind = lib_text(vm, js_own(mut vm, entry, "type") ?? SLOT_UNDEF)
+        if kind == "pipe" || kind == "ipc" {
+            let h = js_own(mut vm, entry, "handle") ?? SLOT_UNDEF
+            if val_is_obj(h) { let _ = js_call_method(mut vm, h, "close", []) }
+        }
+    }
+}
+
+priv fn icp_valid_stdio(mut vm: Vm, stdio_in: Slot, sync: bool) -> Slot needs { Js } {
+    let raw = stdio_in
+    if val_is_str(raw) {
+        raw = icp_stdio_str_to_arr(mut vm, raw, SLOT_UNDEF)
+        if vm.has_exception { return SLOT_UNDEF }
+    } else if !bi_arr_is_array(vm, raw) {
+        return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [js_text(mut vm, "stdio"), raw])
+    }
+    let items = js_list(mut vm, raw) ?? return SLOT_UNDEF
+    while items.len() < 3 { items.push(SLOT_UNDEF) }
+
+    let acc: Vec<Slot> = []
+    let ipc = SLOT_UNDEF
+    let ipc_fd = SLOT_UNDEF
+    for i in 0..items.len() {
+        let s = if val_is_nullish(items[i]) { js_text(mut vm, if i < 3 { "pipe" } else { "ignore" }) } else { items[i] }
+        let s_str = lib_text(vm, s)
+        let entry = js_object(mut vm)
+        if val_is_str(s) && s_str == "ignore" {
+            lib_put(mut vm, entry, "type", js_text(mut vm, "ignore"))
+            acc.push(val_obj(entry))
+        } else if (val_is_str(s) && (s_str == "pipe" || s_str == "overlapped")) || (val_is_num(s) && val_as_num(s) < 0.0) {
+            lib_put(mut vm, entry, "type", js_text(mut vm, if s_str == "overlapped" { "overlapped" } else { "pipe" }))
+            lib_put(mut vm, entry, "readable", val_bool(i == 0))
+            lib_put(mut vm, entry, "writable", val_bool(i != 0))
+            if !sync {
+                let h = ch_new(mut vm, true)
+                if vm.has_exception { icp_cleanup_acc(mut vm, acc); return SLOT_UNDEF }
+                lib_put(mut vm, entry, "handle", h)
+            }
+            acc.push(val_obj(entry))
+        } else if val_is_str(s) && s_str == "ipc" {
+            if sync || !val_is_undef(ipc) {
+                icp_cleanup_acc(mut vm, acc)
+                return lib_fail(mut vm, if sync { "ERR_IPC_SYNC_FORK" } else { "ERR_IPC_ONE_PIPE" }, [])
+            }
+            ipc = ch_new(mut vm, true)
+            if vm.has_exception { icp_cleanup_acc(mut vm, acc); return SLOT_UNDEF }
+            ipc_fd = val_num(i.to_f64())
+            lib_put(mut vm, entry, "type", js_text(mut vm, "pipe"))
+            lib_put(mut vm, entry, "handle", ipc)
+            lib_put(mut vm, entry, "ipc", SLOT_TRUE)
+            acc.push(val_obj(entry))
+        } else if val_is_str(s) && s_str == "inherit" {
+            lib_put(mut vm, entry, "type", js_text(mut vm, "inherit"))
+            lib_put(mut vm, entry, "fd", val_num(i.to_f64()))
+            acc.push(val_obj(entry))
+        } else if val_is_num(s) || (val_is_obj(s) && val_is_num(js_get(mut vm, s, "fd") ?? SLOT_UNDEF)) {
+            let fd = if val_is_num(s) { s } else { js_get(mut vm, s, "fd") ?? return SLOT_UNDEF }
+            lib_put(mut vm, entry, "type", js_text(mut vm, "fd"))
+            lib_put(mut vm, entry, "fd", fd)
+            acc.push(val_obj(entry))
+        } else if icp_is_wrap(mut vm, s) {
+            let h = if icp_is_handle(vm, s) { s } else { js_get(mut vm, s, "_handle") ?? return SLOT_UNDEF }
+            lib_put(mut vm, entry, "type", js_text(mut vm, "wrap"))
+            lib_put(mut vm, entry, "handle", h)
+            lib_put(mut vm, entry, "_stdio", s)
+            acc.push(val_obj(entry))
+        } else if (val_is_obj(s) && bi_typed_view_of(vm, val_as_id(s)) is .Some(_)) || val_is_str(s) {
+            if !sync {
+                icp_cleanup_acc(mut vm, acc)
+                let shown = js_call_method(mut vm, js_kept(mut vm, "host"), "inspect", [s]) ?? js_text(mut vm, "")
+                return lib_fail(mut vm, "ERR_INVALID_SYNC_FORK_INPUT", [shown])
+            }
+            acc.push(val_obj(entry))
+        } else {
+            icp_cleanup_acc(mut vm, acc)
+            return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [js_text(mut vm, "stdio"), s])
+        }
+    }
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "stdio", js_array(mut vm, acc))
+    lib_put(mut vm, out, "ipc", ipc)
+    lib_put(mut vm, out, "ipcFd", ipc_fd)
+    val_obj(out)
+}
+
+priv fn icp_is_handle(vm: Vm, v: Slot) -> bool {
+    js_record(vm, v, CLASS_IPC_CHANNEL) is .Some(_) || js_record(vm, v, CLASS_HANDLE) is .Some(_)
+}
+
+priv fn icp_is_wrap(mut vm: Vm, s: Slot) -> bool needs { Js } {
+    if !val_is_obj(s) { return false }
+    if icp_is_handle(vm, s) { return true }
+    let h = js_get(mut vm, s, "_handle") ?? return false
+    icp_is_handle(vm, h)
+}
+
+priv fn icp_spawn(mut vm: Vm, child: Slot, options: Slot) -> Slot needs { Js } {
+    let _ = error_check(mut vm, "validateObject", [options, js_text(mut vm, "options")])
+    if vm.has_exception { return SLOT_UNDEF }
+    let stdio_in = js_get(mut vm, options, "stdio") ?? return SLOT_UNDEF
+    let valid = icp_valid_stdio(mut vm, if ops_truthy(vm, stdio_in) { stdio_in } else { js_text(mut vm, "pipe") }, false)
+    if vm.has_exception { return SLOT_UNDEF }
+    let ipc = js_own(mut vm, valid, "ipc") ?? SLOT_UNDEF
+    let ipc_fd = js_own(mut vm, valid, "ipcFd") ?? SLOT_UNDEF
+    let stdio = js_own(mut vm, valid, "stdio") ?? SLOT_UNDEF
+    if !js_set(mut vm, options, "stdio", stdio) { return SLOT_UNDEF }
+
+    let ser_in = js_get(mut vm, options, "serialization") ?? return SLOT_UNDEF
+    let allowed = js_array(mut vm, [SLOT_UNDEF, js_text(mut vm, "json"), js_text(mut vm, "advanced")])
+    let _ = error_check(mut vm, "validateOneOf", [ser_in, js_text(mut vm, "options.serialization"), allowed])
+    if vm.has_exception { return SLOT_UNDEF }
+    let ser = if ops_truthy(vm, ser_in) { lib_text(vm, ser_in) } else { "json" }
+
+    if !val_is_undef(ipc) {
+        let env_pairs = js_get(mut vm, options, "envPairs") ?? return SLOT_UNDEF
+        if val_is_undef(env_pairs) {
+            env_pairs = js_array(mut vm, [])
+            if !js_set(mut vm, options, "envPairs", env_pairs) { return SLOT_UNDEF }
+        } else {
+            let _ = error_check(mut vm, "validateArray", [env_pairs, js_text(mut vm, "options.envPairs")])
+            if vm.has_exception { return SLOT_UNDEF }
+        }
+        let fd_str = val_f64_to_str(val_as_num(ipc_fd))
+        let _ = js_call_method(mut vm, env_pairs, "push", [js_text(mut vm, "NODE_CHANNEL_FD=${fd_str}")])
+        let _ = js_call_method(mut vm, env_pairs, "push", [js_text(mut vm, "NODE_CHANNEL_SERIALIZATION_MODE=${ser}")])
+    }
+    let file = js_get(mut vm, options, "file") ?? return SLOT_UNDEF
+    let _ = error_check(mut vm, "validateString", [file, js_text(mut vm, "options.file")])
+    if vm.has_exception { return SLOT_UNDEF }
+    let _ = js_set(mut vm, child, "spawnfile", file)
+
+    let args_in = js_get(mut vm, options, "args") ?? return SLOT_UNDEF
+    if val_is_undef(args_in) {
+        let _ = js_set(mut vm, child, "spawnargs", js_array(mut vm, []))
+    } else {
+        let _ = error_check(mut vm, "validateArray", [args_in, js_text(mut vm, "options.args")])
+        if vm.has_exception { return SLOT_UNDEF }
+        let _ = js_set(mut vm, child, "spawnargs", args_in)
+    }
+
+    let handle = js_get(mut vm, child, "_handle") ?? return SLOT_UNDEF
+    let err_slot = js_call_method(mut vm, handle, "spawn", [options]) ?? return SLOT_UNDEF
+    let err = if val_is_num(err_slot) { val_as_num(err_slot).to_i32() } else { 0i32 }
+    let stdio_list = js_list(mut vm, stdio) ?? return SLOT_UNDEF
+
+    if err == proc_errno("EACCES") || err == proc_errno("EAGAIN") || err == proc_errno("EMFILE") || err == proc_errno("ENFILE") || err == proc_errno("ENOENT") {
+        let cb = js_closure(mut vm, "", proc_data(ICP_ON_ERROR_NT, 0), [child, err_slot], 0u8)
+        let _ = js_host_call(mut vm, "nextTick", [cb])
+        if err == proc_errno("EMFILE") || err == proc_errno("ENFILE") { return err_slot }
+    } else if err != 0 {
+        for s in stdio_list {
+            if lib_text(vm, js_own(mut vm, s, "type") ?? SLOT_UNDEF) == "pipe" {
+                let h = js_own(mut vm, s, "handle") ?? SLOT_UNDEF
+                if val_is_obj(h) { let _ = js_call_method(mut vm, h, "close", []) }
+            }
+        }
+        let _ = js_call_method(mut vm, handle, "close", [])
+        let _ = js_set(mut vm, child, "_handle", SLOT_NULL)
+        vm_throw(mut vm, errno_error(mut vm, [err_slot, js_text(mut vm, "spawn")]))
+        return SLOT_UNDEF
+    } else {
+        let cb = js_closure(mut vm, "", proc_data(ICP_ON_SPAWN_NT, 0), [child], 0u8)
+        let _ = js_host_call(mut vm, "nextTick", [cb])
+    }
+
+    let pid = js_get(mut vm, handle, "pid") ?? SLOT_UNDEF
+    let _ = js_set(mut vm, child, "pid", pid)
+    let pid_nz = val_as_num(pid) != 0.0
+    let k_used = ch_sym(mut vm, "kIsUsedAsStdio")
+    let out_stdio: Vec<Slot> = []
+    for i in 0..stdio_list.len() {
+        let s = stdio_list[i]
+        let kind = lib_text(vm, js_own(mut vm, s, "type") ?? SLOT_UNDEF)
+        if kind == "ignore" { out_stdio.push(SLOT_NULL); continue }
+        if ops_truthy(vm, js_own(mut vm, s, "ipc") ?? SLOT_FALSE) {
+            let need = val_as_num(js_get(mut vm, child, "_closesNeeded") ?? val_int(1)).to_i32()
+            let _ = js_set(mut vm, child, "_closesNeeded", val_int(need + 1))
+            out_stdio.push(SLOT_NULL)
+            continue
+        }
+        if kind == "wrap" {
+            let wh = js_own(mut vm, s, "handle") ?? SLOT_UNDEF
+            let _ = js_call_method(mut vm, wh, "readStop", [])
+            let ws = js_own(mut vm, s, "_stdio") ?? SLOT_UNDEF
+            let _ = js_call_method(mut vm, ws, "pause", [])
+            let _ = js_set(mut vm, ws, "readableFlowing", SLOT_FALSE)
+            let rs = js_get(mut vm, ws, "_readableState") ?? SLOT_UNDEF
+            if val_is_obj(rs) { let _ = js_set(mut vm, rs, "reading", SLOT_FALSE) }
+            obj_define_prop(mut vm.heap, val_as_id(ws), k_used, true, SLOT_TRUE, PROP_DEFAULT)
+            out_stdio.push(SLOT_NULL)
+            continue
+        }
+        let sh = js_own(mut vm, s, "handle") ?? SLOT_UNDEF
+        if val_is_obj(sh) {
+            let fd = if pid_nz { js_get(mut vm, sh, "fd") ?? val_int(-1) } else { val_int(-1) }
+            let sock = proc_make_socket(mut vm, fd, i != 0, i == 0 || i > 2, i != 0)
+            if vm.has_exception { return SLOT_UNDEF }
+            lib_put(mut vm, val_as_id(s), "socket", sock)
+            if i > 0 && pid_nz {
+                let need = val_as_num(js_get(mut vm, child, "_closesNeeded") ?? val_int(1)).to_i32()
+                let _ = js_set(mut vm, child, "_closesNeeded", val_int(need + 1))
+                let close_cb = js_closure(mut vm, "", proc_data(ICP_MAYBE_CLOSE, 0), [child], 0u8)
+                let _ = js_call_method(mut vm, sock, "on", [js_text(mut vm, "close"), close_cb])
+            }
+            out_stdio.push(sock)
+        } else {
+            out_stdio.push(SLOT_NULL)
+        }
+    }
+    let _ = js_set(mut vm, child, "stdin", if out_stdio.len() >= 1 && !val_is_null(out_stdio[0]) { out_stdio[0] } else { SLOT_NULL })
+    let _ = js_set(mut vm, child, "stdout", if out_stdio.len() >= 2 && !val_is_null(out_stdio[1]) { out_stdio[1] } else { SLOT_NULL })
+    let _ = js_set(mut vm, child, "stderr", if out_stdio.len() >= 3 && !val_is_null(out_stdio[2]) { out_stdio[2] } else { SLOT_NULL })
+    let _ = js_set(mut vm, child, "stdio", js_array(mut vm, out_stdio))
+    if !val_is_undef(ipc) { let _ = ch_setup(mut vm, child, ipc, js_text(mut vm, ser)) }
+    err_slot
+}
+
+priv fn icp_kill(mut vm: Vm, child: Slot, sig: Slot) -> Slot needs { Js } {
+    let signal = if val_is_num(sig) && val_as_num(sig) == 0.0 {
+        sig
+    } else {
+        let s = if val_is_undef(sig) { js_text(mut vm, "SIGTERM") } else { sig }
+        let conv = error_check(mut vm, "convertToValidSignal", [s])
+        if vm.has_exception { return SLOT_UNDEF }
+        conv
+    }
+    let handle = js_get(mut vm, child, "_handle") ?? return SLOT_UNDEF
+    if ops_truthy(vm, handle) {
+        let err_slot = js_call_method(mut vm, handle, "kill", [signal]) ?? return SLOT_UNDEF
+        let err = val_as_num(err_slot).to_i32()
+        if err == 0 { let _ = js_set(mut vm, child, "killed", SLOT_TRUE); return SLOT_TRUE }
+        if err == proc_errno("ESRCH") { return SLOT_FALSE }
+        if err == proc_errno("EINVAL") || err == proc_errno("ENOSYS") {
+            vm_throw(mut vm, errno_error(mut vm, [err_slot, js_text(mut vm, "kill")]))
+            return SLOT_UNDEF
+        }
+        let ex = errno_error(mut vm, [err_slot, js_text(mut vm, "kill")])
+        let _ = js_emit(mut vm, child, "error", [ex])
+    }
+    SLOT_FALSE
+}
+
+priv fn icp_spawn_sync(mut vm: Vm, options: Slot) -> Slot needs { Js } {
+    let result = proc_spawn_sync(mut vm, options)
+    if vm.has_exception { return SLOT_UNDEF }
+    let output = js_own(mut vm, result, "output") ?? SLOT_NULL
+    let enc = js_get(mut vm, options, "encoding") ?? return SLOT_UNDEF
+    if val_is_obj(output) && ops_truthy(vm, enc) && lib_text(vm, enc) != "buffer" {
+        let oat = vm.heap.objs[val_as_id(output)].payload.to_u64()
+        let len = vm.heap.arrays[oat].len()
+        for i in 0..len {
+            let oat2 = vm.heap.objs[val_as_id(output)].payload.to_u64()
+            let item = vm.heap.arrays[oat2][i]
+            if ops_truthy(vm, item) {
+                let s = js_call_method(mut vm, item, "toString", [enc]) ?? return SLOT_UNDEF
+                let oat3 = vm.heap.objs[val_as_id(output)].payload.to_u64()
+                vm.heap.arrays[oat3][i] = s
+            }
+        }
+    }
+    if val_is_obj(output) {
+        let _ = js_set(mut vm, result, "stdout", array_item(vm, output, 1))
+        let _ = js_set(mut vm, result, "stderr", array_item(vm, output, 2))
+    }
+    let err = js_own(mut vm, result, "error") ?? SLOT_UNDEF
+    if ops_truthy(vm, err) {
+        let file = js_get(mut vm, options, "file") ?? return SLOT_UNDEF
+        let ex = errno_error(mut vm, [err, js_text(mut vm, "spawnSync ${lib_text(vm, file)}")])
+        if vm.has_exception { return SLOT_UNDEF }
+        lib_put(mut vm, val_as_id(ex), "path", file)
+        let args = js_get(mut vm, options, "args") ?? SLOT_UNDEF
+        let sliced = if val_is_obj(args) { js_call_method(mut vm, args, "slice", [val_int(1)]) ?? js_array(mut vm, []) } else { js_array(mut vm, []) }
+        lib_put(mut vm, val_as_id(ex), "spawnargs", sliced)
+        let _ = js_set(mut vm, result, "error", ex)
+    }
+    result
+}
+
+priv fn lib_icp(mut vm: Vm, op: i64, _detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    match op {
+        ICP_NEW => icp_new(mut vm, this_val, is_new)
+        ICP_SPAWN => icp_spawn(mut vm, this_val, first)
+        ICP_KILL => icp_kill(mut vm, this_val, first)
+        ICP_DISPOSE => {
+            if !ops_truthy(vm, js_get(mut vm, this_val, "killed") ?? SLOT_FALSE) { let _ = js_call_method(mut vm, this_val, "kill", []) }
+            SLOT_UNDEF
+        }
+        ICP_REF => {
+            let h = js_get(mut vm, this_val, "_handle") ?? return SLOT_UNDEF
+            if ops_truthy(vm, h) { let _ = js_call_method(mut vm, h, "ref", []) }
+            SLOT_UNDEF
+        }
+        ICP_UNREF => {
+            let h = js_get(mut vm, this_val, "_handle") ?? return SLOT_UNDEF
+            if ops_truthy(vm, h) { let _ = js_call_method(mut vm, h, "unref", []) }
+            SLOT_UNDEF
+        }
+        ICP_ON_EXIT => icp_on_exit(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2))
+        ICP_FLUSH_STDIO => { icp_flush_stdio(mut vm, first); SLOT_UNDEF }
+        ICP_MAYBE_CLOSE => { icp_maybe_close(mut vm, first); SLOT_UNDEF }
+        ICP_ON_ERROR_NT => {
+            let h = js_get(mut vm, first, "_handle") ?? return SLOT_UNDEF
+            let onexit = if val_is_obj(h) { js_get(mut vm, h, "onexit") ?? SLOT_UNDEF } else { SLOT_UNDEF }
+            if js_is_function(vm, onexit) { let _ = js_call(mut vm, onexit, h, [bi_core_arg(args, 1)]) }
+            SLOT_UNDEF
+        }
+        ICP_ON_SPAWN_NT => { let _ = js_emit(mut vm, first, "spawn", []); SLOT_UNDEF }
+        ICP_STDIO_ARR => icp_stdio_str_to_arr(mut vm, first, bi_core_arg(args, 1))
+        ICP_VALID_STDIO => icp_valid_stdio(mut vm, first, ops_truthy(vm, bi_core_arg(args, 1)))
+        _ => icp_spawn_sync(mut vm, first)
+    }
+}

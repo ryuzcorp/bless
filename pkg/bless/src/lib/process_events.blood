@@ -1,0 +1,163 @@
+/// Command event-loop dispatch for descriptors, child exits, and signals (`js/command/events.ts`).
+namespace ps
+
+// Ops 150..169 inside LIB_PROCESS.
+priv const CEV_WATCH: i64 = 150
+priv const CEV_UNWATCH: i64 = 151
+priv const CEV_CHILD: i64 = 152
+priv const CEV_READY: i64 = 153
+priv const CEV_ENDED: i64 = 154
+priv const CEV_LISTEN: i64 = 155
+priv const CEV_SIGNALLED: i64 = 156
+priv const CEV_SIG_CHANGE: i64 = 157
+priv const CEV_INVOKE: i64 = 158
+
+priv const CEV_SIGNALS: [str; 6] = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2"]
+
+priv fn lib_cmd_events_open(mut vm: Vm, host: Slot) -> Slot needs { Js } {
+    if val_is_obj(host) { js_keep(mut vm, "cmd events host", host) }
+    let watched = val_obj(heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32()))
+    let children = val_obj(heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32()))
+    js_keep(mut vm, "cmd watched", watched)
+    js_keep(mut vm, "cmd children", children)
+
+    let events = js_object(mut vm)
+    lib_put_function(mut vm, events, "watch", proc_data(CEV_WATCH, 0), 5u8)
+    lib_put_function(mut vm, events, "unwatch", proc_data(CEV_UNWATCH, 0), 1u8)
+    lib_put_function(mut vm, events, "child", proc_data(CEV_CHILD, 0), 2u8)
+
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "events", val_obj(events))
+    lib_put_function(mut vm, out, "ready", proc_data(CEV_READY, 0), 3u8)
+    lib_put_function(mut vm, out, "ended", proc_data(CEV_ENDED, 0), 3u8)
+    lib_put_function(mut vm, out, "listenForSignals", proc_data(CEV_LISTEN, 0), 0u8)
+    lib_put_function(mut vm, out, "signalled", proc_data(CEV_SIGNALLED, 0), 1u8)
+    val_obj(out)
+}
+
+priv fn cev_map_at(mut vm: Vm, name: str) -> u64 {
+    vm.heap.objs[val_as_id(js_kept(mut vm, name))].payload.to_u64()
+}
+
+priv fn cev_ask(mut vm: Vm, op: str, args: Vec<Slot>) needs { Js } {
+    let host = js_kept(mut vm, "cmd events host")
+    let ask = js_own(mut vm, host, "ask") ?? return
+    let all: Vec<Slot> = [SLOT_NULL, js_text(mut vm, op)]
+    for a in args { all.push(a) }
+    let _ = js_call(mut vm, ask, SLOT_UNDEF, all)
+}
+
+priv fn cev_happened(mut vm: Vm, run: Slot) needs { Js } {
+    let host = js_kept(mut vm, "cmd events host")
+    let happened = js_own(mut vm, host, "happened") ?? return
+    let _ = js_call(mut vm, happened, SLOT_UNDEF, [run])
+}
+
+priv fn cev_is_watched_signal(name: str) -> bool {
+    for s in CEV_SIGNALS { if s == name { return true } }
+    false
+}
+
+priv fn cev_tell_signals(mut vm: Vm, proc: Slot, added: str) needs { Js } {
+    let active: Vec<Slot> = []
+    for s in CEV_SIGNALS {
+        if s == added {
+            active.push(js_text(mut vm, s))
+            continue
+        }
+        let cnt = js_call_method(mut vm, proc, "listenerCount", [js_text(mut vm, s)]) ?? return
+        if val_as_num(cnt) > 0.0 { active.push(js_text(mut vm, s)) }
+    }
+    cev_ask(mut vm, "signals", [js_array(mut vm, active)])
+}
+
+priv fn lib_cmd_events(mut vm: Vm, op: i64, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    match op {
+        CEV_WATCH => {
+            let r = bi_core_arg(args, 1)
+            let w = bi_core_arg(args, 2)
+            let a = bi_core_arg(args, 3)
+            let cb = bi_core_arg(args, 4)
+            cev_ask(mut vm, "watch", [first, r, w, a])
+            let m = cev_map_at(mut vm, "cmd watched")
+            if ops_truthy(vm, r) || ops_truthy(vm, w) {
+                omap_set(mut vm.heap.maps[m], vm.strs, vm.heap, first, cb)
+            } else {
+                let _ = omap_delete(mut vm.heap.maps[m], vm.strs, vm.heap, first)
+            }
+            SLOT_UNDEF
+        }
+        CEV_UNWATCH => {
+            cev_ask(mut vm, "watch", [first, SLOT_FALSE, SLOT_FALSE, SLOT_FALSE])
+            let m = cev_map_at(mut vm, "cmd watched")
+            let _ = omap_delete(mut vm.heap.maps[m], vm.strs, vm.heap, first)
+            SLOT_UNDEF
+        }
+        CEV_CHILD => {
+            let m = cev_map_at(mut vm, "cmd children")
+            omap_set(mut vm.heap.maps[m], vm.strs, vm.heap, first, bi_core_arg(args, 1))
+            SLOT_UNDEF
+        }
+        CEV_READY => {
+            let m = cev_map_at(mut vm, "cmd watched")
+            if omap_get(vm.heap.maps[m], vm.strs, vm.heap, first) is .Some(cb) {
+                let run = js_closure(mut vm, "", proc_data(CEV_INVOKE, 0), [cb, bi_core_arg(args, 1), bi_core_arg(args, 2)], 0u8)
+                cev_happened(mut vm, run)
+            }
+            SLOT_UNDEF
+        }
+        CEV_ENDED => {
+            let m = cev_map_at(mut vm, "cmd children")
+            if omap_get(vm.heap.maps[m], vm.strs, vm.heap, first) is .Some(cb) {
+                let m2 = cev_map_at(mut vm, "cmd children")
+                let _ = omap_delete(mut vm.heap.maps[m2], vm.strs, vm.heap, first)
+                let run = js_closure(mut vm, "", proc_data(CEV_INVOKE, 0), [cb, bi_core_arg(args, 1), bi_core_arg(args, 2)], 0u8)
+                cev_happened(mut vm, run)
+            }
+            SLOT_UNDEF
+        }
+        CEV_LISTEN => {
+            let proc = vm_global_prop(mut vm, js_key(mut vm, "process")) ?? return SLOT_UNDEF
+            let on_add = js_closure(mut vm, "", proc_data(CEV_SIG_CHANGE, 1), [proc], 1u8)
+            let on_rem = js_closure(mut vm, "", proc_data(CEV_SIG_CHANGE, 0), [proc], 1u8)
+            let _ = js_call_method(mut vm, proc, "on", [js_text(mut vm, "newListener"), on_add])
+            let _ = js_call_method(mut vm, proc, "on", [js_text(mut vm, "removeListener"), on_rem])
+            SLOT_UNDEF
+        }
+        CEV_SIG_CHANGE => {
+            let name = lib_text(vm, bi_core_arg(args, 1))
+            if !cev_is_watched_signal(name) { return SLOT_UNDEF }
+            if detail == 1 {
+                let cnt = js_call_method(mut vm, first, "listenerCount", [bi_core_arg(args, 1)]) ?? return SLOT_UNDEF
+                if val_as_num(cnt) == 0.0 { cev_tell_signals(mut vm, first, name) }
+            } else {
+                cev_tell_signals(mut vm, first, "")
+            }
+            SLOT_UNDEF
+        }
+        CEV_SIGNALLED => {
+            let num = val_as_num(first).to_i32()
+            let sig_name = ""
+            for s in CEV_SIGNALS {
+                for (known, n) in SIGNALS {
+                    if known == s && n == num { sig_name = s.clone() }
+                }
+            }
+            if sig_name != "" {
+                let proc = vm_global_prop(mut vm, js_key(mut vm, "process")) ?? return SLOT_UNDEF
+                let run = js_closure(mut vm, "", proc_data(CEV_INVOKE, 1), [proc, js_text(mut vm, sig_name), first], 0u8)
+                cev_happened(mut vm, run)
+            }
+            SLOT_UNDEF
+        }
+        _ => {
+            if detail == 1 {
+                let _ = js_emit(mut vm, first, lib_text(vm, bi_core_arg(args, 1)), [bi_core_arg(args, 1), bi_core_arg(args, 2)])
+            } else {
+                let _ = js_call(mut vm, first, SLOT_UNDEF, [bi_core_arg(args, 1), bi_core_arg(args, 2)])
+            }
+            SLOT_UNDEF
+        }
+    }
+}
