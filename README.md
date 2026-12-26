@@ -21,6 +21,13 @@ It has two halves:
 bin/bless app.js
 ```
 
+For a faster release binary, `./scripts/release.sh` builds from Blood's LLVM IR with ThinLTO and profile counts gathered from
+`tests/training/` (programs that must exit normally, since a signal writes no counts). It needs `clang`, `llvm-link` and
+`llvm-profdata` from the same LLVM version that reads the IR (LLVM 23 for Blood 0.0.22), takes about 50 seconds, and makes the
+14-program benchmark suite about 25% faster while keeping `bin/bless` slightly smaller (stripped by default; pass `--symbols` to
+keep symbols). For another project embedding Bless, pass `PACKAGE.main OUT`, `--target x86_64-unknown-linux-musl` (with
+`BLOOD_MUSL_SYSROOT` if needed), and `TRAIN='./train.sh'` to run your own training command with the counting binary path.
+
 A program is made of ES modules, and needs no `"type": "module"` to say so. CommonJS is for the packages in `node_modules`,
 for files that end with `.cjs`, and for a package.json that asks for it. There are Node's timers, streams, events, files,
 sockets, TLS, DNS, HTTP servers and clients, `fetch`, child processes, exit codes and messages. Hono, Express, Fastify, Koa,
