@@ -74,7 +74,7 @@ priv fn snap_to_bytes(vm: Vm) -> Result<Vec<u8>, str> {
     .Ok(out.into_vec())
 }
 
-/// Result of restoring a snapshot, returning any borrowed program and string base intact on error.
+/// Result of restoring a snapshot, returning any borrowed program and shared bases intact on error.
 priv enum SnapRestore {
     Ok(Vm),
     Err {
@@ -82,6 +82,10 @@ priv enum SnapRestore {
         program: Option<ProgramData>,
         str_base: StrBase,
         str_base_len: u32,
+        native_base: NativeBase,
+        native_base_len: u32,
+        prop_idx_base: PropIdxBase,
+        prop_idx_base_len: u32,
     },
 }
 
@@ -89,14 +93,14 @@ priv enum SnapRestore {
 /// the string tail, the program and every arena, in that order. The program is `program`, or
 /// recompiled without one.
 priv fn snap_from_bytes(bytes: [u8], limits: VmLimits, translate: TranslateCfg, move program: Option<ProgramData> = .None) -> Result<Vm, str> needs { std.sys.Clock } {
-    match snap_from_bytes_shared(bytes, limits, translate, move program, str_base_empty(), 0u32) {
+    match snap_from_bytes_shared(bytes, limits, translate, move program, str_base_empty(), 0u32, native_base_empty(), 0u32, prop_idx_base_empty(), 0u32) {
         .Ok(vm) => .Ok(vm),
         .Err { msg, .. } => .Err(msg),
     }
 }
 
-/// Like `snap_from_bytes`, also attaching a shared immutable string base and returning both the
-/// program and string base on failure so the caller never loses them.
+/// Like `snap_from_bytes`, also attaching shared immutable bases and returning them on failure
+/// so the caller never loses them.
 priv fn snap_from_bytes_shared(
     bytes: [u8],
     limits: VmLimits,
@@ -104,21 +108,25 @@ priv fn snap_from_bytes_shared(
     move program: Option<ProgramData>,
     move str_base: StrBase,
     str_base_len: u32,
+    move native_base: NativeBase,
+    native_base_len: u32,
+    move prop_idx_base: PropIdxBase,
+    prop_idx_base_len: u32,
 ) -> SnapRestore needs { std.sys.Clock } {
     if bytes.len() < SNAP_HEADER_BYTES {
-        return .Err { msg: "Snapshot bytes are too short.", program: move program, str_base: move str_base, str_base_len }
+        return .Err { msg: "Snapshot bytes are too short.", program: move program, str_base: move str_base, str_base_len, native_base: move native_base, native_base_len, prop_idx_base: move prop_idx_base, prop_idx_base_len }
     }
     if bytes[0u64] != SNAP_MAGIC_0 || bytes[1u64] != SNAP_MAGIC_1 || bytes[2u64] != SNAP_MAGIC_2 || bytes[3u64] != SNAP_MAGIC_3 {
-        return .Err { msg: "Invalid snapshot magic.", program: move program, str_base: move str_base, str_base_len }
+        return .Err { msg: "Invalid snapshot magic.", program: move program, str_base: move str_base, str_base_len, native_base: move native_base, native_base_len, prop_idx_base: move prop_idx_base, prop_idx_base_len }
     }
     let version: u32 = snap_u32_le(bytes, 4u64)
     if version != SNAP_VERSION {
-        return .Err { msg: "Unsupported snapshot version.", program: move program, str_base: move str_base, str_base_len }
+        return .Err { msg: "Unsupported snapshot version.", program: move program, str_base: move str_base, str_base_len, native_base: move native_base, native_base_len, prop_idx_base: move prop_idx_base, prop_idx_base_len }
     }
     let want: u64 = snap_u64_le(bytes, 8u64)
     let payload: str = std.text.from_utf8_lossy(bytes[SNAP_HEADER_BYTES..bytes.len()])
     if snap_fnv_str(payload) != want {
-        return .Err { msg: "Corrupted snapshot checksum.", program: move program, str_base: move str_base, str_base_len }
+        return .Err { msg: "Corrupted snapshot checksum.", program: move program, str_base: move str_base, str_base_len, native_base: move native_base, native_base_len, prop_idx_base: move prop_idx_base, prop_idx_base_len }
     }
     let vm: Vm = vm_new(limits, translate)
     if str_base_len > 0u32 {
@@ -129,15 +137,33 @@ priv fn snap_from_bytes_shared(
         let ret_sbl: u32 = vm.strs.base_len
         vm.strs.base_len = 0u32
         let ret_sb: StrBase = std.mem.replace(mut vm.strs.base, str_base_empty())
-        return .Err { msg: "Builtin layout diverged from shared string base.", program: move program, str_base: move ret_sb, str_base_len: ret_sbl }
+        return .Err { msg: "Builtin layout diverged from shared string base.", program: move program, str_base: move ret_sb, str_base_len: ret_sbl, native_base: move native_base, native_base_len, prop_idx_base: move prop_idx_base, prop_idx_base_len }
+    }
+    if native_base_len > 0u32 && !heap_attach_native_base(mut vm.heap, move native_base, native_base_len) {
+        let ret_sbl: u32 = vm.strs.base_len
+        vm.strs.base_len = 0u32
+        let ret_sb: StrBase = std.mem.replace(mut vm.strs.base, str_base_empty())
+        let ret_nbl: u32 = vm.heap.native_base_len
+        vm.heap.native_base_len = 0u32
+        let ret_nb: NativeBase = std.mem.replace(mut vm.heap.native_base, native_base_empty())
+        return .Err { msg: "Builtin layout diverged from shared native base.", program: move program, str_base: move ret_sb, str_base_len: ret_sbl, native_base: move ret_nb, native_base_len: ret_nbl, prop_idx_base: move prop_idx_base, prop_idx_base_len }
+    }
+    if prop_idx_base_len > 0u32 {
+        heap_attach_prop_idx_base(mut vm.heap, move prop_idx_base, prop_idx_base_len)
     }
     let refused: Option<str> = snap_restore_state(mut vm, payload, mut program)
     if refused is .Some(msg) {
         let ret_sbl: u32 = vm.strs.base_len
         vm.strs.base_len = 0u32
         let ret_sb: StrBase = std.mem.replace(mut vm.strs.base, str_base_empty())
+        let ret_nbl: u32 = vm.heap.native_base_len
+        vm.heap.native_base_len = 0u32
+        let ret_nb: NativeBase = std.mem.replace(mut vm.heap.native_base, native_base_empty())
+        let ret_pbl: u32 = vm.heap.prop_idx_base_len
+        vm.heap.prop_idx_base_len = 0u32
+        let ret_pb: PropIdxBase = std.mem.replace(mut vm.heap.prop_idx_base, prop_idx_base_empty())
         let ret_prog: Option<ProgramData> = if program is .Some(_) { move program } else if vm.program.source.len() > 0u64 { .Some(std.mem.replace(mut vm.program, ProgramData {})) } else { .None }
-        return .Err { msg: msg.clone(), program: move ret_prog, str_base: move ret_sb, str_base_len: ret_sbl }
+        return .Err { msg: msg.clone(), program: move ret_prog, str_base: move ret_sb, str_base_len: ret_sbl, native_base: move ret_nb, native_base_len: ret_nbl, prop_idx_base: move ret_pb, prop_idx_base_len: ret_pbl }
     }
     .Ok(vm)
 }

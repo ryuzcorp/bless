@@ -1,0 +1,186 @@
+/// Tests for shared immutable `NativeBase`/`PropIdxBase`, virtual native `length`/`name`,
+/// merged `Obj.meta`, lazy inline caches, and snapshot round-trip into forks.
+namespace ps
+
+test "fork_base: virtual native length and name read without allocating props and materialize on mutation" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("""
+const map = Array.prototype.map;
+const descName = () => Object.getOwnPropertyDescriptor(map, "name");
+const descLen = () => Object.getOwnPropertyDescriptor(map, "length");
+const hasBoth = () => Object.hasOwn(map, "name") && Object.hasOwn(map, "length") && ("name" in map) && ("length" in map);
+const enumKeys = () => Object.keys(map);
+const ownKeys = () => Reflect.ownKeys(map);
+const ownNames = () => Object.getOwnPropertyNames(map);
+const spread = () => ({ ...map });
+const defineName = (v) => { Object.defineProperty(map, "name", { value: v, configurable: true }); return map.name; };
+const delLen = () => { delete map.length; return Reflect.ownKeys(map); };
+const addExtra = () => { map.extra = 42; return Reflect.ownKeys(map); };
+const freezeFn = () => { const f = Math.abs; Object.freeze(f); return [Object.isFrozen(f), Object.getOwnPropertyDescriptor(f, "name").configurable]; };
+({ map, descName, descLen, hasBoth, enumKeys, ownKeys, ownNames, spread, defineName, delLen, addExtra, freezeFn })
+""")
+        let map_id: u32 = val_as_id(rt.active_vm.globals.lookup(str_intern(mut rt.active_vm.strs, "map")) ?? SLOT_UNDEF)
+        if map_id == 0u32 {
+            // Look up via session_exports.
+            let ex: u32 = val_as_id(rt.active_vm.session_exports)
+            let p: Prop = obj_get_own(rt.active_vm.heap, ex, str_intern(mut rt.active_vm.strs, "map"), false) ?? { assert false; Prop { key: 0u32, is_sym: false, flags: 0u8, val: SLOT_UNDEF } }
+            map_id = val_as_id(p.val)
+        }
+        assert (rt.active_vm.heap.objs[map_id.to_u64()].flags & OBJ_VIRTUAL_NL) != 0u8
+        assert rt.active_vm.heap.objs[map_id.to_u64()].props.is_empty()
+
+        // Reading descriptors, ownKeys, Object.keys, hasOwn, in, spread keeps props empty.
+        assert rt_session_call(mut rt, "descName", "[]").value_json == "{\"value\":\"map\",\"writable\":false,\"enumerable\":false,\"configurable\":true}"
+        assert rt_session_call(mut rt, "descLen", "[]").value_json == "{\"value\":1,\"writable\":false,\"enumerable\":false,\"configurable\":true}"
+        assert rt_session_call(mut rt, "hasBoth", "[]").value_json == "true"
+        assert rt_session_call(mut rt, "enumKeys", "[]").value_json == "[]"
+        assert rt_session_call(mut rt, "ownKeys", "[]").value_json == "[\"length\",\"name\"]"
+        assert rt_session_call(mut rt, "ownNames", "[]").value_json == "[\"length\",\"name\"]"
+        assert rt_session_call(mut rt, "spread", "[]").value_json == "{}"
+        assert (rt.active_vm.heap.objs[map_id.to_u64()].flags & OBJ_VIRTUAL_NL) != 0u8
+        assert rt.active_vm.heap.objs[map_id.to_u64()].props.is_empty()
+
+        // Mutating materializes `[length, name]` and preserves key order.
+        assert rt_session_call(mut rt, "defineName", "[\"custom\"]").value_json == "\"custom\""
+        assert (rt.active_vm.heap.objs[map_id.to_u64()].flags & OBJ_VIRTUAL_NL) == 0u8
+        assert rt_session_call(mut rt, "ownKeys", "[]").value_json == "[\"length\",\"name\"]"
+        assert rt_session_call(mut rt, "addExtra", "[]").value_json == "[\"length\",\"name\",\"extra\"]"
+        assert rt_session_call(mut rt, "delLen", "[]").value_json == "[\"name\",\"extra\"]"
+        assert rt_session_call(mut rt, "freezeFn", "[]").value_json == "[true,false]"
+    }
+}
+
+test "fork_base: frozen NativeBase and PropIdxBase isolate forks and restore via rt_snapshot_into_fork" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let src: str = """
+const wide = { a0:0, a1:1, a2:2, a3:3, a4:4, a5:5, a6:6, a7:7, a8:8, a9:9, a10:10, a11:11, a12:12, a13:13 };
+const fn = Math.max;
+const p = new Promise(r => { globalThis._res = r; });
+({
+  readWide: (k) => wide[k],
+  delWide: (k) => { delete wide[k]; return wide.a13; },
+  addWide: (k, v) => { wide[k] = v; return wide[k]; },
+  fnInfo: () => [fn.name, fn.length, Reflect.ownKeys(fn), Object.getOwnPropertyDescriptor(fn, "name").value],
+  mutFn: (n) => { Object.defineProperty(fn, "name", { value: n }); return fn.name; },
+  protoRead: () => fn.call(null, 3, 7),
+  resolveOnce: async () => { globalThis._res(99); return await p; },
+  isPending: () => p
+})
+"""
+        let rt: Runtime = rt_new()
+        assert rt_session_start(mut rt, src).ok
+        let _ = abi_gc_collect(mut rt)
+        rt_freeze_strings(mut rt)
+
+        assert rt.active_vm.heap.native_base_len > 0u32
+        assert rt.active_vm.heap.natives.len() == 0u64
+        assert rt.active_vm.heap.prop_idx_base_len > 0u32
+        assert rt.active_vm.heap.prop_idxs.len() == 0u64
+        assert rt.active_vm.ic.len() == 0u64
+        assert rt.active_vm.ic_entries.len() == 0u64
+        assert rt.active_vm.shape_count == 0u32
+
+        let prog: Program = rt_take_program(mut rt)
+        let f1: Runtime = rt_fork(rt, 1u64)
+        let f2: Runtime = rt_fork(rt, 2u64)
+
+        // Fork 1 mutates wide object (triggers COW prop_idx), mutates native fn, claims base resolver.
+        rt_give_program(mut f1, move prog)
+        assert rt_session_call(mut f1, "delWide", "[\"a5\"]").value_json == "13"
+        assert rt_session_call(mut f1, "addWide", "[\"z\", 77]").value_json == "77"
+        assert rt_session_call(mut f1, "readWide", "[\"a5\"]").value_json == "null"
+        assert rt_session_call(mut f1, "mutFn", "[\"f1max\"]").value_json == "\"f1max\""
+        assert rt_session_call(mut f1, "resolveOnce", "[]").value_json == "99"
+        let snap1: Vec<u8> = trt_snapshot(f1)
+        prog = rt_take_program(mut f1)
+
+        // Fork 2 must not see any of fork 1's mutations.
+        rt_give_program(mut f2, move prog)
+        assert rt_session_call(mut f2, "readWide", "[\"a5\"]").value_json == "5"
+        assert rt_session_call(mut f2, "readWide", "[\"z\"]").value_json == "null"
+        assert rt_session_call(mut f2, "fnInfo", "[]").value_json == "[\"max\",2,[\"length\",\"name\"],\"max\"]"
+        assert rt_session_call(mut f2, "protoRead", "[]").value_json == "7"
+
+        // Restore fork 1's snapshot into fork 2 via rt_snapshot_into_fork; bases stay attached.
+        let err: Option<str> = rt_snapshot_into_fork(mut f2, snap1)
+        assert err is .None
+        assert f2.active_vm.heap.native_base_len > 0u32
+        assert f2.active_vm.heap.prop_idx_base_len > 0u32
+        assert rt_session_call(mut f2, "readWide", "[\"a5\"]").value_json == "null"
+        assert rt_session_call(mut f2, "readWide", "[\"z\"]").value_json == "77"
+        assert rt_session_call(mut f2, "fnInfo", "[]").value_json == "[\"f1max\",2,[\"length\",\"name\"],\"f1max\"]"
+        assert rt_session_call(mut f2, "protoRead", "[]").value_json == "7"
+
+        // Standalone restore (no shared base) on a non-frozen snapshot also preserves virtual/materialized natives.
+        let unfr: Runtime = rt_new()
+        assert rt_session_start(mut unfr, src).ok
+        assert rt_session_call(mut unfr, "mutFn", "[\"stdmax\"]").value_json == "\"stdmax\""
+        let std_snap: Vec<u8> = trt_snapshot(unfr)
+        let standalone: Runtime = rt_new()
+        trt_restore(mut standalone, std_snap)
+        assert rt_session_call(mut standalone, "readWide", "[\"a5\"]").value_json == "5"
+        assert rt_session_call(mut standalone, "fnInfo", "[]").value_json == "[\"stdmax\",2,[\"length\",\"name\"],\"stdmax\"]"
+    }
+}
+
+test "fork_base: Obj.meta encodes shape or prop_idx without clobbering across 12/13 boundary" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut vm)
+        let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+        for i in 0..12u32 {
+            let k: u32 = str_intern(mut vm.strs, "k${i}")
+            obj_define_prop(mut vm.heap, oid, k, false, val_int(i.to_i32()), PROP_DEFAULT)
+        }
+        let sh: u32 = vm_ensure_shape(mut vm, oid)
+        assert sh != 0u32
+        assert obj_shape_of(vm.heap.objs[oid.to_u64()]) == sh
+        assert obj_prop_idx_of(vm.heap.objs[oid.to_u64()]) == OBJ_NO_PROP_IDX
+
+        // Crossing to 13 properties switches `meta` to prop_idx mode; shape reads as 0.
+        let k12: u32 = str_intern(mut vm.strs, "k12")
+        obj_define_prop(mut vm.heap, oid, k12, false, val_int(12), PROP_DEFAULT)
+        assert obj_shape_of(vm.heap.objs[oid.to_u64()]) == 0u32
+        assert obj_prop_idx_of(vm.heap.objs[oid.to_u64()]) != OBJ_NO_PROP_IDX
+        assert obj_find_prop(vm.heap, oid, k12, false) == 12i64
+
+        // Dropping back to 12 releases prop_idx and resets meta cleanly.
+        assert obj_delete_prop(mut vm.heap, oid, k12, false) == 1i32
+        assert obj_prop_idx_of(vm.heap.objs[oid.to_u64()]) == OBJ_NO_PROP_IDX
+        assert vm_ensure_shape(mut vm, oid) != 0u32
+    }
+}
+
+test "fork_base: IC_EXOTIC_PROTO_DATA and proto walks respect virtual native name and length" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("""
+Function.prototype.tag = "from-fp";
+function readName(f) { return f.name; }
+function readLen(f) { return f.length; }
+function readTag(f) { return f.tag; }
+const a = Math.sin;
+const b = Math.cos;
+const child = Object.create(Math.round);
+const res1 = [readName(a), readName(b), readLen(a), readLen(b), readTag(a), readTag(b), readName(child), readLen(child)];
+let childWriteThrew = false;
+try { child.name = "bad"; } catch (e) { childWriteThrew = true; }
+Object.defineProperty(a, "name", { value: "mySin", configurable: true });
+Object.defineProperty(b, "tag", { value: "own-cos", configurable: true });
+Object.defineProperty(Math.round, "name", { value: "myRound", configurable: true });
+const res2 = [readName(a), readName(b), readTag(a), readTag(b), readName(child), childWriteThrew];
+delete Function.prototype.tag;
+const res3 = [readTag(a), readTag(b), readName(Math.tan)];
+({ res1, res2, res3 })
+""")
+        let ex: u32 = val_as_id(rt.active_vm.session_exports)
+        let r1: Slot = (obj_get_own(rt.active_vm.heap, ex, str_intern(mut rt.active_vm.strs, "res1"), false) ?? Prop { key: 0u32, is_sym: false, flags: 0u8, val: SLOT_UNDEF }).val
+        let r2: Slot = (obj_get_own(rt.active_vm.heap, ex, str_intern(mut rt.active_vm.strs, "res2"), false) ?? Prop { key: 0u32, is_sym: false, flags: 0u8, val: SLOT_UNDEF }).val
+        let r3: Slot = (obj_get_own(rt.active_vm.heap, ex, str_intern(mut rt.active_vm.strs, "res3"), false) ?? Prop { key: 0u32, is_sym: false, flags: 0u8, val: SLOT_UNDEF }).val
+        let j1: str = match ops_value_to_json(mut rt.active_vm, r1, 16u32) { .Ok(s) => s, .Err(_) => "" }
+        let j2: str = match ops_value_to_json(mut rt.active_vm, r2, 16u32) { .Ok(s) => s, .Err(_) => "" }
+        let j3: str = match ops_value_to_json(mut rt.active_vm, r3, 16u32) { .Ok(s) => s, .Err(_) => "" }
+        assert j1 == "[\"sin\",\"cos\",1,1,\"from-fp\",\"from-fp\",\"round\",1]"
+        assert j2 == "[\"mySin\",\"cos\",\"from-fp\",\"own-cos\",\"myRound\",true]"
+        assert j3 == "[null,\"own-cos\",\"tan\"]"
+    }
+}

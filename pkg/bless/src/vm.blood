@@ -288,9 +288,11 @@ priv struct Vm {
     modules_loaded: Map<str, Slot>
     module_ns_cache: Map<str, Slot>
     module_roots: Vec<Slot>
-    /// One inline-cache slot per property site (sized by `bc_assign_ic_slots`): index into
+    /// One inline-cache slot per property site (sized lazily up to `ic_count`): index into
     /// `ic_entries`, or `0xFFFFFFFF` for empty.
     ic: Vec<u32>
+    /// Number of inline-cache slots assigned to the loaded program.
+    ic_count: u32
     /// Populated inline-cache entries; grows only with sites that actually execute.
     ic_entries: Vec<IcEntry>
     /// Sites in `ic` that hold an index into `ic_entries`, for O(active) clearing on GC.
@@ -633,6 +635,7 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         module_ns_cache: Map.new()
         module_roots: []
         ic: []
+        ic_count: 0u32
         ic_entries: []
         ic_dirty: []
         shape_trans: Map.new()
@@ -948,16 +951,12 @@ priv fn vm_load_program(mut vm: Vm, move prog: ProgramData) {
     let ic_count: u64 = bc_assign_ic_slots(mut vm.program)
     vm_rebuild_code_flat(mut vm)
     vm.ic.clear()
+    vm.ic_count = ic_count.to_u32()
     vm.ic_entries.clear()
     vm.ic_dirty.clear()
     vm.shape_trans = Map.new()
     vm.shape_count = 0u32
     vm.new_ic.clear()
-    let ic_i: u64 = 0u64
-    while ic_i < ic_count {
-        vm.ic.push(0xFFFF_FFFFu32)
-        ic_i += 1u64
-    }
     vm.stack.clear()
     vm.frames.clear()
     vm.handlers.clear()
@@ -1479,7 +1478,7 @@ priv fn vm_merge_module_program(mut vm: Vm, move prog: ProgramData, mod_name: st
     let glob_base: u32 = vm.program.globals.len().to_u32()
     let tpl_base: u32 = vm.program.templates.len().to_u32()
     let re_base: u32 = vm.program.regex_pats.len().to_u32()
-    let ic_base: u64 = vm.ic.len()
+    let ic_base: u64 = vm.ic_count.to_u64()
 
     let mod_id: u32 = (vm.extra_mod_names.len() + 1u64).to_u32()
     vm.extra_mod_names.push(mod_name.clone())
@@ -1537,10 +1536,7 @@ priv fn vm_merge_module_program(mut vm: Vm, move prog: ProgramData, mod_name: st
         for ci in 0..clen { vm.code_flat.push(proto.code[ci]) }
         vm.program.protos.push(move proto)
     }
-    vm.ic.reserve(if next_ic > vm.ic.len() { next_ic - vm.ic.len() } else { 0u64 })
-    while vm.ic.len() < next_ic {
-        vm.ic.push(0xffff_ffffu32)
-    }
+    vm.ic_count = next_ic.to_u32()
     proto_base
 }
 
@@ -3434,10 +3430,11 @@ priv fn vm_call_dispatch(mut vm: Vm, target: Slot, recv: Slot, call_args: Vec<Sl
     }
     if kind == KIND_NATIVE {
         let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
-        let native_id: u32 = vm.heap.natives[payload].native_id
-        let data: i64 = vm.heap.natives[payload].data
-        let is_host: bool = vm.heap.natives[payload].is_host
-        let host_idx: u32 = vm.heap.natives[payload].host_fn_idx
+        let nat: NativeObj = heap_native_get(vm.heap, payload)
+        let native_id: u32 = nat.native_id
+        let data: i64 = nat.data
+        let is_host: bool = nat.is_host
+        let host_idx: u32 = nat.host_fn_idx
         if is_host {
             if vm.native_depth >= vm.limits.max_native_depth {
                 vm_throw_range(mut vm, "Maximum call stack size exceeded")
@@ -3611,9 +3608,10 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
     }
     if kind == KIND_NATIVE {
         let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
-        let native_id: u32 = vm.heap.natives[payload].native_id
-        let data: i64 = vm.heap.natives[payload].data
-        let is_ctor: bool = vm.heap.natives[payload].is_ctor
+        let nat: NativeObj = heap_native_get(vm.heap, payload)
+        let native_id: u32 = nat.native_id
+        let data: i64 = nat.data
+        let is_ctor: bool = nat.is_ctor
         if !is_ctor {
             let lbl: str = vm_callee_site_name(vm)
             let what: str = if lbl.len() > 0u64 { lbl } else { ops_fn_name(vm, target) }
@@ -3753,8 +3751,20 @@ priv fn vm_construct_as(mut vm: Vm, ctor: Slot, args: Vec<Slot>, new_target: Slo
 // Built-in and global registration
 // ---------------------------------------------------------------------------
 
-/// Defines own `name` and `length` on a fresh native function object.
+/// Defines own `name` and `length` on a fresh native function object, or marks them virtual
+/// when they match the underlying `NativeObj` so `props` stays empty until first mutation.
 priv fn vm_native_props(mut vm: Vm, fn_id: u32, name_id: u32, length: u8) {
+    let oid: u64 = fn_id.to_u64()
+    if vm.heap.objs[oid].kind == KIND_NATIVE && vm.heap.objs[oid].props.is_empty() {
+        let p: u64 = vm.heap.objs[oid].payload.to_u64()
+        if p < heap_natives_len(vm.heap) {
+            let nat: NativeObj = heap_native_get(vm.heap, p)
+            if nat.name == name_id && nat.length == length {
+                vm.heap.objs[oid].flags = vm.heap.objs[oid].flags | OBJ_VIRTUAL_NL
+                return
+            }
+        }
+    }
     obj_define_prop(mut vm.heap, fn_id, ATOM_LENGTH, false, val_u32(length.to_u32()), 0u8)
     obj_define_prop(mut vm.heap, fn_id, ATOM_NAME, false, val_str(name_id), 0u8)
 }
@@ -3768,7 +3778,7 @@ priv fn vm_define_native_method(mut vm: Vm, obj_id: u32, name: str, native_id: u
     let proto: i32 = vm.protos.function_proto.to_i32()
     let fn_id: u32 = heap_alloc_native(mut vm.heap, proto, native_id, name_id, length, false, false, 0u32)
     let payload: u64 = vm.heap.objs[fn_id.to_u64()].payload.to_u64()
-    vm.heap.natives[payload].data = data
+    heap_native_set_data(mut vm.heap, payload, data)
     vm_native_props(mut vm, fn_id, name_id, length)
     obj_define_prop(mut vm.heap, obj_id, name_id, false, val_obj(fn_id), PROP_HIDDEN)
 }
@@ -3781,7 +3791,7 @@ priv fn vm_make_native_half(mut vm: Vm, name_id: u32, native_id: u32, data: i64)
     let proto: i32 = vm.protos.function_proto.to_i32()
     let fn_id: u32 = heap_alloc_native(mut vm.heap, proto, native_id, name_id, 0u8, false, false, 0u32)
     let payload: u64 = vm.heap.objs[fn_id.to_u64()].payload.to_u64()
-    vm.heap.natives[payload].data = data
+    heap_native_set_data(mut vm.heap, payload, data)
     vm_native_props(mut vm, fn_id, name_id, 0u8)
     val_obj(fn_id)
 }
@@ -5267,7 +5277,7 @@ priv fn vm_try_new_ic(mut vm: Vm, site_pc: u32, callee: Slot, send_at: u32, argc
     if e.prop_count > 0u8 {
         vm.heap.objs[iat].props.reserve(e.prop_count.to_u64())
     }
-    vm.heap.objs[iat].shape = SHAPE_EMPTY
+    obj_set_shape(mut vm.heap.objs[iat], SHAPE_EMPTY)
     let b: u64 = send_at.to_u64()
     let have: u64 = argc.to_u64()
     let nlocals: u64 = e.nlocals.to_u64()
@@ -5361,7 +5371,7 @@ priv fn vm_try_new_lit(mut vm: Vm, proto: i32, start_pc: u64, nfields: u64) -> b
         vm.heap.objs[iat].props.push(Prop { key: df.a, is_sym: false, flags: PROP_DEFAULT, val: v })
         j += 1u64
     }
-    vm.heap.objs[iat].shape = expect
+    obj_set_shape(mut vm.heap.objs[iat], expect)
     vm.stack.push(val_obj(id))
     true
 }
@@ -5755,7 +5765,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 if a > 0u32 && a <= 64u32 {
                     vm.heap.objs[id.to_u64()].props.reserve(nfields)
                 }
-                vm.heap.objs[id.to_u64()].shape = vm_shape_empty(mut vm)
+                obj_set_shape(mut vm.heap.objs[id.to_u64()], vm_shape_empty(mut vm))
                 vm.stack.push(val_obj(id))
                 continue
             }
@@ -5819,7 +5829,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                         let oid: u64 = val_as_id(obj).to_u64()
                         if oid < vm.heap.objs.len() && vm.heap.objs[oid].alive && vm.heap.objs[oid].kind == KIND_ORDINARY && (vm.heap.objs[oid].flags & (OBJ_NON_EXTENSIBLE | OBJ_SEALED | OBJ_FROZEN)) == 0u8 {
                             let s: u64 = b.to_u64()
-                            let sh: u32 = vm.heap.objs[oid].shape
+                            let sh: u32 = obj_shape_of(vm.heap.objs[oid])
                             if s < vm.ic.len() {
                                 let ei: u32 = vm.ic[s]
                                 if ei != OPS_IC_EMPTY {
@@ -5831,14 +5841,14 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                             flags: PROP_DEFAULT,
                                             val: value,
                                         })
-                                        vm.heap.objs[oid].shape = e.aux
+                                        obj_set_shape(mut vm.heap.objs[oid], e.aux)
                                         done_fast = true
                                     }
                                 }
                             }
                             if !done_fast {
                                 let plen: u64 = vm.heap.objs[oid].props.len()
-                                if sh != 0u32 && !vm.heap.objs[oid].is_proto && s < vm.ic.len() && plen < SHAPE_MAX_PROPS && obj_find_prop(vm.heap, val_as_id(obj), a, false) < 0i64 {
+                                if sh != 0u32 && !vm.heap.objs[oid].is_proto && s < vm.ic_count.to_u64() && plen < SHAPE_MAX_PROPS && obj_find_prop(vm.heap, val_as_id(obj), a, false) < 0i64 {
                                     let after: u32 = vm_shape_step(mut vm, sh, a, false, PROP_DEFAULT)
                                     if after != 0u32 {
                                         vm_ic_set(mut vm, b, IcEntry {
@@ -5851,7 +5861,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                             flags: PROP_DEFAULT,
                                             val: value,
                                         })
-                                        vm.heap.objs[oid].shape = after
+                                        obj_set_shape(mut vm.heap.objs[oid], after)
                                         done_fast = true
                                     }
                                 }
@@ -6060,7 +6070,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 }
                 vm.frames[fi].pc = pc.to_u32()
                 vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
-                let out: Option<Slot> = if b.to_u64() < vm.ic.len() {
+                let out: Option<Slot> = if b.to_u64() < vm.ic_count.to_u64() {
                     ops_get_prop_ic(mut vm, obj, a, false, b)
                 } else {
                     ops_get_prop(mut vm, obj, a, false)
@@ -6092,7 +6102,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 let obj: Slot = vm_pop(mut vm)
                 vm.frames[fi].pc = pc.to_u32()
                 vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
-                if b.to_u64() < vm.ic.len() {
+                if b.to_u64() < vm.ic_count.to_u64() {
                     let _ = ops_set_prop_ic(mut vm, obj, a, false, value, true, b)
                 } else {
                     ops_set_prop(mut vm, obj, a, false, value)
@@ -6295,7 +6305,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                         vm.stack.push(pushed)
                     }
                 } else {
-                    let out: Option<Slot> = if b.to_u64() < vm.ic.len() {
+                    let out: Option<Slot> = if b.to_u64() < vm.ic_count.to_u64() {
                         ops_get_prop_ic(mut vm, obj, a, false, b)
                     } else {
                         ops_get_prop(mut vm, obj, a, false)
@@ -7476,7 +7486,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 }
                 vm.frames[fi].pc = pc.to_u32()
                 vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
-                let out: Option<Slot> = if ic.to_u64() < vm.ic.len() {
+                let out: Option<Slot> = if ic.to_u64() < vm.ic_count.to_u64() {
                     ops_get_prop_ic(mut vm, obj, a, false, ic)
                 } else {
                     ops_get_prop(mut vm, obj, a, false)
@@ -8152,9 +8162,10 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                 }
                             } else if ckind == KIND_NATIVE && !vm.labels.live {
                             let np: u64 = vm.heap.objs[cid.to_u64()].payload.to_u64()
-                            if np < vm.heap.natives.len() && !vm.heap.natives[np].is_host {
-                                let nid: u32 = vm.heap.natives[np].native_id
-                                let ndata: i64 = vm.heap.natives[np].data
+                            if np < heap_natives_len(vm.heap) && !heap_native_get(vm.heap, np).is_host {
+                                let nat: NativeObj = heap_native_get(vm.heap, np)
+                                let nid: u32 = nat.native_id
+                                let ndata: i64 = nat.data
                                 let answered: bool = false
                                 let res: Slot = SLOT_UNDEF
                                 if nid == BI_ARR_PUSH && argc == 1u64 {

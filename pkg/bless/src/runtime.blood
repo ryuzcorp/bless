@@ -368,9 +368,15 @@ pub fn rt_snapshot_into_fork(mut rt: Runtime, bytes: [u8]) -> Option<str> needs 
     let str_base_len: u32 = rt.active_vm.strs.base_len
     rt.active_vm.strs.base_len = 0u32
     let str_base: StrBase = std.mem.replace(mut rt.active_vm.strs.base, str_base_empty())
+    let native_base_len: u32 = rt.active_vm.heap.native_base_len
+    rt.active_vm.heap.native_base_len = 0u32
+    let native_base: NativeBase = std.mem.replace(mut rt.active_vm.heap.native_base, native_base_empty())
+    let prop_idx_base_len: u32 = rt.active_vm.heap.prop_idx_base_len
+    rt.active_vm.heap.prop_idx_base_len = 0u32
+    let prop_idx_base: PropIdxBase = std.mem.replace(mut rt.active_vm.heap.prop_idx_base, prop_idx_base_empty())
     let host_out: std.bytes.Bytes = std.mem.replace(mut rt.active_vm.host_out, std.bytes.Bytes.zeroed(0u64))
     let builtin_prints: Vec<u64> = std.mem.replace(mut rt.active_vm.heap.builtin_prints, [])
-    let err = rt_restore_shared(mut rt, bytes, .Some(program), move wasms, move str_base, str_base_len)
+    let err = rt_restore_shared(mut rt, bytes, .Some(program), move wasms, move str_base, str_base_len, move native_base, native_base_len, move prop_idx_base, prop_idx_base_len)
     rt.active_vm.host_out = move host_out
     if err is .Some(_) {
         rt.active_vm.heap.builtin_prints = move builtin_prints
@@ -379,7 +385,7 @@ pub fn rt_snapshot_into_fork(mut rt: Runtime, bytes: [u8]) -> Option<str> needs 
 }
 
 priv fn rt_restore(mut rt: Runtime, bytes: [u8], move program: Option<ProgramData>) -> Option<str> needs { std.sys.Clock } {
-    rt_restore_shared(mut rt, bytes, move program, [], str_base_empty(), 0u32)
+    rt_restore_shared(mut rt, bytes, move program, [], str_base_empty(), 0u32, native_base_empty(), 0u32, prop_idx_base_empty(), 0u32)
 }
 
 priv fn rt_restore_shared(
@@ -389,16 +395,24 @@ priv fn rt_restore_shared(
     move wasms: Vec<wasm.Module>,
     move str_base: StrBase,
     str_base_len: u32,
+    move native_base: NativeBase,
+    native_base_len: u32,
+    move prop_idx_base: PropIdxBase,
+    prop_idx_base_len: u32,
 ) -> Option<str> needs { std.sys.Clock } {
     let lim: VmLimits = vm_limits_copy(rt.limits)
-    let restored: SnapRestore = snap_from_bytes_shared(bytes, lim, rt.translate, move program, move str_base, str_base_len)
+    let restored: SnapRestore = snap_from_bytes_shared(bytes, lim, rt.translate, move program, move str_base, str_base_len, move native_base, native_base_len, move prop_idx_base, prop_idx_base_len)
     let vm: Vm = match restored {
         .Ok(v) => v,
-        .Err { msg, program: ret_prog, str_base: ret_sb, str_base_len: ret_sbl } => {
+        .Err { msg, program: ret_prog, str_base: ret_sb, str_base_len: ret_sbl, native_base: ret_nb, native_base_len: ret_nbl, prop_idx_base: ret_pb, prop_idx_base_len: ret_pbl } => {
             if move ret_prog is .Some(p) { rt.active_vm.program = move p }
             rt.active_vm.wasm_modules = move wasms
             rt.active_vm.strs.base = move ret_sb
             rt.active_vm.strs.base_len = ret_sbl
+            rt.active_vm.heap.native_base = move ret_nb
+            rt.active_vm.heap.native_base_len = ret_nbl
+            rt.active_vm.heap.prop_idx_base = move ret_pb
+            rt.active_vm.heap.prop_idx_base_len = ret_pbl
             return .Some(msg.clone())
         },
     }
@@ -410,6 +424,12 @@ priv fn rt_restore_shared(
         rt.active_vm.strs.base_len = vm.strs.base_len
         vm.strs.base_len = 0u32
         rt.active_vm.strs.base = std.mem.replace(mut vm.strs.base, str_base_empty())
+        rt.active_vm.heap.native_base_len = vm.heap.native_base_len
+        vm.heap.native_base_len = 0u32
+        rt.active_vm.heap.native_base = std.mem.replace(mut vm.heap.native_base, native_base_empty())
+        rt.active_vm.heap.prop_idx_base_len = vm.heap.prop_idx_base_len
+        vm.heap.prop_idx_base_len = 0u32
+        rt.active_vm.heap.prop_idx_base = std.mem.replace(mut vm.heap.prop_idx_base, prop_idx_base_empty())
         return .Some("This state was saved by a run with labels on; resume it with a runtime that has them.")
     }
     vm.wasm_modules = move wasms
@@ -421,6 +441,12 @@ priv fn rt_restore_shared(
         rt.active_vm.strs.base_len = vm.strs.base_len
         vm.strs.base_len = 0u32
         rt.active_vm.strs.base = std.mem.replace(mut vm.strs.base, str_base_empty())
+        rt.active_vm.heap.native_base_len = vm.heap.native_base_len
+        vm.heap.native_base_len = 0u32
+        rt.active_vm.heap.native_base = std.mem.replace(mut vm.heap.native_base, native_base_empty())
+        rt.active_vm.heap.prop_idx_base_len = vm.heap.prop_idx_base_len
+        vm.heap.prop_idx_base_len = 0u32
+        rt.active_vm.heap.prop_idx_base = std.mem.replace(mut vm.heap.prop_idx_base, prop_idx_base_empty())
         return .Some(why)
     }
     vm.labels.cfg = lbl_config_clone(rt.label_cfg)
@@ -501,18 +527,35 @@ pub struct Program {
     priv wasms: Vec<wasm.Module>
     priv strs: StrBase
     priv str_base_len: u32
+    priv natives: NativeBase
+    priv native_base_len: u32
+    priv prop_idxs: PropIdxBase
+    priv prop_idx_base_len: u32
     priv builtin_prints: Vec<u64>
     priv host_out: std.bytes.Bytes
 }
 
-/// Freezes all strings currently in the active VM into its shared immutable base so later forks
-/// share them through `Program`, and drops transient GC mark buffers before forking.
+/// Freezes all strings, native records, and property hash indices currently in the active VM into
+/// shared immutable bases so later forks share them through `Program`, and drops transient IC,
+/// shape, and GC mark buffers before forking.
 pub fn rt_freeze_strings(mut rt: Runtime) {
     if !rt.has_active_vm { return }
     str_freeze_base(mut rt.active_vm.strs)
+    heap_freeze_base(mut rt.active_vm.heap)
     rt.active_vm.gc.colors = []
     rt.active_vm.gc.str_marked = []
     rt.active_vm.gc.cell_marked = []
+    rt.active_vm.ic = []
+    rt.active_vm.ic_entries = []
+    rt.active_vm.ic_dirty = []
+    rt.active_vm.new_ic = []
+    rt.active_vm.shape_trans = Map.new()
+    rt.active_vm.shape_count = 0u32
+    if rt.active_vm.stack.is_empty() { rt.active_vm.stack = [] }
+    if rt.active_vm.frames.is_empty() { rt.active_vm.frames = [] }
+    if rt.active_vm.handlers.is_empty() { rt.active_vm.handlers = [] }
+    if rt.active_vm.jobs.is_empty() { rt.active_vm.jobs = [] }
+    if rt.active_vm.coroutines.is_empty() { rt.active_vm.coroutines = [] }
 }
 
 /// Snapshots the active VM with `rng_state` zeroed (so every process computes the same baseline),
@@ -531,11 +574,15 @@ pub fn rt_snapshot_base_bytes(mut rt: Runtime) -> Result<Vec<u8>, str> {
     res
 }
 
-/// Takes the program and frozen strings out. Until they are back, `rt` may only be forked: even a
+/// Takes the program and frozen bases out. Until they are back, `rt` may only be forked: even a
 /// collection needs the constants of the program.
 pub fn rt_take_program(mut rt: Runtime) -> Program {
     let base_len: u32 = rt.active_vm.strs.base_len
     rt.active_vm.strs.base_len = 0u32
+    let nbase_len: u32 = rt.active_vm.heap.native_base_len
+    rt.active_vm.heap.native_base_len = 0u32
+    let pbase_len: u32 = rt.active_vm.heap.prop_idx_base_len
+    rt.active_vm.heap.prop_idx_base_len = 0u32
     Program {
         data: std.mem.replace(mut rt.active_vm.program, ProgramData {})
         code: std.mem.replace(mut rt.active_vm.code_flat, [])
@@ -543,20 +590,28 @@ pub fn rt_take_program(mut rt: Runtime) -> Program {
         wasms: std.mem.replace(mut rt.active_vm.wasm_modules, [])
         strs: std.mem.replace(mut rt.active_vm.strs.base, str_base_empty())
         str_base_len: base_len
+        natives: std.mem.replace(mut rt.active_vm.heap.native_base, native_base_empty())
+        native_base_len: nbase_len
+        prop_idxs: std.mem.replace(mut rt.active_vm.heap.prop_idx_base, prop_idx_base_empty())
+        prop_idx_base_len: pbase_len
         builtin_prints: std.mem.replace(mut rt.active_vm.heap.builtin_prints, [])
         host_out: std.mem.replace(mut rt.active_vm.host_out, std.bytes.Bytes.zeroed(0u64))
     }
 }
 
-/// Puts the program and frozen strings into a runtime they were taken from, or into a fork of that.
+/// Puts the program and frozen bases into a runtime they were taken from, or into a fork of that.
 pub fn rt_give_program(mut rt: Runtime, move program: Program) {
-    let Program { data, code, offsets, wasms, strs, str_base_len, builtin_prints, host_out } = move program
+    let Program { data, code, offsets, wasms, strs, str_base_len, natives, native_base_len, prop_idxs, prop_idx_base_len, builtin_prints, host_out } = move program
     rt.active_vm.program = move data
     rt.active_vm.code_flat = move code
     rt.active_vm.proto_code_off = move offsets
     rt.active_vm.wasm_modules = move wasms
     rt.active_vm.strs.base = move strs
     rt.active_vm.strs.base_len = str_base_len
+    rt.active_vm.heap.native_base = move natives
+    rt.active_vm.heap.native_base_len = native_base_len
+    rt.active_vm.heap.prop_idx_base = move prop_idxs
+    rt.active_vm.heap.prop_idx_base_len = prop_idx_base_len
     rt.active_vm.heap.builtin_prints = move builtin_prints
     rt.active_vm.host_out = move host_out
 }

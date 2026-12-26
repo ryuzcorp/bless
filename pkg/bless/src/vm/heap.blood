@@ -72,6 +72,9 @@ priv const OBJ_NON_EXTENSIBLE: u8 = 1u8
 priv const OBJ_FROZEN: u8 = 2u8
 priv const OBJ_SEALED: u8 = 4u8
 priv const OBJ_SPARSE: u8 = 8u8
+/// On `KIND_NATIVE` only (shares `OBJ_SPARSE`'s bit, which is array-only): `length` and `name`
+/// are still the unmodified values in `NativeObj`, so `props` stays empty until first mutation.
+priv const OBJ_VIRTUAL_NL: u8 = 8u8
 priv const OBJ_NOT_CALLBACK: u8 = 16u8
 priv const OBJ_IS_BUFFER: u8 = 32u8
 priv const OBJ_CONTAINED: u8 = 64u8
@@ -159,9 +162,11 @@ priv struct PropKey {
     is_sym: bool,
 }
 
-/// Sentinel `Obj.prop_idx` value meaning the object has no out-of-line property hash index
+/// Sentinel `obj_prop_idx_of` value meaning the object has no out-of-line property hash index
 /// (every object with `<= OBJ_PROP_LINEAR_MAX` properties uses linear scan and pays zero Map overhead).
 priv const OBJ_NO_PROP_IDX: u32 = 0xffff_ffffu32
+/// High bit of `Obj.meta`: clear holds `shape` (`0` = unshaped), set holds `prop_idx` in low 31 bits.
+priv const OBJ_META_PROP_IDX_BIT: u32 = 0x8000_0000u32
 
 /// One `WebAssembly.Module` object: holds only its index into the lent `vm.wasm_modules`.
 @derive(Copy)
@@ -224,17 +229,36 @@ priv struct WasmInstanceObj {
 }
 
 /// A heap object: what every value of `TAG_OBJ` shares. `proto` is `-1` for a null prototype.
-/// `is_proto` and `shape` sit in existing padding so `Obj` stays 48 bytes.
+/// `meta` holds either `shape` (when `meta < OBJ_META_PROP_IDX_BIT`) or `prop_idx | OBJ_META_PROP_IDX_BIT`,
+/// keeping `Obj` at 40 bytes.
 priv struct Obj {
     proto: i32,
     flags: u8,
     kind: u8,
     is_proto: bool,
-    payload: u32,
     alive: bool,
+    payload: u32,
+    meta: u32,
     props: Vec<Prop>,
-    prop_idx: u32,
-    shape: u32,
+}
+
+/// Immutable `NativeObj` records frozen from a started program and shared across its forks.
+priv struct NativeBase {
+    entries: Vec<NativeObj>,
+}
+
+priv fn native_base_empty() -> NativeBase {
+    NativeBase { entries: [] }
+}
+
+/// Immutable property hash indices frozen from a started program and shared across its forks.
+/// Every entry has zero pending deletes.
+priv struct PropIdxBase {
+    entries: Vec<Map<u64, u32>>,
+}
+
+priv fn prop_idx_base_empty() -> PropIdxBase {
+    PropIdxBase { entries: [] }
 }
 
 /// What a function object holds. `bound_this` is `SLOT_UNINIT` unless the function is an arrow,
@@ -532,6 +556,8 @@ priv struct Heap {
     free_objs: Vec<u32>,
     arrays: Vec<Vec<Slot>>,
     closures: Vec<ClosureObj>,
+    native_base_len: u32,
+    native_base: NativeBase,
     natives: Vec<NativeObj>,
     bounds: Vec<BoundObj>,
     accessors: Vec<AccessorObj>,
@@ -589,9 +615,11 @@ priv struct Heap {
     /// Out-of-line property hash indices for wide objects (`props.len() > OBJ_PROP_LINEAR_MAX`).
     /// Where a property was when it was entered. It may have moved down since, by one place for
     /// each delete that `prop_idx_deletes` counts.
+    prop_idx_base_len: u32,
+    prop_idx_base: PropIdxBase,
     prop_idxs: Vec<Map<u64, u32>>,
     prop_idx_deletes: Vec<u32>,
-    /// Recycled indices into `prop_idxs`.
+    /// Recycled absolute indices (`>= prop_idx_base_len`) into `prop_idxs`.
     free_prop_idxs: Vec<u32>,
     /// The side-arena slots no live object names, by `heap_arena`: what the allocators take before
     /// they grow an arena. `heap_find_free_slots` finds them after a collection.
@@ -618,6 +646,8 @@ priv fn heap_new() -> Heap {
         free_objs: [],
         arrays: [],
         closures: [],
+        native_base_len: 0u32,
+        native_base: native_base_empty(),
         natives: [],
         bounds: [],
         accessors: [],
@@ -661,22 +691,245 @@ priv fn heap_new() -> Heap {
         prom_r0: [],
         prom_r0_set: [],
         builtin_extra: [],
+        prop_idx_base_len: 0u32,
+        prop_idx_base: prop_idx_base_empty(),
         prop_idxs: [],
         prop_idx_deletes: [],
         free_prop_idxs: [],
     }
 }
 
-/// Releases an object's out-of-line property hash index back to `free_prop_idxs`, if it has one.
+/// The shape id encoded in `obj.meta`, or `0` when unshaped or holding a `prop_idx`.
+@inline(always)
+priv fn obj_shape_of(obj: Obj) -> u32 {
+    if obj.meta < OBJ_META_PROP_IDX_BIT { obj.meta } else { 0u32 }
+}
+
+/// The property hash index encoded in `obj.meta`, or `OBJ_NO_PROP_IDX`.
+@inline(always)
+priv fn obj_prop_idx_of(obj: Obj) -> u32 {
+    if obj.meta >= OBJ_META_PROP_IDX_BIT { obj.meta & 0x7fff_ffffu32 } else { OBJ_NO_PROP_IDX }
+}
+
+@inline(always)
+priv fn obj_set_shape(mut obj: Obj, s: u32) {
+    obj.meta = s
+}
+
+@inline(always)
+priv fn obj_set_prop_idx(mut obj: Obj, px: u32) {
+    obj.meta = if px == OBJ_NO_PROP_IDX { 0u32 } else { px | OBJ_META_PROP_IDX_BIT }
+}
+
+/// Total number of `NativeObj` records across the immutable base and this VM's own records.
+@inline(always)
+priv fn heap_natives_len(heap: Heap) -> u64 {
+    heap.native_base_len.to_u64() + heap.natives.len()
+}
+
+/// Reads the `NativeObj` at absolute index `idx` from either the frozen base or own records.
+@inline(always)
+priv fn heap_native_get(heap: Heap, idx: u64) -> NativeObj {
+    let blen: u64 = heap.native_base_len.to_u64()
+    if idx < blen {
+        heap.native_base.entries[idx]
+    } else {
+        heap.natives[idx - blen]
+    }
+}
+
+/// Writes `data` on an own `NativeObj` record (callers only mutate freshly created records or COW via `heap_native_cow_data`).
+@inline(always)
+priv fn heap_native_set_data(mut heap: Heap, idx: u64, data: i64) {
+    let blen: u64 = heap.native_base_len.to_u64()
+    if idx < blen { return }
+    heap.natives[idx - blen].data = data
+}
+
+/// Sets `data` on the native function object `obj_id`, copying a frozen base record into own storage first.
+priv fn heap_native_cow_data(mut heap: Heap, obj_id: u32, data: i64) {
+    let oid: u64 = obj_id.to_u64()
+    if oid >= heap.objs.len() || !heap.objs[oid].alive || heap.objs[oid].kind != KIND_NATIVE { return }
+    let idx: u64 = heap.objs[oid].payload.to_u64()
+    let blen: u64 = heap.native_base_len.to_u64()
+    if idx < blen {
+        let copy: NativeObj = heap.native_base.entries[idx]
+        copy.data = data
+        let new_idx: u32 = heap.native_base_len + heap.natives.len().to_u32()
+        heap.natives.push(copy)
+        heap.objs[oid].payload = new_idx
+        return
+    }
+    let own: u64 = idx - blen
+    if own < heap.natives.len() {
+        heap.natives[own].data = data
+    }
+}
+
+/// Returns the virtual `length` or `name` property of a native function with `OBJ_VIRTUAL_NL`.
+@inline
+priv fn obj_native_virtual_prop(heap: Heap, id: u32, key: u32) -> Option<Prop> {
+    if key != ATOM_LENGTH && key != ATOM_NAME { return .None }
+    let p: u64 = heap.objs[id.to_u64()].payload.to_u64()
+    if p >= heap_natives_len(heap) { return .None }
+    let nat: NativeObj = heap_native_get(heap, p)
+    if key == ATOM_LENGTH {
+        return .Some(Prop { key: ATOM_LENGTH, is_sym: false, flags: 0u8, val: val_u32(nat.length.to_u32()) })
+    }
+    .Some(Prop { key: ATOM_NAME, is_sym: false, flags: 0u8, val: val_str(nat.name) })
+}
+
+/// Materializes virtual `length` and `name` properties onto a native function before mutation.
+priv fn heap_materialize_native_props(mut heap: Heap, id: u32) {
+    let oid: u64 = id.to_u64()
+    if oid >= heap.objs.len() { return }
+    let flags: u8 = heap.objs[oid].flags
+    if (flags & OBJ_VIRTUAL_NL) == 0u8 || heap.objs[oid].kind != KIND_NATIVE { return }
+    heap.objs[oid].flags = flags & (~OBJ_VIRTUAL_NL)
+    if heap.objs[oid].props.is_empty() {
+        let p: u64 = heap.objs[oid].payload.to_u64()
+        if p < heap_natives_len(heap) {
+            let nat: NativeObj = heap_native_get(heap, p)
+            let props: Vec<Prop> = Vec.with_capacity<Prop>(2u64)
+            props.push(Prop { key: ATOM_LENGTH, is_sym: false, flags: 0u8, val: val_u32(nat.length.to_u32()) })
+            props.push(Prop { key: ATOM_NAME, is_sym: false, flags: 0u8, val: val_str(nat.name) })
+            heap.objs[oid].props = props
+        }
+    }
+    heap_drop_shape(mut heap, oid)
+}
+
+/// Clears shape ids from all objects while keeping `prop_idx` entries intact.
+priv fn heap_clear_shapes(mut heap: Heap) {
+    let n: u64 = heap.objs.len()
+    let i: u64 = 0u64
+    while i < n {
+        if heap.objs[i].meta < OBJ_META_PROP_IDX_BIT {
+            heap.objs[i].meta = 0u32
+        }
+        i += 1u64
+    }
+}
+
+/// Freezes `natives` and `prop_idxs` into immutable bases shared by forks, and clears empty capacity.
+priv fn heap_freeze_base(mut heap: Heap) {
+    if heap.native_base_len == 0u32 && !heap.natives.is_empty() {
+        let nats: Vec<NativeObj> = std.mem.replace(mut heap.natives, [])
+        heap.native_base_len = nats.len().to_u32()
+        heap.native_base = NativeBase { entries: move nats }
+        if heap.free_slots.len() > KIND_NATIVE.to_u64() {
+            heap.free_slots[KIND_NATIVE.to_u64()] = []
+        }
+    }
+    if heap.prop_idx_base_len == 0u32 && !heap.prop_idxs.is_empty() {
+        let compact: Vec<Map<u64, u32>> = []
+        let n: u64 = heap.objs.len()
+        let oid: u64 = 0u64
+        while oid < n {
+            if heap.objs[oid].alive {
+                let px: u32 = obj_prop_idx_of(heap.objs[oid])
+                if px != OBJ_NO_PROP_IDX && px.to_u64() < heap.prop_idxs.len() {
+                    let pxi: u64 = px.to_u64()
+                    let m: Map<u64, u32> = if heap.prop_idx_deletes[pxi] == 0u32 {
+                        std.mem.replace(mut heap.prop_idxs[pxi], Map.new<u64, u32>())
+                    } else {
+                        let rebuilt: Map<u64, u32> = Map.new<u64, u32>()
+                        let pn: u64 = heap.objs[oid].props.len()
+                        let j: u64 = 0u64
+                        while j < pn {
+                            let p: Prop = heap.objs[oid].props[j]
+                            rebuilt.insert(obj_prop_key_u64(p.key, p.is_sym), j.to_u32())
+                            j += 1u64
+                        }
+                        rebuilt
+                    }
+                    let new_px: u32 = compact.len().to_u32()
+                    compact.push(move m)
+                    obj_set_prop_idx(mut heap.objs[oid], new_px)
+                }
+            }
+            oid += 1u64
+        }
+        heap.prop_idx_base_len = compact.len().to_u32()
+        heap.prop_idx_base = PropIdxBase { entries: move compact }
+        heap.prop_idxs = []
+        heap.prop_idx_deletes = []
+        heap.free_prop_idxs = []
+    }
+    heap_clear_shapes(mut heap)
+    if heap.held.is_empty() { heap.held = [] }
+    if heap.free_objs.is_empty() { heap.free_objs = [] }
+    if heap.weak_ids.is_empty() { heap.weak_ids = [] }
+    if heap.weak_objs.is_empty() { heap.weak_objs = [] }
+    if heap.free_promises.is_empty() { heap.free_promises = [] }
+    if heap.builtin_extra.is_empty() { heap.builtin_extra = [] }
+    let any_free: bool = false
+    for fs in heap.free_slots {
+        if !fs.is_empty() { any_free = true; break }
+    }
+    if !any_free { heap.free_slots = [] }
+    // Drop reserved capacity on empty `props` vectors.
+    for oid in 0u64..heap.objs.len() {
+        if heap.objs[oid].props.is_empty() {
+            heap.objs[oid].props = []
+        }
+    }
+}
+
+/// Attaches a frozen `NativeBase` after `vm_init_builtins`, verifying built-in payloads fit inside it.
+priv fn heap_attach_native_base(mut heap: Heap, move base: NativeBase, base_len: u32) -> bool {
+    if heap.natives.len() > base_len.to_u64() {
+        heap.native_base = move base
+        heap.native_base_len = base_len
+        return false
+    }
+    heap.natives = []
+    heap.native_base = move base
+    heap.native_base_len = base_len
+    if heap.free_slots.len() > KIND_NATIVE.to_u64() {
+        heap.free_slots[KIND_NATIVE.to_u64()] = []
+    }
+    true
+}
+
+/// Attaches a frozen `PropIdxBase`, shifting any existing own `prop_idx` values above `base_len`.
+priv fn heap_attach_prop_idx_base(mut heap: Heap, move base: PropIdxBase, base_len: u32) {
+    if base_len == 0u32 {
+        heap.prop_idx_base = move base
+        heap.prop_idx_base_len = 0u32
+        return
+    }
+    let n: u64 = heap.objs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let px: u32 = obj_prop_idx_of(heap.objs[i])
+        if px != OBJ_NO_PROP_IDX {
+            obj_set_prop_idx(mut heap.objs[i], px + base_len)
+        }
+        i += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < heap.free_prop_idxs.len() {
+        heap.free_prop_idxs[fi] = heap.free_prop_idxs[fi] + base_len
+        fi += 1u64
+    }
+    heap.prop_idx_base = move base
+    heap.prop_idx_base_len = base_len
+}
+
+/// Releases an object's out-of-line property hash index back to `free_prop_idxs`, if it owns one.
 @inline
 priv fn heap_drop_prop_idx(mut heap: Heap, oid: u64) {
-    let px: u32 = heap.objs[oid].prop_idx
+    let px: u32 = obj_prop_idx_of(heap.objs[oid])
     if px != OBJ_NO_PROP_IDX {
-        heap.objs[oid].prop_idx = OBJ_NO_PROP_IDX
-        let pxi: u64 = px.to_u64()
-        if pxi < heap.prop_idxs.len() {
-            heap.prop_idxs[pxi] = Map.new<u64, u32>()
-            heap.free_prop_idxs.push(px)
+        heap.objs[oid].meta = 0u32
+        let blen: u32 = heap.prop_idx_base_len
+        if px >= blen {
+            let own: u64 = (px - blen).to_u64()
+            if own < heap.prop_idxs.len() {
+                heap.prop_idxs[own] = Map.new<u64, u32>()
+                heap.free_prop_idxs.push(px)
+            }
         }
     }
 }
@@ -704,11 +957,13 @@ priv fn heap_mark_proto(mut heap: Heap, oid: u64) {
     }
 }
 
-/// Clears `shape` on `oid` and bumps `proto_epoch` if `oid` is or was a prototype.
+/// Clears `shape` on `oid` (leaving `prop_idx` untouched) and bumps `proto_epoch` if `oid` is or was a prototype.
 @inline(always)
 priv fn heap_drop_shape(mut heap: Heap, oid: u64) {
     if oid < heap.objs.len() {
-        heap.objs[oid].shape = 0u32
+        if heap.objs[oid].meta < OBJ_META_PROP_IDX_BIT {
+            heap.objs[oid].meta = 0u32
+        }
         if heap.objs[oid].is_proto {
             heap_bump_proto_epoch(mut heap)
         }
@@ -723,11 +978,10 @@ priv fn heap_obj_new(kind: u8, proto: i32, payload: u32) -> Obj {
         flags: 0u8,
         kind: kind,
         is_proto: false,
-        payload: payload,
         alive: true,
+        payload: payload,
+        meta: 0u32,
         props: [],
-        prop_idx: OBJ_NO_PROP_IDX,
-        shape: 0u32,
     }
 }
 
@@ -809,17 +1063,28 @@ priv fn heap_no_free_slots() -> Vec<Vec<u32>> {
 /// and cannot list a slot twice. `stores` are the byte storages live views read: one of them may
 /// have outlived its own object.
 priv fn heap_find_free_slots(mut heap: Heap, stores: Vec<u32>) {
+    if heap.free_slots.is_empty() {
+        heap.free_slots = heap_no_free_slots()
+    }
     let used: Vec<Vec<bool>> = []
     for arena in 0..HEAP_KINDS {
         used.push(std.Vec.filled<bool>(heap_arena_len(heap, arena.to_u8()), false))
     }
+    let nbase: u64 = heap.native_base_len.to_u64()
     let weak_live: Vec<u32> = []
     for id in 0..heap.objs.len() {
         if !heap.objs[id].alive { continue }
-        let arena: u64 = heap_arena(heap.objs[id].kind).to_u64()
+        let kind: u8 = heap.objs[id].kind
+        let arena: u64 = heap_arena(kind).to_u64()
         let slot: u64 = heap.objs[id].payload.to_u64()
-        if slot < used[arena].len() { used[arena][slot] = true }
-        if heap.objs[id].kind == KIND_WEAKREF { weak_live.push(id.to_u32()) }
+        if kind == KIND_NATIVE {
+            if slot >= nbase && (slot - nbase) < used[arena].len() {
+                used[arena][slot - nbase] = true
+            }
+        } else if slot < used[arena].len() {
+            used[arena][slot] = true
+        }
+        if kind == KIND_WEAKREF { weak_live.push(id.to_u32()) }
     }
     heap.weak_ids = move weak_live
     for store in stores {
@@ -827,11 +1092,12 @@ priv fn heap_find_free_slots(mut heap: Heap, stores: Vec<u32>) {
     }
     for arena in 0..HEAP_KINDS {
         let free: Vec<u32> = []
+        let base_off: u32 = if arena == KIND_NATIVE.to_u64() { heap.native_base_len } else { 0u32 }
         // Backwards, so the lowest slots are taken first.
         let slot: u64 = used[arena].len()
         while slot > 0u64 {
             slot -= 1u64
-            if !used[arena][slot] { free.push(slot.to_u32()) }
+            if !used[arena][slot] { free.push(base_off + slot.to_u32()) }
         }
         heap.free_slots[arena] = free
     }
@@ -843,9 +1109,11 @@ priv fn heap_find_free_slots(mut heap: Heap, stores: Vec<u32>) {
 
 /// Puts `value` in a free slot of the arena of `kind`, or in a new one, and returns which.
 priv fn heap_place<T>(mut arena: Vec<T>, mut free_slots: Vec<Vec<u32>>, kind: u8, move value: T) -> u32 {
-    if (try free_slots[kind.to_u64()].pop()) is .Ok(slot) {
-        arena[slot.to_u64()] = value
-        return slot
+    if !free_slots.is_empty() {
+        if (try free_slots[kind.to_u64()].pop()) is .Ok(slot) {
+            arena[slot.to_u64()] = value
+            return slot
+        }
     }
     arena.push(value)
     (arena.len() - 1u64).to_u32()
@@ -868,8 +1136,8 @@ priv fn heap_alloc_obj(mut heap: Heap, kind: u8, proto: i32, payload: u32) -> u3
         heap.objs[at].payload = payload
         heap.objs[at].alive = true
         heap.objs[at].props.clear()
-        heap.objs[at].shape = 0u32
         heap_drop_prop_idx(mut heap, at)
+        heap.objs[at].meta = 0u32
         heap.held.push(id)
         return id
     }
@@ -926,7 +1194,7 @@ priv fn heap_alloc_closure(mut heap: Heap, proto: i32, proto_id: u32) -> u32 {
 
 /// A builtin (`native_id` selects it) or host (`is_host`, `host_fn_idx`) function object.
 priv fn heap_alloc_native(mut heap: Heap, proto: i32, native_id: u32, name: u32, length: u8, is_ctor: bool, is_host: bool, host_fn_idx: u32) -> u32 {
-    let idx: u32 = heap_place(mut heap.natives, mut heap.free_slots, KIND_NATIVE, NativeObj {
+    let rec: NativeObj = NativeObj {
         native_id: native_id,
         data: 0i64,
         name: name,
@@ -934,8 +1202,23 @@ priv fn heap_alloc_native(mut heap: Heap, proto: i32, native_id: u32, name: u32,
         is_ctor: is_ctor,
         is_host: is_host,
         host_fn_idx: host_fn_idx,
-    })
+    }
+    let idx: u32 = heap_alloc_native_payload(mut heap, rec)
     heap_alloc_obj(mut heap, KIND_NATIVE, proto, idx)
+}
+
+/// Stores `rec` in an own `NativeObj` slot and returns its absolute payload index.
+priv fn heap_alloc_native_payload(mut heap: Heap, rec: NativeObj) -> u32 {
+    if !heap.free_slots.is_empty() {
+        if (try heap.free_slots[KIND_NATIVE.to_u64()].pop()) is .Ok(slot) {
+            let own: u64 = (slot - heap.native_base_len).to_u64()
+            heap.natives[own] = rec
+            return slot
+        }
+    }
+    let idx: u32 = heap.native_base_len + heap.natives.len().to_u32()
+    heap.natives.push(rec)
+    idx
 }
 
 /// A bound function: `target.bind(this_arg, ...args)`, owning its leading argument list.
@@ -1456,15 +1739,26 @@ priv fn obj_find_prop(heap: Heap, id: u32, key: u32, is_sym: bool) -> i64 {
     let oid: u64 = id.to_u64()
     let n: u64 = heap.objs[oid].props.len()
     if n > OBJ_PROP_LINEAR_MAX {
-        let px: u32 = heap.objs[oid].prop_idx
-        if px != OBJ_NO_PROP_IDX && px.to_u64() < heap.prop_idxs.len() {
-            match heap.prop_idxs[px.to_u64()].lookup(obj_prop_key_u64(key, is_sym)) {
-                .Some(i) => {
-                    let deletes: u32 = heap.prop_idx_deletes[px.to_u64()]
-                    if deletes == 0u32 { return i.to_i64() }
-                    return obj_find_moved(heap, id, key, is_sym, i.to_u64(), deletes.to_u64())
-                },
-                .None => return -1i64,
+        let px: u32 = obj_prop_idx_of(heap.objs[oid])
+        if px != OBJ_NO_PROP_IDX {
+            let pxi: u64 = px.to_u64()
+            let blen: u64 = heap.prop_idx_base_len.to_u64()
+            if pxi < blen {
+                match heap.prop_idx_base.entries[pxi].lookup(obj_prop_key_u64(key, is_sym)) {
+                    .Some(i) => return i.to_i64(),
+                    .None => return -1i64,
+                }
+            }
+            let own: u64 = pxi - blen
+            if own < heap.prop_idxs.len() {
+                match heap.prop_idxs[own].lookup(obj_prop_key_u64(key, is_sym)) {
+                    .Some(i) => {
+                        let deletes: u32 = heap.prop_idx_deletes[own]
+                        if deletes == 0u32 { return i.to_i64() }
+                        return obj_find_moved(heap, id, key, is_sym, i.to_u64(), deletes.to_u64())
+                    },
+                    .None => return -1i64,
+                }
             }
         }
     }
@@ -1533,28 +1827,32 @@ priv fn heap_rebuild_prop_idx(mut heap: Heap, id: u32) {
         heap_drop_prop_idx(mut heap, oid)
         return
     }
-    let px: u32 = heap.objs[oid].prop_idx
-    if px == OBJ_NO_PROP_IDX {
+    let blen: u32 = heap.prop_idx_base_len
+    let px: u32 = obj_prop_idx_of(heap.objs[oid])
+    let own: u64 = 0u64
+    if px == OBJ_NO_PROP_IDX || px < blen {
         let fn_len: u64 = heap.free_prop_idxs.len()
         if fn_len > 0u64 {
             px = heap.free_prop_idxs[fn_len - 1u64]
             heap.free_prop_idxs.truncate(fn_len - 1u64)
-            heap.prop_idxs[px.to_u64()] = Map.new<u64, u32>()
+            own = (px - blen).to_u64()
+            heap.prop_idxs[own] = Map.new<u64, u32>()
         } else {
-            px = heap.prop_idxs.len().to_u32()
+            own = heap.prop_idxs.len()
+            px = blen + own.to_u32()
             heap.prop_idxs.push(Map.new<u64, u32>())
             heap.prop_idx_deletes.push(0u32)
         }
-        heap.objs[oid].prop_idx = px
+        obj_set_prop_idx(mut heap.objs[oid], px)
     } else {
-        heap.prop_idxs[px.to_u64()] = Map.new<u64, u32>()
+        own = (px - blen).to_u64()
+        heap.prop_idxs[own] = Map.new<u64, u32>()
     }
-    let pxi: u64 = px.to_u64()
-    heap.prop_idx_deletes[pxi] = 0u32
+    heap.prop_idx_deletes[own] = 0u32
     let i: u64 = 0
     while i < n {
         let p: Prop = heap.objs[oid].props[i]
-        heap.prop_idxs[pxi].insert(obj_prop_key_u64(p.key, p.is_sym), i.to_u32())
+        heap.prop_idxs[own].insert(obj_prop_key_u64(p.key, p.is_sym), i.to_u32())
         i += 1u64
     }
 }
@@ -1562,9 +1860,13 @@ priv fn heap_rebuild_prop_idx(mut heap: Heap, id: u32) {
 /// The own property `key` of object `id`, if it has one (inherited ones are not considered).
 @inline
 priv fn obj_get_own(heap: Heap, id: u32, key: u32, is_sym: bool) -> Option<Prop> {
+    let oid: u64 = id.to_u64()
+    if !is_sym && (heap.objs[oid].flags & OBJ_VIRTUAL_NL) != 0u8 && heap.objs[oid].kind == KIND_NATIVE {
+        return obj_native_virtual_prop(heap, id, key)
+    }
     let idx: i64 = obj_find_prop(heap, id, key, is_sym)
     if idx >= 0i64 {
-        return .Some(heap.objs[id.to_u64()].props[idx.to_u64()])
+        return .Some(heap.objs[oid].props[idx.to_u64()])
     }
     .None
 }
@@ -1573,11 +1875,14 @@ priv fn obj_get_own(heap: Heap, id: u32, key: u32, is_sym: bool) -> Option<Prop>
 /// keeping insertion order and building `prop_idx` when the object crosses the linear limit.
 /// A `Symbol.hasInstance` key arms the `instanceof` hook path; every other key costs one test.
 priv fn obj_define_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot, flags: u8) {
+    let oid: u64 = id.to_u64()
+    if (heap.objs[oid].flags & OBJ_VIRTUAL_NL) != 0u8 && heap.objs[oid].kind == KIND_NATIVE {
+        heap_materialize_native_props(mut heap, id)
+    }
     if is_sym && key == SYM_HAS_INSTANCE {
         heap.has_instance_custom = true
     }
     let idx: i64 = obj_find_prop(heap, id, key, is_sym)
-    let oid: u64 = id.to_u64()
     if idx >= 0i64 {
         let old_flags: u8 = heap.objs[oid].props[idx.to_u64()].flags
         heap.objs[oid].props[idx.to_u64()] = Prop {
@@ -1600,31 +1905,43 @@ priv fn obj_define_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Sl
     heap_drop_shape(mut heap, oid)
     let n: u64 = heap.objs[oid].props.len()
     if n > OBJ_PROP_LINEAR_MAX {
-        let px: u32 = heap.objs[oid].prop_idx
-        if px != OBJ_NO_PROP_IDX && px.to_u64() < heap.prop_idxs.len() && heap.prop_idxs[px.to_u64()].len() + 1u64 == n {
-            heap.prop_idxs[px.to_u64()].insert(obj_prop_key_u64(key, is_sym), (n - 1u64).to_u32())
-        } else {
-            heap_rebuild_prop_idx(mut heap, id)
+        let blen: u32 = heap.prop_idx_base_len
+        let px: u32 = obj_prop_idx_of(heap.objs[oid])
+        if px != OBJ_NO_PROP_IDX && px >= blen {
+            let own: u64 = (px - blen).to_u64()
+            if own < heap.prop_idxs.len() && heap.prop_idxs[own].len() + 1u64 == n {
+                heap.prop_idxs[own].insert(obj_prop_key_u64(key, is_sym), (n - 1u64).to_u32())
+                return
+            }
         }
+        heap_rebuild_prop_idx(mut heap, id)
     }
 }
 
 /// Writes `val` to an existing own property. `1` written, `0` no such property, `-1` read-only
 /// (`PROP_WRIT` clear), `-2` accessor (the caller must run its setter).
 priv fn obj_set_prop_val(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot) -> i32 {
+    let oid: u64 = id.to_u64()
+    if !is_sym && (heap.objs[oid].flags & OBJ_VIRTUAL_NL) != 0u8 && heap.objs[oid].kind == KIND_NATIVE {
+        if key == ATOM_LENGTH || key == ATOM_NAME {
+            heap_materialize_native_props(mut heap, id)
+        } else {
+            return 0i32
+        }
+    }
     let idx: i64 = obj_find_prop(heap, id, key, is_sym)
     if idx < 0i64 {
         return 0i32
     }
     let at: u64 = idx.to_u64()
-    let p: Prop = heap.objs[id.to_u64()].props[at]
+    let p: Prop = heap.objs[oid].props[at]
     if (p.flags & PROP_ACCESSOR) != 0u8 {
         return -2i32
     }
     if (p.flags & PROP_WRIT) == 0u8 {
         return -1i32
     }
-    heap.objs[id.to_u64()].props[at].val = val
+    heap.objs[oid].props[at].val = val
     1i32
 }
 
@@ -1655,11 +1972,18 @@ priv fn obj_set_prop_at(mut heap: Heap, id: u32, at: u64, val: Slot) -> bool {
 /// Removes an own property. `1` deleted, `0` no such property, `-1` non-configurable
 /// (`PROP_FIXED` set).
 priv fn obj_delete_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool) -> i32 {
+    let oid: u64 = id.to_u64()
+    if !is_sym && (heap.objs[oid].flags & OBJ_VIRTUAL_NL) != 0u8 && heap.objs[oid].kind == KIND_NATIVE {
+        if key == ATOM_LENGTH || key == ATOM_NAME {
+            heap_materialize_native_props(mut heap, id)
+        } else {
+            return 0i32
+        }
+    }
     let idx: i64 = obj_find_prop(heap, id, key, is_sym)
     if idx < 0i64 {
         return 0i32
     }
-    let oid: u64 = id.to_u64()
     let at: u64 = idx.to_u64()
     let p: Prop = heap.objs[oid].props[at]
     if (p.flags & PROP_FIXED) != 0u8 {
@@ -1674,14 +1998,19 @@ priv fn obj_delete_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool) -> i32 
     }
     heap.objs[oid].props.truncate(n - 1u64)
     heap_drop_shape(mut heap, oid)
-    let px: u32 = heap.objs[oid].prop_idx
+    let blen: u32 = heap.prop_idx_base_len
+    let px: u32 = obj_prop_idx_of(heap.objs[oid])
     if px != OBJ_NO_PROP_IDX {
-        let pxi: u64 = px.to_u64()
-        if n - 1u64 <= OBJ_PROP_LINEAR_MAX || heap.prop_idx_deletes[pxi] >= OBJ_PROP_MAX_DELETES {
+        if px < blen || n - 1u64 <= OBJ_PROP_LINEAR_MAX {
             heap_rebuild_prop_idx(mut heap, id)
         } else {
-            let _ = heap.prop_idxs[pxi].remove(obj_prop_key_u64(key, is_sym))
-            heap.prop_idx_deletes[pxi] += 1u32
+            let own: u64 = (px - blen).to_u64()
+            if heap.prop_idx_deletes[own] >= OBJ_PROP_MAX_DELETES {
+                heap_rebuild_prop_idx(mut heap, id)
+            } else {
+                let _ = heap.prop_idxs[own].remove(obj_prop_key_u64(key, is_sym))
+                heap.prop_idx_deletes[own] += 1u32
+            }
         }
     }
     1i32
@@ -1698,10 +2027,15 @@ priv fn heap_is_private(heap: Heap, id: u32) -> bool {
 /// `PROP_ENUM` is clear; `include_syms` keeps symbol keys.
 priv fn obj_own_keys(heap: Heap, id: u32, include_non_enum: bool, include_syms: bool) -> Vec<PropKey> {
     let out: Vec<PropKey> = []
+    let oid: u64 = id.to_u64()
+    if include_non_enum && (heap.objs[oid].flags & OBJ_VIRTUAL_NL) != 0u8 && heap.objs[oid].kind == KIND_NATIVE {
+        out.push(PropKey { key: ATOM_LENGTH, is_sym: false })
+        out.push(PropKey { key: ATOM_NAME, is_sym: false })
+    }
     let i: u64 = 0
-    let n: u64 = heap.objs[id.to_u64()].props.len()
+    let n: u64 = heap.objs[oid].props.len()
     while i < n {
-        let p: Prop = heap.objs[id.to_u64()].props[i]
+        let p: Prop = heap.objs[oid].props[i]
         let enumerable: bool = (p.flags & PROP_ENUM) != 0u8
         if (include_non_enum || enumerable) && (include_syms || !p.is_sym) && !(p.is_sym && heap_is_private(heap, p.key)) {
             out.push(PropKey {
