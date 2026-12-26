@@ -1,4 +1,4 @@
-_defineIntl((name) => _namespaceOf(_ready(name)));
+_defineIntl();
 /// What pkg/command/main.blood calls. The files of the runtime are one function, which ends with this.
 /// Each answers with a promise, because the host then runs everything that waits for one before it goes on.
 const _entry = {

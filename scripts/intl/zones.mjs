@@ -1,7 +1,7 @@
 // The zone table: when the clocks of every time zone change. The times are those of this computer's tzdata,
 // and workerd has to agree with every one of them, for its answers are the ones to give.
 import { readFileSync } from "node:fs";
-import { offsetAt, readZone } from "../../js/intl/offsets.ts";
+import { offsetAt, readZone } from "./offsets.ts";
 
 const DIR = "/usr/share/zoneinfo/";
 
