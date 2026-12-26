@@ -1617,12 +1617,12 @@ priv fn bi_str_utf8_u16_len(d: [u8]) -> u64 {
     units
 }
 
-priv fn bi_str_push_slice(mut vm: Vm, arr: u32, hay_d: [u8], lo: u64, hi: u64) -> bool {
+priv fn bi_str_push_slice(mut vm: Vm, arr: u32, hay_d: [u8], lo: u64, hi: u64, text: ReText) -> bool {
     let end: u64 = if hi > hay_d.len() { hay_d.len() } else { hi }
     let sid: u32 = if lo >= end {
         ATOM_EMPTY
     } else {
-        match vm_str_alloc_checked(mut vm, std.text.from_utf8_lossy(hay_d[lo..end])) {
+        match bi_re_string(mut vm, hay_d[lo..end], text) {
             .Some(v) => v,
             .None => return false,
         }
@@ -1632,7 +1632,7 @@ priv fn bi_str_push_slice(mut vm: Vm, arr: u32, hay_d: [u8], lo: u64, hi: u64) -
     true
 }
 
-priv fn bi_str_replace_finish(mut vm: Vm, mut buf: std.bytes.Bytes, hay_s: str, from: u64, all_ascii: bool, max_bytes: u64) -> Option<u32> {
+priv fn bi_str_replace_finish(mut vm: Vm, mut buf: std.bytes.Bytes, hay_s: str, from: u64, all_ascii: bool, max_bytes: u64, text: ReText) -> Option<u32> {
     let tail: u64 = if hay_s.len() > from { hay_s.len() - from } else { 0u64 }
     if tail > max_bytes - buf.len() {
         vm_throw_range(mut vm, "Invalid string length")
@@ -1644,7 +1644,7 @@ priv fn bi_str_replace_finish(mut vm: Vm, mut buf: std.bytes.Bytes, hay_s: str, 
         return .None
     }
     if !bi_str_charge(mut vm, buf.len() * 2u64) { return .None }
-    vm_str_alloc_checked(mut vm, std.text.from_utf8_lossy(buf.view_of()))
+    bi_re_string(mut vm, buf.view_of(), text)
 }
 
 /// Linear-time RegExp split: fetches UTF-8 and compiles the matcher once, with SIMD line-split
@@ -1654,8 +1654,9 @@ priv fn bi_str_split_regex_fast(mut vm: Vm, hay_id: u32, re_id: u32, lim: u64, a
     let pidx: u64 = bi_re_payload(vm, re_id)
     let pat_id: u32 = vm.heap.regexps[pidx].pattern
     let flags: u8 = vm.heap.regexps[pidx].flags
-    let source: str = str_get_utf8(vm.strs, pat_id)
-    let hay: str = str_get_utf8(vm.strs, hay_id)
+    let source: str = bi_re_pattern_text(vm.strs, pat_id, flags)
+    let text = bi_re_text(mut vm.strs, hay_id, flags)
+    let hay: str = std.text.from_utf8_lossy(bi_re_text_view(vm.strs, hay_id, text))
     let hay_d: [u8] = hay
     let n: u64 = hay.len()
     let count: u64 = 0u64
@@ -1666,10 +1667,10 @@ priv fn bi_str_split_regex_fast(mut vm: Vm, hay_id: u32, re_id: u32, lim: u64, a
             if !vm_check_limits(mut vm, 1u64) || !vm_budget_point(mut vm, count) { return false }
             let nl: u64 = std.bytes.find_byte(hay_d, p, n, 10u8)
             if nl >= n {
-                return bi_str_push_slice(mut vm, arr, hay_d, p, n)
+                return bi_str_push_slice(mut vm, arr, hay_d, p, n, text)
             }
             let pe: u64 = if strip_cr && nl > p && hay.byte(nl - 1u64) == 13u8 { nl - 1u64 } else { nl }
-            if !bi_str_push_slice(mut vm, arr, hay_d, p, pe) { return false }
+            if !bi_str_push_slice(mut vm, arr, hay_d, p, pe, text) { return false }
             count = count + 1u64
             if count >= lim { return true }
             p = nl + 1u64
@@ -1703,14 +1704,14 @@ priv fn bi_str_split_regex_fast(mut vm: Vm, hay_id: u32, re_id: u32, lim: u64, a
                 q = bi_str_utf8_step(hay, q, n)
                 continue
             }
-            if !bi_str_push_slice(mut vm, arr, hay_d, p, sp.lo) { return false }
+            if !bi_str_push_slice(mut vm, arr, hay_d, p, sp.lo, text) { return false }
             count = count + 1u64
             if count >= lim { bi_re_put_cached(mut vm, source, flags, mode, est, move m); return true }
             p = e
             q = p
         }
         bi_re_put_cached(mut vm, source, flags, mode, est, move m)
-        return bi_str_push_slice(mut vm, arr, hay_d, p, n)
+        return bi_str_push_slice(mut vm, arr, hay_d, p, n, text)
     }
     let mode: u8 = BI_RE_MODE_CAP
     let est: u64 = std.u64.MAX
@@ -1739,7 +1740,7 @@ priv fn bi_str_split_regex_fast(mut vm: Vm, hay_id: u32, re_id: u32, lim: u64, a
             q = bi_str_utf8_step(hay, q, n)
             continue
         }
-        if !bi_str_push_slice(mut vm, arr, hay_d, p, first.lo) { return false }
+        if !bi_str_push_slice(mut vm, arr, hay_d, p, first.lo, text) { return false }
         count = count + 1u64
         if count >= lim { bi_re_put_cached(mut vm, source, flags, mode, est, move m); return true }
         let ci: u64 = 1u64
@@ -1747,7 +1748,7 @@ priv fn bi_str_split_regex_fast(mut vm: Vm, hay_id: u32, re_id: u32, lim: u64, a
             match caps[ci] {
                 .Some(sp) => {
                     let ce: u64 = if sp.hi > n { n } else { sp.hi }
-                    if !bi_str_push_slice(mut vm, arr, hay_d, sp.lo, ce) { return false }
+                    if !bi_str_push_slice(mut vm, arr, hay_d, sp.lo, ce, text) { return false }
                 },
                 .None => {
                     bi_str_array_push(mut vm, arr, SLOT_UNDEF)
@@ -1762,7 +1763,7 @@ priv fn bi_str_split_regex_fast(mut vm: Vm, hay_id: u32, re_id: u32, lim: u64, a
         q = p
     }
     bi_re_put_cached(mut vm, source, flags, mode, est, move m)
-    bi_str_push_slice(mut vm, arr, hay_d, p, n)
+    bi_str_push_slice(mut vm, arr, hay_d, p, n, text)
 }
 
 /// Splits this string on RegExp matches, including capturing groups, up to limit pieces.
@@ -1776,7 +1777,7 @@ priv fn bi_str_split_regex(mut vm: Vm, hay: u32, re_id: u32, limit: u32, arr: u3
         if val_is_null(m) { bi_str_array_push(mut vm, arr, val_str(hay)) }
         return true
     }
-    if bi_re_is_obj(vm, val_obj(re_id)) && str_is_well_formed(vm.strs, hay) {
+    if bi_re_is_obj(vm, val_obj(re_id)) {
         return bi_str_split_regex_fast(mut vm, hay, re_id, lim, arr)
     }
     let sticky: bool = bi_re_is_obj(vm, val_obj(re_id))
@@ -1898,7 +1899,7 @@ priv fn bi_str_replace_ascii(mut vm: Vm, hay: u32, search: u32, sep_len: u64, re
         from = at.to_u64() + sep_len
         at = if all { str_index_of(vm.strs, hay, search, from) } else { -1 }
     }
-    bi_str_replace_finish(mut vm, mut out, text, from, true, most)
+    bi_str_replace_finish(mut vm, mut out, text, from, true, most, .Ascii)
 }
 
 /// Replaces matches of the plain string search, all of them when all is set.
@@ -1998,15 +1999,16 @@ priv fn bi_str_replace_regex_inner(mut vm: Vm, hay: u32, re_id: u32, repl: Slot,
     }
     bi_re_set_last(mut vm, val_obj(re_id), 0.0f64)
     if vm.has_fatal || vm.has_exception { return .None }
-    if !is_fn && bi_re_is_obj(vm, val_obj(re_id)) && str_is_well_formed(vm.strs, hay) && str_is_well_formed(vm.strs, repl_id) {
+    if !is_fn && bi_re_is_obj(vm, val_obj(re_id)) && str_is_well_formed(vm.strs, repl_id) {
         let repl_str: str = str_get_utf8(vm.strs, repl_id)
         if !repl_str.contains("$") {
             let pidx: u64 = bi_re_payload(vm, re_id)
             let pat_id: u32 = vm.heap.regexps[pidx].pattern
             let flags: u8 = vm.heap.regexps[pidx].flags
             if (flags & BI_RE_FLAG_Y) == 0u8 {
-                let source: str = str_get_utf8(vm.strs, pat_id)
-                let hay_s: str = str_get_utf8(vm.strs, hay)
+                let source: str = bi_re_pattern_text(vm.strs, pat_id, flags)
+                let text = bi_re_text(mut vm.strs, hay, flags)
+                let hay_s: str = std.text.from_utf8_lossy(bi_re_text_view(vm.strs, hay, text))
                 let hay_d: [u8] = hay_s
                 let hn: u64 = hay_s.len()
                 let all_ascii: bool = str_is_ascii_fast(vm.strs, hay) && str_is_ascii_fast(vm.strs, repl_id)
@@ -2035,7 +2037,7 @@ priv fn bi_str_replace_regex_inner(mut vm: Vm, hay: u32, re_id: u32, repl: Slot,
                         pos = hit + 2u64
                     }
                     if pos == 0u64 { return .Some(hay) }
-                    return bi_str_replace_finish(mut vm, mut buf, hay_s, pos, all_ascii, max_bytes)
+                    return bi_str_replace_finish(mut vm, mut buf, hay_s, pos, all_ascii, max_bytes, text)
                 }
                 let mode: u8 = BI_RE_MODE_FIND
                 let est: u64 = std.u64.MAX
@@ -2084,13 +2086,14 @@ priv fn bi_str_replace_regex_inner(mut vm: Vm, hay: u32, re_id: u32, repl: Slot,
                 }
                 bi_re_put_cached(mut vm, source, flags, mode, est, move m)
                 if !changed { return .Some(hay) }
-                return bi_str_replace_finish(mut vm, mut buf, hay_s, last_b, all_ascii, max_bytes)
+                return bi_str_replace_finish(mut vm, mut buf, hay_s, last_b, all_ascii, max_bytes, text)
             }
         }
     }
     let last: u64 = 0u64
     let scan: u64 = 0u64
     let going: bool = true
+    let is_unicode = (bi_str_regexp_flags(vm, re_id) & (BI_RE_FLAG_U | BI_RE_FLAG_V)) != 0
     let riter: u64 = 0u64
     while going {
         if !vm_check_limits(mut vm, 1u64) || !vm_budget_point(mut vm, riter) { return .None }
@@ -2114,7 +2117,7 @@ priv fn bi_str_replace_regex_inner(mut vm: Vm, hay: u32, re_id: u32, repl: Slot,
         if ok is .None { return .None }
         if bi_str_too_long(mut vm, out) { return .None }
         last = mstart + mlen
-        let next_s: u64 = if mlen == 0u64 { mstart + 1u64 } else { last }; scan = if next_s <= scan { scan + 1u64 } else { next_s }
+        let next_s: u64 = if mlen == 0u64 { rx_next(vm, hay, mstart, is_unicode) } else { last }; scan = if next_s <= scan { scan + 1u64 } else { next_s }
         if scan > n { going = false }
     }
     bi_str_units_append_range(vm.strs, hay, last, n, mut out)
@@ -2214,11 +2217,11 @@ priv fn bi_str_m_match(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
     if vm.has_fatal || vm.has_exception { vm.stack.truncate(root_mark); return SLOT_UNDEF }
     let arr: u32 = bi_str_new_array(mut vm)
     vm.stack.push(val_obj(arr))
-    if bi_re_is_obj(vm, val_obj(re_id)) && str_is_well_formed(vm.strs, this_id) && (vm.heap.regexps[bi_re_payload(vm, re_id)].flags & BI_RE_FLAG_Y) == 0u8 {
+    if bi_re_is_obj(vm, val_obj(re_id)) && (vm.heap.regexps[bi_re_payload(vm, re_id)].flags & BI_RE_FLAG_Y) == 0u8 {
         let pidx: u64 = bi_re_payload(vm, re_id)
         let pat_id: u32 = vm.heap.regexps[pidx].pattern
         let flags: u8 = vm.heap.regexps[pidx].flags
-        let source: str = str_get_utf8(vm.strs, pat_id)
+        let source: str = bi_re_pattern_text(vm.strs, pat_id, flags)
         let mode: u8 = BI_RE_MODE_FIND
         let est: u64 = std.u64.MAX
         let m: regex.PcreMatcher = match bi_re_acquire_src(mut vm, source, flags, source.contains("("), mut mode, mut est) {
@@ -2229,7 +2232,8 @@ priv fn bi_str_m_match(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
             },
         }
         let sc: regex.PcreScratch = bi_re_scratch(vm, m)
-        let hay_s: str = str_get_utf8(vm.strs, this_id)
+        let text = bi_re_text(mut vm.strs, this_id, flags)
+        let hay_s: str = std.text.from_utf8_lossy(bi_re_text_view(vm.strs, this_id, text))
         let hay_d: [u8] = hay_s
         let hn: u64 = hay_s.len()
         let scan_b: u64 = 0u64
@@ -2249,7 +2253,7 @@ priv fn bi_str_m_match(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
             let sp: regex.Span = match hit_opt { .Some(v) => v, .None => break }
             let se: u64 = if sp.hi > hn { hn } else { sp.hi }
             let sl: u64 = if sp.lo > se { se } else { sp.lo }
-            if !bi_str_push_slice(mut vm, arr, hay_d, sl, se) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+            if !bi_str_push_slice(mut vm, arr, hay_d, sl, se, text) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
             if se == sl {
                 if se >= hn { break }
                 scan_b = bi_str_utf8_step(hay_s, se, hn)
@@ -2267,6 +2271,7 @@ priv fn bi_str_m_match(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
     let n: u64 = str_len_utf16(vm.strs, this_id)
     let scan: u64 = 0u64
     let going: bool = true
+    let is_unicode = (bi_str_regexp_flags(vm, re_id) & (BI_RE_FLAG_U | BI_RE_FLAG_V)) != 0
     let miter: u64 = 0u64
     while going {
         if !vm_check_limits(mut vm, 1u64) || !vm_budget_point(mut vm, miter) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
@@ -2279,7 +2284,7 @@ priv fn bi_str_m_match(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
         if vm.limits.has_max_heap_bytes { let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES) }
         let mlen: u64 = bi_str_match_text_len(vm, m)
         let mstart: u64 = bi_str_match_start(vm, m, scan)
-        let next_s: u64 = if mlen == 0u64 { mstart + 1u64 } else { mstart + mlen }; scan = if next_s <= scan { scan + 1u64 } else { next_s }
+        let next_s: u64 = if mlen == 0u64 { rx_next(vm, this_id, mstart, is_unicode) } else { mstart + mlen }; scan = if next_s <= scan { scan + 1u64 } else { next_s }
         if scan > n { going = false }
     }
     vm.stack.truncate(root_mark)
@@ -2598,10 +2603,10 @@ test "bi_str_push_slice: mid-UTF-8 byte spans decode lossily without trapping" {
         let hay_s: str = "\u{00e9}"
         let hay_d: [u8] = hay_s
         assert hay_d.len() == 2u64
-        assert bi_str_push_slice(mut vm, arr, hay_d, 0u64, 1u64)
-        assert bi_str_push_slice(mut vm, arr, hay_d, 1u64, 2u64)
-        assert bi_str_push_slice(mut vm, arr, hay_d, 0u64, 2u64)
-        assert bi_str_push_slice(mut vm, arr, hay_d, 2u64, 2u64)
+        assert bi_str_push_slice(mut vm, arr, hay_d, 0u64, 1u64, .Utf8)
+        assert bi_str_push_slice(mut vm, arr, hay_d, 1u64, 2u64, .Utf8)
+        assert bi_str_push_slice(mut vm, arr, hay_d, 0u64, 2u64, .Utf8)
+        assert bi_str_push_slice(mut vm, arr, hay_d, 2u64, 2u64, .Utf8)
         assert bi_str_array_len(vm, arr) == 4u64
         let ap: u64 = vm.heap.objs[arr.to_u64()].payload.to_u64()
         assert str_get_utf8(vm.strs, val_as_id(vm.heap.arrays[ap][0u64])) == "\u{fffd}"
