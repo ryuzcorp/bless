@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 const out = [];
 const log = (...xs) => out.push(xs.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" "));
 
-// 1. Timers: equal-time FIFO order, clearing front/middle/back, ref/unref/hasRef/refresh, setImmediate turn order
+// Timers: equal-time FIFO order, clearing front/middle/back, ref/unref/hasRef/refresh, setImmediate turn order
 {
   const fired = [];
   const t1 = setTimeout(() => fired.push("a"), 20);
@@ -33,7 +33,7 @@ const log = (...xs) => out.push(xs.map(x => typeof x === "string" ? x : JSON.str
   clearTimeout(t1); clearTimeout(t3); clearTimeout(t5);
 }
 
-// 2. Lazy Headers + string body on Response, Request, Response.json
+// Lazy Headers + string body on Response, Request, Response.json
 {
   const r1 = new Response("hello");
   const r2 = r1.clone();
@@ -77,7 +77,7 @@ const log = (...xs) => out.push(xs.map(x => typeof x === "string" ? x : JSON.str
   log("req-hdr-override:", req3.bodyUsed, req4.headers.get("content-type"), req4.headers.get("x-k"), await req4.text());
 }
 
-// 3. Stream collection (queued chunks, pull timing/count, errors, non-Uint8Array)
+// Stream collection (queued chunks, pull timing/count, errors, non-Uint8Array)
 {
   const s1 = new ReadableStream({
     start(c) {
@@ -116,7 +116,7 @@ const log = (...xs) => out.push(xs.map(x => typeof x === "string" ? x : JSON.str
   log("stream-bad-chunk:", await new Response(s4).arrayBuffer().catch(e => e.name));
 }
 
-// 4. HTTP lazy rawHeaders / headers + fetch
+// HTTP lazy rawHeaders / headers + fetch
 {
   const srv = http.createServer((req, res) => {
     if (req.url === "/unread") {
@@ -158,7 +158,7 @@ const log = (...xs) => out.push(xs.map(x => typeof x === "string" ? x : JSON.str
   log("http-fetch:", t1, t2, r2.headers.get("x-dup"), r3.redirected, t3, t4, t5, t6);
 }
 
-// 5. Request init option validation (~10 values per option)
+// Request init option validation (~10 values per option)
 {
   const opts = {
     mode: ["cors", "no-cors", "same-origin", "navigate", "websocket", "manual", "default", "", "CORS", "bogus", undefined, null, 123],
