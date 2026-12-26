@@ -84,6 +84,11 @@ interface Uint8Array {
 type HeadersInit = Headers | [string, string][] | Record<string, string>;
 declare class Headers {
   constructor(init?: HeadersInit);
+  getSetCookie(): string[];
+  forEach<This = unknown>(callback: (this: This, value: string, key: string, parent: Headers) => void, thisArg?: This): void;
+  entries(): IterableIterator<[string, string]>;
+  keys(): IterableIterator<string>;
+  values(): IterableIterator<string>;
   get(name: string): string | null;
   set(name: string, value: string): void;
   has(name: string): boolean;

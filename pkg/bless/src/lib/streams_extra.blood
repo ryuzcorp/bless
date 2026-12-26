@@ -12,7 +12,7 @@ priv const CD_LEFT: u64 = 5
 priv const CD_HANDLE: u64 = 6
 priv const CD_FORMAT: u64 = 7
 priv const CD_USABLE: u64 = 8
-priv const CD_BYTES_STREAM: u64 = 9
+priv const CD_BYTES_OR_ERROR: u64 = 9
 
 priv const CD_KIND_PASS: i32 = 0
 priv const CD_KIND_COMPRESS: i32 = 1
@@ -73,6 +73,7 @@ priv fn st_install_extra(mut vm: Vm, ts_ctor: Slot) {
 priv fn lib_streams_open(mut vm: Vm, host: Slot) -> Slot {
     js_keep(mut vm, "streams", host)
     let out = js_object(mut vm)
+    lib_put_function(mut vm, out, "expectedLength", st_data(ST_OPEN_HELPER, 5), 1u8)
     lib_put_function(mut vm, out, "disturbed", st_data(ST_OPEN_HELPER, 0), 1u8)
     lib_put_function(mut vm, out, "bytesStream", st_data(ST_OPEN_HELPER, 1), 1u8)
     lib_put_function(mut vm, out, "closeBytes", st_data(ST_OPEN_HELPER, 2), 1u8)
@@ -87,6 +88,10 @@ priv fn st_open_helper(mut vm: Vm, which: i64, args: Vec<Slot>) -> Slot needs { 
         if js_record(vm, first, CLASS_RS) is .Some(_) { return val_bool(st_rs_is_disturbed(mut vm, first)) }
         let d = js_get(mut vm, first, "_disturbed") ?? return SLOT_FALSE
         return val_bool(ops_truthy(vm, d))
+    }
+    if which == 5 {
+        let at = js_record(vm, first, CLASS_RS) ?? return SLOT_UNDEF
+        return js_field(mut vm, at, RS_LENGTH)
     }
     if which == 1 { return st_bytes_stream(mut vm, first) }
     if which == 4 { js_keep(mut vm, "branches cancel alone", SLOT_TRUE); return SLOT_UNDEF }
@@ -321,6 +326,10 @@ priv fn st_bytes_stream(mut vm: Vm, bytes: Slot) -> Slot needs { Js } {
         SLOT_NULL, val_num(0.0), js_text(mut vm, ""), SLOT_TRUE, bytes,
     ]) ?? return SLOT_UNDEF
     let stream = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return SLOT_UNDEF
+    if bi_typed_view_of(vm, val_as_id(bytes)) is .Some(view) {
+        let at = js_record(vm, stream, CLASS_RS) ?? return SLOT_UNDEF
+        js_set_field(mut vm, at, RS_LENGTH, val_num(view.byte_len.to_f64()))
+    }
     let ctrl = st_bctrl_setup_internal(mut vm, stream, 0.0, SLOT_UNDEF, state, BCTRL_INT_EXTRA) ?? return SLOT_UNDEF
     if js_record(vm, state, CLASS_STREAM_CODEC_STATE) is .Some(sat) { js_set_field(mut vm, sat, CD_CTRL, ctrl) }
     stream
@@ -389,6 +398,10 @@ priv fn st_byte_pair(mut vm: Vm, kind: i32, left: Slot, format: str, room: f64, 
         left, val_num(handle), js_text(mut vm, format), SLOT_TRUE, SLOT_UNDEF,
     ]) ?? return .None
     let readable = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return .None
+    if !val_is_null(left) {
+        let at = js_record(vm, readable, CLASS_RS) ?? return .None
+        js_set_field(mut vm, at, RS_LENGTH, left)
+    }
     let rctrl = st_bctrl_setup_internal(mut vm, readable, room, SLOT_UNDEF, state, BCTRL_INT_EXTRA) ?? return .None
     let sat = js_record(vm, state, CLASS_STREAM_CODEC_STATE) ?? return .None
     js_set_field(mut vm, sat, CD_CTRL, rctrl)
@@ -445,7 +458,7 @@ priv fn st_extra_byte_pull(mut vm: Vm, state: Slot) -> Slot needs { Js } {
     let at = js_record(vm, state, CLASS_STREAM_CODEC_STATE) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
     if val_as_num(js_field(mut vm, at, CD_KIND)).to_i32() == CD_KIND_BYTES_STREAM {
         let ctrl = js_field(mut vm, at, CD_CTRL)
-        let bytes = js_field(mut vm, at, CD_BYTES_STREAM)
+        let bytes = js_field(mut vm, at, CD_BYTES_OR_ERROR)
         if val_is_obj(bytes) && bi_typed_view_of(vm, val_as_id(bytes)) is .Some(v) && v.byte_len > 0 {
             let _ = st_bctrl_enqueue(mut vm, ctrl, bytes)
         }
@@ -482,6 +495,8 @@ priv fn st_extra_byte_write(mut vm: Vm, state: Slot, chunk: Slot) -> Slot needs 
     let at = js_record(vm, state, CLASS_STREAM_CODEC_STATE) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
     let kind = val_as_num(js_field(mut vm, at, CD_KIND)).to_i32()
     if kind == CD_KIND_PASS {
+        let error = js_field(mut vm, at, CD_BYTES_OR_ERROR)
+        if !val_is_undef(error) { return st_prom_rejected(mut vm, error) }
         let left_slot = js_field(mut vm, at, CD_LEFT)
         let close_now = false
         if !val_is_null(left_slot) {
@@ -489,8 +504,10 @@ priv fn st_extra_byte_write(mut vm: Vm, state: Slot, chunk: Slot) -> Slot needs 
             let left = val_as_num(left_slot)
             if blen > left {
                 let err = st_type_error(mut vm, "Attempt to write too many bytes through a FixedLengthStream.")
+                // The write has been accepted. The reader and the next write or close see the failure.
+                js_set_field(mut vm, at, CD_BYTES_OR_ERROR, err)
                 st_pair_fail(mut vm, state, err)
-                return st_prom_rejected(mut vm, err)
+                return st_prom_resolved(mut vm, SLOT_UNDEF)
             }
             let next_left = left - blen
             js_set_field(mut vm, at, CD_LEFT, val_num(next_left))
@@ -515,11 +532,13 @@ priv fn st_extra_byte_close(mut vm: Vm, state: Slot) -> Slot needs { Js } {
     let at = js_record(vm, state, CLASS_STREAM_CODEC_STATE) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
     let kind = val_as_num(js_field(mut vm, at, CD_KIND)).to_i32()
     if kind == CD_KIND_PASS {
+        let error = js_field(mut vm, at, CD_BYTES_OR_ERROR)
+        if !val_is_undef(error) { return st_prom_rejected(mut vm, error) }
         let left = js_field(mut vm, at, CD_LEFT)
         if !val_is_null(left) && val_as_num(left) > 0.0 {
             let err = st_type_error(mut vm, "FixedLengthStream did not see all expected bytes before close().")
             st_pair_fail(mut vm, state, err)
-            return st_prom_rejected(mut vm, err)
+            return st_prom_resolved(mut vm, SLOT_UNDEF)
         }
         if st_pair_end(mut vm, state) { st_close_bytes(mut vm, js_field(mut vm, at, CD_CTRL)) }
         return st_prom_resolved(mut vm, SLOT_UNDEF)

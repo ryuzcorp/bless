@@ -66,6 +66,7 @@ interface ReadableStreamReadResult<T = unknown> { done: boolean; value: T }
 interface ReadableStreamPipeOptions { preventClose?: boolean; preventAbort?: boolean; preventCancel?: boolean; signal?: AbortSignal }
 interface ReadableWritablePair<R = unknown, W = unknown> { readable: ReadableStream<R>; writable: WritableStream<W> }
 interface UnderlyingSource<R = unknown> {
+  expectedLength?: number;
   type?: "bytes";
   autoAllocateChunkSize?: number;
   start?(controller: ReadableStreamDefaultController<R> | ReadableByteStreamController): unknown;

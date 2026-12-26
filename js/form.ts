@@ -3,7 +3,7 @@ type BlobPart = string | ArrayBuffer | ArrayBufferView | Blob;
 interface Blob {
   readonly size: number; readonly type: string;
   slice(from?: number, to?: number, type?: string): Blob;
-  stream(): ReadableStream; bytes(): Promise<Uint8Array>; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string>;
+  textStream(): ReadableStream<string>; stream(): ReadableStream; bytes(): Promise<Uint8Array>; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string>;
 }
 interface File extends Blob { readonly name: string; readonly lastModified: number }
 interface FormData extends Iterable<[string, string | File]> {
@@ -13,8 +13,8 @@ interface FormData extends Iterable<[string, string | File]> {
 const {
   Blob, File, FormData, sameBlob: _sameBlob, parseForm: _parseForm, encodeForm: _encodeForm, blobBytes: _blobBytes, blobOf: _blobOf,
 } = __ps_lib("form") as {
-  Blob: new (parts?: Iterable<BlobPart>, options?: { type?: unknown }) => Blob;
-  File: new (parts: Iterable<BlobPart>, name: unknown, options?: { type?: unknown; lastModified?: unknown }) => File;
+  Blob: new (parts?: Iterable<BlobPart>, options?: { endings?: "transparent" | "native"; type?: unknown }) => Blob;
+  File: new (parts: Iterable<BlobPart>, name: unknown, options?: { endings?: "transparent" | "native"; type?: unknown; lastModified?: unknown }) => File;
   FormData: new () => FormData;
   /// Another object with what this one has.
   sameBlob<T extends Blob>(blob: T): T;

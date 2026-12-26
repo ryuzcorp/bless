@@ -632,12 +632,30 @@ priv fn bi_json_ref_error(text: str) -> str {
     let cur: BiJsonRefCursor = BiJsonRefCursor { text: text.clone(), pos: 0u64, depth: 0u32 }
     let t0: BiJsonRefTok = bi_jr_lex(mut cur)
     let e: Option<str> = bi_jr_value(mut cur, t0)
-    if e is .Some(msg) { return "JSON.parse received invalid JSON: JSON Parse error: ${msg}" }
-    let tail: BiJsonRefTok = bi_jr_lex(mut cur)
-    if tail.kind == BI_JR_EOF {
-        return "JSON.parse received invalid JSON: JSON Parse error: Unable to parse JSON string"
+    if e is .Some(msg) {
+        if msg == "Unexpected EOF" { return "Unexpected end of JSON input" }
+        if t0.kind == BI_JR_IDENT && text.len() <= 20 {
+            let start = cur.pos - t0.text.len()
+            let word = match text.byte(start) { 116 => "true", 102 => "false", 110 => "null", _ => "" }
+            let at = start
+            while at < text.len() && at - start < word.len() && text.byte(at) == word.byte(at - start) { at += 1 }
+            if at == text.len() { return "Unexpected end of JSON input" }
+            let bad = bi_jr_first_char(text, at)
+            return "Unexpected token '${bad}', \"${text}\" is not valid JSON"
+        }
+        return msg
     }
-    "JSON.parse received invalid JSON: JSON Parse error: Unable to parse JSON string"
+    let at = cur.pos
+    while at < text.len() && (text.byte(at) == 32 || text.byte(at) == 9 || text.byte(at) == 10 || text.byte(at) == 13) { at += 1 }
+    let units = str_utf8_to_utf16(text[0..at])
+    let (line, column) = (1u64, 1u64)
+    for i in 0..units.len() {
+        if units[i] == 10 || units[i] == 13 {
+            if units[i] != 10 || i == 0 || units[i - 1] != 13 { line += 1 }
+            column = 1
+        } else { column += 1 }
+    }
+    "Unexpected non-whitespace character after JSON at position ${units.len()} (line ${line} column ${column})"
 }
 
 /// Parses a whole document; raise selects whether an invalid document throws a SyntaxError.
@@ -2803,6 +2821,11 @@ priv fn bi_json_write_fast_inner(mut vm: Vm, mut st: BiJsonEmitState, value: Slo
             if (p.flags & PROP_ENUM) == 0u8 { continue }
             if p.is_sym { continue }
             let raw: Slot = p.val
+            if raw == value {
+                let key = str_get_utf8(vm.strs, p.key)
+                bi_json_raise_type(mut vm, st.raise, "Converting circular structure to JSON\n    --> starting at object with constructor 'Object'\n    --- property '${key}' closes the circle")
+                return false
+            }
             if depth + 1u32 > st.max_depth {
                 let dt: str = val_f64_to_str(st.max_depth.to_f64())
                 bi_json_raise_range(mut vm, st.raise, "Value exceeds the maximum depth of ${dt}.")

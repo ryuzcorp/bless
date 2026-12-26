@@ -132,7 +132,7 @@ priv fn form_change(mut vm: Vm, entries: Slot, detail: i64, name: Slot, args: Ve
         if js_record(vm, value, CLASS_BLOB) is .Some(at) {
             // A blob becomes a file, and a file gets the name that is given.
             if js_record(vm, value, CLASS_FILE) is .None || !val_is_undef(given) {
-                let shown = if val_is_undef(given) { js_text(mut vm, "blob") } else { js_string_of(mut vm, given) ?? return SLOT_UNDEF }
+                let shown = if val_is_undef(given) { name } else { js_string_of(mut vm, given) ?? return SLOT_UNDEF }
                 let when = if js_record(vm, value, CLASS_FILE) is .Some(_) { js_field(mut vm, at, FILE_MODIFIED) } else { val_num(vm_now_ms().to_f64()) }
                 value = js_new(mut vm, CLASS_FILE, false, [js_field(mut vm, at, BLOB_BYTES), js_field(mut vm, at, BLOB_TYPE), shown, when]) ?? return SLOT_UNDEF
             }
@@ -174,6 +174,7 @@ priv fn blob_new(mut vm: Vm, args: Vec<Slot>, is_file: bool, is_new: bool) -> Sl
     }
     let parts = bi_core_arg(args, 0)
     let whole: Vec<u8> = []
+    let strings: Vec<(u64, u64)> = []
     if !val_is_undef(parts) {
         if !val_is_obj(parts) { vm_throw_type(mut vm, "The parts of a Blob must be a sequence"); return SLOT_UNDEF }
         // Each is taken before the next is asked for, which may change what comes.
@@ -182,7 +183,8 @@ priv fn blob_new(mut vm: Vm, args: Vec<Slot>, is_file: bool, is_new: bool) -> Sl
         while true {
             let (part, is_done) = iter_next(mut vm, iterator, SLOT_UNDEF) ?? return SLOT_UNDEF
             if is_done { break }
-            blob_part(mut vm, part, mut whole) ?? return SLOT_UNDEF
+            let start = whole.len()
+            if blob_part(mut vm, part, mut whole) ?? return SLOT_UNDEF { strings.push((start, whole.len())) }
         }
     }
     let name = if is_file { js_string_of(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF } else { SLOT_UNDEF }
@@ -190,6 +192,27 @@ priv fn blob_new(mut vm: Vm, args: Vec<Slot>, is_file: bool, is_new: bool) -> Sl
     if !val_is_nullish(options) && !val_is_obj(options) { vm_throw_type(mut vm, "The options of a Blob must be an object"); return SLOT_UNDEF }
     let (kind, when) = (SLOT_UNDEF, SLOT_UNDEF)
     if val_is_obj(options) {
+        let endings = js_get(mut vm, options, "endings") ?? return SLOT_UNDEF
+        if !val_is_undef(endings) {
+            let mode = js_to_text(mut vm, endings) ?? return SLOT_UNDEF
+            if mode != "native" && mode != "transparent" { vm_throw_type(mut vm, "Invalid line endings"); return SLOT_UNDEF }
+            if mode == "native" {
+                // Linux line endings. Only string parts are normalized, each independently.
+                let (read, write) = (0u64, 0u64)
+                for (start, end) in strings {
+                    while read < start { whole[write] = whole[read]; write += 1; read += 1 }
+                    while read < end {
+                        let b = whole[read]
+                        read += 1
+                        if b == 13 && read < end && whole[read] == 10 { read += 1 }
+                        whole[write] = if b == 13 { 10 } else { b }
+                        write += 1
+                    }
+                }
+                while read < whole.len() { whole[write] = whole[read]; write += 1; read += 1 }
+                whole.truncate(write)
+            }
+        }
         if is_file { when = js_get(mut vm, options, "lastModified") ?? return SLOT_UNDEF }
         kind = js_get(mut vm, options, "type") ?? return SLOT_UNDEF
     }
@@ -213,7 +236,7 @@ priv fn blob_part(mut vm: Vm, part: Slot, mut into: Vec<u8>) -> Option<bool> nee
     }
     let range = buf_range(mut vm, from) ?? return .None
     into.push_bytes(buf_view(vm, range))
-    .Some(true)
+    .Some(false)
 }
 
 priv fn one_of(names: [str], name: str) -> bool {
