@@ -1456,10 +1456,10 @@ priv fn bi_core_has_own(mut vm: Vm, value: Slot, key: u32, is_sym: bool) -> Opti
     }
     let oid: u32 = val_as_id(value)
     if !is_sym && ops_obj_kind(vm, oid) == KIND_TYPED_VIEW {
-        if str_parse_array_index(vm.strs, key) is .Some(i) {
-            let tv_p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
-            if tv_p < vm.heap.typed_views.len() && vm.heap.typed_views[tv_p].elem_kind != ELEM_DATA_VIEW {
-                return .Some(i.to_u64() < vm.heap.typed_views[tv_p].elem_len)
+        if bi_typed_view_of(vm, oid) is .Some(tv) && tv.elem_kind != ELEM_DATA_VIEW {
+            let ni: i64 = ops_canonical_num_index(vm.strs, key)
+            if ni != IDX_NOT_NUMERIC {
+                return .Some(ni >= 0i64 && bi_typed_view_fits(vm, tv) && ni.to_u64() < tv.elem_len)
             }
         }
     }
@@ -1508,9 +1508,11 @@ priv fn bi_core_is_enumerable(mut vm: Vm, value: Slot, key: u32, is_sym: bool) -
     }
     let oid: u32 = val_as_id(value)
     if ops_obj_kind(vm, oid) == KIND_TYPED_VIEW && !is_sym {
-        let view: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
-        if view < vm.heap.typed_views.len() && vm.heap.typed_views[view].elem_kind != ELEM_DATA_VIEW {
-            if str_parse_array_index(vm.strs, key) is .Some(at) { return .Some(at.to_u64() < vm.heap.typed_views[view].elem_len) }
+        if bi_typed_view_of(vm, oid) is .Some(tv) && tv.elem_kind != ELEM_DATA_VIEW {
+            let ni: i64 = ops_canonical_num_index(vm.strs, key)
+            if ni != IDX_NOT_NUMERIC {
+                return .Some(ni >= 0i64 && bi_typed_view_fits(vm, tv) && ni.to_u64() < tv.elem_len)
+            }
         }
     }
     if bi_core_is_indexed(vm, oid) && !is_sym {
@@ -2589,6 +2591,13 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
             vm_throw_type(mut vm, "Setter must be a function: ${sd}")
             return false
         }
+        if !is_sym && val_is_obj(target) && bi_typed_view_of(vm, val_as_id(target)) is .Some(tv) && tv.elem_kind != ELEM_DATA_VIEW {
+            let ni: i64 = ops_canonical_num_index(vm.strs, key)
+            if ni != IDX_NOT_NUMERIC {
+                if throw_on_false { vm_throw_type(mut vm, "Cannot redefine typed array index") }
+                return false
+            }
+        }
         let acc: u32 = heap_alloc_accessor(mut vm.heap, getter, setter)
         return bi_core_store_prop(mut vm, target, key, is_sym, Slot { raw: acc.to_u64() }, flags | PROP_ACCESSOR, throw_on_false)
     }
@@ -2599,9 +2608,16 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
     } else {
         SLOT_UNDEF
     }
+    if vm.has_exception || vm.has_fatal { return false }
     let wr_opt: Option<bool> = if hw { bi_core_desc_bool(mut vm, desc, ATOM_WRITABLE, own_only) } else { .Some(false) }
     if wr_opt is .None { return false }
     let wr: bool = if wr_opt is .Some(x) { x } else { false }
+    if !is_sym && val_is_obj(target) && bi_typed_view_of(vm, val_as_id(target)) is .Some(tv) && tv.elem_kind != ELEM_DATA_VIEW {
+        let ni: i64 = ops_canonical_num_index(vm.strs, key)
+        if ni != IDX_NOT_NUMERIC {
+            return bi_core_define_typed(mut vm, val_as_id(target), ni, hv, value, hw, wr, he, eb, hc, cb, throw_on_false)
+        }
+    }
     let writable: bool = if hw {
         wr
     } else if has_ex && !ex_is_acc {
@@ -2643,6 +2659,21 @@ priv fn bi_core_desc_own_only(vm: Vm, desc: Slot) -> bool {
         i = i + 1u64
     }
     true
+}
+
+/// ES2024 `10.4.5.3` `[[DefineOwnProperty]]` for a canonical numeric key on a typed array.
+priv fn bi_core_define_typed(mut vm: Vm, oid: u32, num_idx: i64, hv: bool, value: Slot, hw: bool, wr: bool, he: bool, eb: bool, hc: bool, cb: bool, throws: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if num_idx < 0i64 || (hc && !cb) || (he && !eb) || (hw && !wr) {
+        if throws { vm_throw_type(mut vm, "Cannot redefine typed array index") }
+        return false
+    }
+    let idx: u64 = num_idx.to_u64()
+    if bi_typed_view_of(vm, oid) is .Some(v) && bi_typed_view_fits(vm, v) && idx < v.elem_len {
+        if !hv { return true }
+        return bi_typed_set_elem_checked(mut vm, oid, num_idx, value)
+    }
+    if throws { vm_throw_type(mut vm, "Cannot define property ${idx} on typed array") }
+    false
 }
 
 /// Reads descriptor attribute `key`. With `own_only` an own data property comes straight from
@@ -2918,14 +2949,15 @@ priv fn bi_core_own_desc(mut vm: Vm, value: Slot, key: u32, is_sym: bool) -> Opt
         vm_fix_stack(mut vm, oid)
     }
     if okind == KIND_TYPED_VIEW && !is_sym {
-        if str_parse_array_index(vm.strs, key) is .Some(at) {
-            let tv_p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
-            if tv_p < vm.heap.typed_views.len() && vm.heap.typed_views[tv_p].elem_kind != ELEM_DATA_VIEW {
-                if at.to_u64() < vm.heap.typed_views[tv_p].elem_len {
-                    if bi_typed_get_elem_mut(mut vm, oid, at.to_u64()) is .Some(v) {
+        if bi_typed_view_of(vm, oid) is .Some(tv) && tv.elem_kind != ELEM_DATA_VIEW {
+            let ni: i64 = ops_canonical_num_index(vm.strs, key)
+            if ni != IDX_NOT_NUMERIC {
+                if ni >= 0i64 && bi_typed_view_fits(vm, tv) && ni.to_u64() < tv.elem_len {
+                    if bi_typed_get_elem_mut(mut vm, oid, ni.to_u64()) is .Some(v) {
                         return .Some(.Some(bi_core_data_desc(mut vm, v, true, true, true)))
                     }
                 }
+                return .Some(.None)
             }
         }
     }
