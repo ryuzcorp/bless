@@ -1,7 +1,6 @@
 // Node's stream runtime lives in Blood: pkg/bless/src/lib/node_*.blood.
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
-import { fail } from "node:internal/codes";
 import { type AnyFn } from "node:internal/errors";
 import { nextTick } from "node:internal/next_tick";
 import { StringDecoder } from "node:string_decoder";
@@ -131,7 +130,7 @@ export interface StreamOptions {
 
 // Ensure `node:events` has installed `EventEmitter` before opening `node_streams`.
 void EventEmitter;
-export const nativeStreams = __ps_lib("node_streams", fail, { nextTick, Buffer, StringDecoder }) as Record<string, unknown>;
+export const nativeStreams = __ps_lib("node_streams", undefined, { nextTick, Buffer, StringDecoder }) as Record<string, unknown>;
 
 export const nop = nativeStreams.nop as () => void;
 export const AbortError = nativeStreams.AbortError as new (message?: string, options?: ErrorOptions) => Error & { code: string };

@@ -1,8 +1,6 @@
 // `node:events`, implemented in Blood: pkg/bless/src/lib/emitter.blood.
-// @ts-expect-error node:async_hooks is provided by the runtime loader.
 import { AsyncResource } from "node:async_hooks";
 import { nextTick } from "node:internal/next_tick";
-import { fail } from "node:internal/codes";
 
 interface Disposable { [Symbol.dispose](): void }
 interface EmitterModule {
@@ -21,7 +19,7 @@ interface EmitterModule {
   usingDomains: boolean;
 }
 
-const made = __ps_lib("emitter", fail, { AsyncResource, nextTick }) as EmitterModule;
+const made = __ps_lib("emitter", undefined, { AsyncResource, nextTick }) as EmitterModule;
 
 export const {
   EventEmitter, EventEmitterAsyncResource, defaultMaxListeners, addAbortListener, getEventListeners, getMaxListeners, on, once,
