@@ -817,7 +817,9 @@ priv fn ops_get_from(mut vm: Vm, start: i32, recv: Slot, key: u32, is_sym: bool)
             if vm.has_exception { return .None }
             return .Some(SLOT_UNDEF)
         }
-        let exotic: Option<Slot> = ops_exotic_get(mut vm, cid, kind, key, is_sym)
+        // What a view answers for itself without its prototype's getters is not for one that inherits from it.
+        let is_getter = kind == KIND_TYPED_VIEW && !is_sym && (key == ATOM_LENGTH || key == ATOM_BYTE_LENGTH || key == ATOM_BYTE_OFFSET || key == ATOM_BUFFER)
+        let exotic: Option<Slot> = if is_getter && recv != val_obj(cid) { .None } else { ops_exotic_get(mut vm, cid, kind, key, is_sym) }
         if exotic is .Some(v) { return .Some(v) }
         if vm.has_exception { return .None }
         let own: Option<Prop> = obj_get_own(vm.heap, cid, key, is_sym)
@@ -911,7 +913,7 @@ priv fn ops_get_prop_recv(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, recv: S
         }
         if vm.has_exception || vm.has_fatal { return .None }
     }
-    ops_get_from(mut vm, id.to_i32(), obj, key, is_sym)
+    ops_get_from(mut vm, id.to_i32(), recv, key, is_sym)
 }
 
 /// The index a number is for an object, so that no name has to be made of it.
@@ -2794,7 +2796,13 @@ priv fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bo
         return .None
     }
     if !val_is_obj(obj) {
-        vm_throw_type(mut vm, "Only data fields may be deleted.")
+        // Of a primitive only the length and the characters of a string are its own.
+        if !val_is_str(obj) || is_sym { return .Some(true) }
+        if key != ATOM_LENGTH {
+            let at = str_parse_array_index(vm.strs, key) ?? return .Some(true)
+            if at.to_u64() >= str_len_utf16(vm.strs, val_as_id(obj)) { return .Some(true) }
+        }
+        ops_refuse(mut vm, "Cannot delete property '${ops_key_text(vm, key, is_sym)}' of [object String]")
         return .None
     }
     let id: u32 = val_as_id(obj)
@@ -2869,6 +2877,10 @@ priv fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bo
         if kind == KIND_BOXED_PRIM {
             let inner: Slot = ops_boxed_inner(vm, id)
             if val_is_str(inner) {
+                if key == ATOM_LENGTH {
+                    ops_refuse(mut vm, "Cannot delete property 'length' of [object String]")
+                    return .None
+                }
                 let at: Option<u32> = str_parse_array_index(vm.strs, key)
                 if at is .Some(x) {
                     if x.to_u64() < str_len_utf16(vm.strs, val_as_id(inner)) {
