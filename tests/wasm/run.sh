@@ -26,5 +26,6 @@ if [[ ! -d $suite ]]; then
     done
     mv "$work/suite" "$suite"
 fi
+./scripts/prepare.sh
 blood build wasm_spec.main -o bin/wasm_spec
 ./bin/wasm_spec "$suite" "$@"

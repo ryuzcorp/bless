@@ -14,5 +14,6 @@ if [[ ! -d $suite ]]; then
     mkdir "$suite"
     mv "$work/test" "$work/harness" "$suite"
 fi
+./scripts/prepare.sh
 blood build test262.main -o bin/test262
 node --disable-warning=ExperimentalWarning tests/test262/run.mjs "$@"

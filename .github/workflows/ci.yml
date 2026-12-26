@@ -4,7 +4,9 @@ on:
   push:
     branches: [main]
     tags: ["*"]
+    paths-ignore: ["**.md"]
   pull_request:
+    paths-ignore: ["**.md"]
   workflow_dispatch:
 
 permissions:
@@ -14,92 +16,118 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Independent jobs, because every one of them builds a program of its own.
 jobs:
-  test:
-    name: ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: amd64
-            blood: linux-x86_64
-            sha256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            blood: linux-arm64
-            sha256: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install Blood
-        env:
-          ARCHIVE: blood-0.0.22-${{ matrix.blood }}.tar.gz
-          SHA256: ${{ matrix.sha256 }}
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld
-          curl -fsSL -o "$RUNNER_TEMP/$ARCHIVE" "https://github.com/anomalyco/blood/releases/download/v0.0.22/$ARCHIVE"
-          echo "$SHA256  $RUNNER_TEMP/$ARCHIVE" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/blood"
-          tar -xzf "$RUNNER_TEMP/$ARCHIVE" -C "$RUNNER_TEMP/blood"
-          echo "$RUNNER_TEMP/blood" >>"$GITHUB_PATH"
+      - uses: ./.github/actions/blood
       - run: ./scripts/check.sh
-      - run: ./scripts/build.sh
-      - run: ./scripts/wasm.sh
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
       - run: npm ci --ignore-scripts
       - run: npm run check
-      - run: ./tests/command/run.sh
-      - run: ./tests/node/run.sh
-      - run: ./tests/nub/run.sh
-      - run: ./tests/typescript/run.sh
-      - run: ./tests/guest/run.sh
-      - run: ./tests/wasm/run.sh
-      - run: ./tests/test262/run.sh
 
-  release:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
-    name: release-${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+  units:
+    name: units ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: amd64
-            blood: linux-x86_64
-            sha256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            blood: linux-arm64
-            sha256: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install Blood and LLVM 23
-        env:
-          ARCHIVE: blood-0.0.22-${{ matrix.blood }}.tar.gz
-          SHA256: ${{ matrix.sha256 }}
-        run: |
-          # Blood writes what LLVM 23 reads, and Ubuntu has 18.
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc >/dev/null
-          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm.list
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-23 llvm-23 lld-23
-          echo "/usr/lib/llvm-23/bin" >>"$GITHUB_PATH"
-          curl -fsSL -o "$RUNNER_TEMP/$ARCHIVE" "https://github.com/anomalyco/blood/releases/download/v0.0.22/$ARCHIVE"
-          echo "$SHA256  $RUNNER_TEMP/$ARCHIVE" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/blood"
-          tar -xzf "$RUNNER_TEMP/$ARCHIVE" -C "$RUNNER_TEMP/blood"
-          echo "$RUNNER_TEMP/blood" >>"$GITHUB_PATH"
+      - uses: ./.github/actions/blood
+        with:
+          job: units
+      - run: ./scripts/test.sh
+      - run: ./tests/wasm/run.sh
+
+  command:
+    name: command ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+        with:
+          job: command
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - run: ./scripts/build.sh
+      - run: ./tests/command/run.sh
+      - run: ./tests/node/run.sh
+      - run: ./tests/nub/run.sh
+      - run: ./tests/typescript/run.sh
+
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+        with:
+          job: guest
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - run: ./scripts/build.sh
+      - run: ./scripts/wasm.sh
+      - run: ./tests/guest/run.sh
+
+  test262:
+    name: test262 ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+        with:
+          job: test262
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - run: ./tests/test262/run.sh
+
+  release:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    name: release ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+        with:
+          llvm: "23"
       - run: ./scripts/release.sh
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:

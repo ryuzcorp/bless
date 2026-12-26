@@ -90,7 +90,8 @@ proposals. `tests/test262/run.mjs` says which.
 Needs Blood 0.0.22, clang, git and Node 24.
 
 ```sh
-./scripts/check.sh          # check, lint and test every package
+./scripts/check.sh          # check and lint every package
+./scripts/test.sh           # their own tests
 npm ci && npm run check     # types of js/
 ./tests/command/run.sh      # programs, against what Node prints for them
 ./tests/node/run.sh         # Node's own tests; --update rewrites the list of what passes

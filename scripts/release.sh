@@ -10,11 +10,7 @@ entry=${1:-command.main} out=${2:-bin/bless} bless=$(cd "$(dirname "$0")/.." && 
 for tool in clang ld.lld llvm-profdata; do
     if ! "$tool" --version 2>/dev/null | grep -qE '(version|LLD) 23\.'; then echo "release.sh needs $tool 23" >&2; exit 1; fi
 done
-if [[ $PWD == "$bless" ]]; then
-    [[ -e pkg/intl/data.blood ]] || ./scripts/intl/data.sh
-    blood pkg fetch
-    ./scripts/js.sh
-fi
+[[ $PWD != "$bless" ]] || ./scripts/prepare.sh
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
