@@ -4,7 +4,7 @@ let _compatDate = "";
 
 // Console, randomness and timers: the globals that need the cell process.
 
-const console = __ps_lib("base/console") as {
+const console = __ps_lib("base/console", undefined, __bless_log) as {
   log(...args: unknown[]): void; info(...args: unknown[]): void; debug(...args: unknown[]): void;
   warn(...args: unknown[]): void; error(...args: unknown[]): void; assert(condition?: unknown, ...args: unknown[]): void;
   clear(): void; count(label?: unknown): void; countReset(label?: unknown): void;
