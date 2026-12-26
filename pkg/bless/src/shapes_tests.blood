@@ -1,0 +1,100 @@
+/// Hidden classes (`shape`), `proto_epoch`, and inline-cache bounds and isolation tests.
+namespace ps
+
+test "shapes: VM at rest allocates no shape or IC entry tables" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        assert vm.shape_count == 0u32
+        assert vm.shape_trans.len() == 0u64
+        assert vm.ic_entries.len() == 0u64
+        assert vm.ic_dirty.len() == 0u64
+        assert vm.new_ic.len() == 0u64
+        assert vm.heap.proto_epoch == 1u32
+    }
+}
+
+test "shapes: caps at 4096 shapes and 12 properties, and tracks proto_epoch" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut vm)
+        let proto: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+        let child: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto.to_i32(), 0u32)
+        let k_a: u32 = str_intern(mut vm.strs, "a")
+        obj_define_prop(mut vm.heap, proto, k_a, false, val_int(1), PROP_DEFAULT)
+        heap_mark_proto(mut vm.heap, proto.to_u64())
+        let ep0: u32 = vm.heap.proto_epoch
+
+        // Updating a data property value does not bump proto_epoch.
+        let _ = obj_set_prop_val(mut vm.heap, proto, k_a, false, val_int(2))
+        assert vm.heap.proto_epoch == ep0
+
+        // Changing flags, adding, deleting, or changing proto on a prototype bumps proto_epoch.
+        obj_define_prop(mut vm.heap, proto, k_a, false, val_int(2), PROP_ENUM)
+        assert vm.heap.proto_epoch != ep0
+        let ep1: u32 = vm.heap.proto_epoch
+        let k_b: u32 = str_intern(mut vm.strs, "b")
+        obj_define_prop(mut vm.heap, proto, k_b, false, val_int(3), PROP_DEFAULT)
+        assert vm.heap.proto_epoch != ep1
+        let ep2: u32 = vm.heap.proto_epoch
+        let _ = obj_delete_prop(mut vm.heap, proto, k_b, false)
+        assert vm.heap.proto_epoch != ep2
+
+        // Wide objects (> 12 properties) stay unshaped (0).
+        let wide: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+        for i in 0..13u32 {
+            let k: u32 = str_intern(mut vm.strs, "p${i}")
+            obj_define_prop(mut vm.heap, wide, k, false, val_int(i.to_i32()), PROP_DEFAULT)
+        }
+        assert vm_ensure_shape(mut vm, wide) == 0u32
+        assert vm.heap.objs[wide.to_u64()].shape == 0u32
+
+        // Shape table stops growing at SHAPE_MAX_COUNT (4096) and returns 0.
+        for i in 0..4200u32 {
+            let o: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto.to_i32(), 0u32)
+            let k: u32 = str_intern(mut vm.strs, "s${i}")
+            obj_define_prop(mut vm.heap, o, k, false, val_int(1), PROP_DEFAULT)
+            let _ = vm_ensure_shape(mut vm, o)
+        }
+        assert vm.shape_count == SHAPE_MAX_COUNT
+        let extra: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto.to_i32(), 0u32)
+        let k_extra: u32 = str_intern(mut vm.strs, "overflow_key")
+        obj_define_prop(mut vm.heap, extra, k_extra, false, val_int(9), PROP_DEFAULT)
+        assert vm_ensure_shape(mut vm, extra) == 0u32
+        let _ = child
+    }
+}
+
+test "shapes: caches survive rt_fork isolation and clear on snapshot restore" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("""
+class Base { m() { return this.x; } }
+class Sub extends Base { constructor(x) { super(); this.x = x; } }
+const proto = { y: 10 };
+const o = Object.create(proto);
+o.x = 1;
+const getY = () => o.y;
+const setP = (v) => { proto.y = v; return getY(); };
+const addZ = (obj, v) => { obj.z = v; return obj.z; };
+const shadow = (v) => { o.y = v; return getY(); };
+const unshadow = () => { delete o.y; return getY(); };
+({ getY, setP, addZ, shadow, unshadow, o, proto })
+""")
+        assert rt_session_call(mut rt, "getY", "[]").value_json == "10"
+        let forked: Runtime = rt_fork(rt, 99u64)
+        assert rt_session_call(mut forked, "setP", "[20]").value_json == "20"
+        assert rt_session_call(mut rt, "getY", "[]").value_json == "10"
+        assert rt_session_call(mut forked, "shadow", "[30]").value_json == "30"
+        assert rt_session_call(mut forked, "unshadow", "[]").value_json == "20"
+        assert rt_session_call(mut rt, "getY", "[]").value_json == "10"
+
+        let bytes: Vec<u8> = trt_snapshot(rt)
+        let restored: Runtime = rt_new()
+        trt_restore(mut restored, bytes)
+        assert restored.active_vm.shape_count == 0u32
+        assert restored.active_vm.shape_trans.len() == 0u64
+        assert restored.active_vm.ic_entries.len() == 0u64
+        assert restored.active_vm.new_ic.len() == 0u64
+        assert rt_session_call(mut restored, "getY", "[]").value_json == "10"
+        assert rt_session_call(mut restored, "setP", "[42]").value_json == "42"
+    }
+}

@@ -40,8 +40,192 @@ priv const OPS_SPARSE_GAP: u64 = 1_024u64
 priv const OPS_KIND_NONE: u8 = 255u8
 
 /// An inline cache slot that names no property: a site whose read or write has not resolved yet,
-/// or whose last receiver was not an ordinary object. Written by the VM when it sizes the cache.
+/// or whose last receiver was not cacheable. Written by the VM when it sizes the cache.
 priv const OPS_IC_EMPTY: u32 = 0xFFFF_FFFFu32
+
+priv const IC_NONE: u8 = 0u8
+priv const IC_OWN_DATA: u8 = 1u8
+priv const IC_PROTO_DATA: u8 = 2u8
+priv const IC_OWN_GETTER: u8 = 3u8
+priv const IC_PROTO_GETTER: u8 = 4u8
+priv const IC_ADD: u8 = 5u8
+priv const IC_EXOTIC_PROTO_DATA: u8 = 6u8
+/// A method of a string: always from `String.prototype`.
+priv const IC_STRING_PROTO_DATA: u8 = 7u8
+
+/// One entry in `vm.ic_entries`, referenced by index from `vm.ic[site]`.
+/// `aux` holds the holder object id for prototype entries, or `after_shape` for `IC_ADD`.
+@derive(Copy)
+priv struct IcEntry {
+    kind: u8,
+    recv_kind: u8,
+    idx: u32,
+    shape: u32,
+    aux: u32,
+    proto: i32,
+    epoch: u32,
+}
+
+/// Direct-mapped cache entry for an `OP_NEW` site.
+@derive(Copy)
+priv struct NewCache {
+    site_pc: u32,
+    ctor_id: u32,
+    proto_idx: u32,
+    epoch: u32,
+    ctor_proto_id: u32,
+    nlocals: u16,
+    prop_count: u8,
+}
+
+priv const NEW_IC_SIZE: u64 = 64u64
+priv const NEW_IC_MASK: u64 = 63u64
+priv const NEW_IC_EMPTY_SITE: u32 = 0xFFFF_FFFFu32
+priv const IC_MAX_PROTO_DEPTH: u64 = 64u64
+
+/// Packs `(shape, is_sym, flags, key)` injectively into a `u64` transition key.
+/// `shape` occupies bits 41..53 (supports up to 8191; table caps at `SHAPE_MAX_COUNT` = 4096).
+@inline
+priv fn shape_trans_key(shape: u32, key: u32, is_sym: bool, flags: u8) -> u64 {
+    let s: u64 = shape.to_u64() << 41u64
+    let sym: u64 = if is_sym { 1u64 << 40u64 } else { 0u64 }
+    let fl: u64 = flags.to_u64() << 32u64
+    s | sym | fl | key.to_u64()
+}
+
+/// Returns `SHAPE_EMPTY`, initializing `vm.shape_count` lazily on first use.
+@inline(always)
+priv fn vm_shape_empty(mut vm: Vm) -> u32 {
+    if vm.shape_count == 0u32 {
+        vm.shape_count = SHAPE_EMPTY
+    }
+    SHAPE_EMPTY
+}
+
+/// Looks up or creates the transition `shape --(key, is_sym, flags)--> next`.
+/// Returns `0` when the shape table is at its hard limit.
+priv fn vm_shape_step(mut vm: Vm, shape: u32, key: u32, is_sym: bool, flags: u8) -> u32 {
+    if shape == 0u32 { return 0u32 }
+    let tk: u64 = shape_trans_key(shape, key, is_sym, flags)
+    if vm.shape_trans.lookup(tk) is .Some(next) { return next }
+    if vm.shape_count >= SHAPE_MAX_COUNT { return 0u32 }
+    vm.shape_count += 1u32
+    let next: u32 = vm.shape_count
+    vm.shape_trans.insert(tk, next)
+    next
+}
+
+/// Ensures ordinary object `id` has a valid non-zero shape, returning `0` if it cannot.
+priv fn vm_ensure_shape(mut vm: Vm, id: u32) -> u32 {
+    let at: u64 = id.to_u64()
+    if at >= vm.heap.objs.len() || !vm.heap.objs[at].alive { return 0u32 }
+    let cur: u32 = vm.heap.objs[at].shape
+    if cur != 0u32 { return cur }
+    if vm.heap.objs[at].kind != KIND_ORDINARY { return 0u32 }
+    if id == vm.global_obj { return 0u32 }
+    let n: u64 = vm.heap.objs[at].props.len()
+    if n > SHAPE_MAX_PROPS { return 0u32 }
+    let s: u32 = vm_shape_empty(mut vm)
+    let i: u64 = 0u64
+    while i < n {
+        let p: Prop = vm.heap.objs[at].props[i]
+        if (p.flags & PROP_PENDING_STACK) != 0u8 { return 0u32 }
+        s = vm_shape_step(mut vm, s, p.key, p.is_sym, p.flags)
+        if s == 0u32 { return 0u32 }
+        i += 1u64
+    }
+    vm.heap.objs[at].shape = s
+    s
+}
+
+/// Stores `entry` at inline-cache `site`, reusing its existing slot in `vm.ic_entries`.
+priv fn vm_ic_set(mut vm: Vm, site: u32, entry: IcEntry) {
+    let s: u64 = site.to_u64()
+    if s >= vm.ic.len() { return }
+    let cur: u32 = vm.ic[s]
+    if cur != OPS_IC_EMPTY {
+        vm.ic_entries[cur.to_u64()] = entry
+        return
+    }
+    let idx: u32 = vm.ic_entries.len().to_u32()
+    vm.ic_entries.push(entry)
+    vm.ic[s] = idx
+    vm.ic_dirty.push(site)
+}
+
+/// Clears all inline-cache entries and constructor cache after GC or restore.
+priv fn vm_ic_reset(mut vm: Vm) {
+    let i: u64 = 0u64
+    let n: u64 = vm.ic_dirty.len()
+    while i < n {
+        let s: u64 = vm.ic_dirty[i].to_u64()
+        if s < vm.ic.len() {
+            vm.ic[s] = OPS_IC_EMPTY
+        }
+        i += 1u64
+    }
+    vm.ic_dirty.clear()
+    vm.ic_entries.clear()
+    vm.new_ic.clear()
+}
+
+/// Whether `cid` can sit on a cached prototype chain without exotic dispatch or global lookup of `key`.
+@inline
+priv fn ops_is_safe_proto(vm: Vm, cid: u32, key: u32) -> bool {
+    if cid == vm.global_obj { return false }
+    let at: u64 = cid.to_u64()
+    if at >= vm.heap.objs.len() || !vm.heap.objs[at].alive { return false }
+    let k: u8 = vm.heap.objs[at].kind
+    // `Array.prototype` is an array: its elements and length are its own, its methods are plain properties.
+    if k == KIND_ARRAY { return key != ATOM_LENGTH && str_is_plain_non_index_ascii(vm.strs, key) }
+    k != KIND_PROXY && k != KIND_HOST_ITEMS && k != KIND_NAMESPACE
+        && k != KIND_ARGUMENTS && k != KIND_TYPED_VIEW
+        && k != KIND_BOXED_PRIM
+}
+
+/// Whether a non-ordinary receiver with no own properties can read `key` from its prototype.
+@inline
+priv fn ops_exotic_proto_ok(vm: Vm, kind: u8, key: u32) -> bool {
+    if kind == KIND_ARRAY {
+        return key != ATOM_LENGTH && str_is_plain_non_index_ascii(vm.strs, key)
+    }
+    if kind == KIND_TYPED_VIEW {
+        return key != ATOM_LENGTH && key != ATOM_BYTE_LENGTH && key != ATOM_BYTE_OFFSET
+            && key != ATOM_BYTES_PER_ELEMENT && key != ATOM_BUFFER
+            && str_is_plain_non_index_ascii(vm.strs, key)
+    }
+    if kind == KIND_CLOSURE {
+        return key != ATOM_PROTOTYPE
+    }
+    kind == KIND_MAP || kind == KIND_SET || kind == KIND_WEAKMAP || kind == KIND_WEAKSET
+        || kind == KIND_PROMISE || kind == KIND_DATE || kind == KIND_REGEXP
+        || kind == KIND_WEAKREF || kind == KIND_FINREG || kind == KIND_NATIVE
+}
+
+/// Makes the next read of `key` from a string at this site a hit, if it is a method of `String.prototype` itself.
+priv fn ops_note_string_method(mut vm: Vm, key: u32, site: u32) {
+    if key == ATOM_LENGTH || !str_is_plain_non_index_ascii(vm.strs, key) { return }
+    let holder = vm.protos.string_proto
+    if !ops_is_safe_proto(vm, holder, key) { return }
+    let at = obj_find_prop(vm.heap, holder, key, false)
+    if at < 0 || (vm.heap.objs[holder].props[at.to_u64()].flags & (PROP_ACCESSOR | PROP_PENDING_STACK)) != 0 { return }
+    heap_mark_proto(mut vm.heap, holder.to_u64())
+    let entry = IcEntry { kind: IC_STRING_PROTO_DATA, recv_kind: 0, idx: at.to_u32(), shape: 0, aux: holder, proto: 0, epoch: vm.heap.proto_epoch }
+    vm_ic_set(mut vm, site, entry)
+}
+
+/// Marks every prototype object starting at `start` up to and including `stop` (`-1` marks all).
+priv fn ops_mark_proto_chain(mut vm: Vm, start: i32, stop: i32) {
+    let cur: i32 = start
+    let steps: u64 = 0u64
+    while cur >= 0i32 && steps < IC_MAX_PROTO_DEPTH {
+        let cid: u64 = cur.to_u64()
+        heap_mark_proto(mut vm.heap, cid)
+        if cur == stop { return }
+        cur = vm.heap.objs[cid].proto
+        steps += 1u64
+    }
+}
 
 /// The largest magnitude an f64 holds as an exact integer, 2^53 - 1. A modulo whose operands both
 /// stay inside it takes the integer remainder, which is the same number fmod returns but without
@@ -842,52 +1026,106 @@ priv fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { p
 /// property of a plain object, and an ordinary object keeps `length` in its own property table
 /// like any other key, so the key compare and the symbol test are dead work for it.
 priv fn ops_get_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, site: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if !val_is_obj(target) { return ops_get_prop(mut vm, target, key, is_sym) }
+    if !is_sym && val_is_str(target) { ops_note_string_method(mut vm, key, site) }
+    if is_sym || !val_is_obj(target) { return ops_get_prop(mut vm, target, key, is_sym) }
     let id: u32 = val_as_id(target)
     let at: u64 = id.to_u64()
-    if at >= vm.heap.objs.len() { return ops_get_prop(mut vm, target, key, is_sym) }
-    if !vm.heap.objs[at].alive { return ops_get_prop(mut vm, target, key, is_sym) }
-    let kind: u8 = vm.heap.objs[at].kind
-    if kind == KIND_ORDINARY {
-        let s: u64 = site.to_u64()
-        if s < vm.ic.len() {
-            let n: u64 = vm.heap.objs[at].props.len()
-            let hint: u32 = vm.ic[s]
-            if hint != OPS_IC_EMPTY {
-                let h: u64 = hint.to_u64()
-                if h < n {
-                    let p: Prop = vm.heap.objs[at].props[h]
-                    if p.key == key && p.is_sym == is_sym {
-                        if (p.flags & (PROP_ACCESSOR | PROP_PENDING_STACK)) == 0u8 { return .Some(p.val) }
-                        return ops_get_prop(mut vm, target, key, is_sym)
-                    }
-                }
-            }
-            // A miss on the hint is a miss on the site, not on the object: resolve the own property
-            // once and remember where it was. An accessor is left to the slow path, which runs it.
-            let idx: i64 = obj_find_prop(vm.heap, at.to_u32(), key, is_sym)
-            if idx >= 0i64 {
-                let pi: u64 = idx.to_u64()
-                let p: Prop = vm.heap.objs[at].props[pi]
-                if (p.flags & (PROP_ACCESSOR | PROP_PENDING_STACK)) == 0u8 {
-                    vm.ic[s] = pi.to_u32()
-                    return .Some(p.val)
-                }
-            }
-        }
+    if at >= vm.heap.objs.len() || !vm.heap.objs[at].alive {
         return ops_get_prop(mut vm, target, key, is_sym)
     }
-    if !is_sym && key == ATOM_LENGTH {
+    let s: u64 = site.to_u64()
+    if s < vm.ic.len() {
+        let ei: u32 = vm.ic[s]
+        if ei != OPS_IC_EMPTY {
+            let e: IcEntry = vm.ic_entries[ei.to_u64()]
+            let sh: u32 = vm.heap.objs[at].shape
+            if e.kind == IC_OWN_DATA && sh != 0u32 && sh == e.shape {
+                return .Some(vm.heap.objs[at].props[e.idx.to_u64()].val)
+            }
+            if e.kind == IC_PROTO_DATA && sh != 0u32 && sh == e.shape
+                && vm.heap.objs[at].proto == e.proto && vm.heap.proto_epoch == e.epoch {
+                return .Some(vm.heap.objs[e.aux.to_u64()].props[e.idx.to_u64()].val)
+            }
+            if e.kind == IC_OWN_GETTER && sh != 0u32 && sh == e.shape {
+                let p: Prop = vm.heap.objs[at].props[e.idx.to_u64()]
+                return ops_prop_read(mut vm, p, target)
+            }
+            if e.kind == IC_PROTO_GETTER && sh != 0u32 && sh == e.shape
+                && vm.heap.objs[at].proto == e.proto && vm.heap.proto_epoch == e.epoch {
+                let p: Prop = vm.heap.objs[e.aux.to_u64()].props[e.idx.to_u64()]
+                return ops_prop_read(mut vm, p, target)
+            }
+            if e.kind == IC_EXOTIC_PROTO_DATA && vm.heap.objs[at].kind == e.recv_kind
+                && vm.heap.objs[at].props.len() == 0u64 && vm.heap.objs[at].proto == e.proto
+                && vm.heap.proto_epoch == e.epoch {
+                return .Some(vm.heap.objs[e.aux.to_u64()].props[e.idx.to_u64()].val)
+            }
+        }
+    }
+    let kind: u8 = vm.heap.objs[at].kind
+    if kind == KIND_ORDINARY && s < vm.ic.len() {
+        let sh: u32 = vm_ensure_shape(mut vm, id)
+        if sh != 0u32 {
+            let own_idx: i64 = obj_find_prop(vm.heap, id, key, false)
+            if own_idx >= 0i64 {
+                let pi: u64 = own_idx.to_u64()
+                let p: Prop = vm.heap.objs[at].props[pi]
+                if (p.flags & PROP_PENDING_STACK) != 0u8 {
+                    return ops_get_prop(mut vm, target, key, false)
+                }
+                if (p.flags & PROP_ACCESSOR) == 0u8 {
+                    vm_ic_set(mut vm, site, IcEntry {
+                        kind: IC_OWN_DATA, recv_kind: 0u8, idx: pi.to_u32(),
+                        shape: sh, aux: 0u32, proto: 0i32, epoch: 0u32,
+                    })
+                    return .Some(p.val)
+                }
+                vm_ic_set(mut vm, site, IcEntry {
+                    kind: IC_OWN_GETTER, recv_kind: 0u8, idx: pi.to_u32(),
+                    shape: sh, aux: 0u32, proto: 0i32, epoch: 0u32,
+                })
+                return ops_prop_read(mut vm, p, target)
+            }
+            let rproto: i32 = vm.heap.objs[at].proto
+            let cur: i32 = rproto
+            let depth: u64 = 0u64
+            while cur >= 0i32 && depth < IC_MAX_PROTO_DEPTH {
+                let cid: u32 = cur.to_u32()
+                if !ops_is_safe_proto(vm, cid, key) { break }
+                let pidx: i64 = obj_find_prop(vm.heap, cid, key, false)
+                if pidx >= 0i64 {
+                    let pi: u64 = pidx.to_u64()
+                    let p: Prop = vm.heap.objs[cid.to_u64()].props[pi]
+                    if (p.flags & PROP_PENDING_STACK) != 0u8 { break }
+                    ops_mark_proto_chain(mut vm, rproto, cur)
+                    let ep: u32 = vm.heap.proto_epoch
+                    if (p.flags & PROP_ACCESSOR) == 0u8 {
+                        vm_ic_set(mut vm, site, IcEntry {
+                            kind: IC_PROTO_DATA, recv_kind: 0u8, idx: pi.to_u32(),
+                            shape: sh, aux: cid, proto: rproto, epoch: ep,
+                        })
+                        return .Some(p.val)
+                    }
+                    vm_ic_set(mut vm, site, IcEntry {
+                        kind: IC_PROTO_GETTER, recv_kind: 0u8, idx: pi.to_u32(),
+                        shape: sh, aux: cid, proto: rproto, epoch: ep,
+                    })
+                    return ops_prop_read(mut vm, p, target)
+                }
+                cur = vm.heap.objs[cid.to_u64()].proto
+                depth += 1u64
+            }
+        }
+        return ops_get_prop(mut vm, target, key, false)
+    }
+    if key == ATOM_LENGTH {
         if kind == KIND_ARRAY {
-            // A sparse array keeps its length as an own property, so the ordinary path owns it.
-            if (vm.heap.objs[at].flags & OBJ_SPARSE) != 0u8 { return ops_get_prop(mut vm, target, key, is_sym) }
+            if (vm.heap.objs[at].flags & OBJ_SPARSE) != 0u8 { return ops_get_prop(mut vm, target, key, false) }
             let store: u64 = vm.heap.objs[at].payload.to_u64()
             if store >= vm.heap.arrays.len() { return .Some(val_num(0.0)) }
             return .Some(val_num(vm.heap.arrays[store].len().to_f64()))
         }
         if kind == KIND_TYPED_VIEW {
-            // The view record is one payload hop away; asking ops_typed_view would repeat the kind
-            // test and the liveness load this function has already done.
             let p: u64 = vm.heap.objs[at].payload.to_u64()
             if p < vm.heap.typed_views.len() && vm.heap.objs[at].props.len() == 0u64 {
                 let v: TypedViewObj = vm.heap.typed_views[p]
@@ -896,125 +1134,73 @@ priv fn ops_get_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, site: 
                     return .Some(val_num(v.elem_len.to_f64()))
                 }
             }
-            return ops_get_prop(mut vm, target, key, is_sym)
+            return ops_get_prop(mut vm, target, key, false)
         }
     }
-    ops_get_prop(mut vm, target, key, is_sym)
+    if s < vm.ic.len() && vm.heap.objs[at].props.len() == 0u64 && ops_exotic_proto_ok(vm, kind, key) {
+        let rproto: i32 = vm.heap.objs[at].proto
+        let cur: i32 = rproto
+        let depth: u64 = 0u64
+        while cur >= 0i32 && depth < IC_MAX_PROTO_DEPTH {
+            let cid: u32 = cur.to_u32()
+            if !ops_is_safe_proto(vm, cid, key) { break }
+            let pidx: i64 = obj_find_prop(vm.heap, cid, key, false)
+            if pidx >= 0i64 {
+                let pi: u64 = pidx.to_u64()
+                let p: Prop = vm.heap.objs[cid.to_u64()].props[pi]
+                if (p.flags & (PROP_ACCESSOR | PROP_PENDING_STACK)) != 0u8 { break }
+                ops_mark_proto_chain(mut vm, rproto, cur)
+                vm_ic_set(mut vm, site, IcEntry {
+                    kind: IC_EXOTIC_PROTO_DATA, recv_kind: kind, idx: pi.to_u32(),
+                    shape: 0u32, aux: cid, proto: rproto, epoch: vm.heap.proto_epoch,
+                })
+                return .Some(p.val)
+            }
+            cur = vm.heap.objs[cid.to_u64()].proto
+            depth += 1u64
+        }
+    }
+    ops_get_prop(mut vm, target, key, false)
 }
 
-/// A pure inline-cache read for a site that can answer a data property without leaving the
-/// interpreter: an own data property of a live ordinary, native or closure object, or a data
-/// property of the immediate prototype of a live ordinary, collection, promise, date or regexp
-/// object (a method). Anything else - a miss, an accessor, an exotic key, a dead object or a
-/// primitive receiver - answers `.None`, so the caller only ever falls back to the full
-/// `ops_get_prop_ic` / `ops_get_prop` read and never sees a different answer.
+/// Pure inline-cache read: answers own or inherited data properties without allocating,
+/// calling program code or throwing. Returns `.None` for getters, misses or exotic cases.
+@inline(always)
 priv fn ops_try_prop_ic(mut vm: Vm, target: Slot, key: u32, site: u32) -> Option<Slot> {
+    let _ = key
     let s: u64 = site.to_u64()
-    let has_ic: bool = s < vm.ic.len()
-    let pat: u64 = 0u64
-    if val_is_str(target) {
-        if key == ATOM_LENGTH || !str_is_plain_non_index_ascii(vm.strs, key) { return .None }
-        pat = vm.protos.string_proto.to_u64()
-        if pat >= vm.heap.objs.len() || !vm.heap.objs[pat].alive { return .None }
-    } else {
-        if !val_is_obj(target) { return .None }
-        let at: u64 = val_as_id(target).to_u64()
-        if at >= vm.heap.objs.len() { return .None }
-        if !vm.heap.objs[at].alive { return .None }
-        let kind: u8 = vm.heap.objs[at].kind
-        let n: u64 = vm.heap.objs[at].props.len()
-        // An own data property of one of these three kinds is the whole answer: `ops_exotic_get`
-        // claims no key for them, so `ops_get_from` reaches the property table with nothing in front
-        // of it. The cached index answers the hit, and a miss resolves the property once.
-        if n > 0u64 {
-            if kind == KIND_ORDINARY || kind == KIND_NATIVE || kind == KIND_CLOSURE {
-                if has_ic {
-                    let hint: u32 = vm.ic[s]
-                    if hint != OPS_IC_EMPTY {
-                        let h: u64 = hint.to_u64()
-                        if h < n {
-                            let p: Prop = vm.heap.objs[at].props[h]
-                            if p.key == key && !p.is_sym {
-                                if (p.flags & PROP_ACCESSOR) == 0u8 { return .Some(p.val) }
-                                return .None
-                            }
-                        }
-                    }
-                }
-                let idx: i64 = obj_find_prop(vm.heap, at.to_u32(), key, false)
-                if idx >= 0i64 {
-                    let pi: u64 = idx.to_u64()
-                    let p: Prop = vm.heap.objs[at].props[pi]
-                    if (p.flags & PROP_ACCESSOR) == 0u8 {
-                        if has_ic { vm.ic[s] = pi.to_u32() }
-                        return .Some(p.val)
-                    }
-                }
-            }
-            return .None
-        }
-        // An empty own table puts the immediate prototype first in a real read, once the receiver's
-        // exotic test has passed. Only kinds without a virtual non-accessor own property take this
-        // path; an array or typed array also leaves the `length` and view-field keys its exotic read
-        // owns to the slow path, along with the element indices `str_is_plain_non_index_ascii` keeps
-        // out of a property table.
-        let take_proto: bool = kind == KIND_ORDINARY || kind == KIND_MAP || kind == KIND_SET
-            || kind == KIND_WEAKMAP || kind == KIND_WEAKSET || kind == KIND_PROMISE
-            || kind == KIND_DATE || kind == KIND_REGEXP || kind == KIND_WEAKREF || kind == KIND_FINREG
-        if !take_proto {
-            if kind == KIND_ARRAY || kind == KIND_TYPED_VIEW {
-                if key == ATOM_LENGTH { return .None }
-                if !str_is_plain_non_index_ascii(vm.strs, key) { return .None }
-                if kind == KIND_TYPED_VIEW {
-                    if key == ATOM_BYTE_LENGTH || key == ATOM_BYTE_OFFSET
-                        || key == ATOM_BYTES_PER_ELEMENT || key == ATOM_BUFFER {
-                        return .None
-                    }
-                }
-            } else {
-                return .None
-            }
-        }
-        let pt: i32 = vm.heap.objs[at].proto
-        if pt < 0i32 { return .None }
-        pat = pt.to_u64()
-        if pat >= vm.heap.objs.len() { return .None }
-        if !vm.heap.objs[pat].alive { return .None }
+    if s >= vm.ic.len() { return .None }
+    let ei: u32 = vm.ic[s]
+    if ei == OPS_IC_EMPTY { return .None }
+    if !val_is_obj(target) {
+        if !val_is_str(target) { return .None }
+        let e: IcEntry = vm.ic_entries[ei.to_u64()]
+        if e.kind != IC_STRING_PROTO_DATA || vm.heap.proto_epoch != e.epoch { return .None }
+        return .Some(vm.heap.objs[e.aux.to_u64()].props[e.idx.to_u64()].val)
     }
-    // `ops_get_from` resolves a namespace through the host, and an array, arguments object, typed
-    // array or boxed string through `ops_exotic_get`, before it reads any property table: a
-    // prototype of one of those kinds can shadow a stored property, so it stays with the slow
-    // path too.
-    let pkind: u8 = vm.heap.objs[pat].kind
-    if pkind == KIND_NAMESPACE || pkind == KIND_ARGUMENTS
-        || pkind == KIND_TYPED_VIEW || pkind == KIND_BOXED_PRIM {
+    let at: u64 = val_as_id(target).to_u64()
+    if at >= vm.heap.objs.len() || !vm.heap.objs[at].alive { return .None }
+    let e: IcEntry = vm.ic_entries[ei.to_u64()]
+    if e.kind == IC_OWN_DATA {
+        let sh: u32 = vm.heap.objs[at].shape
+        if sh != 0u32 && sh == e.shape {
+            return .Some(vm.heap.objs[at].props[e.idx.to_u64()].val)
+        }
         return .None
     }
-    if pkind == KIND_ARRAY && (key == ATOM_LENGTH || !str_is_plain_non_index_ascii(vm.strs, key)) {
+    if e.kind == IC_PROTO_DATA {
+        let sh: u32 = vm.heap.objs[at].shape
+        if sh != 0u32 && sh == e.shape && vm.heap.objs[at].proto == e.proto && vm.heap.proto_epoch == e.epoch {
+            return .Some(vm.heap.objs[e.aux.to_u64()].props[e.idx.to_u64()].val)
+        }
         return .None
     }
-    let pn: u64 = vm.heap.objs[pat].props.len()
-    if has_ic {
-        let hint: u32 = vm.ic[s]
-        if hint != OPS_IC_EMPTY {
-            let h: u64 = hint.to_u64()
-            if h < pn {
-                let p: Prop = vm.heap.objs[pat].props[h]
-                if p.key == key && !p.is_sym {
-                    if (p.flags & PROP_ACCESSOR) == 0u8 { return .Some(p.val) }
-                    return .None
-                }
-            }
+    if e.kind == IC_EXOTIC_PROTO_DATA {
+        if vm.heap.objs[at].kind == e.recv_kind && vm.heap.objs[at].props.len() == 0u64
+            && vm.heap.objs[at].proto == e.proto && vm.heap.proto_epoch == e.epoch {
+            return .Some(vm.heap.objs[e.aux.to_u64()].props[e.idx.to_u64()].val)
         }
-    }
-    let idx: i64 = obj_find_prop(vm.heap, pat.to_u32(), key, false)
-    if idx >= 0i64 {
-        let pi: u64 = idx.to_u64()
-        let p: Prop = vm.heap.objs[pat].props[pi]
-        if (p.flags & PROP_ACCESSOR) == 0u8 {
-            if has_ic { vm.ic[s] = pi.to_u32() }
-            return .Some(p.val)
-        }
+        return .None
     }
     .None
 }
@@ -2109,6 +2295,7 @@ priv fn ops_set_own(mut vm: Vm, id: u32, recv: Slot, key: u32, is_sym: bool, val
             let p_idx: i64 = obj_find_prop(vm.heap, id, key, is_sym)
             if p_idx >= 0i64 {
                 vm.heap.objs[id.to_u64()].props[p_idx.to_u64()].flags = prop.flags & (255u8 ^ PROP_PENDING_STACK)
+                heap_drop_shape(mut vm.heap, id.to_u64())
             }
         }
         return true
@@ -2195,6 +2382,7 @@ priv fn ops_set_on(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: 
             let p_idx: i64 = obj_find_prop(vm.heap, id, key, is_sym)
             if p_idx >= 0i64 {
                 vm.heap.objs[id.to_u64()].props[p_idx.to_u64()].flags = prop.flags & (255u8 ^ PROP_PENDING_STACK)
+                heap_drop_shape(mut vm.heap, id.to_u64())
             }
         }
         return true
@@ -2346,56 +2534,122 @@ priv fn ops_set_prop_recv(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Sl
 ///
 /// `strict` is the site's strictness: a refused write is a TypeError on every path this VM has,
 /// so `ops_set_prop` reports it and the flag needs no branch of its own.
+/// Pure inline-cache write for `OP_SET_PROP`: updates an existing writable own data property
+/// or adds a new own data property via a cached shape transition. Returns `false` on any miss.
+@inline(always)
+priv fn ops_try_set_ic(mut vm: Vm, target: Slot, key: u32, val: Slot, site: u32) -> bool {
+    if !val_is_obj(target) { return false }
+    let s: u64 = site.to_u64()
+    if s >= vm.ic.len() { return false }
+    let ei: u32 = vm.ic[s]
+    if ei == OPS_IC_EMPTY { return false }
+    let at: u64 = val_as_id(target).to_u64()
+    if at >= vm.heap.objs.len() || !vm.heap.objs[at].alive { return false }
+    let e: IcEntry = vm.ic_entries[ei.to_u64()]
+    let sh: u32 = vm.heap.objs[at].shape
+    if e.kind == IC_OWN_DATA {
+        if sh != 0u32 && sh == e.shape && (vm.heap.objs[at].flags & OBJ_FROZEN) == 0u8 {
+            vm.heap.objs[at].props[e.idx.to_u64()].val = val
+            return true
+        }
+        return false
+    }
+    if e.kind == IC_ADD {
+        if sh != 0u32 && sh == e.shape && vm.heap.objs[at].proto == e.proto
+            && vm.heap.proto_epoch == e.epoch
+            && !vm.heap.objs[at].is_proto
+            && (vm.heap.objs[at].flags & (OBJ_NON_EXTENSIBLE | OBJ_SEALED | OBJ_FROZEN)) == 0u8 {
+            vm.heap.objs[at].props.push(Prop { key: key, is_sym: false, flags: PROP_DEFAULT, val: val })
+            vm.heap.objs[at].shape = e.aux
+            return true
+        }
+        return false
+    }
+    false
+}
+
 priv fn ops_set_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val: Slot, strict: bool, site: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let _ = strict
-    if !val_is_obj(target) { return ops_set_prop(mut vm, target, key, is_sym, val) }
+    if is_sym || !val_is_obj(target) { return ops_set_prop(mut vm, target, key, is_sym, val) }
     let id: u32 = val_as_id(target)
-    if !ops_obj_live(vm, id) { return ops_set_prop(mut vm, target, key, is_sym, val) }
+    if !ops_obj_live(vm, id) { return ops_set_prop(mut vm, target, key, false, val) }
     let at: u64 = id.to_u64()
-    if vm.heap.objs[at].kind != KIND_ORDINARY { return ops_set_prop(mut vm, target, key, is_sym, val) }
-    if (vm.heap.objs[at].flags & OBJ_FROZEN) != 0u8 { return ops_set_prop(mut vm, target, key, is_sym, val) }
     let s: u64 = site.to_u64()
-    if s < vm.ic.len() {
-        let n: u64 = vm.heap.objs[at].props.len()
-        let hint: u32 = vm.ic[s]
-        if hint != OPS_IC_EMPTY {
-            let h: u64 = hint.to_u64()
-            if h < n {
-                let p: Prop = vm.heap.objs[at].props[h]
-                if p.key == key && p.is_sym == is_sym {
-                    // The hint names the property; only a plain writable data property is written
-                    // here. A read-only one or an accessor is the slow path's decision to make.
-                    if (p.flags & (PROP_WRIT | PROP_ACCESSOR)) != PROP_WRIT {
-                        return ops_set_prop(mut vm, target, key, is_sym, val)
-                    }
-                    vm.heap.objs[at].props[h] = Prop {
-                        key: p.key,
-                        is_sym: p.is_sym,
-                        flags: p.flags,
-                        val: val,
-                    }
-                    return true
-                }
-            }
+    if vm.heap.objs[at].kind != KIND_ORDINARY || id == vm.global_obj || s >= vm.ic.len() {
+        return ops_set_prop(mut vm, target, key, false, val)
+    }
+    let flags: u8 = vm.heap.objs[at].flags
+    if (flags & OBJ_FROZEN) != 0u8 { return ops_set_prop(mut vm, target, key, false, val) }
+    let ei: u32 = vm.ic[s]
+    if ei != OPS_IC_EMPTY {
+        let e: IcEntry = vm.ic_entries[ei.to_u64()]
+        let sh: u32 = vm.heap.objs[at].shape
+        if e.kind == IC_OWN_DATA && sh != 0u32 && sh == e.shape {
+            vm.heap.objs[at].props[e.idx.to_u64()].val = val
+            return true
         }
-        // The hint missed, so find the own property once and keep its index for the next write.
-        let idx: i64 = obj_find_prop(vm.heap, at.to_u32(), key, is_sym)
+        if e.kind == IC_ADD && sh != 0u32 && sh == e.shape && vm.heap.objs[at].proto == e.proto
+            && vm.heap.proto_epoch == e.epoch
+            && !vm.heap.objs[at].is_proto
+            && (flags & (OBJ_NON_EXTENSIBLE | OBJ_SEALED | OBJ_FROZEN)) == 0u8 {
+            vm.heap.objs[at].props.push(Prop { key: key, is_sym: false, flags: PROP_DEFAULT, val: val })
+            vm.heap.objs[at].shape = e.aux
+            return true
+        }
+    }
+    let sh: u32 = vm_ensure_shape(mut vm, id)
+    if sh != 0u32 {
+        let idx: i64 = obj_find_prop(vm.heap, id, key, false)
         if idx >= 0i64 {
             let pi: u64 = idx.to_u64()
             let p: Prop = vm.heap.objs[at].props[pi]
             if (p.flags & (PROP_WRIT | PROP_ACCESSOR)) == PROP_WRIT {
-                vm.ic[s] = pi.to_u32()
-                vm.heap.objs[at].props[pi] = Prop {
-                    key: p.key,
-                    is_sym: p.is_sym,
-                    flags: p.flags,
-                    val: val,
-                }
+                vm_ic_set(mut vm, site, IcEntry {
+                    kind: IC_OWN_DATA, recv_kind: 0u8, idx: pi.to_u32(),
+                    shape: sh, aux: 0u32, proto: 0i32, epoch: 0u32,
+                })
+                vm.heap.objs[at].props[pi].val = val
                 return true
+            }
+            return ops_set_prop(mut vm, target, key, false, val)
+        }
+        if key != ATOM_PROTO && (flags & (OBJ_NON_EXTENSIBLE | OBJ_SEALED | OBJ_FROZEN)) == 0u8
+            && vm.heap.objs[at].props.len() < SHAPE_MAX_PROPS {
+            let rproto: i32 = vm.heap.objs[at].proto
+            let cur: i32 = rproto
+            let depth: u64 = 0u64
+            let safe: bool = true
+            while cur >= 0i32 {
+                if depth >= IC_MAX_PROTO_DEPTH { safe = false; break }
+                let cid: u32 = cur.to_u32()
+                if !ops_is_safe_proto(vm, cid, key) { safe = false; break }
+                let pidx: i64 = obj_find_prop(vm.heap, cid, key, false)
+                if pidx >= 0i64 {
+                    let pp: Prop = vm.heap.objs[cid.to_u64()].props[pidx.to_u64()]
+                    if (pp.flags & PROP_ACCESSOR) != 0u8 || (pp.flags & PROP_WRIT) == 0u8 {
+                        safe = false
+                    }
+                    break
+                }
+                cur = vm.heap.objs[cid.to_u64()].proto
+                depth += 1u64
+            }
+            if safe && !vm.heap.objs[at].is_proto {
+                let after: u32 = vm_shape_step(mut vm, sh, key, false, PROP_DEFAULT)
+                if after != 0u32 {
+                    ops_mark_proto_chain(mut vm, rproto, cur)
+                    vm_ic_set(mut vm, site, IcEntry {
+                        kind: IC_ADD, recv_kind: 0u8, idx: 0u32,
+                        shape: sh, aux: after, proto: rproto, epoch: vm.heap.proto_epoch,
+                    })
+                    vm.heap.objs[at].props.push(Prop { key: key, is_sym: false, flags: PROP_DEFAULT, val: val })
+                    vm.heap.objs[at].shape = after
+                    return true
+                }
             }
         }
     }
-    ops_set_prop(mut vm, target, key, is_sym, val)
+    ops_set_prop(mut vm, target, key, false, val)
 }
 
 // -- private names -------------------------------------------------------------------------
@@ -3575,6 +3829,7 @@ priv fn ops_over_target(mut vm: Vm, nt: Slot, made: Slot) -> Slot needs { ps.Hos
     vm.pending_new_target = nt
     let proto: Option<u32> = ops_take_new_target_proto(mut vm, vm.heap.objs[oid.to_u64()].proto.to_u32())
     vm_release(mut vm, mark)
+    heap_note_proto_change(mut vm.heap, oid.to_u64())
     vm.heap.objs[oid.to_u64()].proto = (proto ?? return SLOT_UNDEF).to_i32()
     made
 }
@@ -3678,6 +3933,7 @@ priv fn ops_class_heritage(mut vm: Vm, cid: u32, parent: Slot) -> i32 needs { ps
         let _ = lbl_decide(mut vm, DEC_CALLEE, parent_set, "")
         if vm.has_exception || vm.has_fatal { return -2i32 }
     }
+    heap_note_proto_change(mut vm.heap, cid.to_u64())
     vm.heap.objs[cid.to_u64()].proto = pid.to_i32()
     let proto_opt: Option<Slot> = ops_get_prop(mut vm, parent_inner, ATOM_PROTOTYPE, false)
     if proto_opt is .None { return -2i32 }
@@ -5543,6 +5799,7 @@ priv fn ops_set_prototype_of(mut vm: Vm, obj: Slot, proto: Slot) -> Option<bool>
         vm_throw_type(mut vm, "Cyclic __proto__ value.")
         return .None
     }
+    heap_note_proto_change(mut vm.heap, id.to_u64())
     vm.heap.objs[id.to_u64()].proto = want
     .Some(true)
 }
@@ -5561,6 +5818,7 @@ priv fn ops_proxy_set_proto(mut vm: Vm, proxy: Slot, pid: u32, proto: Slot) -> O
         let r: Option<bool> = ops_set_prototype_of(mut vm, data.target, proto)
         if r is .Some(true) {
             let want: i32 = if val_is_null(proto) { -1i32 } else { val_as_id(proto).to_i32() }
+            heap_note_proto_change(mut vm.heap, pid.to_u64())
             vm.heap.objs[pid.to_u64()].proto = want
         }
         ops_proxy_exit(mut vm)
@@ -5587,6 +5845,7 @@ priv fn ops_proxy_set_proto(mut vm: Vm, proxy: Slot, pid: u32, proto: Slot) -> O
             }
         }
         let want: i32 = if val_is_null(proto) { -1i32 } else { val_as_id(proto).to_i32() }
+        heap_note_proto_change(mut vm.heap, pid.to_u64())
         vm.heap.objs[pid.to_u64()].proto = want
     }
     ops_proxy_exit(mut vm)
@@ -5650,6 +5909,7 @@ priv fn ops_prevent_extensions(mut vm: Vm, obj: Slot) -> Option<bool> needs { ps
     }
     let f: u8 = vm.heap.objs[id.to_u64()].flags
     vm.heap.objs[id.to_u64()].flags = f | OBJ_NON_EXTENSIBLE
+    heap_note_proto_change(mut vm.heap, id.to_u64())
     .Some(true)
 }
 
@@ -5891,6 +6151,7 @@ priv fn ops_proxy_adopt_proto(mut vm: Vm, out: Slot, new_target: Slot) -> bool n
         vm_throw_type(mut vm, "Cyclic __proto__ value.")
         return false
     }
+    heap_note_proto_change(mut vm.heap, oid.to_u64())
     vm.heap.objs[oid.to_u64()].proto = want
     true
 }

@@ -90,6 +90,12 @@ priv const PROP_HIDDEN: u8 = 2u8
 /// How many own properties an object may hold before `Obj.prop_idx` is built. At or below it a
 /// linear scan is cheaper than hashing.
 priv const OBJ_PROP_LINEAR_MAX: u64 = 12u64
+/// Shape id of an empty ordinary object; `0` means unshaped / unknown.
+priv const SHAPE_EMPTY: u32 = 1u32
+/// Hard cap on distinct shapes per VM; beyond this new layouts stay `0`.
+priv const SHAPE_MAX_COUNT: u32 = 4096u32
+/// Maximum own properties tracked by a shape.
+priv const SHAPE_MAX_PROPS: u64 = 12u64
 /// How many deletes an index outlives. More make a lookup longer, fewer make a delete dearer, which
 /// otherwise costs an entry for every property that is left.
 priv const OBJ_PROP_MAX_DELETES: u32 = 64u32
@@ -218,14 +224,17 @@ priv struct WasmInstanceObj {
 }
 
 /// A heap object: what every value of `TAG_OBJ` shares. `proto` is `-1` for a null prototype.
+/// `is_proto` and `shape` sit in existing padding so `Obj` stays 48 bytes.
 priv struct Obj {
     proto: i32,
     flags: u8,
     kind: u8,
+    is_proto: bool,
     payload: u32,
     alive: bool,
     props: Vec<Prop>,
     prop_idx: u32,
+    shape: u32,
 }
 
 /// What a function object holds. `bound_this` is `SLOT_UNINIT` unless the function is an arrow,
@@ -597,6 +606,8 @@ priv struct Heap {
     /// `instanceof` skips the `Symbol.hasInstance` lookup and takes the old prototype walk, so
     /// programs that never touch the hook pay nothing for it. Recomputed on snapshot restore.
     has_instance_custom: bool,
+    /// Bumped whenever an object with `is_proto` changes shape, flags, prototype, or dies.
+    proto_epoch: u32,
 }
 
 // -- construction -------------------------------------------------------------------------
@@ -646,6 +657,7 @@ priv fn heap_new() -> Heap {
         held: [],
         sym_registry: Map.new<str, u32>(),
         has_instance_custom: false,
+        proto_epoch: 1u32,
         prom_r0: [],
         prom_r0_set: [],
         builtin_extra: [],
@@ -669,6 +681,40 @@ priv fn heap_drop_prop_idx(mut heap: Heap, oid: u64) {
     }
 }
 
+/// Increments `heap.proto_epoch`, wrapping and skipping `0`.
+@overflow(wrap)
+priv fn heap_bump_proto_epoch(mut heap: Heap) {
+    let next: u32 = heap.proto_epoch + 1u32
+    heap.proto_epoch = if next == 0u32 { 1u32 } else { next }
+}
+
+/// Bumps `proto_epoch` if the object at `oid` is or was used as a prototype.
+@inline(always)
+priv fn heap_note_proto_change(mut heap: Heap, oid: u64) {
+    if oid < heap.objs.len() && heap.objs[oid].is_proto {
+        heap_bump_proto_epoch(mut heap)
+    }
+}
+
+/// Marks the object at `oid` as a prototype depended on by an inline cache.
+@inline(always)
+priv fn heap_mark_proto(mut heap: Heap, oid: u64) {
+    if oid < heap.objs.len() && !heap.objs[oid].is_proto {
+        heap.objs[oid].is_proto = true
+    }
+}
+
+/// Clears `shape` on `oid` and bumps `proto_epoch` if `oid` is or was a prototype.
+@inline(always)
+priv fn heap_drop_shape(mut heap: Heap, oid: u64) {
+    if oid < heap.objs.len() {
+        heap.objs[oid].shape = 0u32
+        if heap.objs[oid].is_proto {
+            heap_bump_proto_epoch(mut heap)
+        }
+    }
+}
+
 /// A blank object slot: alive, not visited, extensible, no own properties and no index.
 @inline
 priv fn heap_obj_new(kind: u8, proto: i32, payload: u32) -> Obj {
@@ -676,10 +722,12 @@ priv fn heap_obj_new(kind: u8, proto: i32, payload: u32) -> Obj {
         proto: proto,
         flags: 0u8,
         kind: kind,
+        is_proto: false,
         payload: payload,
         alive: true,
         props: [],
         prop_idx: OBJ_NO_PROP_IDX,
+        shape: 0u32,
     }
 }
 
@@ -816,9 +864,11 @@ priv fn heap_alloc_obj(mut heap: Heap, kind: u8, proto: i32, payload: u32) -> u3
         heap.objs[at].proto = proto
         heap.objs[at].flags = 0u8
         heap.objs[at].kind = kind
+        heap.objs[at].is_proto = false
         heap.objs[at].payload = payload
         heap.objs[at].alive = true
         heap.objs[at].props.clear()
+        heap.objs[at].shape = 0u32
         heap_drop_prop_idx(mut heap, at)
         heap.held.push(id)
         return id
@@ -842,6 +892,8 @@ priv fn heap_free_obj(mut heap: Heap, id: u32) {
     }
     heap.objs[at].alive = false
     heap.objs[at].props.clear()
+    heap_drop_shape(mut heap, at)
+    heap.objs[at].is_proto = false
     heap_drop_prop_idx(mut heap, at)
     heap.free_objs.push(id)
 }
@@ -1527,11 +1579,15 @@ priv fn obj_define_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Sl
     let idx: i64 = obj_find_prop(heap, id, key, is_sym)
     let oid: u64 = id.to_u64()
     if idx >= 0i64 {
+        let old_flags: u8 = heap.objs[oid].props[idx.to_u64()].flags
         heap.objs[oid].props[idx.to_u64()] = Prop {
             key: key,
             is_sym: is_sym,
             flags: flags,
             val: val,
+        }
+        if old_flags != flags {
+            heap_drop_shape(mut heap, oid)
         }
         return
     }
@@ -1541,6 +1597,7 @@ priv fn obj_define_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Sl
         flags: flags,
         val: val,
     })
+    heap_drop_shape(mut heap, oid)
     let n: u64 = heap.objs[oid].props.len()
     if n > OBJ_PROP_LINEAR_MAX {
         let px: u32 = heap.objs[oid].prop_idx
@@ -1616,6 +1673,7 @@ priv fn obj_delete_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool) -> i32 
         j += 1u64
     }
     heap.objs[oid].props.truncate(n - 1u64)
+    heap_drop_shape(mut heap, oid)
     let px: u32 = heap.objs[oid].prop_idx
     if px != OBJ_NO_PROP_IDX {
         let pxi: u64 = px.to_u64()

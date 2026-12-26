@@ -288,9 +288,19 @@ priv struct Vm {
     modules_loaded: Map<str, Slot>
     module_ns_cache: Map<str, Slot>
     module_roots: Vec<Slot>
-    /// One inline-cache slot per property site (sized by `bc_assign_ic_slots`): the own-property
-    /// index that site resolved last, or `0xFFFFFFFF` for none.
+    /// One inline-cache slot per property site (sized by `bc_assign_ic_slots`): index into
+    /// `ic_entries`, or `0xFFFFFFFF` for empty.
     ic: Vec<u32>
+    /// Populated inline-cache entries; grows only with sites that actually execute.
+    ic_entries: Vec<IcEntry>
+    /// Sites in `ic` that hold an index into `ic_entries`, for O(active) clearing on GC.
+    ic_dirty: Vec<u32>
+    /// Shape transition table: `(shape, is_sym, flags, key) -> next_shape`. Empty at rest.
+    shape_trans: Map<u64, u32>
+    /// Number of allocated shapes (starts at 0; `SHAPE_EMPTY` = 1 on first use, cap 4096).
+    shape_count: u32
+    /// Lazily allocated 64-entry direct-mapped cache for `OP_NEW` sites. Empty at rest.
+    new_ic: Vec<NewCache>
     /// Host call slots reserved per registered host function (`host.blood` owns the meaning).
     host_fn_slots: Vec<i64>
     /// The scratch output buffer a host call writes into, allocated on first use.
@@ -623,6 +633,11 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         module_ns_cache: Map.new()
         module_roots: []
         ic: []
+        ic_entries: []
+        ic_dirty: []
+        shape_trans: Map.new()
+        shape_count: 0u32
+        new_ic: []
         host_fn_slots: []
         host_out: std.bytes.Bytes.zeroed(0u64)
         host_args: std.bytes.Bytes.with_capacity(0u64)
@@ -933,6 +948,11 @@ priv fn vm_load_program(mut vm: Vm, move prog: ProgramData) {
     let ic_count: u64 = bc_assign_ic_slots(mut vm.program)
     vm_rebuild_code_flat(mut vm)
     vm.ic.clear()
+    vm.ic_entries.clear()
+    vm.ic_dirty.clear()
+    vm.shape_trans = Map.new()
+    vm.shape_count = 0u32
+    vm.new_ic.clear()
     let ic_i: u64 = 0u64
     while ic_i < ic_count {
         vm.ic.push(0xFFFF_FFFFu32)
@@ -1604,6 +1624,7 @@ priv fn vm_fix_stack(mut vm: Vm, err_id: u32) {
     let sid: u32 = str_intern(mut vm.strs, full)
     vm.heap.objs[at].props[pi].val = val_str(sid)
     vm.heap.objs[at].props[pi].flags = flags & (255u8 ^ PROP_PENDING_STACK)
+    heap_drop_shape(mut vm.heap, at)
     let ep: u64 = vm.heap.objs[at].payload.to_u64()
     if ep < vm.heap.errors.len() {
         vm.heap.errors[ep].stack_str = sid
@@ -3879,6 +3900,7 @@ priv fn vm_collect(mut vm: Vm) {
     vm.meter.survivors = vm_live_objs(vm) + vm_live_strs(vm)
     vm.meter.unswept = 0u64
     vm.ns_last_oid = 0xffff_ffffu32
+    vm_ic_reset(mut vm)
     bi_re_cache_clear(mut vm)
 }
 
@@ -5175,6 +5197,196 @@ priv fn vm_fast_callee_kind(vm: Vm, callee: Slot) -> u8 {
     1u8
 }
 
+/// Records an `OP_NEW` site in `vm.new_ic` when `callee` is a base class closure with an own
+/// data `prototype` property. Marks `callee` as `is_proto` so reshaping invalidates the entry.
+priv fn vm_new_ic_record(mut vm: Vm, site_pc: u32, callee: Slot) {
+    if !val_is_obj(callee) { return }
+    let cid: u32 = val_as_id(callee)
+    let cat: u64 = cid.to_u64()
+    if cat >= vm.heap.objs.len() || !vm.heap.objs[cat].alive || vm.heap.objs[cat].kind != KIND_CLOSURE {
+        return
+    }
+    let pidx: i64 = obj_find_prop(vm.heap, cid, ATOM_PROTOTYPE, false)
+    if pidx < 0i64 { return }
+    let p: Prop = vm.heap.objs[cat].props[pidx.to_u64()]
+    if (p.flags & (PROP_ACCESSOR | PROP_PENDING_STACK)) != 0u8 || !val_is_obj(p.val) { return }
+    let cp: u64 = vm.heap.objs[cat].payload.to_u64()
+    if cp >= vm.heap.closures.len() { return }
+    let fpid: u64 = vm.heap.closures[cp].proto_id.to_u64()
+    if fpid >= vm.program.protos.len() { return }
+    if vm.program.protos[fpid].class_kind != CLASS_BASE || vm.program.protos[fpid].is_async
+        || vm.program.protos[fpid].is_generator || vm.program.protos[fpid].is_arrow
+        || vm.program.protos[fpid].rest_slot >= 0i32 || vm.program.protos[fpid].has_arguments
+        || vm.program.protos[fpid].nlocals > 65535u32 {
+        return
+    }
+    heap_mark_proto(mut vm.heap, cat)
+    let _ = vm_shape_empty(mut vm)
+    if vm.new_ic.is_empty() {
+        let i: u64 = 0u64
+        while i < NEW_IC_SIZE {
+            vm.new_ic.push(NewCache {
+                site_pc: NEW_IC_EMPTY_SITE, ctor_id: 0u32, proto_idx: 0u32, epoch: 0u32,
+                ctor_proto_id: 0u32, nlocals: 0u16, prop_count: 0u8,
+            })
+            i += 1u64
+        }
+    }
+    let slot: u64 = site_pc.to_u64() & NEW_IC_MASK
+    let prev_pc: u32 = vm.new_ic[slot].site_pc
+    let prev_cid: u32 = vm.new_ic[slot].ctor_id
+    let keep_count: u8 = if prev_pc == site_pc && prev_cid == cid { vm.new_ic[slot].prop_count } else { 0u8 }
+    vm.new_ic[slot] = NewCache {
+        site_pc: site_pc,
+        ctor_id: cid,
+        proto_idx: pidx.to_u32(),
+        epoch: vm.heap.proto_epoch,
+        ctor_proto_id: fpid.to_u32(),
+        nlocals: vm.program.protos[fpid].nlocals.to_u16(),
+        prop_count: keep_count,
+    }
+}
+
+/// Fast path for `OP_NEW` on a cached base-class constructor: allocates the instance with
+/// reserved `props` and empty shape, and pushes the constructor frame in place over `vm.stack`.
+@inline
+priv fn vm_try_new_ic(mut vm: Vm, site_pc: u32, callee: Slot, send_at: u32, argc: u32) -> bool {
+    if vm.new_ic.is_empty() || vm.labels.live || !val_is_obj(callee) { return false }
+    if vm.frames.len() > VM_MAX_CALL_DEPTH { return false }
+    if vm.limits.has_max_objects && vm_live_objs(vm) >= vm.limits.max_objects { return false }
+    let slot: u64 = site_pc.to_u64() & NEW_IC_MASK
+    let e: NewCache = vm.new_ic[slot]
+    let cid: u32 = val_as_id(callee)
+    if e.site_pc != site_pc || e.ctor_id != cid || e.epoch != vm.heap.proto_epoch { return false }
+    let cat: u64 = cid.to_u64()
+    if cat >= vm.heap.objs.len() || !vm.heap.objs[cat].alive || vm.heap.objs[cat].kind != KIND_CLOSURE {
+        return false
+    }
+    let pval: Slot = vm.heap.objs[cat].props[e.proto_idx.to_u64()].val
+    if !val_is_obj(pval) { return false }
+    let payload: u32 = vm.heap.objs[cat].payload
+    let inst_id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, val_as_id(pval).to_i32(), 0u32)
+    let iat: u64 = inst_id.to_u64()
+    if e.prop_count > 0u8 {
+        vm.heap.objs[iat].props.reserve(e.prop_count.to_u64())
+    }
+    vm.heap.objs[iat].shape = SHAPE_EMPTY
+    let b: u64 = send_at.to_u64()
+    let have: u64 = argc.to_u64()
+    let nlocals: u64 = e.nlocals.to_u64()
+    if have < nlocals {
+        let pad: u64 = nlocals - have
+        let i: u64 = 0u64
+        while i < pad {
+            vm.stack.push(SLOT_UNDEF)
+            i += 1u64
+        }
+    } else if have > nlocals {
+        vm.stack.truncate(b + nlocals)
+    }
+    vm.frames.push(Frame {
+        proto_id: e.ctor_proto_id
+        pc: 0u32
+        base: send_at
+        closure_idx: payload
+        hbase: vm.handlers.len().to_u32()
+        this_val: val_obj(inst_id)
+        callee_val: callee
+        argc: argc
+        args_obj: -1i32
+        kind: FRAME_NORMAL
+        aux_id: 0u32
+        is_ctor: true
+        ctor_obj: callee
+        is_base: false
+        stack_drop: 1u32
+        this_cell: -1i32
+    })
+    true
+}
+
+/// Fuses `OP_NEW_OBJECT(n)` followed by `n` constant-value `OP_DEFINE_FIELD` pairs when the
+/// `IC_ADD` chain from `SHAPE_EMPTY` is already warm, building `props` and final shape at once.
+@inline
+priv fn vm_try_new_lit(mut vm: Vm, proto: i32, start_pc: u64, nfields: u64) -> bool {
+    if vm.limits.has_max_steps { return false }
+    let op0: u8 = vm.code_flat[start_pc].op
+    if op0 != OP_INT && op0 != OP_STR && op0 != OP_TRUE && op0 != OP_FALSE
+        && op0 != OP_NULL && op0 != OP_UNDEF && op0 != OP_CONST {
+        return false
+    }
+    let expect: u32 = SHAPE_EMPTY
+    let i: u64 = 0u64
+    while i < nfields {
+        let vp: Inst = vm.code_flat[start_pc + 2u64 * i]
+        let df: Inst = vm.code_flat[start_pc + 2u64 * i + 1u64]
+        if df.op != OP_DEFINE_FIELD || df.a == ATOM_PROTO { return false }
+        let vop: u8 = vp.op
+        if vop == OP_CONST {
+            if vp.a.to_u64() >= vm.program.consts.len() { return false }
+        } else if vop == OP_STR {
+            if vp.a.to_u64() >= vm.program.const_strs.len() { return false }
+        } else if vop != OP_INT && vop != OP_TRUE && vop != OP_FALSE && vop != OP_NULL && vop != OP_UNDEF {
+            return false
+        }
+        let s: u64 = df.b.to_u64()
+        if s >= vm.ic.len() { return false }
+        let ei: u32 = vm.ic[s]
+        if ei == OPS_IC_EMPTY { return false }
+        let e: IcEntry = vm.ic_entries[ei.to_u64()]
+        if e.kind != IC_ADD || e.shape != expect { return false }
+        expect = e.aux
+        i += 1u64
+    }
+    let id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
+    let iat: u64 = id.to_u64()
+    vm.heap.objs[iat].props.reserve(nfields)
+    let j: u64 = 0u64
+    while j < nfields {
+        let vp: Inst = vm.code_flat[start_pc + 2u64 * j]
+        let df: Inst = vm.code_flat[start_pc + 2u64 * j + 1u64]
+        let vop: u8 = vp.op
+        let v: Slot = if vop == OP_INT {
+            val_int(vp.a.to_i32())
+        } else if vop == OP_STR {
+            val_str(vm.program.const_strs[vp.a.to_u64()])
+        } else if vop == OP_CONST {
+            vm.program.consts[vp.a.to_u64()]
+        } else if vop == OP_TRUE {
+            SLOT_TRUE
+        } else if vop == OP_FALSE {
+            SLOT_FALSE
+        } else if vop == OP_NULL {
+            SLOT_NULL
+        } else {
+            SLOT_UNDEF
+        }
+        vm.heap.objs[iat].props.push(Prop { key: df.a, is_sym: false, flags: PROP_DEFAULT, val: v })
+        j += 1u64
+    }
+    vm.heap.objs[iat].shape = expect
+    vm.stack.push(val_obj(id))
+    true
+}
+
+/// Records the final property count of an instance returned from a cached `OP_NEW` site.
+@inline
+priv fn vm_new_ic_note_count(mut vm: Vm, fi: u64, ctor_obj: Slot, this_val: Slot) {
+    if vm.new_ic.is_empty() || fi == 0u64 || !val_is_obj(this_val) || !val_is_obj(ctor_obj) { return }
+    let cp: u64 = vm.frames[fi - 1u64].proto_id.to_u64()
+    if cp >= vm.proto_code_off.len() { return }
+    let site_pc: u32 = (vm.proto_code_off[cp] + vm.frames[fi - 1u64].pc.to_u64()).to_u32()
+    let slot: u64 = site_pc.to_u64() & NEW_IC_MASK
+    let e: NewCache = vm.new_ic[slot]
+    if e.site_pc == site_pc && e.ctor_id == val_as_id(ctor_obj) {
+        let pn: u64 = vm.heap.objs[val_as_id(this_val).to_u64()].props.len()
+        let cap: u8 = if pn > 64u64 { 64u8 } else { pn.to_u8() }
+        if cap > e.prop_count {
+            vm.new_ic[slot].prop_count = cap
+        }
+    }
+}
+
 /// Whether `callee` is a class constructor `OP_NEW` may run without a host-stack call.
 priv fn vm_fast_callee_kind_is_ctor(vm: Vm, callee: Slot) -> bool {
     vm_fast_callee_kind(vm, callee) == 2u8
@@ -5535,10 +5747,18 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                     if !vm_check_obj_limit(mut vm) { break }
                 }
                 let proto: i32 = vm.protos.object_proto.to_i32()
+                let nfields: u64 = a.to_u64()
+                if nfields >= 1u64 && nfields <= 6u64 && pc + 2u64 * nfields <= code_len {
+                    if vm_try_new_lit(mut vm, proto, cbase + pc, nfields) {
+                        pc += 2u64 * nfields
+                        continue
+                    }
+                }
                 let id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
                 if a > 0u32 && a <= 64u32 {
-                    vm.heap.objs[id.to_u64()].props.reserve(a.to_u64())
+                    vm.heap.objs[id.to_u64()].props.reserve(nfields)
                 }
+                vm.heap.objs[id.to_u64()].shape = vm_shape_empty(mut vm)
                 vm.stack.push(val_obj(id))
                 continue
             }
@@ -5601,22 +5821,47 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                     if val_is_obj(obj) && a != ATOM_PROTO {
                         let oid: u64 = val_as_id(obj).to_u64()
                         if oid < vm.heap.objs.len() && vm.heap.objs[oid].alive && vm.heap.objs[oid].kind == KIND_ORDINARY && (vm.heap.objs[oid].flags & (OBJ_NON_EXTENSIBLE | OBJ_SEALED | OBJ_FROZEN)) == 0u8 {
-                            let plen: u64 = vm.heap.objs[oid].props.len()
                             let s: u64 = b.to_u64()
-                            if s < vm.ic.len() && vm.ic[s] == plen.to_u32() && plen < OBJ_PROP_LINEAR_MAX {
-                                vm.heap.objs[oid].props.push(Prop {
-                                    key: a,
-                                    is_sym: false,
-                                    flags: PROP_DEFAULT,
-                                    val: value,
-                                })
-                                done_fast = true
-                            } else {
-                                obj_define_prop(mut vm.heap, val_as_id(obj), a, false, value, PROP_DEFAULT)
-                                if s < vm.ic.len() && vm.ic[s] == 0xFFFF_FFFFu32 && vm.heap.objs[oid].props.len() == plen + 1u64 && plen < OBJ_PROP_LINEAR_MAX {
-                                    vm.ic[s] = plen.to_u32()
+                            let sh: u32 = vm.heap.objs[oid].shape
+                            if s < vm.ic.len() {
+                                let ei: u32 = vm.ic[s]
+                                if ei != OPS_IC_EMPTY {
+                                    let e: IcEntry = vm.ic_entries[ei.to_u64()]
+                                    if e.kind == IC_ADD && sh != 0u32 && sh == e.shape && !vm.heap.objs[oid].is_proto {
+                                        vm.heap.objs[oid].props.push(Prop {
+                                            key: a,
+                                            is_sym: false,
+                                            flags: PROP_DEFAULT,
+                                            val: value,
+                                        })
+                                        vm.heap.objs[oid].shape = e.aux
+                                        done_fast = true
+                                    }
                                 }
-                                done_fast = true
+                            }
+                            if !done_fast {
+                                let plen: u64 = vm.heap.objs[oid].props.len()
+                                if sh != 0u32 && !vm.heap.objs[oid].is_proto && s < vm.ic.len() && plen < SHAPE_MAX_PROPS && obj_find_prop(vm.heap, val_as_id(obj), a, false) < 0i64 {
+                                    let after: u32 = vm_shape_step(mut vm, sh, a, false, PROP_DEFAULT)
+                                    if after != 0u32 {
+                                        vm_ic_set(mut vm, b, IcEntry {
+                                            kind: IC_ADD, recv_kind: 0u8, idx: 0u32,
+                                            shape: sh, aux: after, proto: -1i32, epoch: 0u32,
+                                        })
+                                        vm.heap.objs[oid].props.push(Prop {
+                                            key: a,
+                                            is_sym: false,
+                                            flags: PROP_DEFAULT,
+                                            val: value,
+                                        })
+                                        vm.heap.objs[oid].shape = after
+                                        done_fast = true
+                                    }
+                                }
+                                if !done_fast {
+                                    obj_define_prop(mut vm.heap, val_as_id(obj), a, false, value, PROP_DEFAULT)
+                                    done_fast = true
+                                }
                             }
                         }
                     }
@@ -5805,23 +6050,16 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
             }
             // ---------------------------------------------------------------- properties and elements
             33u8 => { // OP_GET_PROP
-                // Popped in place: the receiver is read off the top and the slot is given back, so
-                // the read costs no call and no temporary.
                 let n: u64 = vm.stack.len()
                 let obj: Slot = SLOT_UNDEF
                 if n > 0u64 {
                     obj = vm.stack[n - 1u64]
+                    let hit: Option<Slot> = ops_try_prop_ic(mut vm, obj, a, b)
+                    if hit is .Some(r) {
+                        vm.stack[n - 1u64] = r
+                        continue
+                    }
                     vm.stack.truncate(n - 1u64)
-                }
-                // The site's inline cache answers an own data property of an ordinary object, or an
-                // inherited data property, from the index it resolved last. That answer allocates
-                // nothing, throws nothing and runs no program code, so it keeps this loop's registers
-                // - the cached views, the cached call and the cached generator step - alive. Every
-                // other shape takes the general path below, flushed as before.
-                let hit: Option<Slot> = ops_try_prop_ic(mut vm, obj, a, b)
-                if hit is .Some(r) {
-                    vm.stack.push(r)
-                    continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
                 vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
@@ -5838,6 +6076,21 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 }
             }
             34u8 => { // OP_SET_PROP
+                let n: u64 = vm.stack.len()
+                if n >= 2u64 {
+                    let value: Slot = vm.stack[n - 1u64]
+                    let obj: Slot = vm.stack[n - 2u64]
+                    if ops_try_set_ic(mut vm, obj, a, value, b) {
+                        if !vm.limits.has_max_steps && pc < code_len && vm.code_flat[cbase + pc].op == OP_POP {
+                            vm.stack.truncate(n - 2u64)
+                            pc += 1u64
+                        } else {
+                            vm.stack[n - 2u64] = value
+                            vm.stack.truncate(n - 1u64)
+                        }
+                        continue
+                    }
+                }
                 let value: Slot = vm_pop(mut vm)
                 let obj: Slot = vm_pop(mut vm)
                 vm.frames[fi].pc = pc.to_u32()
@@ -7717,6 +7970,71 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 }
                 if !vm.has_exception && !vm.has_fatal {
                     continue
+                }
+            }
+            65u8 => { // OP_CTOR_RETURN
+                let n: u64 = vm.stack.len()
+                if n > 0u64 && vm.frames[fi].kind == FRAME_NORMAL && !vm.frames[fi].is_base {
+                    let v: Slot = vm.stack[n - 1u64]
+                    let this_val: Slot = vm.frames[fi].this_val
+                    let is_derived_cr: bool = at < vm.program.protos.len() && vm.program.protos[at].class_kind == CLASS_DERIVED
+                    if !is_derived_cr && !val_is_obj(v) && !val_is_lbl(v) && !val_is_uninit(this_val) {
+                        vm_new_ic_note_count(mut vm, fi, vm.frames[fi].ctor_obj, this_val)
+                        let hbase: u64 = vm.frames[fi].hbase.to_u64()
+                        if vm.handlers.len() > hbase {
+                            vm.handlers.truncate(hbase)
+                        }
+                        let drop: u64 = vm.frames[fi].stack_drop.to_u64()
+                        let dst: u64 = if base > drop { base - drop } else { 0u64 }
+                        if drop > 0u64 && dst < vm.stack.len() {
+                            vm.stack[dst] = this_val
+                            vm.stack.truncate(dst + 1u64)
+                        } else {
+                            vm.stack.truncate(base)
+                            vm.stack.push(this_val)
+                        }
+                        vm.frames.truncate(fi)
+                        frame_dirty = true
+                        continue
+                    }
+                }
+                let st: (u32, u32) = vm_fuel_settle(mut vm, fuel_batch, fuel)
+                fuel_batch = st.0
+                fuel = st.1
+                vm.frames[fi].pc = pc.to_u32()
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let r: u8 = vm_exec_cold(mut vm, ins, fi, base)
+                if r == 2u8 {
+                    break
+                }
+                if r == 1u8 {
+                    frame_dirty = true
+                }
+            }
+            114u8 => { // OP_NEW
+                let argc: u64 = a.to_u64()
+                let sp: u64 = vm.stack.len()
+                if sp >= argc + 1u64 {
+                    let send_at: u64 = sp - argc
+                    let callee: Slot = vm.stack[send_at - 1u64]
+                    let site_pc: u32 = (cbase + pc).to_u32()
+                    vm.frames[fi].pc = pc.to_u32()
+                    if vm_try_new_ic(mut vm, site_pc, callee, send_at.to_u32(), argc.to_u32()) {
+                        frame_dirty = true
+                        continue
+                    }
+                }
+                let st: (u32, u32) = vm_fuel_settle(mut vm, fuel_batch, fuel)
+                fuel_batch = st.0
+                fuel = st.1
+                vm.frames[fi].pc = pc.to_u32()
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let r: u8 = vm_exec_cold(mut vm, ins, fi, base)
+                if r == 2u8 {
+                    break
+                }
+                if r == 1u8 {
+                    frame_dirty = true
                 }
             }
             // ---------------------------------------------------------------- calls and returns
@@ -10482,6 +10800,7 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
         if val_is_obj(obj) && vm_obj_alive(vm, val_as_id(obj)) {
             if val_is_obj(v_plain) || val_is_null(v_plain) {
                 let oid: u32 = val_as_id(obj)
+                heap_note_proto_change(mut vm.heap, oid.to_u64())
                 vm.heap.objs[oid.to_u64()].proto = if val_is_null(v_plain) { -1i32 } else { val_as_id(v_plain).to_i32() }
             }
         }
@@ -11011,6 +11330,13 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
         // `super()`) and returns through `OP_CTOR_RETURN`, so its frame runs in this loop.
         if vm_fast_callee_kind_is_ctor(vm, callee) {
             let derived: bool = vm_fast_ctor_derived(vm, callee)
+            if !derived {
+                let caller_p: u64 = vm.frames[fi].proto_id.to_u64()
+                if caller_p < vm.proto_code_off.len() {
+                    let site_pc: u32 = (vm.proto_code_off[caller_p] + vm.frames[fi].pc.to_u64()).to_u32()
+                    vm_new_ic_record(mut vm, site_pc, callee)
+                }
+            }
             let this_arg: Slot = if derived { SLOT_UNINIT } else { vm_new_instance(mut vm, callee) }
             if !vm.has_exception {
                 let _ = vm_push_closure_frame(mut vm, callee, this_arg, args, FRAME_NORMAL, 0u32, true, callee)
