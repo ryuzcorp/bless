@@ -777,7 +777,7 @@ priv fn str_slice_utf16(mut tbl: StrTable, id: u32, start: u64, end: u64) -> u32
         return str_push_grow_u16(mut tbl, g, off.to_u32(), (to - from).to_u32(), sl_lone, sl_unk)
     }
     let units: Vec<u16> = Vec.with_capacity<u16>(to - from)
-    for i: u64 in from..to { units.push(str_unit(tbl, id, i)) }
+    str_append_entry_range(tbl, id, from, to, mut units)
     str_alloc_utf16(mut tbl, move units)
 }
 
@@ -2964,47 +2964,40 @@ priv fn str_units_concat(tbl: StrTable, a: u32, b: u32, total: u64) -> Vec<u16> 
 
 /// Append every unit of `id` to `units`, in one bulk copy when the entry already stores its
 /// units and one tight loop when each unit is a byte of the UTF-8 text.
-priv fn str_append_entry_units(tbl: StrTable, id: u32, mut units: Vec<u16>) {
+priv fn str_append_entry_units(tbl: StrTable, id: u32, mut units: Vec<u16>) { str_append_entry_range(tbl, id, 0, str_len_utf16(tbl, id), mut units) }
+
+/// Appends the code units `from..to`, which the string has.
+priv fn str_append_entry_range(tbl: StrTable, id: u32, from: u64, to: u64, mut units: Vec<u16>) {
+    if from >= to { return }
     let base: u32 = tbl.base_len
     if id < base {
-        if !tbl.base.entries[id].alive { return }
-        if !tbl.base.entries[id].is_ascii {
-            units.append_copy(tbl.base.entries[id].utf16)
-            return
-        }
-        let n: u64 = tbl.base.entries[id].utf8.len()
-        for i: u64 in 0..n { units.push(tbl.base.entries[id].utf8.byte(i).to_u16()) }
+        if tbl.base.entries[id].is_ascii { str_append_bytes(tbl.base.entries[id].utf8, from, to, mut units) } else { str_append_wide(tbl.base.entries[id].utf16, from, to, mut units) }
         return
     }
     let at: u64 = (id - base).to_u64()
     if at >= tbl.entries.len() || !tbl.entries[at].alive { return }
+    let is_ascii = tbl.entries[at].is_ascii
     let g: u32 = str_grow_buf_loc(tbl, at)
-    if g != STR_NO_GROW {
-        let off: u64 = tbl.grow_refs[at].off.to_u64()
-        let n: u64 = tbl.grow_refs[at].len.to_u64()
-        if tbl.entries[at].is_ascii {
-            let d: [u8] = tbl.grow_bufs[g.to_u64()].view_range(off, off + n)
-            let i: u64 = 0
-            while i < n {
-                units.push(d[i].to_u16())
-                i = i + 1u64
-            }
-            return
-        }
-        let d: [u8] = tbl.grow_bufs[g.to_u64()].view_range(off, off + n * 2u64)
-        let i: u64 = 0
-        while i + 1u64 < n * 2u64 {
-            units.push(d[i].to_u16() | (d[i + 1u64].to_u16() << 8u16))
-            i = i + 2u64
-        }
+    if g == STR_NO_GROW {
+        if is_ascii { str_append_bytes(tbl.entries[at].utf8, from, to, mut units) } else { str_append_wide(tbl.entries[at].utf16, from, to, mut units) }
         return
     }
-    if !tbl.entries[at].is_ascii {
-        units.append_copy(tbl.entries[at].utf16)
-        return
-    }
-    let n: u64 = tbl.entries[at].utf8.len()
-    for i: u64 in 0..n { units.push(tbl.entries[at].utf8.byte(i).to_u16()) }
+    let off: u64 = tbl.grow_refs[at].off.to_u64()
+    if is_ascii { str_append_bytes(tbl.grow_bufs[g.to_u64()].view_range(off, off + to), from, to, mut units); return }
+    let pairs: [u8] = tbl.grow_bufs[g.to_u64()].view_range(off + from * 2, off + to * 2)
+    units.reserve(to - from)
+    for i in 0..to - from { units.push(pairs[i * 2].to_u16() | (pairs[i * 2 + 1].to_u16() << 8u16)) }
+}
+
+priv fn str_append_wide(all: Vec<u16>, from: u64, to: u64, mut units: Vec<u16>) {
+    if from == 0 && to == all.len() { units.append_copy(all); return }
+    units.reserve(to - from)
+    for u in all[from..to] { units.push(u) }
+}
+
+priv fn str_append_bytes(bytes: [u8], from: u64, to: u64, mut units: Vec<u16>) {
+    units.reserve(to - from)
+    for b in bytes[from..to] { units.push(b.to_u16()) }
 }
 
 /// Whether the `ln` units of `needle` equal the units of `hay` at `at`.

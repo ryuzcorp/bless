@@ -114,11 +114,7 @@ priv fn bi_str_units_append_range(tbl: StrTable, id: u32, from: u64, to: u64, mu
     let n: u64 = str_len_utf16(tbl, id)
     let start: u64 = if from > n { n } else { from }
     let stop: u64 = if to > n { n } else { to }
-    let i: u64 = start
-    while i < stop {
-        out.push(bi_str_unit_at(tbl, id, i))
-        i = i + 1u64
-    }
+    str_append_entry_range(tbl, id, start, stop, mut out)
 }
 
 /// Appends the scalar `cp` as one or two UTF-16 code units.
@@ -1887,6 +1883,24 @@ priv fn bi_str_m_split(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
     val_obj(arr)
 }
 
+/// The same where all is ASCII and the replacement has no `$`: bytes are copied, a piece at a time.
+priv fn bi_str_replace_ascii(mut vm: Vm, hay: u32, search: u32, sep_len: u64, repl_id: u32, all: bool) -> Option<u32> needs { std.sys.Clock } {
+    let first = str_index_of(vm.strs, hay, search, 0)
+    if first < 0 { return .Some(hay) }
+    let (text, with, most) = (str_get_utf8(vm.strs, hay), str_get_utf8(vm.strs, repl_id), vm_max_string(vm))
+    let out = std.bytes.Bytes.with_capacity(std.num.min(text.len() + with.len(), most))
+    let (at, from) = (first, 0u64)
+    while at >= 0 {
+        if !vm_check_limits(mut vm, 1) { return .None }
+        if out.len() + at.to_u64() - from + with.len() > most { vm_throw_range(mut vm, "Invalid string length"); return .None }
+        out.push_str_range(text, from, at.to_u64() - from)
+        out.push_str(with)
+        from = at.to_u64() + sep_len
+        at = if all { str_index_of(vm.strs, hay, search, from) } else { -1 }
+    }
+    bi_str_replace_finish(mut vm, mut out, text, from, true, most)
+}
+
 /// Replaces matches of the plain string search, all of them when all is set.
 priv fn bi_str_replace_string(mut vm: Vm, hay: u32, search: u32, repl: Slot, is_fn: bool, repl_id: u32, all: bool) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n: u64 = str_len_utf16(vm.strs, hay)
@@ -1894,9 +1908,15 @@ priv fn bi_str_replace_string(mut vm: Vm, hay: u32, search: u32, repl: Slot, is_
     let out: Vec<u16> = Vec.new<u16>()
     // The plain-string search has no captures, so every match shares one empty list.
     let empty_caps: Vec<Slot> = Vec.new<Slot>()
+    let dollar: u32 = str_intern(mut vm.strs, "$")
+    // Without a `$` in it the replacement is the same for every match.
+    let is_plain: bool = !is_fn && str_index_of(vm.strs, repl_id, dollar, 0u64) < 0i64
     if sep_len == 0u64 {
-        let ok0: Option<bool> = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, 0u64, empty_caps, SLOT_UNDEF)
-        if ok0 is .None { return .None }
+        if is_plain {
+            bi_str_units_append(vm.strs, repl_id, mut out)
+        } else {
+            let _ = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, 0u64, empty_caps, SLOT_UNDEF)?
+        }
         if !all {
             bi_str_units_append(vm.strs, hay, mut out)
             return .Some(bi_str_from_units(mut vm, out))
@@ -1904,14 +1924,18 @@ priv fn bi_str_replace_string(mut vm: Vm, hay: u32, search: u32, repl: Slot, is_
         let i: u64 = 0
         while i < n {
             out.push(bi_str_unit_at(vm.strs, hay, i))
-            let ok: Option<bool> = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, i + 1u64, empty_caps, SLOT_UNDEF)
-            if ok is .None { return .None }
+            if is_plain {
+                bi_str_units_append(vm.strs, repl_id, mut out)
+            } else {
+                let _ = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, i + 1u64, empty_caps, SLOT_UNDEF)?
+            }
             if bi_str_too_long(mut vm, out) { return .None }
             i = i + 1u64
         }
         if !bi_str_charge(mut vm, out.len() * 2u64) { return .None }
         return .Some(bi_str_from_units(mut vm, out))
     }
+    if is_plain && str_is_ascii_fast(vm.strs, hay) && str_is_ascii_fast(vm.strs, repl_id) { return bi_str_replace_ascii(mut vm, hay, search, sep_len, repl_id, all) }
     let p: u64 = 0u64
     let going: bool = true
     while going {
@@ -1919,12 +1943,16 @@ priv fn bi_str_replace_string(mut vm: Vm, hay: u32, search: u32, repl: Slot, is_
         let at: i64 = str_index_of(vm.strs, hay, search, p)
         if at < 0i64 { break }
         bi_str_units_append_range(vm.strs, hay, p, at.to_u64(), mut out)
-        let ok: Option<bool> = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, at.to_u64(), empty_caps, SLOT_UNDEF)
-        if ok is .None { return .None }
+        if is_plain {
+            bi_str_units_append(vm.strs, repl_id, mut out)
+        } else {
+            let _ = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, at.to_u64(), empty_caps, SLOT_UNDEF)?
+        }
         if bi_str_too_long(mut vm, out) { return .None }
         p = at.to_u64() + sep_len
         if !all { break }
     }
+    if p == 0 { return .Some(hay) }
     bi_str_units_append_range(vm.strs, hay, p, n, mut out)
     if !bi_str_charge(mut vm, out.len() * 2u64) { return .None }
     .Some(bi_str_from_units(mut vm, out))
