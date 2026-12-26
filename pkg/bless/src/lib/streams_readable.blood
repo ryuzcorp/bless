@@ -511,10 +511,17 @@ priv fn st_rdr_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<Slot>) -
     if which == 0 {
         return st_rdr_cancel(mut vm, this_val, bi_core_arg(args, 0))
     }
+    st_reader_read(mut vm, this_val, true, SLOT_UNDEF)
+}
+
+/// Without `crossing` it is the host that reads. With `own` true the bytes are its own: taking them from the queue runs
+/// the producer, which may write the next ones to the same buffer.
+priv fn st_reader_read(mut vm: Vm, reader: Slot, crossing: bool, own: Slot) -> Slot needs { Js } {
+    let at = js_record(vm, reader, CLASS_RS_DEFAULT_READER) ?? return SLOT_UNDEF
     let p = st_prom_new(mut vm)
-    let req = st_req_new(mut vm, REQ_READ_PROMISE, p, SLOT_UNDEF, SLOT_UNDEF) ?? return SLOT_UNDEF
-    st_rdr_read(mut vm, this_val, req)
-    st_read_result(mut vm, stream, p)
+    let req = st_req_new(mut vm, REQ_READ_PROMISE, p, own, SLOT_UNDEF) ?? return SLOT_UNDEF
+    st_rdr_read(mut vm, reader, req)
+    if crossing { st_read_result(mut vm, js_field(mut vm, at, RDR_STREAM), p) } else { p }
 }
 
 // A read joining a JS pull crosses the binding on the next promise turn.
@@ -759,6 +766,11 @@ priv fn st_rctrl_cancel_steps(mut vm: Vm, _ctrl: Slot, cat: u64, reason: Slot) -
     st_ts_readable_cancel(mut vm, underlying, reason)
 }
 
+priv fn st_req_owns(mut vm: Vm, req: Slot) -> bool {
+    let at = js_record(vm, req, CLASS_STREAM_REQ) ?? return false
+    val_as_num(js_field(mut vm, at, REQ_KIND)).to_i32() == REQ_READ_PROMISE && js_field(mut vm, at, REQ_A) == SLOT_TRUE
+}
+
 priv fn st_rctrl_pull_steps(mut vm: Vm, ctrl: Slot, req: Slot) needs { Js } {
     let cat = js_record(vm, ctrl, CLASS_RS_DEFAULT_CTRL) ?? return
     let stream = js_field(mut vm, cat, RCTRL_STREAM)
@@ -769,6 +781,9 @@ priv fn st_rctrl_pull_steps(mut vm: Vm, ctrl: Slot, req: Slot) needs { Js } {
             st_rctrl_clear_algos(mut vm, cat)
             st_rs_close(mut vm, stream)
         } else {
+            if st_req_owns(mut vm, req) && val_is_obj(chunk) && (bi_typed_array_buffer_of(vm, chunk) is .Some(_) || bi_typed_view_of(vm, val_as_id(chunk)) is .Some(_)) {
+                chunk = st_chunk_bytes(mut vm, chunk) ?? return
+            }
             st_rctrl_call_pull_if_needed(mut vm, ctrl)
         }
         st_req_chunk(mut vm, req, chunk, false)
