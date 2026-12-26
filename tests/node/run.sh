@@ -46,11 +46,11 @@ export -f one
 
 list=tests/node/passing.txt
 if [[ ${1-} == --update ]]; then
-    find "$suite/parallel" -name "test-*.js" -printf '%f\n' | grep -vE "^test-($others)[-.]" | sort >"$results/all"
+    find "$suite/parallel" -name "test-*.js" -printf '%f\n' | grep -vE "^test-($others)[-.]" | LC_ALL=C sort >"$results/all"
 else
     cp "$list" "$results/all"
 fi
-xargs -P "$(nproc)" -I{} bash -c 'one {}' <"$results/all" | sort >"$results/passed"
+xargs -P "$(nproc)" -I{} bash -c 'one {}' <"$results/all" | LC_ALL=C sort >"$results/passed"
 if [[ ${1-} == --update ]]; then
     cp "$results/passed" "$list"
     echo "$(wc -l <"$list") of $(wc -l <"$results/all")"

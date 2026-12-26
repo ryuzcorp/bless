@@ -77,8 +77,8 @@ It takes about twice as long for a program as `bin/bless` does.
 
 | | |
 |---|---|
-| [test262](https://github.com/tc39/test262), the language | 38,768 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
-| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), without those of modules that Bless leaves out | 1,406 of 2,683 pass; `tests/node/passing.txt` lists them |
+| [test262](https://github.com/tc39/test262), the language | 38,797 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
+| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), without those of modules that Bless leaves out | 1,415 of 2,683 pass; `tests/node/passing.txt` lists them |
 | [TypeScript's own tests](https://github.com/microsoft/TypeScript/tree/v5.9.3/tests/cases), for its compiler | 11,856 of 12,068 files become what TypeScript makes of them; most of the others are no valid programs |
 | [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |
 
@@ -110,7 +110,8 @@ npm ci && npm run check     # types of js/
 | `pkg/wasm` | WebAssembly: reads, checks and runs modules |
 | `pkg/intl` | What `Intl` knows, in packed tables, with sort keys and text segmentation |
 | `pkg/crypto`, `pkg/rsa` | The arithmetic of `crypto.subtle` |
-| `pkg/compress` | gzip and deflate in pieces |
+| `pkg/compress` | gzip, deflate and Brotli in pieces |
+| `pkg/brotli` | Blood's decoder of Brotli, and streams on its tables |
 | `pkg/command`, `pkg/embed` | `bless`: files, timers, sockets, TLS and the loop. `embed` puts `js/` into it, compiled |
 | `pkg/guest` | The same engine as a WebAssembly library, without files, modules of Node and `Intl` |
 | `js/` | The names of `pkg/bless/src/lib` as modules, with their types. `guest/` belongs to the WebAssembly library, and `host.d.ts` has the functions that whoever embeds Bless provides |
