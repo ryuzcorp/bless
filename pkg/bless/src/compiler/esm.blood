@@ -16,6 +16,8 @@ pub struct EsmLowered {
     pub code: str
     pub deps: Vec<EsmDep>
     pub is_esm: bool
+    pub top_await: bool = false
+    pub offsets: Vec<(u64, u64)> = []
 }
 
 priv struct EsmEdit {
@@ -108,13 +110,15 @@ pub fn ps_lower_with_defines(source: str, typescript: bool, max_source_bytes: u6
     let tail: Vec<str> = state.tail.clone()
     let deps: Vec<EsmDep> = state.deps.clone()
     let is_esm: bool = state.is_esm
-    let code: str = esm_apply(js, edits, tail, is_esm)
+    let offsets: Vec<(u64, u64)> = []
+    let code: str = esm_apply(js, edits, tail, is_esm, mut offsets)
     return EsmLowered {
         ok: true,
         error: "",
         code: code,
         deps: deps,
         is_esm: is_esm,
+        top_await: pr.arena.top_await, offsets,
     }
 }
 
@@ -192,7 +196,7 @@ priv fn esm_lower_import(arena: AstArena, sid: u32, mut state: EsmState) {
     })
     let q: str = esm_js_quote(spec)
     if sub_kind == 3u8 {
-        let text: str = "require("
+        let text: str = "__static("
         text.push(q)
         text.push(");")
         state.edits.push(EsmEdit {
@@ -571,27 +575,11 @@ priv fn esm_module_const(mname: str, spec: str) -> str {
 }
 
 priv fn esm_req_call(q: str) -> str {
-    let text: str = "(typeof require.__esm === 'function' ? require.__esm("
-    text.push(q)
-    text.push(") : require(")
-    text.push(q)
-    text.push("))")
-    return text
+    "__static(${q})"
 }
 
 priv fn esm_interop(mname: str) -> str {
-    let text: str = "(("
-    text.push(mname)
-    text.push(" && ")
-    text.push(mname)
-    text.push(".__esModule && ")
-    text.push(mname)
-    text.push(".default !== undefined) ? ")
-    text.push(mname)
-    text.push(".default : ")
-    text.push(mname)
-    text.push(")")
-    return text
+    "${mname}.default"
 }
 
 priv fn esm_collect_decl_names(arena: AstArena, sid: u32, mut out: Vec<str>) {
@@ -817,7 +805,7 @@ priv fn esm_maybe_require_dep(arena: AstArena, eid: u64, mut state: EsmState) {
     if arena.exprs[callee_id].kind != EXPR_IDENT {
         return
     }
-    if arena.exprs[callee_id].str_val != "require" {
+    if arena.exprs[callee_id].str_val != "require" && arena.exprs[callee_id].str_val != "__require" {
         return
     }
     if arena.exprs[eid].d != 1u32 {
@@ -839,13 +827,14 @@ priv fn esm_maybe_require_dep(arena: AstArena, eid: u64, mut state: EsmState) {
     })
 }
 
-priv fn esm_apply(js: str, edits: Vec<EsmEdit>, tail: Vec<str>, is_esm: bool) -> str {
+priv fn esm_apply(js: str, edits: Vec<EsmEdit>, tail: Vec<str>, is_esm: bool, mut offsets: Vec<(u64, u64)>) -> str {
     let order: Vec<u32> = esm_sort_edit_indices(edits)
     let js_len: u64 = js.len()
     let out: str = std.text.with_capacity(js_len + 32u64)
     if is_esm {
         out.push("exports.__esModule = true;\n")
     }
+    offsets.push((out.len(), 0))
     let cursor: u64 = 0u64
     let prev_start: u32 = 0u32
     let prev_end: u32 = 0u32
@@ -867,6 +856,7 @@ priv fn esm_apply(js: str, edits: Vec<EsmEdit>, tail: Vec<str>, is_esm: bool) ->
             if end64 > cursor {
                 cursor = end64
             }
+            offsets.push((out.len(), cursor))
             prev_start = st
             prev_end = en
             have_prev = true

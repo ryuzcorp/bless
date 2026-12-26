@@ -30,7 +30,7 @@ namespace ps
 //                     c = exprs_start (exprs_len is always quasis_len - 1)
 //   EXPR_REGEXP       str_val = pattern, raw_val = flags
 //   EXPR_MEMBER/OPT_MEMBER  a = object; computed: b = prop expr, flag_a = true, op = 1;
-//                     not computed: str_val = property name, b = AST_NONE
+//                     not computed: str_val = property name, b = AST_NONE, c = property position
 //   EXPR_CALL/OPT_CALL/NEW/IMPORT_CALL  a = callee (AST_NONE for IMPORT_CALL),
 //                     c = args_start, d = args_len
 //   EXPR_UNARY        op = TOK_*, a = operand
@@ -245,6 +245,7 @@ priv struct ImportSpecNode {
 }
 
 priv struct AstArena {
+    top_await: bool = false
     exprs: Vec<ExprNode>
     stmts: Vec<StmtNode>
     pats: Vec<PatNode>
@@ -827,6 +828,7 @@ priv fn pe_params_of_expr(mut p: Parser, expr_id: u32, is_async: bool) -> Vec<u3
 /// params_start is never mistaken for the count of parameters by a slice difference.
 priv fn pe_parse_arrow_with_params(mut p: Parser, params: Vec<u32>, is_async: bool, pos: u32) -> u32 {
     let _ = pe_expect(mut p, TOK_ARROW)
+    let outer_await = p.arena.top_await
     let old_async: bool = p.in_async
     let old_gen: bool = p.in_gen
     let old_in: bool = p.allow_in
@@ -854,6 +856,7 @@ priv fn pe_parse_arrow_with_params(mut p: Parser, params: Vec<u32>, is_async: bo
     }
     p.in_async = old_async
     p.in_gen = old_gen
+    p.arena.top_await = outer_await
     p.allow_in = old_in
     let slice: (u32, u32) = ast_push_ids(mut p.arena, params)
     n.b = slice.0
@@ -1000,6 +1003,7 @@ priv fn pe_parse_unary(mut p: Parser) -> u32 {
         return ast_push_expr(mut p.arena, move n)
     }
     if k == TOK_KW_AWAIT && p.in_async {
+        p.arena.top_await = true
         if pe_enter(mut p, pos) == false { return pe_bad_expr(mut p, pos) }
         let _ = pe_take(mut p)
         let arg: u32 = pe_parse_unary(mut p)
@@ -1079,7 +1083,14 @@ priv fn pe_parse_postfix_body(mut p: Parser) -> u32 {
                 expr = ast_push_expr(mut p.arena, move n)
             }
         } else if k == TOK_LPAREN {
-            let call_pos: u32 = if expr != AST_NONE { p.arena.exprs[expr].pos } else { p.lex.cur.start }
+            // Call stacks point to the named method, or to the invocation
+            // parentheses for an immediately invoked function expression.
+            let call_pos: u32 = if expr == AST_NONE { p.lex.cur.start } else {
+                let callee = p.arena.exprs[expr]
+                if (callee.kind == EXPR_MEMBER || callee.kind == EXPR_OPT_MEMBER) && callee.c != AST_NONE { callee.c }
+                else if callee.kind == EXPR_ARROW || callee.kind == EXPR_FUNC { p.lex.cur.start }
+                else { callee.pos }
+            }
             let args: (u32, u32) = pe_parse_args(mut p)
             let n: ExprNode = pe_expr_shell(EXPR_CALL, call_pos)
             n.a = expr
@@ -1118,6 +1129,7 @@ priv fn pe_take_private(mut p: Parser) -> u32 {
 /// The name behind the `.` or `?.` of the member `n`. A private one makes it a computed member.
 priv fn pe_parse_member_name(mut p: Parser, mut n: ExprNode) {
     if p.lex.cur.kind != TOK_PRIVATE {
+        n.c = p.lex.cur.start
         n.str_val = pe_parse_prop_name(mut p)
         return
     }
