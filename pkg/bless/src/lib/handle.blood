@@ -72,8 +72,8 @@ priv fn net_error(mut vm: Vm, syscall: str, refused: str, peer: Slot) -> Slot {
     let is_known = false
     let number = -4094i32
     for (name, errno, _) in SYSTEM_ERRORS { if name == code { is_known = true; number = errno } }
-    let ip = if val_is_obj(peer) { js_own(mut vm, peer, "0") ?? array_item(vm, peer, 0) } else { SLOT_UNDEF }
-    let port = if val_is_obj(peer) { array_item(vm, peer, 1) } else { SLOT_UNDEF }
+    let ip = if val_is_obj(peer) { js_own(mut vm, peer, "0") ?? array_item(mut vm, peer, 0) } else { SLOT_UNDEF }
+    let port = if val_is_obj(peer) { array_item(mut vm, peer, 1) } else { SLOT_UNDEF }
     let where = if val_is_str(ip) { if val_is_num(port) { " ${lib_text(vm, ip)}:${val_f64_to_str(val_as_num(port))}" } else { " ${lib_text(vm, ip)}" } } else { "" }
     let message = if is_known && words.len() == 1 { "${syscall} ${code}${where}" } else if words.len() > 1 { refused[code.len() + 1..refused.len()].clone() } else { "${syscall} ${code}" }
     let id = error_make(mut vm, vm.protos.error_proto, message, "Error")
@@ -91,10 +91,13 @@ priv fn net_error(mut vm: Vm, syscall: str, refused: str, peer: Slot) -> Slot {
 }
 
 /// What is at `i` of an array that the library or the host has made.
-priv fn array_item(vm: Vm, array: Slot, i: u64) -> Slot {
+priv fn array_item(mut vm: Vm, array: Slot, i: u64) -> Slot {
     if !val_is_obj(array) || vm_obj_kind(vm, val_as_id(array)) != KIND_ARRAY { return SLOT_UNDEF }
     let at = vm.heap.objs[val_as_id(array)].payload.to_u64()
-    if i < vm.heap.arrays[at].len() { vm.heap.arrays[at][i] } else { SLOT_UNDEF }
+    if i >= vm.heap.arrays[at].len() { return SLOT_UNDEF }
+    let value = vm.heap.arrays[at][i]
+    vm_hold(mut vm, value)
+    value
 }
 
 priv fn handle_new(mut vm: Vm, fd: Slot, owner: Slot) -> Option<Slot> needs { Js } {
@@ -114,57 +117,57 @@ priv fn handle_new(mut vm: Vm, fd: Slot, owner: Slot) -> Option<Slot> needs { Js
 
 priv fn handle_at(vm: Vm, handle: Slot) -> u64 { vm.heap.objs[val_as_id(handle)].payload.to_u64() }
 
-priv fn handle_phase(vm: Vm, handle: Slot) -> i32 { val_as_num(js_field(vm, handle_at(vm, handle), HANDLE_PHASE)).to_i32() }
+priv fn handle_phase(mut vm: Vm, handle: Slot) -> i32 { val_as_num(js_field(mut vm, handle_at(vm, handle), HANDLE_PHASE)).to_i32() }
 
-priv fn handle_flag(vm: Vm, handle: Slot, field: u64) -> bool { js_field(vm, handle_at(vm, handle), field) == SLOT_TRUE }
+priv fn handle_flag(mut vm: Vm, handle: Slot, field: u64) -> bool { js_field(mut vm, handle_at(vm, handle), field) == SLOT_TRUE }
 
 priv fn handle_set(mut vm: Vm, handle: Slot, field: u64, value: Slot) { js_set_field(mut vm, handle_at(vm, handle), field, value) }
 
-priv fn handle_get(vm: Vm, handle: Slot, field: u64) -> Slot { js_field(vm, handle_at(vm, handle), field) }
+priv fn handle_get(mut vm: Vm, handle: Slot, field: u64) -> Slot { js_field(mut vm, handle_at(vm, handle), field) }
 
 priv fn handle_count(mut vm: Vm, handle: Slot, field: u64, more: f64) needs { std.sys.Clock } {
-    handle_set(mut vm, handle, field, val_num(val_as_num(handle_get(vm, handle, field)) + more))
+    handle_set(mut vm, handle, field, val_num(val_as_num(handle_get(mut vm, handle, field)) + more))
     handle_set(mut vm, handle, HANDLE_USED_AT, val_num(vm_now_ms().to_f64()))
 }
 
 /// Tells the host again what this waits for, after something about that has changed.
 priv fn handle_watch(mut vm: Vm, handle: Slot) -> bool needs { Js } {
-    let phase = handle_phase(vm, handle)
-    if phase == PHASE_CLOSED || !val_is_num(handle_get(vm, handle, HANDLE_FD)) { return true }
+    let phase = handle_phase(mut vm, handle)
+    if phase == PHASE_CLOSED || !val_is_num(handle_get(mut vm, handle, HANDLE_FD)) { return true }
     // A handshake says itself what it waits for: see `handle_secure`.
     if phase == PHASE_SECURES { return true }
-    let reads = phase == PHASE_LISTENS || phase == PHASE_OPEN && handle_flag(vm, handle, HANDLE_READS)
-    let writes = phase == PHASE_CONNECTS || phase == PHASE_OPEN && (!val_is_undef(handle_get(vm, handle, HANDLE_LEFT)) || handle_flag(vm, handle, HANDLE_FLUSHES))
+    let reads = phase == PHASE_LISTENS || phase == PHASE_OPEN && handle_flag(mut vm, handle, HANDLE_READS)
+    let writes = phase == PHASE_CONNECTS || phase == PHASE_OPEN && (!val_is_undef(handle_get(mut vm, handle, HANDLE_LEFT)) || handle_flag(mut vm, handle, HANDLE_FLUSHES))
     handle_watch_for(mut vm, handle, reads, writes)
 }
 
 priv fn handle_watch_for(mut vm: Vm, handle: Slot, reads: bool, writes: bool) -> bool needs { Js } {
-    let awaited = handle_flag(vm, handle, HANDLE_AWAITED)
+    let awaited = handle_flag(mut vm, handle, HANDLE_AWAITED)
     let wanted = val_int((if reads { 1 } else { 0 }) + (if writes { 2 } else { 0 }) + (if awaited { 4 } else { 0 }))
-    if handle_get(vm, handle, HANDLE_WATCHED) == wanted { return true }
+    if handle_get(mut vm, handle, HANDLE_WATCHED) == wanted { return true }
     handle_set(mut vm, handle, HANDLE_WATCHED, wanted)
     let host = js_kept(mut vm, "host")
     let watch = js_own(mut vm, host, "watch") ?? return true
-    js_call(mut vm, watch, SLOT_UNDEF, [handle_get(vm, handle, HANDLE_FD), val_bool(reads), val_bool(writes), val_bool(awaited), handle_get(vm, handle, HANDLE_READY)]) is .Some(_)
+    js_call(mut vm, watch, SLOT_UNDEF, [handle_get(mut vm, handle, HANDLE_FD), val_bool(reads), val_bool(writes), val_bool(awaited), handle_get(mut vm, handle, HANDLE_READY)]) is .Some(_)
 }
 
 /// Closes the descriptor. The handle stays, for the numbers in it.
 priv fn handle_close(mut vm: Vm, handle: Slot) -> bool needs { Js } {
-    let fd = handle_get(vm, handle, HANDLE_FD)
+    let fd = handle_get(mut vm, handle, HANDLE_FD)
     handle_stop_timer(mut vm, handle, HANDLE_TIMER)
     handle_stop_timer(mut vm, handle, HANDLE_ATTEMPT)
-    if handle_phase(vm, handle) == PHASE_CLOSED || !val_is_num(fd) { return !vm.has_exception }
+    if handle_phase(mut vm, handle) == PHASE_CLOSED || !val_is_num(fd) { return !vm.has_exception }
     handle_set(mut vm, handle, HANDLE_PHASE, val_int(PHASE_CLOSED))
     handle_set(mut vm, handle, HANDLE_FD, SLOT_UNDEF)
     let host = js_kept(mut vm, "host")
     if js_own(mut vm, host, "unwatch") is .Some(unwatch) { let _ = js_call(mut vm, unwatch, SLOT_UNDEF, [fd]) ?? return false }
-    let _ = if handle_flag(vm, handle, HANDLE_SECURE) { host_ask(mut vm, "net", SLOT_NULL, "closeSecure", [fd]) } else { host_ask(mut vm, "process", SLOT_NULL, "close", [fd]) } ?? return false
+    let _ = if handle_flag(mut vm, handle, HANDLE_SECURE) { host_ask(mut vm, "net", SLOT_NULL, "closeSecure", [fd]) } else { host_ask(mut vm, "process", SLOT_NULL, "close", [fd]) } ?? return false
     true
 }
 
 /// Closes it so that the other side hears of an error.
 priv fn handle_reset(mut vm: Vm, handle: Slot) -> bool needs { Js } {
-    let fd = handle_get(vm, handle, HANDLE_FD)
+    let fd = handle_get(mut vm, handle, HANDLE_FD)
     if val_is_num(fd) { let _ = host_ask(mut vm, "net", SLOT_NULL, "reset", [fd]) ?? return false }
     true
 }
@@ -173,8 +176,8 @@ priv fn handle_reset(mut vm: Vm, handle: Slot) -> bool needs { Js } {
 priv enum HandleRead { Bytes { of: Slot }, Nothing, End, Failed { code: str }, Threw }
 
 priv fn handle_read(mut vm: Vm, handle: Slot) -> HandleRead needs { Js } {
-    let fd = handle_get(vm, handle, HANDLE_FD)
-    let answer = if handle_flag(vm, handle, HANDLE_SECURE) { host_ask(mut vm, "net", SLOT_NULL, "readSecure", [fd]) } else { host_ask(mut vm, "process", SLOT_NULL, "read", [fd, val_int(READ_AT_ONCE)]) }
+    let fd = handle_get(mut vm, handle, HANDLE_FD)
+    let answer = if handle_flag(mut vm, handle, HANDLE_SECURE) { host_ask(mut vm, "net", SLOT_NULL, "readSecure", [fd]) } else { host_ask(mut vm, "process", SLOT_NULL, "read", [fd, val_int(READ_AT_ONCE)]) }
     let .Some(bytes) = answer else { return .Threw }
     if host_refused(mut vm, bytes) is .Some(code) { return if code == "EAGAIN" { .Nothing } else { .Failed { code } } }
     let length = js_get(mut vm, bytes, "length") ?? return .Threw
@@ -186,19 +189,19 @@ priv fn handle_read(mut vm: Vm, handle: Slot) -> HandleRead needs { Js } {
 
 /// Lets go out what it can of what is left, and tells who waits for it once all has. False if something threw.
 priv fn handle_flush(mut vm: Vm, handle: Slot) -> bool needs { Js } {
-    while handle_phase(vm, handle) == PHASE_OPEN {
-        let fd = handle_get(vm, handle, HANDLE_FD)
-        if handle_flag(vm, handle, HANDLE_FLUSHES) {
+    while handle_phase(mut vm, handle) == PHASE_OPEN {
+        let fd = handle_get(mut vm, handle, HANDLE_FD)
+        if handle_flag(mut vm, handle, HANDLE_FLUSHES) {
             let answer = host_ask(mut vm, "net", SLOT_NULL, "flushSecure", [fd]) ?? return false
             if host_refused(mut vm, answer) is .Some(code) { return handle_written(mut vm, handle, code) }
             if answer == SLOT_TRUE { return handle_watch(mut vm, handle) }
             handle_set(mut vm, handle, HANDLE_FLUSHES, SLOT_FALSE)
         }
-        let left = handle_get(vm, handle, HANDLE_LEFT)
+        let left = handle_get(mut vm, handle, HANDLE_LEFT)
         if val_is_undef(left) { return handle_watch(mut vm, handle) }
         let range = buf_range(mut vm, left) ?? return false
         if range.from == range.to { return handle_written(mut vm, handle, "") }
-        let is_secure = handle_flag(vm, handle, HANDLE_SECURE)
+        let is_secure = handle_flag(mut vm, handle, HANDLE_SECURE)
         let answer = (if is_secure { host_ask(mut vm, "net", left, "writeSecure", [fd]) } else { host_ask(mut vm, "process", left, "write", [fd]) }) ?? return false
         let refused = host_refused(mut vm, answer)
         if refused is .Some(code) && code != "EAGAIN" { return handle_written(mut vm, handle, code) }
@@ -215,9 +218,9 @@ priv fn handle_flush(mut vm: Vm, handle: Slot) -> bool needs { Js } {
 
 /// All has gone out, or it failed with `code`.
 priv fn handle_written(mut vm: Vm, handle: Slot, code: str) -> bool needs { Js } {
-    let done = handle_get(vm, handle, HANDLE_DONE)
+    let done = handle_get(mut vm, handle, HANDLE_DONE)
     vm_hold(mut vm, done)
-    if code == "" { handle_count(mut vm, handle, HANDLE_BYTES_WRITTEN, val_as_num(handle_get(vm, handle, HANDLE_SIZE))) }
+    if code == "" { handle_count(mut vm, handle, HANDLE_BYTES_WRITTEN, val_as_num(handle_get(mut vm, handle, HANDLE_SIZE))) }
     for field in [HANDLE_LEFT, HANDLE_DONE] { handle_set(mut vm, handle, field, SLOT_UNDEF) }
     if code != "" { handle_set(mut vm, handle, HANDLE_FLUSHES, SLOT_FALSE) }
     if !handle_watch(mut vm, handle) { return false }
@@ -250,7 +253,7 @@ priv fn handle_start_timer(mut vm: Vm, handle: Slot, ms: f64) -> bool needs { Js
 }
 
 priv fn handle_stop_timer(mut vm: Vm, handle: Slot, which: u64) needs { Js } {
-    let timer = handle_get(vm, handle, which)
+    let timer = handle_get(mut vm, handle, which)
     if val_is_undef(timer) { return }
     handle_set(mut vm, handle, which, SLOT_UNDEF)
     let host = js_kept(mut vm, "host")
@@ -259,14 +262,14 @@ priv fn handle_stop_timer(mut vm: Vm, handle: Slot, which: u64) needs { Js } {
 
 priv fn handle_timer(mut vm: Vm, handle: Slot) -> Slot needs { Js } {
     handle_set(mut vm, handle, HANDLE_TIMER, SLOT_UNDEF)
-    let ms = val_as_num(handle_get(vm, handle, HANDLE_TIMEOUT))
+    let ms = val_as_num(handle_get(mut vm, handle, HANDLE_TIMEOUT))
     if ms <= 0.0 { return SLOT_UNDEF }
-    let passed = vm_now_ms().to_f64() - val_as_num(handle_get(vm, handle, HANDLE_USED_AT))
+    let passed = vm_now_ms().to_f64() - val_as_num(handle_get(mut vm, handle, HANDLE_USED_AT))
     if passed < ms {
         let _ = handle_start_timer(mut vm, handle, ms - passed)
         return SLOT_UNDEF
     }
-    let _ = js_emit(mut vm, handle_get(vm, handle, HANDLE_OWNER), "timeout", [])
+    let _ = js_emit(mut vm, handle_get(mut vm, handle, HANDLE_OWNER), "timeout", [])
     SLOT_UNDEF
 }
 

@@ -156,7 +156,7 @@ priv fn emit_fast_call(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>
         }
         vm.stack.truncate(mark)
     }
-    vm_call(mut vm, callee, this_val, js_rest(args, from))
+    js_call(mut vm, callee, this_val, js_rest(args, from))
 }
 
 priv fn emit_throw_arg_type(mut vm: Vm, name: str, expected: str, actual: Slot) -> Slot needs { Js } {
@@ -242,7 +242,7 @@ priv fn emit_new_error_array_warn(mut vm: Vm, target: Slot, kind: Slot, count: u
     let target_str = js_to_text(mut vm, target_text) ?? return false
     let limit_str = js_to_text(mut vm, limit) ?? return false
     let msg = "Possible EventEmitter memory leak detected. ${count} ${type_text} listeners added to ${target_str}. MaxListeners is ${limit_str}. Use emitter.setMaxListeners() to increase limit"
-    let err = vm_construct(mut vm, error_class(vm, "Error"), [js_text(mut vm, msg)]) ?? return false
+    let err = js_construct(mut vm, error_class(vm, "Error"), [js_text(mut vm, msg)]) ?? return false
     vm_hold(mut vm, err)
     let eid = val_as_id(err)
     lib_put(mut vm, eid, "name", js_text(mut vm, "MaxListenersExceededWarning"))
@@ -578,6 +578,7 @@ priv fn emitter_emit_array(mut vm: Vm, this_val: Slot, handler: Slot, kind: Slot
     if len == 0 { return true }
     if len <= 4 {
         let l0 = vm.heap.arrays[at][0]
+        vm_hold(mut vm, l0)
         let l1 = if len > 1 { vm.heap.arrays[at][1] } else { SLOT_UNDEF }
         let l2 = if len > 2 { vm.heap.arrays[at][2] } else { SLOT_UNDEF }
         let l3 = if len > 3 { vm.heap.arrays[at][3] } else { SLOT_UNDEF }
@@ -805,6 +806,7 @@ priv fn emitter_remove_from_array(mut vm: Vm, target: Slot, events: Slot, key: u
     while i > 0 {
         i -= 1
         let item = vm.heap.arrays[at][i]
+        vm_hold(mut vm, item)
         let inner = js_get(mut vm, item, "listener") ?? return SLOT_UNDEF
         if ops_strict_eq(vm, item, listener) || ops_strict_eq(vm, inner, listener) {
             pos = i.to_i64()
@@ -816,6 +818,7 @@ priv fn emitter_remove_from_array(mut vm: Vm, target: Slot, events: Slot, key: u
     let _ = (try vm.heap.arrays[at2].remove(pos.to_u64())).ok()
     if vm.heap.arrays[at2].len() == 1 {
         let only = vm.heap.arrays[at2][0]
+        vm_hold(mut vm, only)
         if !ops_set_prop(mut vm, events, key, is_sym, only) { return SLOT_UNDEF }
     }
     let rem_l = js_get(mut vm, events, "removeListener") ?? return SLOT_UNDEF
@@ -955,9 +958,9 @@ priv fn emitter_get_event_listeners(mut vm: Vm, target: Slot, kind: Slot) -> Slo
     if js_record(vm, target, CLASS_EVENT_TARGET) is .Some(at) {
         let name = js_string_of(mut vm, kind) ?? return SLOT_UNDEF
         let found: Vec<Slot> = []
-        for listener in js_list(mut vm, js_field(vm, at, TARGET_LISTENERS)) ?? return SLOT_UNDEF {
+        for listener in js_list(mut vm, js_field(mut vm, at, TARGET_LISTENERS)) ?? return SLOT_UNDEF {
             let one = listener_at(vm, listener)
-            if ops_strict_eq(vm, js_field(vm, one, LISTENER_TYPE), name) { found.push(js_field(vm, one, LISTENER_CALL)) }
+            if ops_strict_eq(vm, js_field(mut vm, one, LISTENER_TYPE), name) { found.push(js_field(mut vm, one, LISTENER_CALL)) }
         }
         return js_array(mut vm, found)
     }
@@ -1216,6 +1219,7 @@ priv fn emitter_on_close(mut vm: Vm, st: Slot) -> Slot needs { Js } {
             let n = vm.heap.arrays[at].len()
             if n == 0 { break }
             let entry = vm.heap.arrays[at][n - 1]
+            vm_hold(mut vm, entry)
             vm.heap.arrays[at].truncate(n - 1)
             let eat = vm.heap.objs[val_as_id(entry)].payload.to_u64()
             let _ = emitter_agnostic_remove(mut vm, vm.heap.arrays[eat][0], vm.heap.arrays[eat][1], vm.heap.arrays[eat][2])
@@ -1229,6 +1233,7 @@ priv fn emitter_on_close(mut vm: Vm, st: Slot) -> Slot needs { Js } {
             let wat = vm.heap.objs[val_as_id(waiters)].payload.to_u64()
             if vm.heap.arrays[wat].is_empty() { break }
             let p = vm.heap.arrays[wat][0]
+            vm_hold(mut vm, p)
             let _ = (try vm.heap.arrays[wat].remove(0)).ok()
             prom_resolve(mut vm, val_as_id(p), done)
         }
@@ -1251,6 +1256,7 @@ priv fn emitter_on_method(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot need
         let events = js_get(mut vm, st, "events") ?? return SLOT_UNDEF
         let eat = vm.heap.objs[val_as_id(events)].payload.to_u64()
         let val = vm.heap.arrays[eat][0]
+        vm_hold(mut vm, val)
         let _ = (try vm.heap.arrays[eat].remove(0)).ok()
         let next_size = size - 1.0
         let _ = js_set(mut vm, st, "size", val_num(next_size))
@@ -1286,6 +1292,7 @@ priv fn emitter_on_err(mut vm: Vm, st: Slot, err: Slot) -> Slot needs { Js } {
         let _ = js_set(mut vm, st, "error", err)
     } else {
         let p = vm.heap.arrays[wat][0]
+        vm_hold(mut vm, p)
         let _ = (try vm.heap.arrays[wat].remove(0)).ok()
         prom_reject(mut vm, val_as_id(p), err)
     }
@@ -1307,6 +1314,7 @@ priv fn emitter_on_cb(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { 
     let wat = vm.heap.objs[val_as_id(waiters)].payload.to_u64()
     if !vm.heap.arrays[wat].is_empty() {
         let p = vm.heap.arrays[wat][0]
+        vm_hold(mut vm, p)
         let _ = (try vm.heap.arrays[wat].remove(0)).ok()
         prom_resolve(mut vm, val_as_id(p), emitter_iter_result(mut vm, value, false))
         return SLOT_UNDEF
@@ -1371,7 +1379,7 @@ priv fn emitter_ref_ar_ctor(mut vm: Vm, args: Vec<Slot>, is_new: bool) -> Slot n
     let given = js_kept(mut vm, "em:given")
     let base = js_get(mut vm, given, "AsyncResource") ?? return SLOT_UNDEF
     vm.pending_new_target = if val_is_obj(nt) { nt } else { js_kept(mut vm, "em:refArCtor") }
-    let made = vm_construct(mut vm, base, [bi_core_arg(args, 1), bi_core_arg(args, 2)]) ?? return SLOT_UNDEF
+    let made = js_construct(mut vm, base, [bi_core_arg(args, 1), bi_core_arg(args, 2)]) ?? return SLOT_UNDEF
     vm_hold(mut vm, made)
     if !emit_set_key(mut vm, made, emit_sym(mut vm, "kEE"), bi_core_arg(args, 0)) { return SLOT_UNDEF }
     made
@@ -1408,7 +1416,7 @@ priv fn emitter_ar_ctor(mut vm: Vm, args: Vec<Slot>, is_new: bool) -> Slot needs
     vm_hold(mut vm, made)
     let _ = emitter_init(mut vm, made, options)
     if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
-    let res = vm_construct(mut vm, js_kept(mut vm, "em:refArCtor"), [made, name, options]) ?? return SLOT_UNDEF
+    let res = js_construct(mut vm, js_kept(mut vm, "em:refArCtor"), [made, name, options]) ?? return SLOT_UNDEF
     if !emit_set_key(mut vm, made, emit_sym(mut vm, "kAR"), res) { return SLOT_UNDEF }
     made
 }
