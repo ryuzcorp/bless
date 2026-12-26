@@ -24,11 +24,12 @@ bin/bless app.js
 A program is made of ES modules, and needs no `"type": "module"` to say so. CommonJS is for the packages in `node_modules`,
 for files that end with `.cjs`, and for a package.json that asks for it. There are Node's timers, streams, events, files,
 sockets, TLS, DNS, HTTP servers and clients, `fetch`, child processes, exit codes and messages. Hono, Express, Fastify, Koa,
-Socket.IO and Axios run as they are. It starts in about 10 ms.
+Socket.IO and Axios run as they are. It starts in about 4 ms.
 
 TLS is version 1.3 only and always checks certificates. A worker thread is a process of its own, so messages go between
-them, and no shared memory. What it does not have yet: HTTP/2, UDP sockets, watching files, `node:vm` and `node:test`. It compiles nothing to machine code, so work that keeps the processor
-busy is many times slower than in Node.
+them, and no shared memory. What it does not have yet: HTTP/2, UDP sockets,
+`node:vm`, `node:test`, and in `node:crypto` ciphers and keys. It compiles nothing to machine code, so work that keeps the
+processor busy is many times slower than in Node.
 
 It runs TypeScript and JSX as they are, enums and namespaces too, and checks no types. Of the nearest tsconfig.json it
 follows `jsx` and what belongs to it, `experimentalDecorators`, `emitDecoratorMetadata` and `verbatimModuleSyntax`. The
@@ -103,7 +104,7 @@ npm ci && npm run check     # types of js/
 | `pkg/compress` | gzip and deflate in pieces |
 | `pkg/command`, `pkg/embed` | `bless`: files, timers, sockets, TLS and the loop. `embed` puts `js/` into it, compiled |
 | `pkg/guest` | The same engine as a WebAssembly library, without files, modules of Node and `Intl` |
-| `js/` | What is not in Blood yet: the module loader and the start of `bless` in `command/`, `console` and parts of `process`. The rest of it hands on the names of `pkg/bless/src/lib`. `guest/` belongs to the WebAssembly library, and `host.d.ts` has the functions that whoever embeds Bless provides |
+| `js/` | The names of `pkg/bless/src/lib` as modules, with their types. `guest/` belongs to the WebAssembly library, and `host.d.ts` has the functions that whoever embeds Bless provides |
 | `scripts/upstream.sh` | Merges what is new in PsychoScript |
 
 ## Where it comes from
