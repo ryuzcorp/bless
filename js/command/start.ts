@@ -88,6 +88,7 @@ const _guarded = (run: () => void): void => { try { run(); } catch (e) { _uncaug
 // ---------------------------------------------------------------------------
 
 const _ticks: (() => void)[] = [];
+let _ticksDone = 0;
 const _nextTick = (run: unknown, ...args: unknown[]): void => {
   if (typeof run !== "function") throw Object.assign(new TypeError(`The "callback" argument must be of type function. Received ${run === null ? "null" : typeof run}`), { code: "ERR_INVALID_ARG_TYPE" });
   if (_isExiting) return;
@@ -100,7 +101,13 @@ const _nextTick = (run: unknown, ...args: unknown[]): void => {
 const _runTicks = (): boolean => {
   const isAny = _ticks.length > 0;
   // They may add others.
-  for (let next = _ticks.shift(); next; next = _ticks.shift()) _guarded(next);
+  while (_ticksDone < _ticks.length) {
+    const next = _ticks[_ticksDone++];
+    // Taking each from the front would move all that wait behind it.
+    if (_ticksDone > 500 && _ticksDone * 2 > _ticks.length) { _ticks.splice(0, _ticksDone); _ticksDone = 0; }
+    _guarded(next);
+  }
+  _ticks.length = _ticksDone = 0;
   return isAny;
 };
 
