@@ -78,7 +78,7 @@ priv fn st_rs_pipe_to_method(mut vm: Vm, source: Slot, dest: Slot, options: Slot
         return st_prom_rejected(mut vm, st_type_error(mut vm, "This ReadableStream is currently locked to a reader."))
     }
     if st_ws_is_locked(mut vm, dest) {
-        return st_prom_rejected(mut vm, st_type_error(mut vm, "This WritableStream is currently locked to a writer."))
+        return st_prom_rejected(mut vm, st_type_error(mut vm, "This WritableStream is currently locked to a writer"))
     }
     st_rs_pipe_to_opts(mut vm, source, dest, ops_truthy(vm, pc_v), ops_truthy(vm, pa_v), ops_truthy(vm, px_v), signal)
 }
@@ -108,6 +108,11 @@ priv fn st_rs_pipe_to_opts(mut vm: Vm, source: Slot, dest: Slot, prevent_close: 
         }
     }
 
+    // A destination already dead on entry always rejects. Later failures follow the date flag.
+    if js_record(vm, ps, CLASS_STREAM_PIPE_STATE) is .Some(pat) {
+        let state = st_ws_state(mut vm, dest)
+        js_set_field(mut vm, pat, PIPE_HAS_ERR, val_bool(!st_workers_streams(mut vm) || state != WS_STATE_WRITABLE || js_kept(mut vm, "pipe backward") == SLOT_TRUE))
+    }
     st_pipe_attach_errors(mut vm, ps)
     st_pipe_step(mut vm, ps)
     p
@@ -121,7 +126,8 @@ priv fn st_pipe_attach_errors(mut vm: Vm, ps: Slot) needs { Js } {
     let src_close = st_closure(mut vm, ST_CB_PIPE_CLOSE_DEST, [ps])
     st_upon_settlement(mut vm, js_field(mut vm, rat, RDR_CLOSED), src_close, src_err)
     let dest_err = st_closure(mut vm, ST_CB_PIPE_ERR_PROP_DEST, [ps])
-    st_upon_rejection(mut vm, js_field(mut vm, wat, WWR_CLOSED), dest_err)
+    let dest_close = st_closure(mut vm, ST_CB_PIPE_STEP, [ps])
+    st_upon_settlement(mut vm, js_field(mut vm, wat, WWR_CLOSED), dest_close, dest_err)
 }
 
 priv fn st_pipe_is_closing_or_closed(mut vm: Vm, dest: Slot) -> bool {
@@ -151,7 +157,7 @@ priv fn st_pipe_step(mut vm: Vm, ps: Slot) needs { Js } {
         st_pipe_src_closed(mut vm, ps)
         return
     }
-    if st_pipe_is_closing_or_closed(mut vm, dest) {
+    if dstate == WS_STATE_CLOSED || (!st_workers_streams(mut vm) && st_pipe_is_closing_or_closed(mut vm, dest)) {
         st_pipe_dest_closed(mut vm, ps)
         return
     }
@@ -229,7 +235,9 @@ priv fn st_pipe_dest_errored(mut vm: Vm, ps: Slot, e: Slot) needs { Js } {
     let src = js_field(mut vm, pat, PIPE_SRC)
     if js_field(mut vm, pat, PIPE_PREVENT_CANCEL) != SLOT_TRUE && st_rs_state(mut vm, src) == RS_STATE_READABLE {
         let act = st_closure(mut vm, ST_CB_PIPE_CANCEL_ACT, [ps, e])
-        st_pipe_shutdown(mut vm, ps, act, true, e)
+        let last = js_field(mut vm, pat, PIPE_LAST_WRITE)
+        let reject = js_field(mut vm, pat, PIPE_HAS_ERR) == SLOT_TRUE || st_prom_is_rejected(vm, last)
+        st_pipe_shutdown(mut vm, ps, act, reject, e)
     } else {
         st_pipe_shutdown(mut vm, ps, SLOT_UNDEF, true, e)
     }

@@ -60,6 +60,7 @@ priv fn st_install_byte(mut vm: Vm) {
     js_accessor(mut vm, br_p, "closed", st_data(ST_BYOB_READER_GET, 0), 0, true)
     js_method(mut vm, br_p, "cancel", st_data(ST_BYOB_READER_METHOD, 0), 0u8, true)
     js_method(mut vm, br_p, "read", st_data(ST_BYOB_READER_METHOD, 1), 1u8, true)
+    js_method(mut vm, br_p, "readAtLeast", st_data(ST_BYOB_READER_METHOD, 3), 2u8, true)
     js_method(mut vm, br_p, "releaseLock", st_data(ST_BYOB_READER_METHOD, 2), 0u8, true)
 
     let (bc, bc_p) = st_class(mut vm, "ReadableByteStreamController", CLASS_RS_BYTE_CTRL, st_data(ST_NEW_BCTRL, 0), 0u8, SLOT_UNDEF)
@@ -94,7 +95,7 @@ priv fn st_byob_reader_create(mut vm: Vm, stream: Slot) -> Option<Slot> needs { 
 priv fn st_byob_reader_setup(mut vm: Vm, reader: Slot, stream: Slot) -> bool needs { Js } {
     let sat = js_record(vm, stream, CLASS_RS) ?? return false
     if st_rs_is_locked(mut vm, stream) {
-        vm_throw_type(mut vm, "ReadableStream is locked")
+        vm_throw_type(mut vm, "This ReadableStream is currently locked to a reader.")
         return false
     }
     if js_record(vm, js_field(mut vm, sat, RS_CTRL), CLASS_RS_BYTE_CTRL) is .None {
@@ -151,7 +152,7 @@ priv fn st_byob_reader_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<
         return st_prom_rejected(mut vm, st_type_error(mut vm, "This ReadableStream reader has been released."))
     }
     if which == 0 { return st_rs_cancel(mut vm, stream, bi_core_arg(args, 0)) }
-    let view_slot = bi_core_arg(args, 0)
+    let view_slot = bi_core_arg(args, if which == 3 { 1 } else { 0 })
     if !val_is_obj(view_slot) {
         return st_prom_rejected(mut vm, st_type_error(mut vm, "view must be an ArrayBufferView"))
     }
@@ -165,7 +166,7 @@ priv fn st_byob_reader_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<
     if st_is_detached_ab(vm, ab) {
         return st_prom_rejected(mut vm, st_type_error(mut vm, "view's buffer is detached"))
     }
-    let min_opt = js_option(mut vm, bi_core_arg(args, 1), "min")
+    let min_opt: Option<Slot> = if which == 3 { .Some(bi_core_arg(args, 0)) } else { js_option(mut vm, bi_core_arg(args, 1), "min") }
     let .Some(min_raw) = min_opt else { return st_prom_rejected_caught(mut vm) }
     let min_val = 1u64
     if !val_is_undef(min_raw) {
@@ -178,7 +179,7 @@ priv fn st_byob_reader_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<
     let p = st_prom_new(mut vm)
     let req = st_req_new(mut vm, REQ_READ_INTO_PROMISE, p, SLOT_UNDEF, SLOT_UNDEF) ?? return SLOT_UNDEF
     st_byob_read(mut vm, this_val, view_slot, min_val, req)
-    p
+    st_read_result(mut vm, stream, p)
 }
 
 priv fn st_byob_read(mut vm: Vm, reader: Slot, view_slot: Slot, min_val: u64, req: Slot) needs { Js } {
@@ -282,6 +283,11 @@ priv fn st_bctrl_setup_from_source(mut vm: Vm, stream: Slot, src: Slot, hwm: f64
     js_set_field(mut vm, cat, BCTRL_UNDERLYING, src)
     js_set_field(mut vm, cat, BCTRL_INTERNAL, val_int(BCTRL_INT_JS))
     js_set_field(mut vm, sat, RS_CTRL, ctrl)
+    if val_is_undef(start_fn) && st_workers_streams(mut vm) {
+        js_set_field(mut vm, cat, BCTRL_STARTED, SLOT_TRUE)
+        st_bctrl_call_pull_if_needed(mut vm, ctrl)
+        return true
+    }
     let start_res = if val_is_undef(start_fn) { SLOT_UNDEF } else { js_call(mut vm, start_fn, src, [ctrl]) ?? return false }
     let start_p = st_prom_from_value(mut vm, start_res)
     let on_ok = st_closure(mut vm, ST_CB_BCTRL_START_OK, [ctrl])
@@ -922,12 +928,12 @@ priv fn st_byob_req_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<Slo
 // Byte stream tee
 // ---------------------------------------------------------------------------
 
-priv fn st_byte_tee(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+priv fn st_byte_tee(mut vm: Vm, stream: Slot, independent: bool) -> Slot needs { Js } {
     let reader = st_rdr_create(mut vm, stream) ?? return SLOT_UNDEF
     let cancel_prom = st_prom_new(mut vm)
     let ts = js_new(mut vm, CLASS_STREAM_TEE_STATE, false, [
         stream, reader, SLOT_UNDEF, SLOT_UNDEF, SLOT_FALSE, val_int(0),
-        SLOT_FALSE, SLOT_FALSE, SLOT_UNDEF, SLOT_UNDEF, cancel_prom, SLOT_TRUE,
+        SLOT_FALSE, SLOT_FALSE, SLOT_UNDEF, SLOT_UNDEF, cancel_prom, SLOT_TRUE, val_bool(independent),
     ]) ?? return SLOT_UNDEF
     let b1 = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return SLOT_UNDEF
     let b2 = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return SLOT_UNDEF

@@ -3,7 +3,7 @@ type BlobPart = string | ArrayBuffer | ArrayBufferView | Blob;
 interface Blob {
   readonly size: number; readonly type: string;
   slice(from?: number, to?: number, type?: string): Blob;
-  textStream(): ReadableStream<string>; stream(): ReadableStream; bytes(): Promise<Uint8Array>; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string>;
+  textStream(): ReadableStream<string>; stream(): ReadableStream<Uint8Array>; bytes(): Promise<Uint8Array>; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string>;
 }
 interface File extends Blob { readonly name: string; readonly lastModified: number }
 interface FormData extends Iterable<[string, string | File]> {

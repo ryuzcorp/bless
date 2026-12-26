@@ -2,12 +2,12 @@
 interface EventInit { bubbles?: unknown; cancelable?: unknown; composed?: unknown }
 interface EventListenerObject { handleEvent: (event: Event) => void }
 type EventListener = ((event: Event) => void) | EventListenerObject;
-interface AddEventListenerOptions { capture?: unknown; once?: unknown; signal?: AbortSignal | null }
+interface AddEventListenerOptions { capture?: boolean; once?: boolean; signal?: AbortSignal }
 declare class Event {
   static readonly NONE: 0; static readonly CAPTURING_PHASE: 1; static readonly AT_TARGET: 2; static readonly BUBBLING_PHASE: 3;
   constructor(type: string, options?: EventInit);
   readonly type: string; readonly bubbles: boolean; readonly cancelable: boolean; readonly composed: boolean;
-  readonly target: EventTarget | null; readonly srcElement: EventTarget | null; readonly currentTarget: EventTarget | null;
+  readonly target: EventTarget | null | undefined; readonly srcElement: EventTarget | null | undefined; readonly currentTarget: EventTarget | null | undefined;
   readonly eventPhase: number; readonly defaultPrevented: boolean; readonly timeStamp: number; readonly isTrusted: boolean;
   returnValue: boolean; cancelBubble: boolean;
   composedPath(): EventTarget[]; preventDefault(): void; stopPropagation(): void; stopImmediatePropagation(): void;
@@ -28,7 +28,7 @@ declare class ErrorEvent extends Event {
 }
 declare class EventTarget {
   addEventListener(type: string, callback: unknown, options?: boolean | AddEventListenerOptions): void;
-  removeEventListener(type: string, callback: unknown, options?: boolean | { capture?: unknown }): void;
+  removeEventListener(type: string, callback: unknown, options?: boolean | { capture?: boolean }): void;
   dispatchEvent(event: Event): boolean;
 }
 declare class AbortSignal extends EventTarget {
@@ -60,14 +60,14 @@ declare class URLPattern {
   readonly port: string; readonly pathname: string; readonly search: string; readonly hash: string;
   readonly hasRegExpGroups: boolean;
 }
-interface QueuingStrategy<T = unknown> { highWaterMark?: number; size?: (chunk: T) => number }
+interface QueuingStrategy<T = unknown> { highWaterMark?: number | bigint; size?: (chunk: T) => number | bigint }
 interface QueuingStrategyInit { highWaterMark: number }
-interface ReadableStreamReadResult<T = unknown> { done: boolean; value: T }
+type ReadableStreamReadResult<T = unknown> = { done: false; value: T } | { done: true; value?: undefined };
 interface ReadableStreamPipeOptions { preventClose?: boolean; preventAbort?: boolean; preventCancel?: boolean; signal?: AbortSignal }
 interface ReadableWritablePair<R = unknown, W = unknown> { readable: ReadableStream<R>; writable: WritableStream<W> }
 interface UnderlyingSource<R = unknown> {
   expectedLength?: number;
-  type?: "bytes";
+  type?: "" | "bytes";
   autoAllocateChunkSize?: number;
   start?(controller: ReadableStreamDefaultController<R> | ReadableByteStreamController): unknown;
   pull?(controller: ReadableStreamDefaultController<R> | ReadableByteStreamController): unknown;
@@ -90,8 +90,8 @@ declare class ReadableStream<R = unknown> {
   constructor(underlyingSource?: UnderlyingSource<R>, strategy?: QueuingStrategy<R>);
   readonly locked: boolean;
   cancel(reason?: unknown): Promise<void>;
-  getReader(options: { mode: "byob" }): ReadableStreamBYOBReader;
   getReader(options?: { mode?: undefined }): ReadableStreamDefaultReader<R>;
+  getReader(options: { mode: "byob" }): ReadableStreamBYOBReader;
   pipeThrough<T>(transform: ReadableWritablePair<T, R>, options?: ReadableStreamPipeOptions): ReadableStream<T>;
   pipeTo(destination: WritableStream<R>, options?: ReadableStreamPipeOptions): Promise<void>;
   tee(): [ReadableStream<R>, ReadableStream<R>];
@@ -109,6 +109,7 @@ declare class ReadableStreamBYOBReader {
   constructor(stream: ReadableStream<Uint8Array>);
   readonly closed: Promise<void>;
   cancel(reason?: unknown): Promise<void>;
+  readAtLeast<T extends ArrayBufferView>(minElements: number, view: T): Promise<ReadableStreamReadResult<T>>;
   read<T extends ArrayBufferView>(view: T, options?: { min?: number }): Promise<ReadableStreamReadResult<T>>;
   releaseLock(): void;
 }
@@ -196,11 +197,12 @@ declare class DecompressionStream {
   readonly readable: ReadableStream<Uint8Array>;
   readonly writable: WritableStream<ArrayBuffer | ArrayBufferView>;
 }
+interface IdentityTransformStreamQueuingStrategy { highWaterMark?: number | bigint }
 declare class IdentityTransformStream extends TransformStream<ArrayBuffer | ArrayBufferView, Uint8Array> {
-  constructor(strategy?: QueuingStrategy | null);
+  constructor(strategy?: IdentityTransformStreamQueuingStrategy);
 }
 declare class FixedLengthStream extends IdentityTransformStream {
-  constructor(expectedLength: unknown, strategy?: QueuingStrategy | null);
+  constructor(expectedLength: number | bigint, strategy?: IdentityTransformStreamQueuingStrategy);
 }
 /// Web Crypto: pkg/bless/src/lib/{crypto_keys,web_crypto}.blood.
 interface KeyAlgorithm { name: string; [key: string]: unknown }

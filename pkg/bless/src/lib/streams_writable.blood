@@ -13,6 +13,7 @@ priv const WS_CTRL: u64 = 7
 priv const WS_WRITE_REQS: u64 = 8
 priv const WS_WRITE_REQS_HEAD: u64 = 9
 priv const WS_WRITER: u64 = 10
+priv const WS_ABORT_RESULT: u64 = 11
 
 priv const WS_STATE_WRITABLE: i32 = 0
 priv const WS_STATE_CLOSED: i32 = 1
@@ -83,7 +84,7 @@ priv fn st_ws_alloc(mut vm: Vm, is_new: bool, nt: Slot) -> Option<Slot> needs { 
     let reqs = js_array(mut vm, [])
     let made = js_new(mut vm, CLASS_WS, false, [
         SLOT_FALSE, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF,
-        val_int(WS_STATE_WRITABLE), SLOT_UNDEF, SLOT_UNDEF, reqs, val_int(0), SLOT_UNDEF,
+        val_int(WS_STATE_WRITABLE), SLOT_UNDEF, SLOT_UNDEF, reqs, val_int(0), SLOT_UNDEF, SLOT_UNDEF,
     ]) ?? return .None
     if is_new {
         let out = ops_over_target(mut vm, nt, made)
@@ -97,6 +98,49 @@ priv fn st_ws_alloc(mut vm: Vm, is_new: bool, nt: Slot) -> Option<Slot> needs { 
 priv fn st_ws_state(mut vm: Vm, stream: Slot) -> i32 {
     let at = js_record(vm, stream, CLASS_WS) ?? return WS_STATE_ERRORED
     val_as_num(js_field(mut vm, at, WS_STATE)).to_i32()
+}
+
+priv fn st_ws_kind(mut vm: Vm, sat: u64) -> i32 {
+    let cat = js_record(vm, js_field(mut vm, sat, WS_CTRL), CLASS_WS_DEFAULT_CTRL) ?? return WCTRL_INT_JS
+    val_as_num(js_field(mut vm, cat, WCTRL_INTERNAL)).to_i32()
+}
+
+// A native sink ends closed even on failure. Only the outstanding requests
+// and writer.closed carry its error. Further writes see a closed sink.
+priv fn st_ws_end_bytes(mut vm: Vm, stream: Slot, reason: Slot) needs { Js } {
+    let sat = js_record(vm, stream, CLASS_WS) ?? return
+    let ctrl = js_field(mut vm, sat, WS_CTRL)
+    let cat = js_record(vm, ctrl, CLASS_WS_DEFAULT_CTRL) ?? return
+    js_set_field(mut vm, sat, WS_STATE, val_int(WS_STATE_CLOSED))
+    js_set_field(mut vm, sat, WS_STORED_ERROR, reason)
+    js_set_field(mut vm, sat, WS_PENDING_ABORT, SLOT_UNDEF)
+    st_ws_reject_in_flight_write_req(mut vm, sat)
+    st_ws_reject_in_flight_close_req(mut vm, sat)
+    st_ws_reject_promises(mut vm, stream)
+    st_wctrl_error_steps(mut vm, ctrl)
+    st_pair_fail(mut vm, js_field(mut vm, cat, WCTRL_UNDERLYING), st_byte_reason(mut vm, reason))
+    st_web_closed_settle(mut vm, stream, reason, true)
+    st_ws_update_backpressure(mut vm, stream, false)
+    st_ws_reject_close_and_closed(mut vm, stream)
+}
+
+priv fn st_ws_abort_bytes(mut vm: Vm, stream: Slot, sat: u64, reason: Slot) -> Slot needs { Js } {
+    let cat = js_record(vm, js_field(mut vm, sat, WS_CTRL), CLASS_WS_DEFAULT_CTRL) ?? return SLOT_UNDEF
+    let pair = js_field(mut vm, cat, WCTRL_UNDERLYING)
+    let at = js_record(vm, pair, CLASS_STREAM_CODEC_STATE) ?? return SLOT_UNDEF
+    let pending = js_field(mut vm, sat, WS_PENDING_ABORT)
+    if !val_is_undef(pending) { return st_prom_resolved(mut vm, SLOT_UNDEF) }
+    // A codec must process input it has already accepted. An invalid push
+    // outranks abort, whereas a pending flush loses to abort.
+    if val_as_num(js_field(mut vm, at, CD_KIND)).to_i32() != CD_KIND_PASS &&
+        (!val_is_undef(js_field(mut vm, sat, WS_IN_FLIGHT_WRITE)) || !st_fifo_empty(mut vm, sat, WS_WRITE_REQS, WS_WRITE_REQS_HEAD)) {
+        js_set_field(mut vm, sat, WS_PENDING_ABORT, SLOT_TRUE)
+        js_set_field(mut vm, sat, WS_STORED_ERROR, reason)
+        if st_pair_end(mut vm, pair) { st_bctrl_error(mut vm, js_field(mut vm, at, CD_CTRL), st_byte_reason(mut vm, reason)) }
+    } else {
+        st_ws_end_bytes(mut vm, stream, reason)
+    }
+    st_prom_resolved(mut vm, SLOT_UNDEF)
 }
 
 priv fn st_ws_is_locked(mut vm: Vm, stream: Slot) -> bool {
@@ -179,7 +223,16 @@ priv fn st_ws_finish_erroring(mut vm: Vm, stream: Slot) needs { Js } {
         st_ws_reject_close_and_closed(mut vm, stream)
         return
     }
+    let cat = js_record(vm, ctrl, CLASS_WS_DEFAULT_CTRL) ?? return
+    if st_workers_streams(mut vm) && st_ws_kind(mut vm, sat) == WCTRL_INT_JS && val_is_undef(js_field(mut vm, cat, WCTRL_ABORT)) {
+        st_prom_resolve(mut vm, js_field(mut vm, aat, AB_PROM), SLOT_UNDEF)
+        st_ws_reject_close_and_closed(mut vm, stream)
+        return
+    }
     let abort_p = st_wctrl_abort_steps(mut vm, ctrl, js_field(mut vm, aat, AB_REASON))
+    if st_workers_streams(mut vm) && st_ws_kind(mut vm, sat) == WCTRL_INT_TRANSFORM {
+        st_ws_reject_close_and_closed(mut vm, stream)
+    }
     let on_ok = st_closure(mut vm, ST_CB_WS_ABORT_OK, [js_field(mut vm, aat, AB_PROM), stream])
     let on_err = st_closure(mut vm, ST_CB_WS_ABORT_ERR, [js_field(mut vm, aat, AB_PROM), stream])
     st_upon_settlement(mut vm, abort_p, on_ok, on_err)
@@ -194,7 +247,13 @@ priv fn st_ws_finish_in_flight_write(mut vm: Vm, stream: Slot) needs { Js } {
 
 priv fn st_ws_finish_in_flight_write_error(mut vm: Vm, stream: Slot, reason: Slot) needs { Js } {
     let sat = js_record(vm, stream, CLASS_WS) ?? return
+    if val_is_undef(js_field(mut vm, sat, WS_IN_FLIGHT_WRITE)) { return }
+    if st_ws_kind(mut vm, sat) == WCTRL_INT_EXTRA { return st_ws_end_bytes(mut vm, stream, reason) }
     st_prom_reject(mut vm, js_field(mut vm, sat, WS_IN_FLIGHT_WRITE), reason)
+    if st_ws_state(mut vm, stream) == WS_STATE_ERRORED {
+        js_set_field(mut vm, sat, WS_IN_FLIGHT_WRITE, SLOT_UNDEF)
+        return
+    }
     js_set_field(mut vm, sat, WS_IN_FLIGHT_WRITE, SLOT_UNDEF)
     let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
     if state == WS_STATE_ERRORING {
@@ -206,6 +265,7 @@ priv fn st_ws_finish_in_flight_write_error(mut vm: Vm, stream: Slot, reason: Slo
 
 priv fn st_ws_finish_in_flight_close(mut vm: Vm, stream: Slot) needs { Js } {
     let sat = js_record(vm, stream, CLASS_WS) ?? return
+    if val_is_undef(js_field(mut vm, sat, WS_IN_FLIGHT_CLOSE)) { return }
     st_prom_resolve(mut vm, js_field(mut vm, sat, WS_IN_FLIGHT_CLOSE), SLOT_UNDEF)
     js_set_field(mut vm, sat, WS_IN_FLIGHT_CLOSE, SLOT_UNDEF)
     let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
@@ -223,6 +283,7 @@ priv fn st_ws_finish_in_flight_close(mut vm: Vm, stream: Slot) needs { Js } {
     let writer = js_field(mut vm, sat, WS_WRITER)
     if !val_is_undef(writer) {
         if js_record(vm, writer, CLASS_WS_DEFAULT_WRITER) is .Some(wat) {
+            if st_prom_is_pending(vm, js_field(mut vm, wat, WWR_READY)) { st_wwr_ensure_ready_resolved(mut vm, writer) }
             st_prom_resolve(mut vm, js_field(mut vm, wat, WWR_CLOSED), SLOT_UNDEF)
         }
     }
@@ -230,6 +291,8 @@ priv fn st_ws_finish_in_flight_close(mut vm: Vm, stream: Slot) needs { Js } {
 
 priv fn st_ws_finish_in_flight_close_error(mut vm: Vm, stream: Slot, reason: Slot) needs { Js } {
     let sat = js_record(vm, stream, CLASS_WS) ?? return
+    if val_is_undef(js_field(mut vm, sat, WS_IN_FLIGHT_CLOSE)) { return }
+    if st_ws_kind(mut vm, sat) == WCTRL_INT_EXTRA { return st_ws_end_bytes(mut vm, stream, reason) }
     st_prom_reject(mut vm, js_field(mut vm, sat, WS_IN_FLIGHT_CLOSE), reason)
     js_set_field(mut vm, sat, WS_IN_FLIGHT_CLOSE, SLOT_UNDEF)
     let pending = js_field(mut vm, sat, WS_PENDING_ABORT)
@@ -294,7 +357,10 @@ priv fn st_ws_mark_close_in_flight(mut vm: Vm, sat: u64) {
 priv fn st_ws_abort(mut vm: Vm, stream: Slot, reason: Slot) -> Slot needs { Js } {
     let sat = js_record(vm, stream, CLASS_WS) ?? return SLOT_UNDEF
     let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
+    let previous = js_field(mut vm, sat, WS_ABORT_RESULT)
+    if st_workers_streams(mut vm) && !val_is_undef(previous) { return st_transform_promise(mut vm, previous, SLOT_UNDEF, SLOT_UNDEF) }
     if state == WS_STATE_CLOSED || state == WS_STATE_ERRORED { return st_prom_resolved(mut vm, SLOT_UNDEF) }
+    if st_ws_kind(mut vm, sat) == WCTRL_INT_EXTRA { return st_ws_abort_bytes(mut vm, stream, sat, reason) }
     let ctrl = js_field(mut vm, sat, WS_CTRL)
     if js_record(vm, ctrl, CLASS_WS_DEFAULT_CTRL) is .Some(cat) {
         signal_abort(mut vm, js_field(mut vm, cat, WCTRL_SIGNAL), reason)
@@ -311,6 +377,7 @@ priv fn st_ws_abort(mut vm: Vm, stream: Slot, reason: Slot) -> Slot needs { Js }
     let p = st_prom_new(mut vm)
     let ab = js_new(mut vm, CLASS_STREAM_ABORT_REQ, false, [p, effective, val_bool(was_erroring)]) ?? return SLOT_UNDEF
     js_set_field(mut vm, sat, WS_PENDING_ABORT, ab)
+    if st_workers_streams(mut vm) { js_set_field(mut vm, sat, WS_ABORT_RESULT, p) }
     if !was_erroring { st_ws_start_erroring(mut vm, stream, reason) }
     p
 }
@@ -318,7 +385,8 @@ priv fn st_ws_abort(mut vm: Vm, stream: Slot, reason: Slot) -> Slot needs { Js }
 priv fn st_ws_close(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
     let sat = js_record(vm, stream, CLASS_WS) ?? return SLOT_UNDEF
     let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
-    if state == WS_STATE_CLOSED || state == WS_STATE_ERRORED {
+    if st_workers_streams(mut vm) && state == WS_STATE_ERRORED { return st_prom_rejected(mut vm, js_field(mut vm, sat, WS_STORED_ERROR)) }
+    if state == WS_STATE_CLOSED || state == WS_STATE_ERRORED || js_field(mut vm, sat, WS_PENDING_ABORT) == SLOT_TRUE {
         return st_prom_rejected(mut vm, st_type_error(mut vm, "This WritableStream has been closed."))
     }
     if st_ws_close_queued_or_in_flight(mut vm, sat) {
@@ -399,7 +467,7 @@ priv fn st_wwr_setup(mut vm: Vm, writer: Slot, stream: Slot) -> bool needs { Js 
     js_set_field(mut vm, sat, WS_WRITER, writer)
     let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
     if state == WS_STATE_WRITABLE {
-        if !st_ws_close_queued_or_in_flight(mut vm, sat) && js_field(mut vm, sat, WS_BACKPRESSURE) == SLOT_TRUE {
+        if (st_workers_streams(mut vm) || !st_ws_close_queued_or_in_flight(mut vm, sat)) && js_field(mut vm, sat, WS_BACKPRESSURE) == SLOT_TRUE {
             js_set_field(mut vm, wat, WWR_READY, st_prom_new(mut vm))
         } else {
             js_set_field(mut vm, wat, WWR_READY, st_prom_resolved(mut vm, SLOT_UNDEF))
@@ -484,7 +552,7 @@ priv fn st_wwr_desired_size(mut vm: Vm, writer: Slot) -> Slot {
         return SLOT_UNDEF
     }
     let state = st_ws_state(mut vm, stream)
-    if state == WS_STATE_ERRORED || state == WS_STATE_ERRORING { return SLOT_NULL }
+    if state == WS_STATE_ERRORED || (state == WS_STATE_ERRORING && !st_workers_streams(mut vm)) { return SLOT_NULL }
     if state == WS_STATE_CLOSED { return val_num(0.0) }
     let sat = js_record(vm, stream, CLASS_WS) ?? return SLOT_NULL
     let cat = js_record(vm, js_field(mut vm, sat, WS_CTRL), CLASS_WS_DEFAULT_CTRL) ?? return SLOT_NULL
@@ -495,9 +563,11 @@ priv fn st_wwr_release(mut vm: Vm, writer: Slot) {
     let wat = js_record(vm, writer, CLASS_WS_DEFAULT_WRITER) ?? return
     let stream = js_field(mut vm, wat, WWR_STREAM)
     if val_is_undef(stream) { return }
-    let err = st_type_error(mut vm, "Writer was released and can no longer be used to monitor the stream's closedness")
+    let err = st_type_error(mut vm, "This WritableStream writer has been released.")
     st_rs_replace_closed_rejected(mut vm, wat, WWR_READY, err)
-    st_rs_replace_closed_rejected(mut vm, wat, WWR_CLOSED, err)
+    if !st_workers_streams(mut vm) || st_prom_is_pending(vm, js_field(mut vm, wat, WWR_CLOSED)) {
+        st_rs_replace_closed_rejected(mut vm, wat, WWR_CLOSED, err)
+    }
     if js_record(vm, stream, CLASS_WS) is .Some(sat) { js_set_field(mut vm, sat, WS_WRITER, SLOT_UNDEF) }
     js_set_field(mut vm, wat, WWR_STREAM, SLOT_UNDEF)
 }
@@ -512,13 +582,33 @@ priv fn st_wwr_write(mut vm: Vm, writer: Slot, chunk: Slot) -> Slot needs { Js }
         return st_prom_rejected(mut vm, st_type_error(mut vm, "This WritableStream writer has been released."))
     }
     let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
-    if state == WS_STATE_ERRORED { return st_prom_rejected(mut vm, js_field(mut vm, sat, WS_STORED_ERROR)) }
-    if st_ws_close_queued_or_in_flight(mut vm, sat) || state == WS_STATE_CLOSED {
-        return st_prom_rejected(mut vm, st_type_error(mut vm, "This WritableStream has been closed."))
+    if state == WS_STATE_ERRORED {
+        let rejected = st_prom_rejected(mut vm, js_field(mut vm, sat, WS_STORED_ERROR))
+        if st_prom_is_rejected(vm, js_field(mut vm, sat, WS_ABORT_RESULT)) { return st_transform_promise(mut vm, rejected, SLOT_UNDEF, SLOT_UNDEF) }
+        return rejected
+    }
+    let bytes = st_ws_kind(mut vm, sat) == WCTRL_INT_EXTRA
+    if st_ws_close_queued_or_in_flight(mut vm, sat) || state == WS_STATE_CLOSED || js_field(mut vm, sat, WS_PENDING_ABORT) == SLOT_TRUE {
+        let message = if bytes || state == WS_STATE_CLOSED { "This WritableStream has been closed." } else { "This ReadableStream is closed." }
+        return st_prom_rejected(mut vm, st_type_error(mut vm, message))
     }
     if state == WS_STATE_ERRORING { return st_prom_rejected(mut vm, js_field(mut vm, sat, WS_STORED_ERROR)) }
+    // Validate and snapshot the exact BufferSource range before accepting a write.
+    let input = if bytes {
+        st_chunk_bytes(mut vm, chunk) ?? {
+            let err = js_catch(mut vm) ?? return SLOT_UNDEF
+            let cat = js_record(vm, ctrl, CLASS_WS_DEFAULT_CTRL) ?? return SLOT_UNDEF
+            let pair = js_field(mut vm, cat, WCTRL_UNDERLYING)
+            let at = js_record(vm, pair, CLASS_STREAM_CODEC_STATE) ?? return SLOT_UNDEF
+            // The newer binding rejects only this write. Older sinks fail both ends.
+            let pass = val_as_num(js_field(mut vm, at, CD_KIND)).to_i32() == CD_KIND_PASS
+            let recoverable = if pass { st_workers_streams(mut vm) } else { js_kept(mut vm, "encoder backpressure") == SLOT_TRUE }
+            if !recoverable { st_ws_end_bytes(mut vm, stream, err) }
+            return st_prom_rejected(mut vm, err)
+        }
+    } else { chunk }
     let p = st_ws_add_write_req(mut vm, stream)
-    st_wctrl_write(mut vm, ctrl, chunk, chunk_size)
+    st_wctrl_write(mut vm, ctrl, input, chunk_size)
     p
 }
 
@@ -530,7 +620,23 @@ priv fn st_wwr_get(mut vm: Vm, which: i64, this_val: Slot) -> Slot {
 
 priv fn st_wwr_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
     if which == 2 {
-        let _ = js_this(mut vm, this_val, CLASS_WS_DEFAULT_WRITER) ?? return SLOT_UNDEF
+        let wat = js_this(mut vm, this_val, CLASS_WS_DEFAULT_WRITER) ?? return SLOT_UNDEF
+        let stream = js_field(mut vm, wat, WWR_STREAM)
+        if js_record(vm, stream, CLASS_WS) is .Some(sat) {
+            let kind = st_ws_kind(mut vm, sat)
+            if kind == WCTRL_INT_EXTRA && st_ws_state(mut vm, stream) == WS_STATE_CLOSED { return SLOT_UNDEF }
+            if kind == WCTRL_INT_JS && st_workers_streams(mut vm) {
+                let cat = js_record(vm, js_field(mut vm, sat, WS_CTRL), CLASS_WS_DEFAULT_CTRL) ?? return SLOT_UNDEF
+                if js_field(mut vm, cat, WCTRL_STARTED) != SLOT_TRUE && !st_ws_close_queued_or_in_flight(mut vm, sat) {
+                    let err = st_type_error(mut vm, "This WritableStream writer has been released.")
+                    while !st_fifo_empty(mut vm, sat, WS_WRITE_REQS, WS_WRITE_REQS_HEAD) {
+                        st_prom_reject(mut vm, st_fifo_pop(mut vm, sat, WS_WRITE_REQS, WS_WRITE_REQS_HEAD), err)
+                    }
+                    st_queue_reset(mut vm, js_field(mut vm, cat, WCTRL_QUEUE))
+                    js_set_field(mut vm, sat, WS_BACKPRESSURE, val_bool(st_wctrl_desired_size_below_hwm(mut vm, cat)))
+                }
+            }
+        }
         st_wwr_release(mut vm, this_val)
         return SLOT_UNDEF
     }
@@ -540,13 +646,7 @@ priv fn st_wwr_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<Slot>) -
         return st_prom_rejected(mut vm, st_type_error(mut vm, "This WritableStream writer has been released."))
     }
     if which == 0 { return st_ws_abort(mut vm, stream, bi_core_arg(args, 0)) }
-    if which == 1 {
-        let sat = js_record(vm, stream, CLASS_WS) ?? return SLOT_UNDEF
-        if st_ws_close_queued_or_in_flight(mut vm, sat) {
-            return st_prom_rejected(mut vm, st_type_error(mut vm, "Cannot close a writer that is already being closed"))
-        }
-        return st_ws_close(mut vm, stream)
-    }
+    if which == 1 { return st_ws_close(mut vm, stream) }
     st_wwr_write(mut vm, this_val, bi_core_arg(args, 0))
 }
 
@@ -595,7 +695,9 @@ priv fn st_wctrl_setup_from_sink(mut vm: Vm, stream: Slot, sink: Slot, hwm: f64,
     let cat = js_record(vm, ctrl, CLASS_WS_DEFAULT_CTRL) ?? return false
     js_set_field(mut vm, cat, WCTRL_STREAM, stream)
     let start_res = if val_is_undef(start_fn) { SLOT_UNDEF } else { js_call(mut vm, start_fn, sink, [ctrl]) ?? return false }
-    st_wctrl_setup(mut vm, stream, ctrl, hwm, size, start_res, write_fn, close_fn, abort_fn, sink, WCTRL_INT_JS)
+    let ok = st_wctrl_setup(mut vm, stream, ctrl, hwm, size, start_res, write_fn, close_fn, abort_fn, sink, WCTRL_INT_JS)
+    if val_is_undef(start_fn) && st_workers_streams(mut vm) { js_set_field(mut vm, cat, WCTRL_STARTED, SLOT_TRUE) }
+    ok
 }
 
 priv fn st_wctrl_setup_internal(mut vm: Vm, stream: Slot, hwm: f64, size: Slot, underlying: Slot, internal: i32) -> Option<Slot> needs { Js } {
@@ -647,14 +749,21 @@ priv fn st_wctrl_advance_queue(mut vm: Vm, stream: Slot, ctrl: Slot) needs { Js 
     let sat = js_record(vm, stream, CLASS_WS) ?? return
     let cat = js_record(vm, ctrl, CLASS_WS_DEFAULT_CTRL) ?? return
     if js_field(mut vm, cat, WCTRL_STARTED) != SLOT_TRUE { return }
-    if !val_is_undef(js_field(mut vm, sat, WS_IN_FLIGHT_WRITE)) { return }
+    if st_ws_has_op_in_flight(mut vm, sat) { return }
+    if st_ws_state(mut vm, stream) == WS_STATE_CLOSED || st_ws_state(mut vm, stream) == WS_STATE_ERRORED { return }
+    if js_field(mut vm, sat, WS_PENDING_ABORT) == SLOT_TRUE && st_fifo_empty(mut vm, sat, WS_WRITE_REQS, WS_WRITE_REQS_HEAD) {
+        return st_ws_end_bytes(mut vm, stream, js_field(mut vm, sat, WS_STORED_ERROR))
+    }
     let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
     if state == WS_STATE_ERRORING {
         st_ws_finish_erroring(mut vm, stream)
         return
     }
     let queue = js_field(mut vm, cat, WCTRL_QUEUE)
-    if st_queue_is_empty(mut vm, queue) { return }
+    if st_queue_is_empty(mut vm, queue) {
+        if st_ws_kind(mut vm, sat) == WCTRL_INT_EXTRA { st_codec_cancel_idle(mut vm, js_field(mut vm, cat, WCTRL_UNDERLYING)) }
+        return
+    }
     let next = st_queue_peek(mut vm, queue)
     if next == js_kept(mut vm, WS_CLOSE_SENTINEL) {
         let _ = st_queue_dequeue(mut vm, queue)
@@ -710,7 +819,7 @@ priv fn st_wctrl_abort_steps(mut vm: Vm, ctrl: Slot, reason: Slot) -> Slot needs
         return st_promise_call(mut vm, abort_fn, underlying, [reason])
     }
     if internal == WCTRL_INT_TRANSFORM { return st_ts_writable_abort(mut vm, underlying, reason) }
-    st_extra_byte_abort(mut vm, underlying)
+    st_extra_byte_cancel(mut vm, underlying)
 }
 
 priv fn st_wctrl_clear_algos(mut vm: Vm, cat: u64) {
@@ -768,10 +877,12 @@ priv fn st_ws_cb(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot needs { Js } {
     if op == ST_CB_WS_WRITE_OK {
         let stream = bi_core_arg(args, 0)
         let ctrl = bi_core_arg(args, 1)
-        st_ws_finish_in_flight_write(mut vm, stream)
         let sat = js_record(vm, stream, CLASS_WS) ?? return SLOT_UNDEF
+        if val_is_undef(js_field(mut vm, sat, WS_IN_FLIGHT_WRITE)) { return SLOT_UNDEF }
+        st_ws_finish_in_flight_write(mut vm, stream)
         let cat = js_record(vm, ctrl, CLASS_WS_DEFAULT_CTRL) ?? return SLOT_UNDEF
         let state = val_as_num(js_field(mut vm, sat, WS_STATE)).to_i32()
+        if state == WS_STATE_ERRORED { return SLOT_UNDEF }
         let _ = st_queue_dequeue(mut vm, js_field(mut vm, cat, WCTRL_QUEUE))
         if !st_ws_close_queued_or_in_flight(mut vm, sat) && state == WS_STATE_WRITABLE {
             let bp = st_wctrl_desired_size_below_hwm(mut vm, cat)

@@ -1,4 +1,4 @@
-/// One independent LZ77 parse per 32 KiB meta-block. No promise about the next
+/// One independent LZ77 parse per meta-block. No promise about the next
 /// block is needed: the last, empty meta-block is written on close.
 namespace brotli
 
@@ -150,4 +150,91 @@ pub fn Writer.block(mut w: Writer, src: [u8], mut out: Vec<u8>) {
     w.put(mut out, ((src.len() - 1) << 3) | (1u64 << 19), 20)
     w.align(mut out)
     out.push_bytes(src)
+}
+
+// A one- or two-symbol alphabet needs only a simple prefix code. A final
+// meta-block can use those for all three trees when the input is periodic.
+@derive(Copy)
+priv struct Simple { low: u64, high: u64 }
+
+priv fn Simple.pair(a: u64, b: u64) -> Simple {
+    Simple { low: std.num.min(a, b), high: std.num.max(a, b) }
+}
+
+priv fn Simple.tree(t: Simple, mut w: Writer, mut out: Vec<u8>, width: u64) {
+    w.put(mut out, if t.low == t.high { 1 } else { 5 }, 4)
+    w.put(mut out, t.low, width)
+    if t.low != t.high { w.put(mut out, t.high, width) }
+}
+
+priv fn Simple.emit(t: Simple, mut w: Writer, mut out: Vec<u8>, value: u64) {
+    if t.low != t.high { w.put(mut out, if value == t.low { 0 } else { 1 }, 1) }
+}
+
+// Look for an untransformed initial word in the RFC 7932 dictionary.
+// At position zero its distance is the word index plus one.
+priv fn initial_word(word: [u8]) -> Option<Command> {
+    let n = word.len()
+    if n < 4 || n > 24 { return .None }
+    let base = DICT_OFF[n].to_u64()
+    for i in 0..(1u64 << DICT_BITS[n].to_u64()) {
+        let j: u64 = 0
+        while j < n && DICT[base + i * n + j] == word[j] { j += 1 }
+        if j == n { return .Some(command(0, 0, n, i + 1)) }
+    }
+    .None
+}
+
+pub fn Writer.last(mut w: Writer, src: [u8], mut out: Vec<u8>) -> bool {
+    // A one-block stream needs no large history buffer. The header has
+    // already gone out if the caller flushed an empty block earlier.
+    if w.count == 4 { w.bits = 5 } // WBITS = 19
+    if src.len() < 4 { return false }
+    let parsed = parse_commands(src)
+    if parsed.len() != 1 { return false }
+    let first = parsed[0]
+    let n = first.insert
+    if n == 0 || n + first.copy != src.len() { return false }
+    let dist = ((2 + (first.distance & 1)) << first.width) + first.extra - 3
+    let commands: Vec<Command> = []
+    let start: u64 = 0
+    if n > 2 {
+        let word = initial_word(src[0..n - 1]) ?? return false
+        commands.push(word)
+        start = n - 1
+    }
+    let tail = command(start, n - start, first.copy, dist)
+    // The initial distance cache starts with 4. A dictionary reference
+    // does not change it, so near distances take no extra bits.
+    if dist <= 7 {
+        let short = [0u64, 8, 6, 4, 0, 5, 7, 9]
+        tail.distance = short[dist]
+        tail.width = 0
+        tail.extra = 0
+    }
+    commands.push(tail)
+    let literals = Simple.pair(src[start].to_u64(), src[n - 1].to_u64())
+    let codes = Simple.pair(commands[0].code, tail.code)
+    let distances = Simple.pair(commands[0].distance, tail.distance)
+    let saved = w
+    let base = out.len()
+    // ISLAST, four nibbles of length, one block of each type, UTF-8 literal context.
+    w.put(mut out, 1 | ((src.len() - 1) << 4) | (2u64 << 29), 33)
+    literals.tree(mut w, mut out, 8)
+    codes.tree(mut w, mut out, 10)
+    distances.tree(mut w, mut out, 6)
+    for c in commands {
+        codes.emit(mut w, mut out, c.code)
+        let packed = CMD_LUT[c.code]
+        w.put(mut out, c.insert - ((packed >> 16) & 0xffff), (packed >> 9) & 31)
+        w.put(mut out, c.copy - ((packed >> 32) & 0xffff), (packed >> 4) & 31)
+        for j in c.start..c.start + c.insert { literals.emit(mut w, mut out, src[j].to_u64()) }
+        distances.emit(mut w, mut out, c.distance)
+        w.put(mut out, c.extra, c.width)
+    }
+    w.align(mut out)
+    if out.len() - base < src.len() + 4 { return true }
+    out.truncate(base)
+    w = saved
+    false
 }

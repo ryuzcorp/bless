@@ -8,6 +8,7 @@ priv const TS_READABLE: u64 = 2
 priv const TS_CTRL: u64 = 3
 priv const TS_WRITABLE: u64 = 4
 priv const TS_FINISH_PROM: u64 = 5
+priv const TS_PARKED: u64 = 6
 
 // TransformStreamDefaultController fields (CLASS_TS_DEFAULT_CTRL).
 priv const TCTRL_CANCEL: u64 = 0
@@ -39,7 +40,7 @@ priv fn st_install_transform(mut vm: Vm) -> Slot {
 
 priv fn st_ts_create_pair(mut vm: Vm, w_hwm: f64, w_size: Slot, r_hwm: f64, r_size: Slot, internal: i32, underlying: Slot) -> Option<(Slot, Slot, Slot)> needs { Js } {
     let start_prom = st_prom_new(mut vm)
-    let ts = js_new(mut vm, CLASS_TS, false, [SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF]) ?? return .None
+    let ts = js_new(mut vm, CLASS_TS, false, [SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_FALSE]) ?? return .None
     let tctrl = js_new(mut vm, CLASS_TS_DEFAULT_CTRL, false, [SLOT_UNDEF, SLOT_UNDEF, ts, SLOT_UNDEF, underlying, val_int(internal)]) ?? return .None
     let writable = st_ws_alloc(mut vm, false, SLOT_UNDEF) ?? return .None
     let readable = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return .None
@@ -83,7 +84,7 @@ priv fn st_ts_new(mut vm: Vm, args: Vec<Slot>, is_new: bool) -> Slot needs { Js 
     let cancel_fn = st_get_method(mut vm, transformer, "cancel") ?? return SLOT_UNDEF
 
     let start_prom = st_prom_new(mut vm)
-    let ts_raw = js_new(mut vm, CLASS_TS, false, [SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF]) ?? return SLOT_UNDEF
+    let ts_raw = js_new(mut vm, CLASS_TS, false, [SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_FALSE]) ?? return SLOT_UNDEF
     let ts = ops_over_target(mut vm, nt, ts_raw)
     if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
     let tctrl = js_new(mut vm, CLASS_TS_DEFAULT_CTRL, false, [cancel_fn, flush_fn, ts, transform_fn, transformer, val_int(TCTRL_INT_JS)]) ?? return SLOT_UNDEF
@@ -208,6 +209,7 @@ priv fn st_ts_writable_write(mut vm: Vm, ts: Slot, chunk: Slot) -> Slot needs { 
     let tat = js_record(vm, ts, CLASS_TS) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
     let tctrl = js_field(mut vm, tat, TS_CTRL)
     if js_field(mut vm, tat, TS_BACKPRESSURE) == SLOT_TRUE {
+        js_set_field(mut vm, tat, TS_PARKED, SLOT_TRUE)
         let bp_prom = js_field(mut vm, tat, TS_BP_PROM)
         let on_ok = st_closure(mut vm, ST_CB_TS_START_TRANSFORM, [ts, tctrl, chunk])
         return st_transform_promise(mut vm, bp_prom, on_ok, SLOT_UNDEF)
@@ -227,6 +229,11 @@ priv fn st_ts_cancel_once(mut vm: Vm, ts: Slot, reason: Slot, from_sink: bool) -
     let underlying = js_field(mut vm, cat, TCTRL_UNDERLYING)
     st_tctrl_clear_algos(mut vm, tctrl)
     let had_cancel = !val_is_undef(cancel_fn)
+    if !from_sink && !had_cancel && st_workers_streams(mut vm) {
+        st_ts_cancel_writes(mut vm, ts, tat, reason)
+        st_prom_resolve(mut vm, fp, SLOT_UNDEF)
+        return fp
+    }
     let cancel_p = if !had_cancel { st_prom_resolved(mut vm, SLOT_UNDEF) } else {
         st_promise_call(mut vm, cancel_fn, underlying, [reason])
     }
@@ -236,6 +243,32 @@ priv fn st_ts_cancel_once(mut vm: Vm, ts: Slot, reason: Slot, from_sink: bool) -
     let on_err = st_closure(mut vm, err_op, [ts, fp])
     st_upon_settlement(mut vm, cancel_p, on_ok, on_err)
     fp
+}
+
+// Cancelling the consumer settles closed first. A write already running
+// finishes normally. Only a transform waiting for readable demand has
+// to fail its writes because it can no longer enqueue.
+priv fn st_ts_cancel_writes(mut vm: Vm, ts: Slot, tat: u64, reason: Slot) needs { Js } {
+    let stream = js_field(mut vm, tat, TS_WRITABLE)
+    let sat = js_record(vm, stream, CLASS_WS) ?? return
+    if st_ws_state(mut vm, stream) != WS_STATE_WRITABLE { return }
+    js_set_field(mut vm, sat, WS_STATE, val_int(WS_STATE_ERRORED))
+    js_set_field(mut vm, sat, WS_STORED_ERROR, reason)
+    st_web_closed_settle(mut vm, stream, reason, true)
+    st_ws_reject_close_and_closed(mut vm, stream)
+    st_ws_update_backpressure(mut vm, stream, false)
+    let parked = js_field(mut vm, tat, TS_PARKED) == SLOT_TRUE
+    let error = if parked { st_type_error(mut vm, "The readable side of this TransformStream is no longer readable.") } else { SLOT_UNDEF }
+    if parked {
+        st_prom_reject(mut vm, js_field(mut vm, sat, WS_IN_FLIGHT_WRITE), error)
+        js_set_field(mut vm, sat, WS_IN_FLIGHT_WRITE, SLOT_UNDEF)
+    }
+    while !st_fifo_empty(mut vm, sat, WS_WRITE_REQS, WS_WRITE_REQS_HEAD) {
+        let p = st_fifo_pop(mut vm, sat, WS_WRITE_REQS, WS_WRITE_REQS_HEAD)
+        if parked { st_prom_reject(mut vm, p, error) } else { st_prom_resolve(mut vm, p, SLOT_UNDEF) }
+    }
+    st_wctrl_error_steps(mut vm, js_field(mut vm, sat, WS_CTRL))
+    st_ts_unblock_write(mut vm, ts)
 }
 
 priv fn st_ts_writable_abort(mut vm: Vm, ts: Slot, reason: Slot) -> Slot needs { Js } {
@@ -305,7 +338,10 @@ priv fn st_tctrl_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<Slot>)
 }
 
 priv fn st_ts_start_transform_op(mut vm: Vm, ts: Slot, tctrl: Slot, chunk: Slot) -> Slot needs { Js } {
-    let writable = js_field(mut vm, js_record(vm, ts, CLASS_TS) ?? return SLOT_UNDEF, TS_WRITABLE)
+    let tat = js_record(vm, ts, CLASS_TS) ?? return SLOT_UNDEF
+    js_set_field(mut vm, tat, TS_PARKED, SLOT_FALSE)
+    let writable = js_field(mut vm, tat, TS_WRITABLE)
+    if st_ws_state(mut vm, writable) == WS_STATE_ERRORED { return SLOT_UNDEF }
     if st_ws_state(mut vm, writable) == WS_STATE_ERRORING {
         vm_throw(mut vm, js_field(mut vm, js_record(vm, writable, CLASS_WS) ?? return SLOT_UNDEF, WS_STORED_ERROR))
         return SLOT_UNDEF

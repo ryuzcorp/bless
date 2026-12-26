@@ -53,6 +53,7 @@ priv const TEE_REASON1: u64 = 8
 priv const TEE_REASON2: u64 = 9
 priv const TEE_CANCEL_PROM: u64 = 10
 priv const TEE_IS_BYTE: u64 = 11
+priv const TEE_INDEPENDENT: u64 = 12
 
 // Async iterator fields (CLASS_STREAM_ASYNC_ITER).
 priv const AI_READER: u64 = 0
@@ -318,8 +319,16 @@ priv fn st_rs_cancel(mut vm: Vm, stream: Slot, reason: Slot) -> Slot needs { Js 
     let state = val_as_num(js_field(mut vm, at, RS_STATE)).to_i32()
     if state == RS_STATE_CLOSED { return st_prom_resolved(mut vm, SLOT_UNDEF) }
     if state == RS_STATE_ERRORED { return st_prom_rejected(mut vm, js_field(mut vm, at, RS_STORED_ERROR)) }
-    st_rs_close(mut vm, stream)
     let reader = js_field(mut vm, at, RS_READER)
+    // An outstanding native read is interrupted by cancellation, even though future reads see EOF.
+    if js_record(vm, js_field(mut vm, at, RS_CTRL), CLASS_RS_BYTE_CTRL) is .Some(cat) {
+        if st_workers_streams(mut vm) && val_as_num(js_field(mut vm, cat, BCTRL_INTERNAL)).to_i32() == BCTRL_INT_EXTRA && !val_is_undef(reader) {
+            let error = st_byte_reason(mut vm, reason)
+            st_rs_req_error_all(mut vm, reader, error)
+            st_byob_req_error_all(mut vm, reader, error)
+        }
+    }
+    st_rs_close(mut vm, stream)
     if js_record(vm, reader, CLASS_RS_BYOB_READER) is .Some(_) {
         st_byob_req_close_all(mut vm, reader)
     }
@@ -375,7 +384,7 @@ priv fn st_rs_new(mut vm: Vm, args: Vec<Slot>, is_new: bool) -> Slot needs { Js 
         js_set_field(mut vm, at, RS_LENGTH, val_num(length))
     }
     let kind_val = js_option(mut vm, src, "type") ?? return SLOT_UNDEF
-    if !val_is_undef(kind_val) {
+    if !val_is_undef(kind_val) && !(st_workers_streams(mut vm) && val_is_str(kind_val) && lib_text(vm, kind_val) == "") {
         let kind_str = js_to_text(mut vm, kind_val) ?? return SLOT_UNDEF
         if kind_str != "bytes" {
             vm_throw_type(mut vm, "Invalid type is specified")
@@ -405,7 +414,7 @@ priv fn st_rs_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<Slot>) ->
     if which == 0 {
         // cancel(reason)
         if js_record(vm, this_val, CLASS_RS) is .None { return st_prom_rejected(mut vm, st_type_error(mut vm, "Illegal invocation")) }
-        if st_rs_is_locked(mut vm, this_val) { return st_prom_rejected(mut vm, st_type_error(mut vm, "Cannot cancel a stream that already has a reader")) }
+        if st_rs_is_locked(mut vm, this_val) { return st_prom_rejected(mut vm, st_type_error(mut vm, "This ReadableStream is currently locked to a reader.")) }
         return st_rs_cancel(mut vm, this_val, bi_core_arg(args, 0))
     }
     if which == 3 {
@@ -415,7 +424,7 @@ priv fn st_rs_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<Slot>) ->
     if which == 1 { return st_rs_get_reader(mut vm, this_val, bi_core_arg(args, 0)) }
     if which == 2 { return st_rs_pipe_through(mut vm, this_val, bi_core_arg(args, 0), bi_core_arg(args, 1)) }
     if which == 3 { return st_rs_pipe_to_method(mut vm, this_val, bi_core_arg(args, 0), bi_core_arg(args, 1)) }
-    if which == 4 { return st_rs_tee_method(mut vm, this_val) }
+    if which == 4 { return st_rs_tee_method(mut vm, this_val, js_kept(mut vm, "branches cancel alone") == SLOT_TRUE) }
     st_rs_values(mut vm, this_val, bi_core_arg(args, 0))
 }
 
@@ -446,7 +455,7 @@ priv fn st_rdr_create(mut vm: Vm, stream: Slot) -> Option<Slot> needs { Js } {
 priv fn st_rdr_setup(mut vm: Vm, reader: Slot, stream: Slot) -> bool needs { Js } {
     let sat = js_record(vm, stream, CLASS_RS) ?? return false
     if st_rs_is_locked(mut vm, stream) {
-        vm_throw_type(mut vm, "ReadableStream is locked")
+        vm_throw_type(mut vm, "This ReadableStream is currently locked to a reader.")
         return false
     }
     let rat = js_record(vm, reader, CLASS_RS_DEFAULT_READER) ?? return false
@@ -505,6 +514,25 @@ priv fn st_rdr_method(mut vm: Vm, which: i64, this_val: Slot, args: Vec<Slot>) -
     let p = st_prom_new(mut vm)
     let req = st_req_new(mut vm, REQ_READ_PROMISE, p, SLOT_UNDEF, SLOT_UNDEF) ?? return SLOT_UNDEF
     st_rdr_read(mut vm, this_val, req)
+    st_read_result(mut vm, stream, p)
+}
+
+// A read joining a JS pull crosses the binding on the next promise turn.
+// A read already waiting at startup is fulfilled directly by the first enqueue.
+priv fn st_read_result(mut vm: Vm, stream: Slot, p: Slot) -> Slot needs { Js } {
+    if !st_workers_streams(mut vm) { return p }
+    let at = js_record(vm, stream, CLASS_RS) ?? return p
+    let ctrl = js_field(mut vm, at, RS_CTRL)
+    if js_record(vm, ctrl, CLASS_RS_DEFAULT_CTRL) is .Some(cat) {
+        if js_field(mut vm, cat, RCTRL_PULLING) == SLOT_TRUE && val_as_num(js_field(mut vm, cat, RCTRL_INTERNAL)).to_i32() == RCTRL_INT_JS {
+            return st_transform_promise(mut vm, p, SLOT_UNDEF, SLOT_UNDEF)
+        }
+    }
+    if js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) is .Some(cat) {
+        if val_as_num(js_field(mut vm, cat, BCTRL_INTERNAL)).to_i32() == BCTRL_INT_JS {
+            return st_transform_promise(mut vm, p, SLOT_UNDEF, SLOT_UNDEF)
+        }
+    }
     p
 }
 
@@ -809,6 +837,12 @@ priv fn st_from_pull(mut vm: Vm, ctrl: Slot, from_state: Slot) -> Slot needs { J
 priv fn st_from_cancel(mut vm: Vm, from_state: Slot, reason: Slot) -> Slot needs { Js } {
     let fat = js_record(vm, from_state, CLASS_STREAM_FROM_STATE) ?? return st_prom_resolved(mut vm, SLOT_UNDEF)
     let iter = js_field(mut vm, fat, FR_ITER)
+    // The async-from-sync adapter awaits the value inside an iterator
+    // result. On cancellation Workers instead await return() itself.
+    if st_workers_streams(mut vm) && iter_is_afs(vm, iter) {
+        let p = iter_payload(vm, val_as_id(iter))
+        iter = iter_unwrap_custom(vm, vm.heap.iters[p].target)
+    }
     let ret = st_get_method(mut vm, iter, "return")
     let .Some(ret_fn) = ret else { return st_prom_rejected_caught(mut vm) }
     if val_is_undef(ret_fn) { return st_prom_resolved(mut vm, SLOT_UNDEF) }
@@ -821,7 +855,7 @@ priv fn st_from_cancel(mut vm: Vm, from_state: Slot, reason: Slot) -> Slot needs
 // Default tee
 // ---------------------------------------------------------------------------
 
-priv fn st_rs_tee_method(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+priv fn st_rs_tee_method(mut vm: Vm, stream: Slot, independent: bool) -> Slot needs { Js } {
     if st_rs_is_locked(mut vm, stream) {
         vm_throw_type(mut vm, "ReadableStream is locked")
         return SLOT_UNDEF
@@ -829,7 +863,7 @@ priv fn st_rs_tee_method(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
     let sat = js_record(vm, stream, CLASS_RS) ?? return SLOT_UNDEF
     let ctrl = js_field(mut vm, sat, RS_CTRL)
     let length = js_field(mut vm, sat, RS_LENGTH)
-    let pair = if js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) is .Some(_) { st_byte_tee(mut vm, stream) } else { st_default_tee(mut vm, stream) }
+    let pair = if js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) is .Some(_) { st_byte_tee(mut vm, stream, independent) } else { st_default_tee(mut vm, stream, independent) }
     if !val_is_undef(length) && !vm.has_exception {
         for i in 0..2 {
             let branch = array_item(mut vm, pair, i)
@@ -839,12 +873,12 @@ priv fn st_rs_tee_method(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
     pair
 }
 
-priv fn st_default_tee(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+priv fn st_default_tee(mut vm: Vm, stream: Slot, independent: bool) -> Slot needs { Js } {
     let reader = st_rdr_create(mut vm, stream) ?? return SLOT_UNDEF
     let cancel_prom = st_prom_new(mut vm)
     let ts = js_new(mut vm, CLASS_STREAM_TEE_STATE, false, [
         stream, reader, SLOT_UNDEF, SLOT_UNDEF, SLOT_FALSE, SLOT_FALSE,
-        SLOT_FALSE, SLOT_FALSE, SLOT_UNDEF, SLOT_UNDEF, cancel_prom, SLOT_FALSE,
+        SLOT_FALSE, SLOT_FALSE, SLOT_UNDEF, SLOT_UNDEF, cancel_prom, SLOT_FALSE, val_bool(independent),
     ]) ?? return SLOT_UNDEF
     let b1 = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return SLOT_UNDEF
     let b2 = st_rs_alloc(mut vm, false, SLOT_UNDEF) ?? return SLOT_UNDEF
@@ -903,10 +937,10 @@ priv fn st_tee_cancel(mut vm: Vm, ts: Slot, reason: Slot, is_first: bool) -> Slo
         js_set_field(mut vm, tat, TEE_REASON2, reason)
     }
     if js_field(mut vm, tat, TEE_CANCELED1) == SLOT_TRUE && js_field(mut vm, tat, TEE_CANCELED2) == SLOT_TRUE {
-        let composite = js_array(mut vm, [js_field(mut vm, tat, TEE_REASON1), js_field(mut vm, tat, TEE_REASON2)])
+        let composite = if st_workers_streams(mut vm) { reason } else { js_array(mut vm, [js_field(mut vm, tat, TEE_REASON1), js_field(mut vm, tat, TEE_REASON2)]) }
         let cancel_res = st_rs_cancel(mut vm, js_field(mut vm, tat, TEE_STREAM), composite)
         st_prom_resolve(mut vm, js_field(mut vm, tat, TEE_CANCEL_PROM), cancel_res)
-    } else if js_kept(mut vm, "branches cancel alone") == SLOT_TRUE { return st_prom_resolved(mut vm, SLOT_UNDEF) }
+    } else if js_field(mut vm, tat, TEE_INDEPENDENT) == SLOT_TRUE { return st_prom_resolved(mut vm, SLOT_UNDEF) }
     js_field(mut vm, tat, TEE_CANCEL_PROM)
 }
 
