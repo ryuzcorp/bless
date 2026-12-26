@@ -1,0 +1,499 @@
+/// Stream and promise operators (`map`, `filter`, `flatMap`, `drop`, `take`,
+/// `some`, `every`, `find`, `forEach`, `toArray`, `reduce`) of `node:stream`,
+/// in Blood (ops 240..255).
+namespace ps
+
+priv const NO_STREAM_OP: i64 = 240
+priv const NO_PROM_OP: i64 = 241
+priv const NO_MAP_NEXT: i64 = 242
+priv const NO_MAP_RET: i64 = 243
+priv const NO_MAP_CB: i64 = 244
+priv const NO_FILTER_CB: i64 = 245
+priv const NO_DROP_TAKE_NEXT: i64 = 246
+priv const NO_FLAT_NEXT: i64 = 247
+priv const NO_PROM_STEP: i64 = 248
+priv const NO_EVERY_CB: i64 = 249
+priv const NO_FOREACH_CB: i64 = 250
+priv const NO_REDUCE_CB: i64 = 251
+
+priv fn no_install(mut vm: Vm, out: u32) {
+    let stream_ops = js_object(mut vm)
+    for (name, det, len) in [("map", 0i64, 2u8), ("filter", 1, 2u8), ("flatMap", 2, 2u8), ("drop", 3, 2u8), ("take", 4, 2u8)] {
+        lib_put(mut vm, stream_ops, name, ns_fn(mut vm, name, NO_STREAM_OP, det, len))
+    }
+    let prom_ops = js_object(mut vm)
+    for (name, det, len) in [("some", 0i64, 2u8), ("every", 1, 2u8), ("find", 2, 2u8), ("forEach", 3, 2u8), ("toArray", 4, 1u8), ("reduce", 5, 1u8)] {
+        lib_put(mut vm, prom_ops, name, ns_fn(mut vm, name, NO_PROM_OP, det, len))
+    }
+    lib_put(mut vm, out, "streamOperators", val_obj(stream_ops))
+    lib_put(mut vm, out, "promiseOperators", val_obj(prom_ops))
+}
+
+priv fn lib_no(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let a0 = bi_core_arg(args, 0)
+    let a1 = bi_core_arg(args, 1)
+    if op == NO_STREAM_OP { return no_stream_op(mut vm, detail, this_val, a0, a1) }
+    if op == NO_PROM_OP { return no_prom_op(mut vm, detail, this_val, args) }
+    if op == NO_MAP_NEXT { return no_map_next(mut vm, a0) }
+    if op == NO_MAP_RET { return no_map_ret(mut vm, a0) }
+    if op == NO_MAP_CB { return no_map_cb(mut vm, detail, args) }
+    if op == NO_FILTER_CB {
+        if detail == 1 { return if ops_truthy(vm, a1) { a0 } else { ns_sym(mut vm, "opSkip") } }
+        let res = js_call(mut vm, a0, SLOT_UNDEF, [a1, bi_core_arg(args, 2)]) ?? return js_rejected(mut vm)
+        return js_then(mut vm, res, js_closure(mut vm, "", ns_data(NO_FILTER_CB, 1), [a1], 1u8), SLOT_UNDEF)
+    }
+    if op == NO_DROP_TAKE_NEXT { return no_drop_take_next(mut vm, detail, a0) }
+    if op == NO_FLAT_NEXT { return no_flat_next(mut vm, a0) }
+    if op == NO_PROM_STEP { return no_prom_step(mut vm, detail, args) }
+    if op == NO_EVERY_CB {
+        if detail == 1 { return val_bool(!ops_truthy(vm, a0)) }
+        let res = js_call(mut vm, a0, SLOT_UNDEF, [a1, bi_core_arg(args, 2)]) ?? return js_rejected(mut vm)
+        return js_then(mut vm, res, js_closure(mut vm, "", ns_data(NO_EVERY_CB, 1), [], 1u8), SLOT_UNDEF)
+    }
+    if op == NO_FOREACH_CB {
+        if detail == 1 { return ns_sym(mut vm, "opSkip") }
+        let res = js_call(mut vm, a0, SLOT_UNDEF, [a1, bi_core_arg(args, 2)]) ?? return js_rejected(mut vm)
+        return js_then(mut vm, res, js_closure(mut vm, "", ns_data(NO_FOREACH_CB, 1), [], 1u8), SLOT_UNDEF)
+    }
+    if op == NO_REDUCE_CB { return no_reduce_cb(mut vm, detail, args) }
+    SLOT_UNDEF
+}
+
+priv fn no_check_opts(mut vm: Vm, options: Slot) -> bool needs { Js } {
+    if val_is_nullish(options) { return true }
+    if !emit_validate_object(mut vm, options, "options") { return false }
+    nf_validate_signal(mut vm, js_get(mut vm, options, "signal") ?? SLOT_UNDEF, "options.signal")
+}
+
+priv fn no_get_async_iter(mut vm: Vm, source: Slot) -> Option<Slot> needs { Js } {
+    if ns_has_sym_method(mut vm, source, SYM_ASYNC_ITERATOR) {
+        let m = js_get_key(mut vm, source, SYM_ASYNC_ITERATOR, true) ?? return .None
+        return js_call(mut vm, m, source, [])
+    }
+    if ns_has_sym_method(mut vm, source, SYM_ITERATOR) {
+        let m = js_get_key(mut vm, source, SYM_ITERATOR, true) ?? return .None
+        return js_call(mut vm, m, source, [])
+    }
+    .Some(nr_iterate(mut vm, source, SLOT_UNDEF))
+}
+
+priv fn no_make_async_iter(mut vm: Vm, st: Slot, next_op: i64, next_det: i64, ret_op: i64) -> Slot {
+    let proto = vm.heap.objs[vm.protos.async_gen_proto.to_u64()].proto
+    let iter = bi_core_new_object(mut vm, proto)
+    lib_put(mut vm, iter, "next", js_closure(mut vm, "next", ns_data(next_op, next_det), [st], 0u8))
+    if ret_op >= 0 { lib_put(mut vm, iter, "return", js_closure(mut vm, "return", ns_data(ret_op, 0), [st], 0u8)) }
+    obj_define_prop(mut vm.heap, iter, SYM_ASYNC_ITERATOR, true, ns_fn(mut vm, "[Symbol.asyncIterator]", NR_PIECES_SELF, 0, 0u8), PROP_DEFAULT)
+    val_obj(iter)
+}
+
+priv fn no_count(mut vm: Vm, given: Slot) -> Option<f64> needs { Js } {
+    let n = match ops_to_number(mut vm, given) { .Some(v) => v, .None => return .None }
+    if n.is_nan() { return .Some(0.0) }
+    if n < 0.0 { let _ = lib_out_of_range(mut vm, "number", ">= 0", val_num(n)); return .None }
+    .Some(n)
+}
+
+priv fn no_stream_op(mut vm: Vm, detail: i64, source: Slot, a0: Slot, a1: Slot) -> Slot needs { Js } {
+    if detail == 0 { return no_map(mut vm, source, a0, a1) }
+    if detail == 1 {
+        if !emit_check_listener(mut vm, a0) { return SLOT_UNDEF }
+        let wrapper = js_closure(mut vm, "", ns_data(NO_FILTER_CB, 0), [a0], 2u8)
+        return no_map(mut vm, source, wrapper, a1)
+    }
+    if detail == 2 {
+        let mapped = no_map(mut vm, source, a0, a1)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let st = js_object(mut vm)
+        lib_put(mut vm, st, "outer", mapped)
+        lib_put(mut vm, st, "inner", SLOT_NULL)
+        return no_make_async_iter(mut vm, val_obj(st), NO_FLAT_NEXT, 0, -1)
+    }
+    if !no_check_opts(mut vm, a1) { return SLOT_UNDEF }
+    let count = no_count(mut vm, a0) ?? return SLOT_UNDEF
+    let iter = no_get_async_iter(mut vm, source) ?? return SLOT_UNDEF
+    let sig = if !val_is_nullish(a1) { js_get(mut vm, a1, "signal") ?? SLOT_UNDEF } else { SLOT_UNDEF }
+    let st = js_object(mut vm)
+    lib_put(mut vm, st, "iter", iter)
+    lib_put(mut vm, st, "left", val_num(count))
+    lib_put(mut vm, st, "signal", sig)
+    lib_put(mut vm, st, "done", SLOT_FALSE)
+    no_make_async_iter(mut vm, val_obj(st), NO_DROP_TAKE_NEXT, if detail == 3 { 0 } else { 1 }, -1)
+}
+
+priv fn no_map(mut vm: Vm, source: Slot, fn_slot: Slot, options: Slot) -> Slot needs { Js } {
+    if !emit_check_listener(mut vm, fn_slot) { return SLOT_UNDEF }
+    if !no_check_opts(mut vm, options) { return SLOT_UNDEF }
+    let c_opt = if !val_is_nullish(options) { js_get(mut vm, options, "concurrency") ?? return SLOT_UNDEF } else { SLOT_UNDEF }
+    let concurrency = if val_is_nullish(c_opt) { 1.0 } else { val_as_num(c_opt).floor() }
+    if !emit_validate_integer(mut vm, val_num(concurrency), "options.concurrency", 1.0) { return SLOT_UNDEF }
+    let h_opt = if !val_is_nullish(options) { js_get(mut vm, options, "highWaterMark") ?? return SLOT_UNDEF } else { SLOT_UNDEF }
+    let hwm = if val_is_nullish(h_opt) { concurrency - 1.0 } else { val_as_num(h_opt).floor() }
+    if !emit_validate_integer(mut vm, val_num(hwm), "options.highWaterMark", 0.0) { return SLOT_UNDEF }
+    let outer = if !val_is_nullish(options) { js_get(mut vm, options, "signal") ?? SLOT_UNDEF } else { SLOT_UNDEF }
+    let sig_arr = if ops_truthy(vm, outer) { js_array(mut vm, [outer]) } else { js_array(mut vm, []) }
+    let abort_signal = js_get(mut vm, val_obj(vm.global_obj), "AbortSignal") ?? return SLOT_UNDEF
+    let signal = js_call_method(mut vm, abort_signal, "any", [sig_arr]) ?? return SLOT_UNDEF
+    let iter = no_get_async_iter(mut vm, source) ?? return SLOT_UNDEF
+    let st = js_object(mut vm)
+    let ss = val_obj(st)
+    lib_put(mut vm, st, "iter", iter)
+    lib_put(mut vm, st, "fn", fn_slot)
+    lib_put(mut vm, st, "signal", signal)
+    lib_put(mut vm, st, "concurrency", val_num(concurrency))
+    lib_put(mut vm, st, "limit", val_num(hwm + concurrency))
+    lib_put(mut vm, st, "queue", js_array(mut vm, []))
+    lib_put(mut vm, st, "running", val_int(0))
+    lib_put(mut vm, st, "done", SLOT_FALSE)
+    lib_put(mut vm, st, "onResult", SLOT_NULL)
+    lib_put(mut vm, st, "onRoom", SLOT_NULL)
+    let _ = js_then(mut vm, js_resolved(mut vm, SLOT_UNDEF), js_closure(mut vm, "", ns_data(NO_MAP_CB, 8), [ss], 0u8), SLOT_UNDEF)
+    no_make_async_iter(mut vm, ss, NO_MAP_NEXT, 0, NO_MAP_RET)
+}
+
+priv fn no_map_wake(mut vm: Vm, ss: Slot, field: str) needs { Js } {
+    let w = ns_get(mut vm, ss, field) ?? SLOT_NULL
+    let _ = ns_set(mut vm, ss, field, SLOT_NULL)
+    if js_is_function(vm, w) { let _ = js_call(mut vm, w, SLOT_UNDEF, []) }
+}
+
+priv fn no_map_settled(mut vm: Vm, ss: Slot, failed: bool) needs { Js } {
+    if failed { let _ = ns_set(mut vm, ss, "done", SLOT_TRUE) }
+    let run = (ns_num(mut vm, ss, "running") ?? 1.0) - 1.0
+    let _ = ns_set(mut vm, ss, "running", val_num(run))
+    if !ops_truthy(vm, ns_get(mut vm, ss, "done") ?? SLOT_FALSE)
+        && run < (ns_num(mut vm, ss, "concurrency") ?? 1.0)
+        && ns_arr_len(vm, ns_get(mut vm, ss, "queue") ?? SLOT_UNDEF).to_f64() < (ns_num(mut vm, ss, "limit") ?? 1.0) {
+        no_map_wake(mut vm, ss, "onRoom")
+    }
+}
+
+priv fn no_map_add(mut vm: Vm, ss: Slot, result: Slot) needs { Js } {
+    let p = if prom_is_promise(vm, result) { result } else { js_resolved(mut vm, result) }
+    let _ = ns_set(mut vm, ss, "running", val_num((ns_num(mut vm, ss, "running") ?? 0.0) + 1.0))
+    let _ = js_then(mut vm, p, js_closure(mut vm, "", ns_data(NO_MAP_CB, 0), [ss], 0u8), js_closure(mut vm, "", ns_data(NO_MAP_CB, 1), [ss], 0u8))
+    ns_arr_push(mut vm, ns_get(mut vm, ss, "queue") ?? SLOT_UNDEF, p)
+    no_map_wake(mut vm, ss, "onResult")
+}
+
+priv fn no_map_pump(mut vm: Vm, ss: Slot) needs { Js } {
+    if ops_truthy(vm, ns_get(mut vm, ss, "done") ?? SLOT_FALSE) { return }
+    let iter = ns_get(mut vm, ss, "iter") ?? return
+    let step = js_call_method(mut vm, iter, "next", [])
+    if step is .None {
+        let p = prom_new(mut vm)
+        prom_reject(mut vm, p, js_catch(mut vm) ?? SLOT_UNDEF)
+        no_map_add(mut vm, ss, val_obj(p))
+        let _ = ns_set(mut vm, ss, "done", SLOT_TRUE)
+        no_map_wake(mut vm, ss, "onResult")
+        return
+    }
+    let _ = js_then(mut vm, step ?? return, js_closure(mut vm, "", ns_data(NO_MAP_CB, 2), [ss], 1u8), js_closure(mut vm, "", ns_data(NO_MAP_CB, 3), [ss], 1u8))
+}
+
+priv fn no_map_cb(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let ss = bi_core_arg(args, 0)
+    if detail == 0 { no_map_settled(mut vm, ss, false); return SLOT_UNDEF }
+    if detail == 1 { no_map_settled(mut vm, ss, true); return SLOT_UNDEF }
+    if detail == 2 {
+        let sv = bi_core_arg(args, 1)
+        if ops_truthy(vm, ns_get(mut vm, ss, "done") ?? SLOT_FALSE) { return SLOT_UNDEF }
+        if ops_truthy(vm, js_get(mut vm, sv, "done") ?? SLOT_FALSE) {
+            ns_arr_push(mut vm, ns_get(mut vm, ss, "queue") ?? SLOT_UNDEF, ns_sym(mut vm, "opEnd"))
+            let _ = ns_set(mut vm, ss, "done", SLOT_TRUE)
+            no_map_wake(mut vm, ss, "onResult")
+            return SLOT_UNDEF
+        }
+        let sig = ns_get(mut vm, ss, "signal") ?? SLOT_UNDEF
+        if ops_truthy(vm, ns_get(mut vm, sig, "aborted") ?? SLOT_FALSE) {
+            let p = prom_new(mut vm)
+            prom_reject(mut vm, p, ns_new_abort_error(mut vm, SLOT_UNDEF))
+            no_map_add(mut vm, ss, val_obj(p))
+            let _ = ns_set(mut vm, ss, "done", SLOT_TRUE)
+            no_map_wake(mut vm, ss, "onResult")
+            return SLOT_UNDEF
+        }
+        let ctx = js_object(mut vm)
+        lib_put(mut vm, ctx, "signal", sig)
+        let fn_slot = ns_get(mut vm, ss, "fn") ?? SLOT_UNDEF
+        let res = match js_call(mut vm, fn_slot, SLOT_UNDEF, [js_get(mut vm, sv, "value") ?? SLOT_UNDEF, val_obj(ctx)]) {
+            .Some(v) => v
+            .None => {
+                let p = prom_new(mut vm)
+                prom_reject(mut vm, p, js_catch(mut vm) ?? SLOT_UNDEF)
+                val_obj(p)
+            }
+        }
+        if !ops_strict_eq(vm, res, ns_sym(mut vm, "opSkip")) { no_map_add(mut vm, ss, res) }
+        let full = ns_arr_len(vm, ns_get(mut vm, ss, "queue") ?? SLOT_UNDEF).to_f64() >= (ns_num(mut vm, ss, "limit") ?? 1.0)
+            || (ns_num(mut vm, ss, "running") ?? 0.0) >= (ns_num(mut vm, ss, "concurrency") ?? 1.0)
+        if full { let _ = ns_set(mut vm, ss, "onRoom", js_closure(mut vm, "", ns_data(NO_MAP_CB, 4), [ss], 0u8)) }
+        else { no_map_pump(mut vm, ss) }
+        return SLOT_UNDEF
+    }
+    if detail == 3 {
+        let p = prom_new(mut vm)
+        prom_reject(mut vm, p, bi_core_arg(args, 1))
+        no_map_add(mut vm, ss, val_obj(p))
+        let _ = ns_set(mut vm, ss, "done", SLOT_TRUE)
+        no_map_wake(mut vm, ss, "onResult")
+        return SLOT_UNDEF
+    }
+    if detail == 4 {
+        let _ = js_then(mut vm, js_resolved(mut vm, SLOT_UNDEF), js_closure(mut vm, "", ns_data(NO_MAP_CB, 8), [ss], 0u8), SLOT_UNDEF)
+        return SLOT_UNDEF
+    }
+    if detail == 8 { no_map_pump(mut vm, ss); return SLOT_UNDEF }
+    if detail == 5 {
+        let val = bi_core_arg(args, 1)
+        let queue = ns_get(mut vm, ss, "queue") ?? SLOT_UNDEF
+        if ops_strict_eq(vm, val, ns_sym(mut vm, "opEnd")) { return emitter_iter_result(mut vm, SLOT_UNDEF, true) }
+        let sig = ns_get(mut vm, ss, "signal") ?? SLOT_UNDEF
+        if ops_truthy(vm, ns_get(mut vm, sig, "aborted") ?? SLOT_FALSE) {
+            vm_throw(mut vm, ns_new_abort_error(mut vm, SLOT_UNDEF))
+            return SLOT_UNDEF
+        }
+        let _ = ns_arr_shift(mut vm, queue)
+        if !ops_truthy(vm, ns_get(mut vm, ss, "done") ?? SLOT_FALSE)
+            && (ns_num(mut vm, ss, "running") ?? 0.0) < (ns_num(mut vm, ss, "concurrency") ?? 1.0)
+            && ns_arr_len(vm, queue).to_f64() < (ns_num(mut vm, ss, "limit") ?? 1.0) {
+            no_map_wake(mut vm, ss, "onRoom")
+        }
+        if ops_strict_eq(vm, val, ns_sym(mut vm, "opSkip")) { return no_map_next(mut vm, ss) }
+        return emitter_iter_result(mut vm, val, false)
+    }
+    if detail == 7 { prom_resolve(mut vm, val_as_id(bi_core_arg(args, 0)), SLOT_UNDEF); return SLOT_UNDEF }
+    no_map_next(mut vm, ss)
+}
+
+priv fn no_map_next(mut vm: Vm, ss: Slot) -> Slot needs { Js } {
+    let queue = ns_get(mut vm, ss, "queue") ?? return SLOT_UNDEF
+    if ns_arr_len(vm, queue) > 0 {
+        let head = ns_arr_get(vm, queue, 0)
+        return js_then(mut vm, head, js_closure(mut vm, "", ns_data(NO_MAP_CB, 5), [ss], 1u8), SLOT_UNDEF)
+    }
+    if ops_truthy(vm, ns_get(mut vm, ss, "done") ?? SLOT_FALSE) { return js_resolved(mut vm, emitter_iter_result(mut vm, SLOT_UNDEF, true)) }
+    let pid = prom_new(mut vm)
+    let _ = ns_set(mut vm, ss, "onResult", js_closure(mut vm, "", ns_data(NO_MAP_CB, 7), [val_obj(pid)], 0u8))
+    js_then(mut vm, val_obj(pid), js_closure(mut vm, "", ns_data(NO_MAP_CB, 6), [ss], 0u8), SLOT_UNDEF)
+}
+
+priv fn no_map_ret(mut vm: Vm, ss: Slot) -> Slot needs { Js } {
+    let _ = ns_set(mut vm, ss, "done", SLOT_TRUE)
+    no_map_wake(mut vm, ss, "onRoom")
+    js_resolved(mut vm, emitter_iter_result(mut vm, SLOT_UNDEF, true))
+}
+
+priv fn no_drop_take_next(mut vm: Vm, detail: i64, st: Slot) -> Slot needs { Js } {
+    if ops_truthy(vm, ns_get(mut vm, st, "done") ?? SLOT_FALSE) { return js_resolved(mut vm, emitter_iter_result(mut vm, SLOT_UNDEF, true)) }
+    let sig = ns_get(mut vm, st, "signal") ?? SLOT_UNDEF
+    if ops_truthy(vm, sig) && ops_truthy(vm, ns_get(mut vm, sig, "aborted") ?? SLOT_FALSE) {
+        let p = prom_new(mut vm)
+        prom_reject(mut vm, p, ns_new_abort_error(mut vm, ns_get(mut vm, sig, "reason") ?? SLOT_UNDEF))
+        return val_obj(p)
+    }
+    let step = js_call_method(mut vm, ns_get(mut vm, st, "iter") ?? SLOT_UNDEF, "next", []) ?? return js_rejected(mut vm)
+    js_then(mut vm, step, js_closure(mut vm, "", ns_data(NO_PROM_STEP, if detail == 0 { 10 } else { 11 }), [st], 1u8), SLOT_UNDEF)
+}
+
+priv fn no_flat_next(mut vm: Vm, st: Slot) -> Slot needs { Js } {
+    let inner = ns_get(mut vm, st, "inner") ?? SLOT_NULL
+    if !val_is_nullish(inner) {
+        let step = js_call_method(mut vm, inner, "next", []) ?? return js_rejected(mut vm)
+        return js_then(mut vm, step, js_closure(mut vm, "", ns_data(NO_PROM_STEP, 12), [st], 1u8), SLOT_UNDEF)
+    }
+    let outer = ns_get(mut vm, st, "outer") ?? SLOT_UNDEF
+    let step = js_call_method(mut vm, outer, "next", []) ?? return js_rejected(mut vm)
+    js_then(mut vm, step, js_closure(mut vm, "", ns_data(NO_PROM_STEP, 13), [st], 1u8), SLOT_UNDEF)
+}
+
+priv fn no_prom_op(mut vm: Vm, detail: i64, source: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let a0 = bi_core_arg(args, 0)
+    let a1 = bi_core_arg(args, 1)
+    if detail == 0 { // some
+        if !emit_check_listener(mut vm, a0) { return js_rejected(mut vm) }
+        let wrapper = js_closure(mut vm, "", ns_data(NO_FILTER_CB, 0), [a0], 2u8)
+        let iter = no_map(mut vm, source, wrapper, a1)
+        if vm.has_exception || vm.has_fatal { return js_rejected(mut vm) }
+        let step = js_call_method(mut vm, iter, "next", []) ?? return js_rejected(mut vm)
+        return js_then(mut vm, step, js_closure(mut vm, "", ns_data(NO_PROM_STEP, 0), [], 1u8), SLOT_UNDEF)
+    }
+    if detail == 1 { // every
+        if !emit_check_listener(mut vm, a0) { return js_rejected(mut vm) }
+        let inv = js_closure(mut vm, "", ns_data(NO_EVERY_CB, 0), [a0], 2u8)
+        let wrapper = js_closure(mut vm, "", ns_data(NO_FILTER_CB, 0), [inv], 2u8)
+        let iter = no_map(mut vm, source, wrapper, a1)
+        if vm.has_exception || vm.has_fatal { return js_rejected(mut vm) }
+        let step = js_call_method(mut vm, iter, "next", []) ?? return js_rejected(mut vm)
+        return js_then(mut vm, step, js_closure(mut vm, "", ns_data(NO_PROM_STEP, 1), [], 1u8), SLOT_UNDEF)
+    }
+    if detail == 2 { // find
+        if !emit_check_listener(mut vm, a0) { return js_rejected(mut vm) }
+        let wrapper = js_closure(mut vm, "", ns_data(NO_FILTER_CB, 0), [a0], 2u8)
+        let iter = no_map(mut vm, source, wrapper, a1)
+        if vm.has_exception || vm.has_fatal { return js_rejected(mut vm) }
+        let step = js_call_method(mut vm, iter, "next", []) ?? return js_rejected(mut vm)
+        return js_then(mut vm, step, js_closure(mut vm, "", ns_data(NO_PROM_STEP, 2), [], 1u8), SLOT_UNDEF)
+    }
+    if detail == 3 { // forEach
+        if !emit_check_listener(mut vm, a0) { return js_rejected(mut vm) }
+        let wrapper = js_closure(mut vm, "", ns_data(NO_FOREACH_CB, 0), [a0], 2u8)
+        let iter = no_map(mut vm, source, wrapper, a1)
+        if vm.has_exception || vm.has_fatal { return js_rejected(mut vm) }
+        let step = js_call_method(mut vm, iter, "next", []) ?? return js_rejected(mut vm)
+        return js_then(mut vm, step, js_closure(mut vm, "", ns_data(NO_PROM_STEP, 3), [iter], 1u8), SLOT_UNDEF)
+    }
+    if detail == 4 { // toArray
+        if !no_check_opts(mut vm, a0) { return js_rejected(mut vm) }
+        let iter = no_get_async_iter(mut vm, source) ?? return js_rejected(mut vm)
+        let st = js_object(mut vm)
+        lib_put(mut vm, st, "iter", iter)
+        lib_put(mut vm, st, "all", js_array(mut vm, []))
+        lib_put(mut vm, st, "signal", if !val_is_nullish(a0) { js_get(mut vm, a0, "signal") ?? SLOT_UNDEF } else { SLOT_UNDEF })
+        let step = js_call_method(mut vm, iter, "next", []) ?? return js_rejected(mut vm)
+        return js_then(mut vm, step, js_closure(mut vm, "", ns_data(NO_PROM_STEP, 4), [val_obj(st)], 1u8), SLOT_UNDEF)
+    }
+    no_reduce(mut vm, source, args)
+}
+
+priv fn no_prom_step(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    if detail == 0 { return val_bool(!ops_truthy(vm, js_get(mut vm, bi_core_arg(args, 0), "done") ?? SLOT_TRUE)) }
+    if detail == 1 { return val_bool(ops_truthy(vm, js_get(mut vm, bi_core_arg(args, 0), "done") ?? SLOT_TRUE)) }
+    if detail == 2 {
+        let sv = bi_core_arg(args, 0)
+        return if ops_truthy(vm, js_get(mut vm, sv, "done") ?? SLOT_TRUE) { SLOT_UNDEF } else { js_get(mut vm, sv, "value") ?? SLOT_UNDEF }
+    }
+    if detail == 3 {
+        let iter = bi_core_arg(args, 0)
+        if ops_truthy(vm, js_get(mut vm, bi_core_arg(args, 1), "done") ?? SLOT_TRUE) { return SLOT_UNDEF }
+        let step = js_call_method(mut vm, iter, "next", []) ?? return js_rejected(mut vm)
+        return js_then(mut vm, step, js_closure(mut vm, "", ns_data(NO_PROM_STEP, 3), [iter], 1u8), SLOT_UNDEF)
+    }
+    if detail == 4 {
+        let st = bi_core_arg(args, 0)
+        let sv = bi_core_arg(args, 1)
+        if ops_truthy(vm, js_get(mut vm, sv, "done") ?? SLOT_TRUE) { return ns_get(mut vm, st, "all") ?? js_array(mut vm, []) }
+        let sig = ns_get(mut vm, st, "signal") ?? SLOT_UNDEF
+        if ops_truthy(vm, sig) && ops_truthy(vm, ns_get(mut vm, sig, "aborted") ?? SLOT_FALSE) {
+            let iter = ns_get(mut vm, st, "iter") ?? SLOT_UNDEF
+            if ns_has_method(mut vm, iter, "return") { let _ = js_call_method(mut vm, iter, "return", []) }
+            vm_throw(mut vm, ns_new_abort_error(mut vm, ns_get(mut vm, sig, "reason") ?? SLOT_UNDEF))
+            return SLOT_UNDEF
+        }
+        ns_arr_push(mut vm, ns_get(mut vm, st, "all") ?? SLOT_UNDEF, js_get(mut vm, sv, "value") ?? SLOT_UNDEF)
+        let step = js_call_method(mut vm, ns_get(mut vm, st, "iter") ?? SLOT_UNDEF, "next", []) ?? return js_rejected(mut vm)
+        return js_then(mut vm, step, js_closure(mut vm, "", ns_data(NO_PROM_STEP, 4), [st], 1u8), SLOT_UNDEF)
+    }
+    if detail == 10 || detail == 11 {
+        let st = bi_core_arg(args, 0)
+        let sv = bi_core_arg(args, 1)
+        if ops_truthy(vm, js_get(mut vm, sv, "done") ?? SLOT_TRUE) { return emitter_iter_result(mut vm, SLOT_UNDEF, true) }
+        let sig = ns_get(mut vm, st, "signal") ?? SLOT_UNDEF
+        if ops_truthy(vm, sig) && ops_truthy(vm, ns_get(mut vm, sig, "aborted") ?? SLOT_FALSE) {
+            let iter = ns_get(mut vm, st, "iter") ?? SLOT_UNDEF
+            if ns_has_method(mut vm, iter, "return") { let _ = js_call_method(mut vm, iter, "return", []) }
+            vm_throw(mut vm, ns_new_abort_error(mut vm, ns_get(mut vm, sig, "reason") ?? SLOT_UNDEF))
+            return SLOT_UNDEF
+        }
+        let left = ns_num(mut vm, st, "left") ?? 0.0
+        let _ = ns_set(mut vm, st, "left", val_num(left - 1.0))
+        if detail == 10 {
+            if left <= 0.0 { return emitter_iter_result(mut vm, js_get(mut vm, sv, "value") ?? SLOT_UNDEF, false) }
+            return no_drop_take_next(mut vm, 0, st)
+        }
+        if left > 0.0 {
+            if left <= 1.0 { let _ = ns_set(mut vm, st, "done", SLOT_TRUE) }
+            return emitter_iter_result(mut vm, js_get(mut vm, sv, "value") ?? SLOT_UNDEF, false)
+        }
+        let _ = ns_set(mut vm, st, "done", SLOT_TRUE)
+        return emitter_iter_result(mut vm, SLOT_UNDEF, true)
+    }
+    if detail == 12 {
+        let st = bi_core_arg(args, 0)
+        let sv = bi_core_arg(args, 1)
+        if !ops_truthy(vm, js_get(mut vm, sv, "done") ?? SLOT_TRUE) { return sv }
+        let _ = ns_set(mut vm, st, "inner", SLOT_NULL)
+        return no_flat_next(mut vm, st)
+    }
+    let st = bi_core_arg(args, 0)
+    let sv = bi_core_arg(args, 1)
+    if ops_truthy(vm, js_get(mut vm, sv, "done") ?? SLOT_TRUE) { return emitter_iter_result(mut vm, SLOT_UNDEF, true) }
+    let inner = no_get_async_iter(mut vm, js_get(mut vm, sv, "value") ?? SLOT_UNDEF) ?? return SLOT_UNDEF
+    let _ = ns_set(mut vm, st, "inner", inner)
+    no_flat_next(mut vm, st)
+}
+
+priv fn no_reduce(mut vm: Vm, source: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let reducer = bi_core_arg(args, 0)
+    if !emit_check_listener(mut vm, reducer) { return js_rejected(mut vm) }
+    let has = args.len() > 1
+    let init = bi_core_arg(args, 1)
+    let opts = bi_core_arg(args, 2)
+    if !no_check_opts(mut vm, opts) { return js_rejected(mut vm) }
+    let outer = if !val_is_nullish(opts) { js_get(mut vm, opts, "signal") ?? SLOT_UNDEF } else { SLOT_UNDEF }
+    if ops_truthy(vm, outer) && ops_truthy(vm, ns_get(mut vm, outer, "aborted") ?? SLOT_FALSE) {
+        let err = ns_new_abort_error(mut vm, ns_get(mut vm, outer, "reason") ?? SLOT_UNDEF)
+        let _ = js_call_method(mut vm, source, "once", [js_text(mut vm, "error"), js_kept(mut vm, "ns:nop")])
+        let p = nf_finished_promise(mut vm, js_call_method(mut vm, source, "destroy", [err]) ?? source, SLOT_UNDEF)
+        return js_then(mut vm, p, js_closure(mut vm, "", ns_data(NO_REDUCE_CB, 2), [err], 0u8), js_closure(mut vm, "", ns_data(NO_REDUCE_CB, 2), [err], 0u8))
+    }
+    let ac = vm_construct(mut vm, js_get(mut vm, val_obj(vm.global_obj), "AbortController") ?? return js_rejected(mut vm), []) ?? return js_rejected(mut vm)
+    let inner_sig = js_get(mut vm, ac, "signal") ?? return js_rejected(mut vm)
+    if ops_truthy(vm, outer) {
+        let o = js_object(mut vm)
+        lib_put(mut vm, o, "once", SLOT_TRUE)
+        let _ = js_call_method(mut vm, outer, "addEventListener", [js_text(mut vm, "abort"), js_closure(mut vm, "", ns_data(NO_REDUCE_CB, 3), [ac], 0u8), val_obj(o)])
+    }
+    let iter = no_get_async_iter(mut vm, source) ?? return js_rejected(mut vm)
+    let st = js_object(mut vm)
+    lib_put(mut vm, st, "iter", iter)
+    lib_put(mut vm, st, "reducer", reducer)
+    lib_put(mut vm, st, "outer", outer)
+    lib_put(mut vm, st, "ac", ac)
+    lib_put(mut vm, st, "signal", inner_sig)
+    lib_put(mut vm, st, "has", val_bool(has))
+    lib_put(mut vm, st, "result", init)
+    let step = js_call_method(mut vm, iter, "next", []) ?? return js_rejected(mut vm)
+    js_then(mut vm, step, js_closure(mut vm, "", ns_data(NO_REDUCE_CB, 0), [val_obj(st)], 1u8), js_closure(mut vm, "", ns_data(NO_REDUCE_CB, 4), [val_obj(st)], 1u8))
+}
+
+priv fn no_reduce_cb(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    if detail == 2 { vm_throw(mut vm, bi_core_arg(args, 0)); return SLOT_UNDEF }
+    if detail == 3 { let _ = js_call_method(mut vm, bi_core_arg(args, 0), "abort", []); return SLOT_UNDEF }
+    let st = bi_core_arg(args, 0)
+    if detail == 4 {
+        let _ = js_call_method(mut vm, ns_get(mut vm, st, "ac") ?? SLOT_UNDEF, "abort", [])
+        let iter = ns_get(mut vm, st, "iter") ?? SLOT_UNDEF
+        if ns_has_method(mut vm, iter, "return") { let _ = js_call_method(mut vm, iter, "return", []) }
+        vm_throw(mut vm, bi_core_arg(args, 1))
+        return SLOT_UNDEF
+    }
+    if detail == 1 {
+        let _ = ns_set(mut vm, st, "result", bi_core_arg(args, 1))
+        let _ = ns_set(mut vm, st, "has", SLOT_TRUE)
+        let step = js_call_method(mut vm, ns_get(mut vm, st, "iter") ?? SLOT_UNDEF, "next", []) ?? return js_rejected(mut vm)
+        return js_then(mut vm, step, js_closure(mut vm, "", ns_data(NO_REDUCE_CB, 0), [st], 1u8), js_closure(mut vm, "", ns_data(NO_REDUCE_CB, 4), [st], 1u8))
+    }
+    let sv = bi_core_arg(args, 1)
+    if ops_truthy(vm, js_get(mut vm, sv, "done") ?? SLOT_TRUE) {
+        let _ = js_call_method(mut vm, ns_get(mut vm, st, "ac") ?? SLOT_UNDEF, "abort", [])
+        if !ops_truthy(vm, ns_get(mut vm, st, "has") ?? SLOT_FALSE) {
+            vm_throw(mut vm, ns_coded_err(mut vm, "ERR_MISSING_ARGS", "Reduce of an empty stream requires an initial value", "TypeError") ?? SLOT_UNDEF)
+            return SLOT_UNDEF
+        }
+        return ns_get(mut vm, st, "result") ?? SLOT_UNDEF
+    }
+    let outer = ns_get(mut vm, st, "outer") ?? SLOT_UNDEF
+    if ops_truthy(vm, outer) && ops_truthy(vm, ns_get(mut vm, outer, "aborted") ?? SLOT_FALSE) {
+        let _ = js_call_method(mut vm, ns_get(mut vm, st, "ac") ?? SLOT_UNDEF, "abort", [])
+        vm_throw(mut vm, ns_new_abort_error(mut vm, SLOT_UNDEF))
+        return SLOT_UNDEF
+    }
+    let val = js_get(mut vm, sv, "value") ?? SLOT_UNDEF
+    if !ops_truthy(vm, ns_get(mut vm, st, "has") ?? SLOT_FALSE) {
+        return no_reduce_cb(mut vm, 1, [st, val])
+    }
+    let ctx = js_object(mut vm)
+    lib_put(mut vm, ctx, "signal", ns_get(mut vm, st, "signal") ?? SLOT_UNDEF)
+    let res = js_call(mut vm, ns_get(mut vm, st, "reducer") ?? SLOT_UNDEF, SLOT_UNDEF, [ns_get(mut vm, st, "result") ?? SLOT_UNDEF, val, val_obj(ctx)]) ?? return js_rejected(mut vm)
+    js_then(mut vm, res, js_closure(mut vm, "", ns_data(NO_REDUCE_CB, 1), [st], 1u8), js_closure(mut vm, "", ns_data(NO_REDUCE_CB, 4), [st], 1u8))
+}

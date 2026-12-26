@@ -1,0 +1,63 @@
+/// Tests for Node's `EventEmitter` and helpers in `lib/emitter.blood`.
+namespace ps
+
+test "emitter: listeners, once, errorMonitor and overrides" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, """
+(() => {
+  __ps_lib('errors', undefined, (v) => String(v));
+  const { EventEmitter, errorMonitor, getEventListeners, addAbortListener } = __ps_lib('emitter', undefined, {
+    AsyncResource: class AsyncResource { runInAsyncScope(fn, self, ...a) { return fn.apply(self, a); } asyncId() { return 0; } triggerAsyncId() { return 0; } emitDestroy() {} },
+    nextTick: (fn, ...a) => queueMicrotask(() => fn(...a)),
+  });
+  const out = [];
+  function Old() { EventEmitter.call(this); }
+  Old.prototype = Object.create(EventEmitter.prototype);
+  Old.prototype.constructor = Old;
+  const e = new Old();
+  out.push(e._eventsCount, typeof e._events, Object.keys(e).join(','));
+  e.on('a', (x) => out.push('a1:' + x));
+  e.prependListener('a', (x) => out.push('a0:' + x));
+  e.once('a', function(x) { out.push('once:' + (this === e) + ':' + x); });
+  out.push(e.emit('a', 1), e.emit('a', 2), e.listenerCount('a'), getEventListeners(e, 'a').length);
+  e.on(errorMonitor, (err) => out.push('mon:' + err.message));
+  try { e.emit('error', new Error('boom')); } catch (err) { out.push('caught:' + err.message); }
+  e.on('error', (err) => out.push('err:' + err.message));
+  e.emit('error', new Error('handled'));
+  const ac = new AbortController();
+  const d = addAbortListener(ac.signal, () => out.push('aborted'));
+  ac.abort();
+  d[Symbol.dispose]();
+  const raw = e.rawListeners('a');
+  out.push(raw.length, e.eventNames().length);
+  return out.join('|');
+})()
+""") == "0|object|_events,_eventsCount,_maxListeners|a0:1|a1:1|once:true:1|a0:2|a1:2|true|true|2|2|mon:boom|caught:boom|mon:handled|err:handled|aborted|2|3"
+    }
+}
+
+test "emitter: emit with overridden emit and non-error unhandled" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, """
+(() => {
+  __ps_lib('errors', undefined, (v) => String(v));
+  const { EventEmitter } = __ps_lib('emitter', undefined, {
+    AsyncResource: class AsyncResource {},
+    nextTick: (fn, ...a) => queueMicrotask(() => fn(...a)),
+  });
+  const seen = [];
+  class Sub extends EventEmitter {
+    emit(type, ...args) { seen.push(type); return super.emit(type, ...args); }
+  }
+  const s = new Sub();
+  s.on('x', (v) => seen.push('x:' + v));
+  s.emit('x', 9);
+  let code = '', ctx = '';
+  try { s.emit('error', { bad: 1 }); } catch (e) { code = e.code; ctx = String(e.context.bad); }
+  return seen.join(',') + '|' + code + '|' + ctx;
+})()
+""") == "x,x:9,error|ERR_UNHANDLED_ERROR|1"
+    }
+}

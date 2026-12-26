@@ -1,0 +1,866 @@
+/// Node's `node:stream` runtime in Blood (`LIB_NODE_STREAMS = 17`): dispatch, shared state helpers,
+/// error factories, type checks, high-water-mark limits, `destroy`, `undestroy`, `construct`, `destroyer`.
+/// All state lives in ordinary properties (`_readableState`, `_writableState`, `_events`, ...) so
+/// subclasses, `util.inherits`, `Readable.call(this)` and `inspect` match Node.
+namespace ps
+
+// Op ranges by file:
+//   0..49   node_stream.blood
+//  50..109  node_readable.blood
+// 110..159  node_writable.blood
+// 160..199  node_duplex.blood
+// 200..219  node_finished.blood
+// 220..239  node_pipeline.blood
+// 240..255  node_operators.blood
+priv const NS_ONLY_ONCE: i64 = 0
+priv const NS_GET_DEFAULT_HWM: i64 = 1
+priv const NS_SET_DEFAULT_HWM: i64 = 2
+priv const NS_HWM_OF: i64 = 3
+priv const NS_IS_READABLE_NODE: i64 = 4
+priv const NS_IS_WRITABLE_NODE: i64 = 5
+priv const NS_IS_DUPLEX_NODE: i64 = 6
+priv const NS_IS_NODE_STREAM: i64 = 7
+priv const NS_IS_READABLE_STREAM: i64 = 8
+priv const NS_IS_WRITABLE_STREAM: i64 = 9
+priv const NS_IS_TRANSFORM_STREAM: i64 = 10
+priv const NS_IS_WEB_STREAM: i64 = 11
+priv const NS_IS_ITERABLE: i64 = 12
+priv const NS_IS_DESTROYED: i64 = 13
+priv const NS_IS_READABLE_FIN: i64 = 14
+priv const NS_IS_WRITABLE_FIN: i64 = 15
+priv const NS_IS_READABLE: i64 = 16
+priv const NS_IS_WRITABLE: i64 = 17
+priv const NS_IS_CLOSED: i64 = 18
+priv const NS_WILL_EMIT_CLOSE: i64 = 19
+priv const NS_ERRORED_WITH: i64 = 20
+priv const NS_IS_DISTURBED: i64 = 21
+priv const NS_IS_ERRORED: i64 = 22
+priv const NS_DESTROY: i64 = 23
+priv const NS_UNDESTROY: i64 = 24
+priv const NS_ERROR_OR_DESTROY: i64 = 25
+priv const NS_CONSTRUCT: i64 = 26
+priv const NS_DESTROYER: i64 = 27
+priv const NS_DESTROY_CB: i64 = 28
+priv const NS_DESTROY_LATER_CB: i64 = 29
+priv const NS_DESTROY_TICK_CB: i64 = 30
+priv const NS_CONSTRUCT_TICK_CB: i64 = 31
+priv const NS_CONSTRUCT_DONE_CB: i64 = 32
+priv const NS_CONSTRUCT_ON_CB: i64 = 33
+priv const NS_DESTROYER_TICK_CB: i64 = 34
+priv const NS_NOP: i64 = 35
+priv const NS_BOTH_ERRORS: i64 = 36
+priv const NS_SET_WEB: i64 = 37
+priv const NS_ERR_ABORT: i64 = 38
+priv const NS_ERR_HELPER: i64 = 39
+priv const NS_EMIT_ERROR_CB: i64 = 40
+priv const NS_VALIDATE_SIGNAL: i64 = 41
+
+priv fn ns_data(op: i64, detail: i64) -> i64 { lib_data(LIB_NODE_STREAMS, op, detail) }
+
+priv fn ns_fn(mut vm: Vm, name: str, op: i64, detail: i64, length: u8) -> Slot {
+    bi_core_new_native(mut vm, name, BI_LIB, ns_data(op, detail), length, false)
+}
+
+priv fn ns_define_methods(mut vm: Vm, target: u32, methods: Vec<(str, i64, i64, u8)>) {
+    for (name, op, detail, length) in methods {
+        let fn_slot = ns_fn(mut vm, name, op, detail, length)
+        obj_define_prop(mut vm.heap, target, js_key(mut vm, name), false, fn_slot, PROP_DEFAULT)
+    }
+}
+
+priv fn ns_define_acc(mut vm: Vm, target: u32, name: str, get_op: i64, get_detail: i64, set_op: i64, set_detail: i64) {
+    let getter = ns_fn(mut vm, "get ${name}", get_op, get_detail, 0u8)
+    let setter = if set_op < 0 { SLOT_UNDEF } else { ns_fn(mut vm, "set ${name}", set_op, set_detail, 1u8) }
+    let pair = heap_alloc_accessor(mut vm.heap, getter, setter)
+    obj_define_prop(mut vm.heap, target, js_key(mut vm, name), false, Slot { raw: pair.to_u64() }, PROP_ACCESSOR)
+}
+
+priv fn ns_sym(mut vm: Vm, name: str) -> Slot { js_kept(mut vm, "ns:${name}") }
+
+priv fn ns_get_sym(mut vm: Vm, obj: Slot, sym: Slot) -> Option<Slot> needs { Js } {
+    if !val_is_sym(sym) { return .Some(SLOT_UNDEF) }
+    js_get_key(mut vm, obj, val_as_id(sym), true)
+}
+
+priv fn ns_set_sym(mut vm: Vm, obj: Slot, sym: Slot, val: Slot) -> bool needs { Js } {
+    if !val_is_sym(sym) { return false }
+    ops_set_prop(mut vm, obj, val_as_id(sym), true, val) && !vm.has_exception && !vm.has_fatal
+}
+
+/// Fast own-data property read; falls back to full `js_get` if absent, accessor or proxy.
+priv fn ns_get(mut vm: Vm, obj: Slot, name: str) -> Option<Slot> needs { Js } {
+    if val_is_obj(obj) {
+        let key = js_key(mut vm, name)
+        if obj_get_own(vm.heap, val_as_id(obj), key, false) is .Some(p) {
+            if (p.flags & (PROP_ACCESSOR | PROP_PENDING_STACK)) == 0u8 {
+                vm_hold(mut vm, p.val)
+                return .Some(p.val)
+            }
+        }
+        return js_get_key(mut vm, obj, key, false)
+    }
+    js_get(mut vm, obj, name)
+}
+
+priv fn ns_set(mut vm: Vm, obj: Slot, name: str, val: Slot) -> bool needs { Js } {
+    if val_is_obj(obj) {
+        let key = js_key(mut vm, name)
+        if obj_set_prop_val(mut vm.heap, val_as_id(obj), key, false, val) == 1i32 { return true }
+        return ops_set_prop(mut vm, obj, key, false, val) && !vm.has_exception && !vm.has_fatal
+    }
+    js_set(mut vm, obj, name, val)
+}
+
+priv fn ns_bool(mut vm: Vm, obj: Slot, name: str) -> Option<bool> needs { Js } {
+    let v = ns_get(mut vm, obj, name) ?? return .None
+    .Some(ops_truthy(vm, v))
+}
+
+priv fn ns_num(mut vm: Vm, obj: Slot, name: str) -> Option<f64> needs { Js } {
+    let v = ns_get(mut vm, obj, name) ?? return .None
+    .Some(if val_is_num(v) { val_as_num(v) } else { 0.0 })
+}
+
+priv fn ns_has_method(mut vm: Vm, obj: Slot, name: str) -> bool needs { Js } {
+    if !val_is_obj(obj) && !js_is_function(vm, obj) { return false }
+    let v = ns_get(mut vm, obj, name) ?? return false
+    js_is_function(vm, v)
+}
+
+priv fn ns_has_sym_method(mut vm: Vm, obj: Slot, sym: u32) -> bool needs { Js } {
+    if val_is_nullish(obj) { return false }
+    let v = js_get_key(mut vm, obj, sym, true) ?? return false
+    js_is_function(vm, v)
+}
+
+priv fn ns_next_tick(mut vm: Vm, fn_slot: Slot, args: Vec<Slot>) -> bool needs { Js } {
+    let nt = js_kept(mut vm, "ns:nextTick")
+    let call_args: Vec<Slot> = [fn_slot]
+    for a in args { call_args.push(a) }
+    js_call(mut vm, nt, SLOT_UNDEF, call_args) is .Some(_)
+}
+
+priv fn ns_buf_is_encoding(mut vm: Vm, enc: Slot) -> Option<bool> needs { Js } {
+    if val_is_str(enc) {
+        let s = bi_web_lower_ascii(lib_text(vm, enc))
+        match s {
+            "utf8" | "utf-8" | "latin1" | "binary" | "ascii" | "hex" | "base64" | "base64url" | "utf16le" | "ucs2" | "ucs-2" => return .Some(true)
+            _ => {}
+        }
+    }
+    let buf = js_kept(mut vm, "ns:Buffer")
+    let v = js_call_method(mut vm, buf, "isEncoding", [enc]) ?? return .None
+    .Some(ops_truthy(vm, v))
+}
+
+priv fn ns_buf_from(mut vm: Vm, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let buf = js_kept(mut vm, "ns:Buffer")
+    js_call_method(mut vm, buf, "from", args)
+}
+
+priv fn ns_is_buf(mut vm: Vm, val: Slot) -> Option<bool> needs { Js } {
+    if !val_is_obj(val) { return .Some(false) }
+    ops_instanceof(mut vm, val, js_kept(mut vm, "ns:Buffer"))
+}
+
+priv fn ns_is_view(vm: Vm, val: Slot) -> bool {
+    val_is_obj(val) && vm_obj_kind(vm, val_as_id(val)) == KIND_TYPED_VIEW
+}
+
+priv fn ns_new_set(mut vm: Vm) -> Option<Slot> needs { Js } {
+    let set_ctor = js_get(mut vm, val_obj(vm.global_obj), "Set") ?? return .None
+    vm_construct(mut vm, set_ctor, [])
+}
+
+priv fn ns_new_decoder(mut vm: Vm, encoding: Slot) -> Option<Slot> needs { Js } {
+    let sd = js_kept(mut vm, "ns:StringDecoder")
+    vm_construct(mut vm, sd, [encoding])
+}
+
+priv fn ns_new_abort_error(mut vm: Vm, cause: Slot) -> Slot needs { Js } {
+    let opts = if val_is_undef(cause) { SLOT_UNDEF } else {
+        let o = js_object(mut vm)
+        lib_put(mut vm, o, "cause", cause)
+        val_obj(o)
+    }
+    abort_error(mut vm, [SLOT_UNDEF, opts])
+}
+
+priv fn ns_coded_err(mut vm: Vm, code: str, msg: str, base: str) -> Option<Slot> needs { Js } {
+    error_coded(mut vm, [js_text(mut vm, code), js_text(mut vm, msg), error_class(vm, base)])
+}
+
+priv fn ns_premature_close(mut vm: Vm) -> Slot needs { Js } {
+    ns_coded_err(mut vm, "ERR_STREAM_PREMATURE_CLOSE", "Premature close", "Error") ?? SLOT_UNDEF
+}
+
+priv fn ns_stream_destroyed(mut vm: Vm, what: str) -> Slot needs { Js } {
+    ns_coded_err(mut vm, "ERR_STREAM_DESTROYED", "Cannot call ${what} after a stream was destroyed", "Error") ?? SLOT_UNDEF
+}
+
+priv fn ns_multiple_cb(mut vm: Vm) -> Slot needs { Js } {
+    ns_coded_err(mut vm, "ERR_MULTIPLE_CALLBACK", "Callback called multiple times", "Error") ?? SLOT_UNDEF
+}
+
+priv fn ns_null_values(mut vm: Vm) -> Slot needs { Js } {
+    ns_coded_err(mut vm, "ERR_STREAM_NULL_VALUES", "May not write null values to stream", "TypeError") ?? SLOT_UNDEF
+}
+
+priv fn ns_invalid_return(mut vm: Vm, expected: str, name: str) -> Slot needs { Js } {
+    ns_coded_err(mut vm, "ERR_INVALID_RETURN_VALUE", "Expected ${expected} to be returned from the \"${name}\" function.", "TypeError") ?? SLOT_UNDEF
+}
+
+priv fn ns_unknown_encoding(mut vm: Vm, enc: Slot) -> Slot needs { Js } {
+    let shown = js_to_text(mut vm, enc) ?? ""
+    ns_coded_err(mut vm, "ERR_UNKNOWN_ENCODING", "Unknown encoding: ${shown}", "TypeError") ?? SLOT_UNDEF
+}
+
+priv fn ns_invalid_arg_type(mut vm: Vm, name: str, expected: str, actual: Slot) -> Slot needs { Js } {
+    let desc = error_describe(mut vm, actual) ?? return SLOT_UNDEF
+    ns_coded_err(mut vm, "ERR_INVALID_ARG_TYPE", "The \"${name}\" argument must be ${expected}. Received ${desc}", "TypeError") ?? SLOT_UNDEF
+}
+
+priv fn ns_throw_invalid_arg_type(mut vm: Vm, name: str, expected: str, actual: Slot) -> Slot needs { Js } {
+    let e = ns_invalid_arg_type(mut vm, name, expected, actual)
+    if !val_is_undef(e) { vm_throw(mut vm, e) }
+    SLOT_UNDEF
+}
+
+priv fn ns_both_errors(mut vm: Vm, inner: Slot, outer: Slot) -> Slot needs { Js } {
+    if !ops_truthy(vm, inner) || !ops_truthy(vm, outer) || ops_strict_eq(vm, inner, outer) {
+        return if ops_truthy(vm, inner) { inner } else { outer }
+    }
+    let errs = js_get(mut vm, inner, "errors") ?? return inner
+    if bi_arr_is_array(vm, errs) {
+        let _ = js_call_method(mut vm, errs, "push", [outer])
+        return inner
+    }
+    let agg_ctor = js_get(mut vm, val_obj(vm.global_obj), "AggregateError") ?? return outer
+    let msg = js_get(mut vm, outer, "message") ?? js_text(mut vm, "")
+    let both = vm_construct(mut vm, agg_ctor, [js_array(mut vm, [outer, inner]), msg]) ?? return outer
+    vm_hold(mut vm, both)
+    let code = js_get(mut vm, outer, "code") ?? SLOT_UNDEF
+    let _ = js_set(mut vm, both, "code", code)
+    both
+}
+
+priv fn ns_only_once(mut vm: Vm, fn_slot: Slot) -> Slot {
+    let st = js_object(mut vm)
+    lib_put(mut vm, st, "called", SLOT_FALSE)
+    js_closure(mut vm, "", ns_data(NS_ONLY_ONCE, 0), [val_obj(st), fn_slot], 0u8)
+}
+
+priv fn ns_arr_len(vm: Vm, arr: Slot) -> u64 {
+    if !val_is_obj(arr) || vm_obj_kind(vm, val_as_id(arr)) != KIND_ARRAY { return 0 }
+    vm.heap.arrays[vm.heap.objs[val_as_id(arr)].payload.to_u64()].len()
+}
+
+priv fn ns_arr_push(mut vm: Vm, arr: Slot, val: Slot) {
+    if !val_is_obj(arr) || vm_obj_kind(vm, val_as_id(arr)) != KIND_ARRAY { return }
+    vm.heap.arrays[vm.heap.objs[val_as_id(arr)].payload.to_u64()].push(val)
+}
+
+priv fn ns_arr_get(vm: Vm, arr: Slot, idx: u64) -> Slot {
+    if !val_is_obj(arr) || vm_obj_kind(vm, val_as_id(arr)) != KIND_ARRAY { return SLOT_UNDEF }
+    let at = vm.heap.objs[val_as_id(arr)].payload.to_u64()
+    if idx < vm.heap.arrays[at].len() { vm.heap.arrays[at][idx] } else { SLOT_UNDEF }
+}
+
+priv fn ns_arr_shift(mut vm: Vm, arr: Slot) -> Slot {
+    if !val_is_obj(arr) || vm_obj_kind(vm, val_as_id(arr)) != KIND_ARRAY { return SLOT_UNDEF }
+    let at = vm.heap.objs[val_as_id(arr)].payload.to_u64()
+    if vm.heap.arrays[at].is_empty() { return SLOT_UNDEF }
+    let out = vm.heap.arrays[at][0]
+    let _ = (try vm.heap.arrays[at].remove(0)).ok()
+    out
+}
+
+priv fn ns_call_err_to_slot(mut vm: Vm, err: Slot) -> Slot needs { Js } {
+    if !val_is_undef(err) { vm_throw(mut vm, err) }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// Module open & dispatch
+// ---------------------------------------------------------------------------
+
+priv fn lib_node_streams_open(mut vm: Vm, given: Slot) -> Slot needs { Js } {
+    let existing = js_kept(mut vm, "ns:exports")
+    if val_is_obj(existing) { return existing }
+    js_keep(mut vm, "ns:given", given)
+    js_keep(mut vm, "ns:nextTick", js_get(mut vm, given, "nextTick") ?? return SLOT_UNDEF)
+    js_keep(mut vm, "ns:Buffer", js_get(mut vm, given, "Buffer") ?? return SLOT_UNDEF)
+    js_keep(mut vm, "ns:StringDecoder", js_get(mut vm, given, "StringDecoder") ?? return SLOT_UNDEF)
+    js_keep(mut vm, "ns:bytesHwm", val_int(65536))
+    js_keep(mut vm, "ns:objectsHwm", val_int(16))
+
+    for (k, d, is_for) in [
+        ("destroyedMark", "nodejs.stream.destroyed", true),
+        ("webClosed", "nodejs.webstream.isClosedPromise", true),
+        ("constructed", "constructed", false),
+        ("destroyLater", "destroyLater", false),
+        ("writableMark", "WritableState", false),
+        ("heldCallback", "heldCallback", false),
+        ("opSkip", "skip", false),
+        ("opEnd", "end", false),
+    ] {
+        let sym = if is_for { emit_sym_for(mut vm, d) } else { emit_sym_new(mut vm, d) }
+        js_keep(mut vm, "ns:${k}", sym)
+    }
+
+    let out = js_object(mut vm)
+    let nop_fn = ns_fn(mut vm, "nop", NS_NOP, 0, 0u8)
+    lib_put(mut vm, out, "nop", nop_fn)
+    js_keep(mut vm, "ns:nop", nop_fn)
+    lib_put(mut vm, out, "AbortError", js_kept(mut vm, "class ${CLASS_ABORT_ERROR}"))
+    for (name, op, detail, len) in [
+        ("onlyOnce", NS_ONLY_ONCE, 1i64, 1u8),
+        ("getDefaultHighWaterMark", NS_GET_DEFAULT_HWM, 0, 1u8),
+        ("setDefaultHighWaterMark", NS_SET_DEFAULT_HWM, 0, 2u8),
+        ("highWaterMarkOf", NS_HWM_OF, 0, 4u8),
+        ("isReadableNode", NS_IS_READABLE_NODE, 0, 2u8),
+        ("isWritableNode", NS_IS_WRITABLE_NODE, 0, 1u8),
+        ("isDuplexNode", NS_IS_DUPLEX_NODE, 0, 1u8),
+        ("isNodeStream", NS_IS_NODE_STREAM, 0, 1u8),
+        ("isReadableStream", NS_IS_READABLE_STREAM, 0, 1u8),
+        ("isWritableStream", NS_IS_WRITABLE_STREAM, 0, 1u8),
+        ("isTransformStream", NS_IS_TRANSFORM_STREAM, 0, 1u8),
+        ("isWebStream", NS_IS_WEB_STREAM, 0, 1u8),
+        ("isIterable", NS_IS_ITERABLE, 0, 2u8),
+        ("isDestroyed", NS_IS_DESTROYED, 0, 1u8),
+        ("isReadableFinished", NS_IS_READABLE_FIN, 0, 2u8),
+        ("isWritableFinished", NS_IS_WRITABLE_FIN, 0, 2u8),
+        ("isReadable", NS_IS_READABLE, 0, 1u8),
+        ("isWritable", NS_IS_WRITABLE, 0, 1u8),
+        ("isClosed", NS_IS_CLOSED, 0, 1u8),
+        ("willEmitClose", NS_WILL_EMIT_CLOSE, 0, 1u8),
+        ("erroredWith", NS_ERRORED_WITH, 0, 1u8),
+        ("isDisturbed", NS_IS_DISTURBED, 0, 1u8),
+        ("isErrored", NS_IS_ERRORED, 0, 1u8),
+        ("destroy", NS_DESTROY, 0, 2u8),
+        ("undestroy", NS_UNDESTROY, 0, 0u8),
+        ("errorOrDestroy", NS_ERROR_OR_DESTROY, 0, 3u8),
+        ("construct", NS_CONSTRUCT, 0, 2u8),
+        ("destroyer", NS_DESTROYER, 0, 2u8),
+        ("bothErrors", NS_BOTH_ERRORS, 0, 2u8),
+        ("setWebConverters", NS_SET_WEB, 0, 1u8),
+        ("prematureClose", NS_ERR_HELPER, 0, 0u8),
+        ("streamDestroyed", NS_ERR_HELPER, 1, 1u8),
+        ("multipleCallback", NS_ERR_HELPER, 2, 0u8),
+        ("nullValues", NS_ERR_HELPER, 3, 0u8),
+        ("invalidReturn", NS_ERR_HELPER, 4, 2u8),
+        ("validateSignal", NS_VALIDATE_SIGNAL, 0, 2u8),
+    ] { lib_put(mut vm, out, name, ns_fn(mut vm, name, op, detail, len)) }
+
+    nr_install(mut vm, out)
+    nw_install(mut vm, out)
+    nd_install(mut vm, out)
+    nf_install(mut vm, out)
+    np_install(mut vm, out)
+    no_install(mut vm, out)
+
+    js_keep(mut vm, "ns:exports", val_obj(out))
+    val_obj(out)
+}
+
+priv fn lib_node_streams(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if op >= 50 && op < 110 { return lib_nr(mut vm, op, detail, this_val, args, is_new) }
+    if op >= 110 && op < 160 { return lib_nw(mut vm, op, detail, this_val, args, is_new) }
+    if op >= 160 && op < 200 { return lib_nd(mut vm, op, detail, this_val, args, is_new) }
+    if op >= 200 && op < 220 { return lib_nf(mut vm, op, detail, this_val, args) }
+    if op >= 220 && op < 240 { return lib_np(mut vm, op, detail, this_val, args) }
+    if op >= 240 { return lib_no(mut vm, op, detail, this_val, args) }
+    lib_ns_state(mut vm, op, detail, this_val, args)
+}
+
+priv fn lib_ns_state(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let a0 = bi_core_arg(args, 0)
+    let a1 = bi_core_arg(args, 1)
+    let a2 = bi_core_arg(args, 2)
+    if op == NS_NOP { return SLOT_UNDEF }
+    if op == NS_ONLY_ONCE {
+        if detail == 1 { return ns_only_once(mut vm, a0) }
+        let st = a0
+        let fn_slot = a1
+        if ops_truthy(vm, ns_get(mut vm, st, "called") ?? return SLOT_UNDEF) { return SLOT_UNDEF }
+        if !ns_set(mut vm, st, "called", SLOT_TRUE) { return SLOT_UNDEF }
+        return emit_fast_call(mut vm, fn_slot, this_val, args, 2) ?? SLOT_UNDEF
+    }
+    if op == NS_GET_DEFAULT_HWM { return ns_get_default_hwm(mut vm, ops_truthy(vm, a0)) }
+    if op == NS_SET_DEFAULT_HWM { return ns_set_default_hwm(mut vm, ops_truthy(vm, a0), a1) }
+    if op == NS_HWM_OF { return ns_hwm_of(mut vm, ops_truthy(vm, a0), a1, lib_text(vm, a2), ops_truthy(vm, bi_core_arg(args, 3))) ?? SLOT_UNDEF }
+    if op == NS_IS_READABLE_NODE { return val_bool(ns_is_readable_node(mut vm, a0, ops_truthy(vm, a1))) }
+    if op == NS_IS_WRITABLE_NODE { return val_bool(ns_is_writable_node(mut vm, a0)) }
+    if op == NS_IS_DUPLEX_NODE { return val_bool(ns_is_duplex_node(mut vm, a0)) }
+    if op == NS_IS_NODE_STREAM { return val_bool(ns_is_node_stream(mut vm, a0)) }
+    if op == NS_IS_READABLE_STREAM { return val_bool(ns_is_readable_web(mut vm, a0)) }
+    if op == NS_IS_WRITABLE_STREAM { return val_bool(ns_is_writable_web(mut vm, a0)) }
+    if op == NS_IS_TRANSFORM_STREAM { return val_bool(ns_is_transform_web(mut vm, a0)) }
+    if op == NS_IS_WEB_STREAM { return val_bool(ns_is_web_stream(mut vm, a0)) }
+    if op == NS_IS_ITERABLE { return val_bool(ns_is_iterable(mut vm, a0, if val_is_str(a1) { lib_text(vm, a1) } else { "" })) }
+    if op == NS_IS_DESTROYED { return ns_is_destroyed(mut vm, a0) }
+    if op == NS_IS_READABLE_FIN { return ns_is_readable_finished(mut vm, a0, if val_is_undef(a1) { true } else { ops_truthy(vm, a1) }) }
+    if op == NS_IS_WRITABLE_FIN { return ns_is_writable_finished(mut vm, a0, if val_is_undef(a1) { true } else { ops_truthy(vm, a1) }) }
+    if op == NS_IS_READABLE { return ns_is_readable(mut vm, a0) }
+    if op == NS_IS_WRITABLE { return ns_is_writable(mut vm, a0) }
+    if op == NS_IS_CLOSED { return ns_is_closed(mut vm, a0) }
+    if op == NS_WILL_EMIT_CLOSE { return val_bool(ns_will_emit_close(mut vm, a0)) }
+    if op == NS_ERRORED_WITH { return ns_errored_with(mut vm, a0) }
+    if op == NS_IS_DISTURBED { return val_bool(ns_is_disturbed(mut vm, a0)) }
+    if op == NS_IS_ERRORED { return val_bool(ns_is_errored(mut vm, a0)) }
+    if op == NS_DESTROY { return ns_destroy(mut vm, this_val, a0, a1) }
+    if op == NS_UNDESTROY { return ns_undestroy(mut vm, this_val) }
+    if op == NS_ERROR_OR_DESTROY { ns_error_or_destroy(mut vm, a0, a1, ops_truthy(vm, a2)); return SLOT_UNDEF }
+    if op == NS_CONSTRUCT { ns_construct(mut vm, a0, a1); return SLOT_UNDEF }
+    if op == NS_DESTROYER { ns_destroyer(mut vm, a0, a1); return SLOT_UNDEF }
+    if op == NS_DESTROY_CB { return ns_destroy_cb(mut vm, args) }
+    if op == NS_DESTROY_LATER_CB { ns_run_destroy(mut vm, a0, ns_both_errors(mut vm, bi_core_arg(args, 3), a1), a2); return SLOT_UNDEF }
+    if op == NS_DESTROY_TICK_CB { return ns_destroy_tick_cb(mut vm, a0, a1) }
+    if op == NS_CONSTRUCT_TICK_CB { return ns_construct_tick_cb(mut vm, a0, a1) }
+    if op == NS_CONSTRUCT_DONE_CB { return ns_construct_done_cb(mut vm, a0, a1) }
+    if op == NS_CONSTRUCT_ON_CB { return ns_construct_on_cb(mut vm, a0, a1, a2) }
+    if op == NS_DESTROYER_TICK_CB { return ns_destroyer_tick_cb(mut vm, a0, a1) }
+    if op == NS_BOTH_ERRORS { return ns_both_errors(mut vm, a0, a1) }
+    if op == NS_SET_WEB { js_keep(mut vm, "ns:web", a0); return SLOT_UNDEF }
+    if op == NS_ERR_HELPER {
+        return match detail {
+            0 => ns_premature_close(mut vm)
+            1 => ns_stream_destroyed(mut vm, lib_text(vm, a0))
+            2 => ns_multiple_cb(mut vm)
+            3 => ns_null_values(mut vm)
+            _ => ns_invalid_return(mut vm, lib_text(vm, a0), lib_text(vm, a1))
+        }
+    }
+    if op == NS_EMIT_ERROR_CB { ns_emit_error(mut vm, a0, a1); return SLOT_UNDEF }
+    if op == NS_VALIDATE_SIGNAL { let _ = nf_validate_signal(mut vm, a0, lib_text(vm, a1)); return SLOT_UNDEF }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// Predicates
+// ---------------------------------------------------------------------------
+
+priv fn ns_is_readable_node(mut vm: Vm, val: Slot, strict: bool) -> bool needs { Js } {
+    if !ns_has_method(mut vm, val, "pipe") || !ns_has_method(mut vm, val, "on") { return false }
+    if strict && !(ns_has_method(mut vm, val, "pause") && ns_has_method(mut vm, val, "resume")) { return false }
+    let w = ns_get(mut vm, val, "_writableState") ?? return false
+    if !ops_truthy(vm, w) { return true }
+    let r = ns_get(mut vm, val, "_readableState") ?? return false
+    if val_is_undef(r) { return false }
+    let readable = ns_get(mut vm, r, "readable") ?? return false
+    readable != SLOT_FALSE
+}
+
+priv fn ns_is_writable_node(mut vm: Vm, val: Slot) -> bool needs { Js } {
+    if !ns_has_method(mut vm, val, "write") || !ns_has_method(mut vm, val, "on") { return false }
+    let r = ns_get(mut vm, val, "_readableState") ?? return false
+    if !ops_truthy(vm, r) { return true }
+    let w = ns_get(mut vm, val, "_writableState") ?? return false
+    if val_is_undef(w) { return false }
+    let writable = ns_get(mut vm, w, "writable") ?? return false
+    writable != SLOT_FALSE
+}
+
+priv fn ns_is_duplex_node(mut vm: Vm, val: Slot) -> bool needs { Js } {
+    if !ns_has_method(mut vm, val, "pipe") || !ns_has_method(mut vm, val, "on") || !ns_has_method(mut vm, val, "write") { return false }
+    let r = ns_get(mut vm, val, "_readableState") ?? return false
+    !val_is_undef(r)
+}
+
+priv fn ns_is_node_stream(mut vm: Vm, val: Slot) -> bool needs { Js } {
+    if !ops_truthy(vm, val) { return false }
+    let r = ns_get(mut vm, val, "_readableState") ?? return false
+    if ops_truthy(vm, r) { return true }
+    let w = ns_get(mut vm, val, "_writableState") ?? return false
+    if ops_truthy(vm, w) { return true }
+    ns_has_method(mut vm, val, "on") && (ns_has_method(mut vm, val, "write") || ns_has_method(mut vm, val, "pipe"))
+}
+
+priv fn ns_is_readable_web(mut vm: Vm, val: Slot) -> bool needs { Js } {
+    !ns_is_node_stream(mut vm, val) && ns_has_method(mut vm, val, "pipeThrough") && ns_has_method(mut vm, val, "getReader") && ns_has_method(mut vm, val, "cancel")
+}
+
+priv fn ns_is_writable_web(mut vm: Vm, val: Slot) -> bool needs { Js } {
+    !ns_is_node_stream(mut vm, val) && ns_has_method(mut vm, val, "getWriter") && ns_has_method(mut vm, val, "abort")
+}
+
+priv fn ns_is_transform_web(mut vm: Vm, val: Slot) -> bool needs { Js } {
+    if !ops_truthy(vm, val) || ns_is_node_stream(mut vm, val) { return false }
+    let r = ns_get(mut vm, val, "readable") ?? return false
+    let w = ns_get(mut vm, val, "writable") ?? return false
+    (val_is_obj(r) || val_is_null(r)) && (val_is_obj(w) || val_is_null(w))
+}
+
+priv fn ns_is_web_stream(mut vm: Vm, val: Slot) -> bool needs { Js } {
+    ns_is_readable_web(mut vm, val) || ns_is_writable_web(mut vm, val) || ns_is_transform_web(mut vm, val)
+}
+
+priv fn ns_is_iterable(mut vm: Vm, val: Slot, kind: str) -> bool needs { Js } {
+    if kind != "sync" && ns_has_sym_method(mut vm, val, SYM_ASYNC_ITERATOR) { return true }
+    if kind != "async" && ns_has_sym_method(mut vm, val, SYM_ITERATOR) { return true }
+    false
+}
+
+priv fn ns_is_destroyed(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+    if !ns_is_node_stream(mut vm, stream) { return SLOT_NULL }
+    let w = ns_get(mut vm, stream, "_writableState") ?? return SLOT_NULL
+    let st = if !val_is_nullish(w) { w } else { ns_get(mut vm, stream, "_readableState") ?? return SLOT_NULL }
+    if ops_truthy(vm, ns_get(mut vm, stream, "destroyed") ?? SLOT_FALSE) { return SLOT_TRUE }
+    let mark = ns_sym(mut vm, "destroyedMark")
+    if ops_truthy(vm, ns_get_sym(mut vm, stream, mark) ?? SLOT_FALSE) { return SLOT_TRUE }
+    val_bool(!val_is_nullish(st) && ops_truthy(vm, ns_get(mut vm, st, "destroyed") ?? SLOT_FALSE))
+}
+
+priv fn ns_is_readable_finished(mut vm: Vm, stream: Slot, strict: bool) -> Slot needs { Js } {
+    if !ns_is_readable_node(mut vm, stream, false) { return SLOT_NULL }
+    let r = ns_get(mut vm, stream, "_readableState") ?? return SLOT_NULL
+    if val_is_nullish(r) { return SLOT_NULL }
+    if ops_truthy(vm, ns_get(mut vm, r, "errored") ?? SLOT_NULL) { return SLOT_FALSE }
+    let ee = ns_get(mut vm, r, "endEmitted") ?? return SLOT_NULL
+    if !val_is_bool(ee) { return SLOT_NULL }
+    if ee == SLOT_TRUE { return SLOT_TRUE }
+    if strict { return SLOT_FALSE }
+    let ended = ops_truthy(vm, ns_get(mut vm, r, "ended") ?? SLOT_FALSE)
+    let len = ns_num(mut vm, r, "length") ?? 1.0
+    val_bool(ended && len == 0.0)
+}
+
+priv fn ns_is_writable_ended(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+    if (ns_get(mut vm, stream, "writableEnded") ?? SLOT_FALSE) == SLOT_TRUE { return SLOT_TRUE }
+    let w = ns_get(mut vm, stream, "_writableState") ?? return SLOT_NULL
+    if val_is_nullish(w) { return SLOT_NULL }
+    if ops_truthy(vm, ns_get(mut vm, w, "errored") ?? SLOT_NULL) { return SLOT_FALSE }
+    let ended = ns_get(mut vm, w, "ended") ?? return SLOT_NULL
+    if val_is_bool(ended) { ended } else { SLOT_NULL }
+}
+
+priv fn ns_is_writable_finished(mut vm: Vm, stream: Slot, strict: bool) -> Slot needs { Js } {
+    if !ns_is_writable_node(mut vm, stream) { return SLOT_NULL }
+    if (ns_get(mut vm, stream, "writableFinished") ?? SLOT_FALSE) == SLOT_TRUE { return SLOT_TRUE }
+    let w = ns_get(mut vm, stream, "_writableState") ?? return SLOT_NULL
+    if val_is_nullish(w) { return SLOT_NULL }
+    if ops_truthy(vm, ns_get(mut vm, w, "errored") ?? SLOT_NULL) { return SLOT_FALSE }
+    let fin = ns_get(mut vm, w, "finished") ?? return SLOT_NULL
+    if !val_is_bool(fin) { return SLOT_NULL }
+    if fin == SLOT_TRUE { return SLOT_TRUE }
+    if strict { return SLOT_FALSE }
+    let ended = ops_truthy(vm, ns_get(mut vm, w, "ended") ?? SLOT_FALSE)
+    let len = ns_num(mut vm, w, "length") ?? 1.0
+    val_bool(ended && len == 0.0)
+}
+
+priv fn ns_is_readable(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+    if val_is_nullish(stream) { return SLOT_NULL }
+    let r = ns_get(mut vm, stream, "readable") ?? return SLOT_NULL
+    if !val_is_bool(r) { return SLOT_NULL }
+    if ns_is_destroyed(mut vm, stream) == SLOT_TRUE { return SLOT_FALSE }
+    val_bool(ns_is_readable_node(mut vm, stream, false) && r == SLOT_TRUE && ns_is_readable_finished(mut vm, stream, true) != SLOT_TRUE)
+}
+
+priv fn ns_is_writable(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+    if val_is_nullish(stream) { return SLOT_NULL }
+    let w = ns_get(mut vm, stream, "writable") ?? return SLOT_NULL
+    if !val_is_bool(w) { return SLOT_NULL }
+    if ns_is_destroyed(mut vm, stream) == SLOT_TRUE { return SLOT_FALSE }
+    val_bool(ns_is_writable_node(mut vm, stream) && w == SLOT_TRUE && ns_is_writable_ended(mut vm, stream) != SLOT_TRUE)
+}
+
+priv fn ns_is_finished(mut vm: Vm, stream: Slot) -> bool needs { Js } {
+    ns_is_destroyed(mut vm, stream) == SLOT_TRUE || !(ns_is_readable(mut vm, stream) == SLOT_TRUE || ns_is_writable(mut vm, stream) == SLOT_TRUE)
+}
+
+priv fn ns_is_closed(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+    let c = ns_get(mut vm, stream, "closed") ?? return SLOT_NULL
+    if val_is_bool(c) { return c }
+    let w = ns_get(mut vm, stream, "_writableState") ?? return SLOT_NULL
+    let r = ns_get(mut vm, stream, "_readableState") ?? return SLOT_NULL
+    let wc = if !val_is_nullish(w) { ns_get(mut vm, w, "closed") ?? SLOT_UNDEF } else { SLOT_UNDEF }
+    let rc = if !val_is_nullish(r) { ns_get(mut vm, r, "closed") ?? SLOT_UNDEF } else { SLOT_UNDEF }
+    if !val_is_bool(wc) && !val_is_bool(rc) { return SLOT_NULL }
+    val_bool(wc == SLOT_TRUE || rc == SLOT_TRUE)
+}
+
+priv fn ns_will_emit_close(mut vm: Vm, stream: Slot) -> bool needs { Js } {
+    let w = ns_get(mut vm, stream, "_writableState") ?? return false
+    let st = if !val_is_nullish(w) { w } else { ns_get(mut vm, stream, "_readableState") ?? return false }
+    if val_is_nullish(st) { return false }
+    ops_truthy(vm, ns_get(mut vm, st, "autoDestroy") ?? SLOT_FALSE)
+        && ops_truthy(vm, ns_get(mut vm, st, "emitClose") ?? SLOT_FALSE)
+        && (ns_get(mut vm, st, "closed") ?? SLOT_UNDEF) == SLOT_FALSE
+}
+
+priv fn ns_errored_with(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+    let w = ns_get(mut vm, stream, "_writableState") ?? return SLOT_NULL
+    if !val_is_nullish(w) {
+        let e = ns_get(mut vm, w, "errored") ?? SLOT_NULL
+        if ops_truthy(vm, e) { return e }
+    }
+    let r = ns_get(mut vm, stream, "_readableState") ?? return SLOT_NULL
+    if !val_is_nullish(r) {
+        let e = ns_get(mut vm, r, "errored") ?? SLOT_NULL
+        if ops_truthy(vm, e) { return e }
+    }
+    SLOT_NULL
+}
+
+priv fn ns_is_disturbed(mut vm: Vm, stream: Slot) -> bool needs { Js } {
+    if val_is_nullish(stream) { return false }
+    ops_truthy(vm, ns_get(mut vm, stream, "readableDidRead") ?? SLOT_FALSE)
+        || ops_truthy(vm, ns_get(mut vm, stream, "readableAborted") ?? SLOT_FALSE)
+}
+
+priv fn ns_is_errored(mut vm: Vm, stream: Slot) -> bool needs { Js } {
+    if !ns_is_node_stream(mut vm, stream) { return false }
+    let r = ns_get(mut vm, stream, "_readableState") ?? return false
+    let w = ns_get(mut vm, stream, "_writableState") ?? return false
+    (!val_is_nullish(r) && ops_truthy(vm, ns_get(mut vm, r, "errorEmitted") ?? SLOT_FALSE))
+        || (!val_is_nullish(w) && ops_truthy(vm, ns_get(mut vm, w, "errorEmitted") ?? SLOT_FALSE))
+        || ops_truthy(vm, ns_errored_with(mut vm, stream))
+}
+
+// ---------------------------------------------------------------------------
+// High-water marks
+// ---------------------------------------------------------------------------
+
+priv fn ns_get_default_hwm(mut vm: Vm, object_mode: bool) -> Slot {
+    js_kept(mut vm, if object_mode { "ns:objectsHwm" } else { "ns:bytesHwm" })
+}
+
+priv fn ns_set_default_hwm(mut vm: Vm, object_mode: bool, value: Slot) -> Slot needs { Js } {
+    if !val_is_num(value) || !is_whole(value) || val_as_num(value) < 0.0 {
+        let msg = "The value of \"value\" is out of range. It must be a non-negative integer. Received ${js_to_text(mut vm, value) ?? return SLOT_UNDEF}"
+        let err = ns_coded_err(mut vm, "ERR_OUT_OF_RANGE", msg, "RangeError") ?? return SLOT_UNDEF
+        vm_throw(mut vm, err)
+        return SLOT_UNDEF
+    }
+    js_keep(mut vm, if object_mode { "ns:objectsHwm" } else { "ns:bytesHwm" }, value)
+    SLOT_UNDEF
+}
+
+priv fn ns_hwm_of(mut vm: Vm, object_mode: bool, options: Slot, name: str, is_duplex: bool) -> Option<Slot> needs { Js } {
+    let given = if !val_is_nullish(options) { js_get(mut vm, options, "highWaterMark") ?? return .None } else { SLOT_UNDEF }
+    if val_is_nullish(given) && is_duplex && !val_is_nullish(options) {
+        given = js_get(mut vm, options, name) ?? return .None
+    }
+    if val_is_nullish(given) { return .Some(ns_get_default_hwm(mut vm, object_mode)) }
+    if !val_is_num(given) || !is_whole(given) || val_as_num(given) < 0.0 {
+        let prop = if is_duplex { name } else { "highWaterMark" }
+        let msg = "The property 'options.${prop}' is invalid. Received ${js_to_text(mut vm, given) ?? return .None}"
+        let err = ns_coded_err(mut vm, "ERR_INVALID_ARG_VALUE", msg, "TypeError") ?? return .None
+        vm_throw(mut vm, err)
+        return .None
+    }
+    .Some(given)
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle: destroy, undestroy, errorOrDestroy, construct, destroyer
+// ---------------------------------------------------------------------------
+
+priv fn ns_keep_error(mut vm: Vm, error: Slot, w: Slot, r: Slot) needs { Js } {
+    if !ops_truthy(vm, error) { return }
+    if !val_is_nullish(w) && !ops_truthy(vm, ns_get(mut vm, w, "errored") ?? SLOT_NULL) {
+        let _ = ns_set(mut vm, w, "errored", error)
+    }
+    if !val_is_nullish(r) && !ops_truthy(vm, ns_get(mut vm, r, "errored") ?? SLOT_NULL) {
+        let _ = ns_set(mut vm, r, "errored", error)
+    }
+}
+
+priv fn ns_emit_error(mut vm: Vm, stream: Slot, error: Slot) needs { Js } {
+    let r = ns_get(mut vm, stream, "_readableState") ?? return
+    let w = ns_get(mut vm, stream, "_writableState") ?? return
+    if (!val_is_nullish(w) && ops_truthy(vm, ns_get(mut vm, w, "errorEmitted") ?? SLOT_FALSE))
+        || (!val_is_nullish(r) && ops_truthy(vm, ns_get(mut vm, r, "errorEmitted") ?? SLOT_FALSE)) { return }
+    if !val_is_nullish(w) { let _ = ns_set(mut vm, w, "errorEmitted", SLOT_TRUE) }
+    if !val_is_nullish(r) { let _ = ns_set(mut vm, r, "errorEmitted", SLOT_TRUE) }
+    let _ = js_call_method(mut vm, stream, "emit", [js_text(mut vm, "error"), error])
+}
+
+priv fn ns_emit_close(mut vm: Vm, stream: Slot) needs { Js } {
+    let r = ns_get(mut vm, stream, "_readableState") ?? return
+    let w = ns_get(mut vm, stream, "_writableState") ?? return
+    if !val_is_nullish(w) { let _ = ns_set(mut vm, w, "closeEmitted", SLOT_TRUE) }
+    if !val_is_nullish(r) { let _ = ns_set(mut vm, r, "closeEmitted", SLOT_TRUE) }
+    let emit_w = !val_is_nullish(w) && ops_truthy(vm, ns_get(mut vm, w, "emitClose") ?? SLOT_FALSE)
+    let emit_r = !val_is_nullish(r) && ops_truthy(vm, ns_get(mut vm, r, "emitClose") ?? SLOT_FALSE)
+    if emit_w || emit_r { let _ = js_call_method(mut vm, stream, "emit", [js_text(mut vm, "close")]) }
+}
+
+priv fn ns_run_destroy(mut vm: Vm, stream: Slot, error: Slot, callback: Slot) needs { Js } {
+    let st = js_object(mut vm)
+    lib_put(mut vm, st, "called", SLOT_FALSE)
+    let on_destroy = js_closure(mut vm, "", ns_data(NS_DESTROY_CB, 0), [val_obj(st), stream, callback], 1u8)
+    let err_arg = if ops_truthy(vm, error) { error } else { SLOT_NULL }
+    if js_call_method(mut vm, stream, "_destroy", [err_arg, on_destroy]) is .None {
+        let e = js_catch(mut vm) ?? return
+        let _ = js_call(mut vm, on_destroy, SLOT_UNDEF, [e])
+    }
+}
+
+priv fn ns_destroy_cb(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let st = bi_core_arg(args, 0)
+    let stream = bi_core_arg(args, 1)
+    let callback = bi_core_arg(args, 2)
+    let failure = bi_core_arg(args, 3)
+    if ops_truthy(vm, ns_get(mut vm, st, "called") ?? return SLOT_UNDEF) { return SLOT_UNDEF }
+    let _ = ns_set(mut vm, st, "called", SLOT_TRUE)
+    let r = ns_get(mut vm, stream, "_readableState") ?? return SLOT_UNDEF
+    let w = ns_get(mut vm, stream, "_writableState") ?? return SLOT_UNDEF
+    ns_keep_error(mut vm, failure, w, r)
+    if !val_is_nullish(w) { let _ = ns_set(mut vm, w, "closed", SLOT_TRUE) }
+    if !val_is_nullish(r) { let _ = ns_set(mut vm, r, "closed", SLOT_TRUE) }
+    if js_is_function(vm, callback) { let _ = js_call(mut vm, callback, SLOT_UNDEF, [failure]) }
+    let tick_fn = js_closure(mut vm, "", ns_data(NS_DESTROY_TICK_CB, 0), [stream, failure], 0u8)
+    let _ = ns_next_tick(mut vm, tick_fn, [])
+    SLOT_UNDEF
+}
+
+priv fn ns_destroy_tick_cb(mut vm: Vm, stream: Slot, failure: Slot) -> Slot needs { Js } {
+    let thrown: Option<Slot> = .None
+    if ops_truthy(vm, failure) {
+        ns_emit_error(mut vm, stream, failure)
+        thrown = js_catch(mut vm)
+    }
+    ns_emit_close(mut vm, stream)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if thrown is .Some(e) { vm_throw(mut vm, e) }
+    SLOT_UNDEF
+}
+
+priv fn ns_destroy(mut vm: Vm, this_val: Slot, error: Slot, callback: Slot) -> Slot needs { Js } {
+    let r = ns_get(mut vm, this_val, "_readableState") ?? return SLOT_UNDEF
+    let w = ns_get(mut vm, this_val, "_writableState") ?? return SLOT_UNDEF
+    let already = (!val_is_nullish(w) && ops_truthy(vm, ns_get(mut vm, w, "destroyed") ?? SLOT_FALSE))
+        || (!val_is_nullish(r) && ops_truthy(vm, ns_get(mut vm, r, "destroyed") ?? SLOT_FALSE))
+    if already {
+        if js_is_function(vm, callback) { let _ = js_call(mut vm, callback, SLOT_UNDEF, []) }
+        return this_val
+    }
+    ns_keep_error(mut vm, error, w, r)
+    if !val_is_nullish(w) { let _ = ns_set(mut vm, w, "destroyed", SLOT_TRUE) }
+    if !val_is_nullish(r) { let _ = ns_set(mut vm, r, "destroyed", SLOT_TRUE) }
+    let st = if !val_is_nullish(w) { w } else { r }
+    if !val_is_nullish(st) && !ops_truthy(vm, ns_get(mut vm, st, "constructed") ?? SLOT_TRUE) {
+        let cb = js_closure(mut vm, "", ns_data(NS_DESTROY_LATER_CB, 0), [this_val, error, callback], 1u8)
+        let _ = js_call_method(mut vm, this_val, "once", [ns_sym(mut vm, "destroyLater"), cb])
+    } else {
+        ns_run_destroy(mut vm, this_val, error, callback)
+    }
+    this_val
+}
+
+priv fn ns_undestroy(mut vm: Vm, this_val: Slot) -> Slot needs { Js } {
+    let r = ns_get(mut vm, this_val, "_readableState") ?? return SLOT_UNDEF
+    let w = ns_get(mut vm, this_val, "_writableState") ?? return SLOT_UNDEF
+    for st in [r, w] {
+        if val_is_nullish(st) { continue }
+        for (k, v) in [("constructed", SLOT_TRUE), ("closed", SLOT_FALSE), ("closeEmitted", SLOT_FALSE), ("destroyed", SLOT_FALSE), ("errored", SLOT_NULL), ("errorEmitted", SLOT_FALSE)] {
+            let _ = ns_set(mut vm, st, k, v)
+        }
+    }
+    if !val_is_nullish(r) {
+        let over = val_bool((ns_get(mut vm, r, "readable") ?? SLOT_UNDEF) == SLOT_FALSE)
+        let _ = ns_set(mut vm, r, "reading", SLOT_FALSE)
+        let _ = ns_set(mut vm, r, "ended", over)
+        let _ = ns_set(mut vm, r, "endEmitted", over)
+    }
+    if !val_is_nullish(w) {
+        let over = val_bool((ns_get(mut vm, w, "writable") ?? SLOT_UNDEF) == SLOT_FALSE)
+        for (k, v) in [("finalCalled", SLOT_FALSE), ("prefinished", SLOT_FALSE), ("ended", over), ("ending", over), ("finished", over)] {
+            let _ = ns_set(mut vm, w, k, v)
+        }
+    }
+    SLOT_UNDEF
+}
+
+priv fn ns_error_or_destroy(mut vm: Vm, stream: Slot, error: Slot, sync: bool) needs { Js } {
+    let r = ns_get(mut vm, stream, "_readableState") ?? return
+    let w = ns_get(mut vm, stream, "_writableState") ?? return
+    if (!val_is_nullish(w) && ops_truthy(vm, ns_get(mut vm, w, "destroyed") ?? SLOT_FALSE))
+        || (!val_is_nullish(r) && ops_truthy(vm, ns_get(mut vm, r, "destroyed") ?? SLOT_FALSE)) { return }
+    let auto = (!val_is_nullish(r) && ops_truthy(vm, ns_get(mut vm, r, "autoDestroy") ?? SLOT_FALSE))
+        || (!val_is_nullish(w) && ops_truthy(vm, ns_get(mut vm, w, "autoDestroy") ?? SLOT_FALSE))
+    if auto {
+        let _ = js_call_method(mut vm, stream, "destroy", [error])
+    } else if ops_truthy(vm, error) {
+        ns_keep_error(mut vm, error, w, r)
+        if sync { let _ = ns_next_tick(mut vm, ns_fn(mut vm, "", NS_EMIT_ERROR_CB, 0, 2u8), [stream, error]) }
+        else { ns_emit_error(mut vm, stream, error) }
+    }
+}
+
+priv fn ns_construct(mut vm: Vm, stream: Slot, then: Slot) needs { Js } {
+    let r = ns_get(mut vm, stream, "_readableState") ?? return
+    let w = ns_get(mut vm, stream, "_writableState") ?? return
+    if !val_is_nullish(r) { let _ = ns_set(mut vm, r, "constructed", SLOT_FALSE) }
+    if !val_is_nullish(w) { let _ = ns_set(mut vm, w, "constructed", SLOT_FALSE) }
+    let _ = js_call_method(mut vm, stream, "once", [ns_sym(mut vm, "constructed"), then])
+    let st = js_object(mut vm)
+    lib_put(mut vm, st, "called", SLOT_FALSE)
+    let on_construct = js_closure(mut vm, "", ns_data(NS_CONSTRUCT_ON_CB, 0), [val_obj(st), stream], 1u8)
+    let tick_cb = js_closure(mut vm, "", ns_data(NS_CONSTRUCT_TICK_CB, 0), [stream, on_construct], 0u8)
+    let _ = ns_next_tick(mut vm, tick_cb, [])
+}
+
+priv fn ns_construct_tick_cb(mut vm: Vm, stream: Slot, on_construct: Slot) -> Slot needs { Js } {
+    let done = js_closure(mut vm, "", ns_data(NS_CONSTRUCT_DONE_CB, 0), [on_construct], 1u8)
+    if js_call_method(mut vm, stream, "_construct", [done]) is .None {
+        let e = js_catch(mut vm) ?? return SLOT_UNDEF
+        let _ = ns_next_tick(mut vm, on_construct, [e])
+    }
+    SLOT_UNDEF
+}
+
+priv fn ns_construct_done_cb(mut vm: Vm, on_construct: Slot, err: Slot) -> Slot needs { Js } {
+    let _ = ns_next_tick(mut vm, on_construct, [err])
+    SLOT_UNDEF
+}
+
+priv fn ns_construct_on_cb(mut vm: Vm, st: Slot, stream: Slot, error: Slot) -> Slot needs { Js } {
+    if ops_truthy(vm, ns_get(mut vm, st, "called") ?? return SLOT_UNDEF) {
+        let why = if ops_truthy(vm, error) { error } else { ns_multiple_cb(mut vm) }
+        ns_error_or_destroy(mut vm, stream, why, false)
+        return SLOT_UNDEF
+    }
+    let _ = ns_set(mut vm, st, "called", SLOT_TRUE)
+    let r = ns_get(mut vm, stream, "_readableState") ?? return SLOT_UNDEF
+    let w = ns_get(mut vm, stream, "_writableState") ?? return SLOT_UNDEF
+    if !val_is_nullish(r) { let _ = ns_set(mut vm, r, "constructed", SLOT_TRUE) }
+    if !val_is_nullish(w) { let _ = ns_set(mut vm, w, "constructed", SLOT_TRUE) }
+    let target = if !val_is_nullish(w) { w } else { r }
+    if !val_is_nullish(target) && ops_truthy(vm, ns_get(mut vm, target, "destroyed") ?? SLOT_FALSE) {
+        let _ = js_call_method(mut vm, stream, "emit", [ns_sym(mut vm, "destroyLater"), error])
+    } else if ops_truthy(vm, error) {
+        ns_error_or_destroy(mut vm, stream, error, true)
+    } else {
+        let _ = js_call_method(mut vm, stream, "emit", [ns_sym(mut vm, "constructed")])
+    }
+    SLOT_UNDEF
+}
+
+priv fn ns_destroyer(mut vm: Vm, stream: Slot, error: Slot) needs { Js } {
+    if !ops_truthy(vm, stream) || ns_is_destroyed(mut vm, stream) == SLOT_TRUE { return }
+    let why = if ops_truthy(vm, error) {
+        error
+    } else if ns_is_node_stream(mut vm, stream) && !ns_is_finished(mut vm, stream) {
+        ns_new_abort_error(mut vm, SLOT_UNDEF)
+    } else { SLOT_UNDEF }
+    if ns_has_method(mut vm, stream, "destroy") {
+        let _ = js_call_method(mut vm, stream, "destroy", [why])
+    } else if ns_has_method(mut vm, stream, "close") {
+        let _ = js_call_method(mut vm, stream, "close", [])
+    } else {
+        let cb = js_closure(mut vm, "", ns_data(NS_DESTROYER_TICK_CB, 0), [stream, why], 0u8)
+        let _ = ns_next_tick(mut vm, cb, [])
+    }
+    if !ops_truthy(vm, ns_get(mut vm, stream, "destroyed") ?? SLOT_FALSE) {
+        let _ = ns_set_sym(mut vm, stream, ns_sym(mut vm, "destroyedMark"), SLOT_TRUE)
+    }
+}
+
+priv fn ns_destroyer_tick_cb(mut vm: Vm, stream: Slot, why: Slot) -> Slot needs { Js } {
+    if ops_truthy(vm, why) { let _ = js_call_method(mut vm, stream, "emit", [js_text(mut vm, "error"), why]) }
+    let _ = js_call_method(mut vm, stream, "emit", [js_text(mut vm, "close")])
+    SLOT_UNDEF
+}

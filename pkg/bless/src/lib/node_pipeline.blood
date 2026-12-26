@@ -1,0 +1,713 @@
+/// `runPipeline`, `pipeline`, `pipelinePromise` and `compose` of `node:stream`,
+/// in Blood (ops 220..239). Async pumps use `js_then` with `js_closure`.
+namespace ps
+
+priv const NP_RUN: i64 = 220
+priv const NP_PIPELINE: i64 = 221
+priv const NP_PIPELINE_PROM: i64 = 222
+priv const NP_COMPOSE: i64 = 223
+priv const NP_CB: i64 = 224
+priv const NP_PIPE_CB: i64 = 225
+priv const NP_PUMP_CB: i64 = 226
+priv const NP_COMPOSE_CB: i64 = 227
+priv const NP_PROM_CB: i64 = 228
+priv const NP_TAIL_PROM_CB: i64 = 229
+
+priv fn np_install(mut vm: Vm, out: u32) {
+    lib_put(mut vm, out, "runPipeline", ns_fn(mut vm, "runPipeline", NP_RUN, 0, 3u8))
+    lib_put(mut vm, out, "pipeline", ns_fn(mut vm, "pipeline", NP_PIPELINE, 0, 0u8))
+    lib_put(mut vm, out, "pipelinePromise", ns_fn(mut vm, "pipelinePromise", NP_PIPELINE_PROM, 0, 0u8))
+    lib_put(mut vm, out, "compose", ns_fn(mut vm, "compose", NP_COMPOSE, 0, 0u8))
+}
+
+priv fn lib_np(mut vm: Vm, op: i64, detail: i64, _this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    if op == NP_RUN { return np_run_pipeline(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1), bi_core_arg(args, 2)) }
+    if op == NP_PIPELINE { return np_pipeline(mut vm, args) }
+    if op == NP_PIPELINE_PROM { return np_pipeline_promise(mut vm, args) }
+    if op == NP_COMPOSE { return np_compose(mut vm, args) }
+    if op == NP_CB { return np_cb(mut vm, detail, args) }
+    if op == NP_PIPE_CB { return np_pipe_cb(mut vm, detail, args) }
+    if op == NP_PUMP_CB { return np_pump_cb(mut vm, detail, args) }
+    if op == NP_COMPOSE_CB { return np_compose_cb(mut vm, detail, args) }
+    if op == NP_PROM_CB {
+        let pid = val_as_id(bi_core_arg(args, 0))
+        let err = bi_core_arg(args, 1)
+        let val = bi_core_arg(args, 2)
+        if ops_truthy(vm, err) { prom_reject(mut vm, pid, err) } else { prom_resolve(mut vm, pid, val) }
+        return SLOT_UNDEF
+    }
+    if op == NP_TAIL_PROM_CB { return np_tail_prom_cb(mut vm, detail, args) }
+    SLOT_UNDEF
+}
+
+priv fn np_as_iterable(mut vm: Vm, value: Slot) -> Option<Slot> needs { Js } {
+    if ns_is_iterable(mut vm, value, "") { return .Some(value) }
+    if ns_is_readable_node(mut vm, value, false) { return .Some(nr_iterate(mut vm, value, SLOT_UNDEF)) }
+    let _ = ns_throw_invalid_arg_type(mut vm, "val", "an instance of Readable, Iterable, or AsyncIterable", value)
+    .None
+}
+
+priv fn np_pump_to_node(mut vm: Vm, from: Slot, to: Slot, finish: Slot, end: bool) needs { Js } {
+    let is_async = ns_is_iterable(mut vm, from, "async")
+    let iter = if is_async {
+        let m = js_get_key(mut vm, from, SYM_ASYNC_ITERATOR, true) ?? return
+        js_call(mut vm, m, from, []) ?? return
+    } else {
+        let m = js_get_key(mut vm, from, SYM_ITERATOR, true) ?? return
+        js_call(mut vm, m, from, []) ?? return
+    }
+    let pst = js_object(mut vm)
+    let ps = val_obj(pst)
+    lib_put(mut vm, pst, "iter", iter)
+    lib_put(mut vm, pst, "to", to)
+    lib_put(mut vm, pst, "finish", finish)
+    lib_put(mut vm, pst, "end", val_bool(end))
+    lib_put(mut vm, pst, "isAsync", val_bool(is_async))
+    lib_put(mut vm, pst, "error", SLOT_NULL)
+    lib_put(mut vm, pst, "wake", SLOT_NULL)
+    lib_put(mut vm, pst, "done", SLOT_FALSE)
+    let resume = js_closure(mut vm, "", ns_data(NP_PUMP_CB, 0), [ps], 1u8)
+    lib_put(mut vm, pst, "resume", resume)
+    let _ = js_call_method(mut vm, to, "on", [js_text(mut vm, "drain"), resume])
+    let fin_opts = js_object(mut vm)
+    lib_put(mut vm, fin_opts, "readable", SLOT_FALSE)
+    let cleanup = nf_finished(mut vm, to, val_obj(fin_opts), resume)
+    lib_put(mut vm, pst, "cleanup", cleanup)
+    if ops_truthy(vm, ns_get(mut vm, to, "writableNeedDrain") ?? SLOT_FALSE) {
+        let _ = ns_set(mut vm, ps, "wake", js_closure(mut vm, "", ns_data(NP_PUMP_CB, 1), [ps], 1u8))
+        return
+    }
+    let _ = np_pump_node_step(mut vm, ps)
+}
+
+priv fn np_pump_node_done(mut vm: Vm, ps: Slot, err: Slot) needs { Js } {
+    if ops_truthy(vm, ns_get(mut vm, ps, "done") ?? SLOT_FALSE) { return }
+    let _ = ns_set(mut vm, ps, "done", SLOT_TRUE)
+    let cleanup = ns_get(mut vm, ps, "cleanup") ?? SLOT_UNDEF
+    if js_is_function(vm, cleanup) { let _ = js_call(mut vm, cleanup, SLOT_UNDEF, []) }
+    let to = ns_get(mut vm, ps, "to") ?? SLOT_UNDEF
+    let _ = js_call_method(mut vm, to, "off", [js_text(mut vm, "drain"), ns_get(mut vm, ps, "resume") ?? SLOT_UNDEF])
+    let finish = ns_get(mut vm, ps, "finish") ?? SLOT_UNDEF
+    let prev = ns_get(mut vm, ps, "error") ?? SLOT_NULL
+    if ops_truthy(vm, err) {
+        let out = if ops_truthy(vm, prev) && !ops_strict_eq(vm, prev, err) { ns_both_errors(mut vm, prev, err) } else { err }
+        let _ = js_call(mut vm, finish, SLOT_UNDEF, [out])
+    } else {
+        let _ = js_call(mut vm, finish, SLOT_UNDEF, [])
+    }
+}
+
+priv fn np_pump_node_step(mut vm: Vm, ps: Slot) -> Slot needs { Js } {
+    let iter = ns_get(mut vm, ps, "iter") ?? return SLOT_UNDEF
+    let to = ns_get(mut vm, ps, "to") ?? return SLOT_UNDEF
+    let is_async = ops_truthy(vm, ns_get(mut vm, ps, "isAsync") ?? SLOT_FALSE)
+    while true {
+        let step = js_call_method(mut vm, iter, "next", [])
+        if step is .None { np_pump_node_done(mut vm, ps, js_catch(mut vm) ?? SLOT_UNDEF); return SLOT_UNDEF }
+        let sv = step ?? return SLOT_UNDEF
+        if is_async || prom_is_promise(vm, sv) {
+            let _ = js_then(mut vm, sv, js_closure(mut vm, "", ns_data(NP_PUMP_CB, 2), [ps], 1u8), js_closure(mut vm, "", ns_data(NP_PUMP_CB, 3), [ps], 1u8))
+            return SLOT_UNDEF
+        }
+        if ops_truthy(vm, js_get(mut vm, sv, "done") ?? SLOT_FALSE) {
+            if ops_truthy(vm, ns_get(mut vm, ps, "end") ?? SLOT_FALSE) {
+                let _ = js_call_method(mut vm, to, "end", [])
+                let _ = ns_set(mut vm, ps, "wake", js_closure(mut vm, "", ns_data(NP_PUMP_CB, 4), [ps], 1u8))
+            } else { np_pump_node_done(mut vm, ps, SLOT_NULL) }
+            return SLOT_UNDEF
+        }
+        let chunk = js_get(mut vm, sv, "value") ?? SLOT_UNDEF
+        let ok = js_call_method(mut vm, to, "write", [chunk])
+        if ok is .None { np_pump_node_done(mut vm, ps, js_catch(mut vm) ?? SLOT_UNDEF); return SLOT_UNDEF }
+        if ok is .Some(v) && v == SLOT_FALSE {
+            let err = ns_get(mut vm, ps, "error") ?? SLOT_NULL
+            if ops_truthy(vm, err) { np_pump_node_done(mut vm, ps, err); return SLOT_UNDEF }
+            let _ = ns_set(mut vm, ps, "wake", js_closure(mut vm, "", ns_data(NP_PUMP_CB, 1), [ps], 1u8))
+            return SLOT_UNDEF
+        }
+    }
+    SLOT_UNDEF
+}
+
+priv fn np_pump_cb(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let ps = bi_core_arg(args, 0)
+    if detail == 0 {
+        let failure = bi_core_arg(args, 1)
+        if ops_truthy(vm, failure) { let _ = ns_set(mut vm, ps, "error", failure) }
+        let wake = ns_get(mut vm, ps, "wake") ?? SLOT_NULL
+        let _ = ns_set(mut vm, ps, "wake", SLOT_NULL)
+        if js_is_function(vm, wake) { let _ = js_call(mut vm, wake, SLOT_UNDEF, [failure]) }
+        return SLOT_UNDEF
+    }
+    if detail == 1 {
+        let failure = bi_core_arg(args, 1)
+        if ops_truthy(vm, failure) { np_pump_node_done(mut vm, ps, failure); return SLOT_UNDEF }
+        return np_pump_node_step(mut vm, ps)
+    }
+    if detail == 2 {
+        let sv = bi_core_arg(args, 1)
+        let to = ns_get(mut vm, ps, "to") ?? return SLOT_UNDEF
+        if ops_truthy(vm, js_get(mut vm, sv, "done") ?? SLOT_FALSE) {
+            if ops_truthy(vm, ns_get(mut vm, ps, "end") ?? SLOT_FALSE) {
+                let _ = js_call_method(mut vm, to, "end", [])
+                let err = ns_get(mut vm, ps, "error") ?? SLOT_NULL
+                if ops_truthy(vm, err) { np_pump_node_done(mut vm, ps, err) }
+                else { let _ = ns_set(mut vm, ps, "wake", js_closure(mut vm, "", ns_data(NP_PUMP_CB, 4), [ps], 1u8)) }
+            } else { np_pump_node_done(mut vm, ps, SLOT_NULL) }
+            return SLOT_UNDEF
+        }
+        let chunk = js_get(mut vm, sv, "value") ?? SLOT_UNDEF
+        let ok = js_call_method(mut vm, to, "write", [chunk])
+        if ok is .None { np_pump_node_done(mut vm, ps, js_catch(mut vm) ?? SLOT_UNDEF); return SLOT_UNDEF }
+        if ok is .Some(v) && v == SLOT_FALSE {
+            let err = ns_get(mut vm, ps, "error") ?? SLOT_NULL
+            if ops_truthy(vm, err) { np_pump_node_done(mut vm, ps, err); return SLOT_UNDEF }
+            let _ = ns_set(mut vm, ps, "wake", js_closure(mut vm, "", ns_data(NP_PUMP_CB, 1), [ps], 1u8))
+            return SLOT_UNDEF
+        }
+        return np_pump_node_step(mut vm, ps)
+    }
+    if detail == 3 || detail == 4 { np_pump_node_done(mut vm, ps, bi_core_arg(args, 1)); return SLOT_UNDEF }
+    if detail == 5 { return np_pump_web_next(mut vm, ps) }
+    if detail == 6 {
+        let sv = bi_core_arg(args, 1)
+        let writer = ns_get(mut vm, ps, "writer") ?? return SLOT_UNDEF
+        if ops_truthy(vm, js_get(mut vm, sv, "done") ?? SLOT_FALSE) {
+            if ops_truthy(vm, ns_get(mut vm, ps, "end") ?? SLOT_FALSE) {
+                let p = js_call_method(mut vm, writer, "close", []) ?? return SLOT_UNDEF
+                let _ = js_then(mut vm, p, js_closure(mut vm, "", ns_data(NP_PUMP_CB, 8), [ps], 0u8), js_closure(mut vm, "", ns_data(NP_PUMP_CB, 7), [ps], 1u8))
+            } else { let _ = js_call(mut vm, ns_get(mut vm, ps, "finish") ?? SLOT_UNDEF, SLOT_UNDEF, []) }
+            return SLOT_UNDEF
+        }
+        let wp = js_call_method(mut vm, writer, "write", [js_get(mut vm, sv, "value") ?? SLOT_UNDEF])
+        if wp is .Some(w) { let _ = js_then(mut vm, w, js_kept(mut vm, "ns:nop"), js_kept(mut vm, "ns:nop")) }
+        let ready = js_get(mut vm, writer, "ready") ?? return SLOT_UNDEF
+        let _ = js_then(mut vm, ready, js_closure(mut vm, "", ns_data(NP_PUMP_CB, 5), [ps], 0u8), js_closure(mut vm, "", ns_data(NP_PUMP_CB, 7), [ps], 1u8))
+        return SLOT_UNDEF
+    }
+    if detail == 7 {
+        let err = bi_core_arg(args, 1)
+        let writer = ns_get(mut vm, ps, "writer") ?? return SLOT_UNDEF
+        let finish = ns_get(mut vm, ps, "finish") ?? SLOT_UNDEF
+        let ap = js_call_method(mut vm, writer, "abort", [err])
+        if ap is .Some(a) {
+            let _ = js_then(mut vm, a, js_closure(mut vm, "", ns_data(NP_PUMP_CB, 9), [finish, err], 0u8), js_closure(mut vm, "", ns_data(NP_PUMP_CB, 10), [finish], 1u8))
+        } else { let _ = js_call(mut vm, finish, SLOT_UNDEF, [js_catch(mut vm) ?? err]) }
+        return SLOT_UNDEF
+    }
+    if detail == 8 { let _ = js_call(mut vm, ns_get(mut vm, ps, "finish") ?? SLOT_UNDEF, SLOT_UNDEF, []); return SLOT_UNDEF }
+    if detail == 9 { let _ = js_call(mut vm, bi_core_arg(args, 0), SLOT_UNDEF, [bi_core_arg(args, 1)]); return SLOT_UNDEF }
+    let _ = js_call(mut vm, bi_core_arg(args, 0), SLOT_UNDEF, [bi_core_arg(args, 1)])
+    SLOT_UNDEF
+}
+
+priv fn np_pump_to_web(mut vm: Vm, from: Slot, to: Slot, finish: Slot, end: bool) needs { Js } {
+    let target = if ns_is_transform_web(mut vm, to) { js_get(mut vm, to, "writable") ?? return } else { to }
+    let writer = js_call_method(mut vm, target, "getWriter", []) ?? return
+    let is_async = ns_is_iterable(mut vm, from, "async")
+    let iter = if is_async {
+        let m = js_get_key(mut vm, from, SYM_ASYNC_ITERATOR, true) ?? return
+        js_call(mut vm, m, from, []) ?? return
+    } else {
+        let m = js_get_key(mut vm, from, SYM_ITERATOR, true) ?? return
+        js_call(mut vm, m, from, []) ?? return
+    }
+    let pst = js_object(mut vm)
+    let ps = val_obj(pst)
+    lib_put(mut vm, pst, "iter", iter)
+    lib_put(mut vm, pst, "writer", writer)
+    lib_put(mut vm, pst, "finish", finish)
+    lib_put(mut vm, pst, "end", val_bool(end))
+    lib_put(mut vm, pst, "isAsync", val_bool(is_async))
+    let ready = js_get(mut vm, writer, "ready") ?? return
+    let _ = js_then(mut vm, ready, js_closure(mut vm, "", ns_data(NP_PUMP_CB, 5), [ps], 0u8), js_closure(mut vm, "", ns_data(NP_PUMP_CB, 7), [ps], 1u8))
+}
+
+priv fn np_pump_web_next(mut vm: Vm, ps: Slot) -> Slot needs { Js } {
+    let iter = ns_get(mut vm, ps, "iter") ?? return SLOT_UNDEF
+    let step = js_call_method(mut vm, iter, "next", [])
+    if step is .None { return np_pump_cb(mut vm, 7, [ps, js_catch(mut vm) ?? SLOT_UNDEF]) }
+    let _ = js_then(mut vm, step ?? return SLOT_UNDEF, js_closure(mut vm, "", ns_data(NP_PUMP_CB, 6), [ps], 1u8), js_closure(mut vm, "", ns_data(NP_PUMP_CB, 7), [ps], 1u8))
+    SLOT_UNDEF
+}
+
+priv fn np_pipe(mut vm: Vm, from: Slot, to: Slot, finish: Slot, on_error: Slot, end: bool) -> Slot needs { Js } {
+    let pst = js_object(mut vm)
+    lib_put(mut vm, pst, "from", from)
+    lib_put(mut vm, pst, "to", to)
+    lib_put(mut vm, pst, "finish", finish)
+    lib_put(mut vm, pst, "onError", on_error)
+    lib_put(mut vm, pst, "ended", SLOT_FALSE)
+    let ps = val_obj(pst)
+    let _ = js_call_method(mut vm, to, "on", [js_text(mut vm, "close"), js_closure(mut vm, "", ns_data(NP_PIPE_CB, 0), [ps], 0u8)])
+    let opts = js_object(mut vm)
+    lib_put(mut vm, opts, "end", SLOT_FALSE)
+    let _ = js_call_method(mut vm, from, "pipe", [to, val_obj(opts)])
+    if end {
+        let on_end = js_closure(mut vm, "", ns_data(NP_PIPE_CB, 1), [ps], 0u8)
+        if ns_is_readable_finished(mut vm, from, true) == SLOT_TRUE { let _ = ns_next_tick(mut vm, on_end, []) }
+        else { let _ = js_call_method(mut vm, from, "once", [js_text(mut vm, "end"), on_end]) }
+    } else {
+        let _ = js_call(mut vm, finish, SLOT_UNDEF, [])
+    }
+    let rf_opts = js_object(mut vm)
+    lib_put(mut vm, rf_opts, "readable", SLOT_TRUE)
+    lib_put(mut vm, rf_opts, "writable", SLOT_FALSE)
+    let _ = nf_finished(mut vm, from, val_obj(rf_opts), js_closure(mut vm, "", ns_data(NP_PIPE_CB, 2), [ps], 1u8))
+    let wf_opts = js_object(mut vm)
+    lib_put(mut vm, wf_opts, "readable", SLOT_FALSE)
+    lib_put(mut vm, wf_opts, "writable", SLOT_TRUE)
+    nf_finished(mut vm, to, val_obj(wf_opts), finish)
+}
+
+priv fn np_pipe_cb(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let ps = bi_core_arg(args, 0)
+    if detail == 0 {
+        if !ops_truthy(vm, ns_get(mut vm, ps, "ended") ?? SLOT_FALSE) {
+            let _ = js_call(mut vm, ns_get(mut vm, ps, "onError") ?? return SLOT_UNDEF, SLOT_UNDEF, [ns_premature_close(mut vm)])
+        }
+        return SLOT_UNDEF
+    }
+    if detail == 1 {
+        let _ = ns_set(mut vm, ps, "ended", SLOT_TRUE)
+        let _ = js_call_method(mut vm, ns_get(mut vm, ps, "to") ?? SLOT_UNDEF, "end", [])
+        return SLOT_UNDEF
+    }
+    let err = bi_core_arg(args, 1)
+    let from = ns_get(mut vm, ps, "from") ?? return SLOT_UNDEF
+    let finish = ns_get(mut vm, ps, "finish") ?? return SLOT_UNDEF
+    let code = if ops_truthy(vm, err) { js_get(mut vm, err, "code") ?? SLOT_UNDEF } else { SLOT_UNDEF }
+    let r = ns_get(mut vm, from, "_readableState") ?? SLOT_UNDEF
+    if val_is_str(code) && lib_text(vm, code) == "ERR_STREAM_PREMATURE_CLOSE" && !val_is_nullish(r)
+        && ops_truthy(vm, ns_get(mut vm, r, "ended") ?? SLOT_FALSE)
+        && !ops_truthy(vm, ns_get(mut vm, r, "errored") ?? SLOT_NULL)
+        && !ops_truthy(vm, ns_get(mut vm, r, "errorEmitted") ?? SLOT_FALSE) {
+        let _ = js_call_method(mut vm, from, "once", [js_text(mut vm, "end"), finish])
+        let _ = js_call_method(mut vm, from, "once", [js_text(mut vm, "error"), finish])
+    } else {
+        let _ = js_call(mut vm, finish, SLOT_UNDEF, [err])
+    }
+    SLOT_UNDEF
+}
+
+priv fn np_run_pipeline(mut vm: Vm, given: Slot, callback: Slot, options: Slot) -> Slot needs { Js } {
+    let streams = if ns_arr_len(vm, given) == 1 && bi_arr_is_array(vm, ns_arr_get(vm, given, 0)) { ns_arr_get(vm, given, 0) } else { given }
+    let count = ns_arr_len(vm, streams)
+    if count < 2 { let _ = lib_fail(mut vm, "ERR_MISSING_ARGS", [js_text(mut vm, "streams")]); return SLOT_UNDEF }
+    let outer = if !val_is_nullish(options) { js_get(mut vm, options, "signal") ?? SLOT_UNDEF } else { SLOT_UNDEF }
+    if !nf_validate_signal(mut vm, outer, "options.signal") { return SLOT_UNDEF }
+    let inner = vm_construct(mut vm, js_get(mut vm, val_obj(vm.global_obj), "AbortController") ?? return SLOT_UNDEF, []) ?? return SLOT_UNDEF
+    let signal = js_get(mut vm, inner, "signal") ?? return SLOT_UNDEF
+    let st = js_object(mut vm)
+    let ss = val_obj(st)
+    lib_put(mut vm, st, "callback", callback)
+    lib_put(mut vm, st, "inner", inner)
+    lib_put(mut vm, st, "outer", outer)
+    lib_put(mut vm, st, "destroys", js_array(mut vm, []))
+    lib_put(mut vm, st, "lastCleanups", js_array(mut vm, []))
+    lib_put(mut vm, st, "error", SLOT_UNDEF)
+    lib_put(mut vm, st, "value", SLOT_UNDEF)
+    lib_put(mut vm, st, "running", val_int(0))
+    lib_put(mut vm, st, "listening", SLOT_NULL)
+    let finish = js_closure(mut vm, "", ns_data(NP_CB, 0), [ss], 1u8)
+    let only_error = js_closure(mut vm, "", ns_data(NP_CB, 1), [ss], 1u8)
+    let abort_fn = js_closure(mut vm, "", ns_data(NP_CB, 2), [ss], 0u8)
+    if ops_truthy(vm, outer) {
+        let disp = emitter_add_abort(mut vm, outer, abort_fn)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        lib_put(mut vm, st, "listening", disp)
+    }
+    let opt_end = if !val_is_nullish(options) { (js_get(mut vm, options, "end") ?? SLOT_UNDEF) != SLOT_FALSE } else { true }
+    let result = SLOT_UNDEF
+    for i in 0..count {
+        let stream = ns_arr_get(vm, streams, i)
+        let is_last = i == count - 1
+        let end = !is_last || opt_end
+        if ns_is_node_stream(mut vm, stream) {
+            if !is_last {
+                let next = ns_arr_get(vm, streams, i + 1)
+                if ns_is_node_stream(mut vm, next) && (ops_truthy(vm, ns_get(mut vm, next, "closed") ?? SLOT_FALSE) || ops_truthy(vm, ns_get(mut vm, next, "destroyed") ?? SLOT_FALSE)) {
+                    vm_throw(mut vm, ns_coded_err(mut vm, "ERR_STREAM_UNABLE_TO_PIPE", "Cannot pipe to a closed or destroyed stream", "Error") ?? SLOT_UNDEF)
+                    return SLOT_UNDEF
+                }
+            }
+            if end { np_include(mut vm, ss, stream, !is_last, i > 0, is_last) }
+            let on_err = js_closure(mut vm, "", ns_data(NP_CB, 3), [only_error], 1u8)
+            let _ = js_call_method(mut vm, stream, "on", [js_text(mut vm, "error"), on_err])
+            if is_last && ns_is_readable(mut vm, stream) == SLOT_TRUE {
+                ns_arr_push(mut vm, ns_get(mut vm, ss, "lastCleanups") ?? SLOT_UNDEF, js_closure(mut vm, "", ns_data(NP_CB, 4), [stream, on_err], 0u8))
+            }
+        }
+        result = np_run_stage(mut vm, ss, stream, result, i, is_last, end, signal, finish, only_error) ?? return SLOT_UNDEF
+    }
+    if ops_truthy(vm, outer) && ops_truthy(vm, ns_get(mut vm, outer, "aborted") ?? SLOT_FALSE) {
+        let _ = ns_next_tick(mut vm, abort_fn, [])
+    }
+    result
+}
+
+priv fn np_run_stage(mut vm: Vm, ss: Slot, stream: Slot, prev: Slot, i: u64, is_last: bool, end: bool, signal: Slot, finish: Slot, only_error: Slot) -> Option<Slot> needs { Js } {
+    if i == 0 {
+        if js_is_function(vm, stream) {
+            let ctx = js_object(mut vm)
+            lib_put(mut vm, ctx, "signal", signal)
+            let got = js_call(mut vm, stream, SLOT_UNDEF, [val_obj(ctx)]) ?? return .None
+            if !ns_is_iterable(mut vm, got, "") {
+                vm_throw(mut vm, ns_invalid_return(mut vm, "Iterable, AsyncIterable or Stream", "source"))
+                return .None
+            }
+            return .Some(got)
+        }
+        if ns_is_iterable(mut vm, stream, "") || ns_is_readable_node(mut vm, stream, false) || ns_is_transform_web(mut vm, stream) { return .Some(stream) }
+        return .Some(nd_duplex_from(mut vm, stream, "body"))
+    }
+    if js_is_function(vm, stream) {
+        let src = if ns_is_transform_web(mut vm, prev) { js_get(mut vm, prev, "readable") ?? return .None } else { prev }
+        let it = np_as_iterable(mut vm, src) ?? return .None
+        let ctx = js_object(mut vm)
+        lib_put(mut vm, ctx, "signal", signal)
+        let got = js_call(mut vm, stream, SLOT_UNDEF, [it, val_obj(ctx)]) ?? return .None
+        if !is_last {
+            if !ns_is_iterable(mut vm, got, "async") {
+                vm_throw(mut vm, ns_invalid_return(mut vm, "AsyncIterable", "transform[${i - 1}]"))
+                return .None
+            }
+            return .Some(got)
+        }
+        let opts = js_object(mut vm)
+        lib_put(mut vm, opts, "objectMode", SLOT_TRUE)
+        let out = vm_construct(mut vm, js_kept(mut vm, "ns:passThroughCtor"), [val_obj(opts)]) ?? return .None
+        np_include(mut vm, ss, out, false, true, true)
+        let run = (ns_num(mut vm, ss, "running") ?? 0.0) + 1.0
+        if ops_truthy(vm, got) && ns_has_method(mut vm, got, "then") {
+            let _ = ns_set(mut vm, ss, "running", val_num(run))
+            let ok = js_closure(mut vm, "", ns_data(NP_TAIL_PROM_CB, 0), [ss, out, val_bool(end), finish], 1u8)
+            let fail = js_closure(mut vm, "", ns_data(NP_TAIL_PROM_CB, 1), [out, finish], 1u8)
+            let _ = js_then(mut vm, got, ok, fail)
+        } else if ns_is_iterable(mut vm, got, "async") {
+            let _ = ns_set(mut vm, ss, "running", val_num(run))
+            np_pump_to_node(mut vm, got, out, finish, end)
+        } else if ns_is_readable_web(mut vm, got) || ns_is_transform_web(mut vm, got) {
+            let _ = ns_set(mut vm, ss, "running", val_num(run))
+            let src2 = if ns_is_transform_web(mut vm, got) { js_get(mut vm, got, "readable") ?? return .None } else { got }
+            np_pump_to_node(mut vm, src2, out, finish, end)
+        } else {
+            vm_throw(mut vm, ns_invalid_return(mut vm, "AsyncIterable or Promise", "destination"))
+            return .None
+        }
+        return .Some(out)
+    }
+    if ns_is_node_stream(mut vm, stream) {
+        if ns_is_readable_node(mut vm, prev, false) {
+            let _ = ns_set(mut vm, ss, "running", val_num((ns_num(mut vm, ss, "running") ?? 0.0) + 2.0))
+            let cleanup = np_pipe(mut vm, prev, stream, finish, only_error, end)
+            if is_last && ns_is_readable(mut vm, stream) == SLOT_TRUE { ns_arr_push(mut vm, ns_get(mut vm, ss, "lastCleanups") ?? SLOT_UNDEF, cleanup) }
+        } else {
+            let from = if ns_is_transform_web(mut vm, prev) { js_get(mut vm, prev, "readable") ?? return .None } else { prev }
+            if !ns_is_iterable(mut vm, from, "") {
+                let _ = ns_throw_invalid_arg_type(mut vm, "val", "an instance of Readable, Iterable, AsyncIterable, ReadableStream, or TransformStream", prev)
+                return .None
+            }
+            let _ = ns_set(mut vm, ss, "running", val_num((ns_num(mut vm, ss, "running") ?? 0.0) + 1.0))
+            np_pump_to_node(mut vm, from, stream, finish, end)
+        }
+        return .Some(stream)
+    }
+    if ns_is_web_stream(mut vm, stream) {
+        let src = if ns_is_transform_web(mut vm, prev) { js_get(mut vm, prev, "readable") ?? return .None } else { prev }
+        let it = np_as_iterable(mut vm, src) ?? return .None
+        let _ = ns_set(mut vm, ss, "running", val_num((ns_num(mut vm, ss, "running") ?? 0.0) + 1.0))
+        np_pump_to_web(mut vm, it, stream, finish, end)
+        return .Some(stream)
+    }
+    .Some(nd_duplex_from(mut vm, stream, "body"))
+}
+
+priv fn np_include(mut vm: Vm, ss: Slot, stream: Slot, reading: bool, writing: bool, is_last: bool) needs { Js } {
+    let ist = js_object(mut vm)
+    lib_put(mut vm, ist, "isOver", SLOT_FALSE)
+    let is = val_obj(ist)
+    let _ = js_call_method(mut vm, stream, "on", [js_text(mut vm, "close"), js_closure(mut vm, "", ns_data(NP_CB, 5), [is], 0u8)])
+    let opts = js_object(mut vm)
+    lib_put(mut vm, opts, "readable", val_bool(reading))
+    lib_put(mut vm, opts, "writable", val_bool(writing))
+    let cleanup = nf_finished(mut vm, stream, val_obj(opts), js_closure(mut vm, "", ns_data(NP_CB, 6), [is], 1u8))
+    ns_arr_push(mut vm, ns_get(mut vm, ss, "destroys") ?? SLOT_UNDEF, js_closure(mut vm, "", ns_data(NP_CB, 7), [is, stream], 1u8))
+    if is_last && ns_is_readable(mut vm, stream) == SLOT_TRUE { ns_arr_push(mut vm, ns_get(mut vm, ss, "lastCleanups") ?? SLOT_UNDEF, cleanup) }
+}
+
+priv fn np_settle(mut vm: Vm, ss: Slot, failure: Slot, is_last: bool) needs { Js } {
+    let cur = ns_get(mut vm, ss, "error") ?? SLOT_UNDEF
+    if ops_truthy(vm, failure) {
+        let replace = !ops_truthy(vm, cur)
+        if !replace {
+            let code = js_get(mut vm, cur, "code") ?? SLOT_UNDEF
+            let name = js_get(mut vm, cur, "name") ?? SLOT_UNDEF
+            replace = (val_is_str(code) && lib_text(vm, code) == "ERR_STREAM_PREMATURE_CLOSE") || (val_is_str(name) && lib_text(vm, name) == "AbortError")
+        }
+        if replace { let _ = ns_set(mut vm, ss, "error", failure); cur = failure }
+    }
+    if !ops_truthy(vm, cur) && !is_last { return }
+    let destroys = ns_get(mut vm, ss, "destroys") ?? SLOT_UNDEF
+    while ns_arr_len(vm, destroys) > 0 {
+        let d = ns_arr_shift(mut vm, destroys)
+        let _ = js_call(mut vm, d, SLOT_UNDEF, [cur])
+    }
+    let disp = ns_get(mut vm, ss, "listening") ?? SLOT_NULL
+    if !val_is_nullish(disp) {
+        let d_fn = js_get_key(mut vm, disp, SYM_DISPOSE, true)
+        if d_fn is .Some(f) { if js_is_function(vm, f) { let _ = js_call(mut vm, f, disp, []) } }
+        let _ = ns_set(mut vm, ss, "listening", SLOT_NULL)
+    }
+    let _ = js_call_method(mut vm, ns_get(mut vm, ss, "inner") ?? SLOT_UNDEF, "abort", [])
+    if !is_last { return }
+    if !ops_truthy(vm, cur) {
+        let cleanups = ns_get(mut vm, ss, "lastCleanups") ?? SLOT_UNDEF
+        for i in 0..ns_arr_len(vm, cleanups) { let _ = js_call(mut vm, ns_arr_get(vm, cleanups, i), SLOT_UNDEF, []) }
+    }
+    let _ = ns_next_tick(mut vm, ns_get(mut vm, ss, "callback") ?? js_kept(mut vm, "ns:nop"), [cur, ns_get(mut vm, ss, "value") ?? SLOT_UNDEF])
+}
+
+priv fn np_cb(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let a0 = bi_core_arg(args, 0)
+    let a1 = bi_core_arg(args, 1)
+    if detail == 0 {
+        let next = (ns_num(mut vm, a0, "running") ?? 1.0) - 1.0
+        let _ = ns_set(mut vm, a0, "running", val_num(next))
+        np_settle(mut vm, a0, a1, next == 0.0)
+    } else if detail == 1 {
+        np_settle(mut vm, a0, a1, false)
+    } else if detail == 2 {
+        let outer = ns_get(mut vm, a0, "outer") ?? SLOT_UNDEF
+        np_settle(mut vm, a0, ns_new_abort_error(mut vm, ns_get(mut vm, outer, "reason") ?? SLOT_UNDEF), false)
+    } else if detail == 3 {
+        if ops_truthy(vm, a1) {
+            let name = js_get(mut vm, a1, "name") ?? SLOT_UNDEF
+            let code = js_get(mut vm, a1, "code") ?? SLOT_UNDEF
+            if !(val_is_str(name) && lib_text(vm, name) == "AbortError") && !(val_is_str(code) && lib_text(vm, code) == "ERR_STREAM_PREMATURE_CLOSE") {
+                let _ = js_call(mut vm, a0, SLOT_UNDEF, [a1])
+            }
+        }
+    } else if detail == 4 {
+        let _ = js_call_method(mut vm, a0, "removeListener", [js_text(mut vm, "error"), a1])
+    } else if detail == 5 {
+        let _ = ns_set(mut vm, a0, "isOver", SLOT_TRUE)
+    } else if detail == 6 {
+        let _ = ns_set(mut vm, a0, "isOver", val_bool(!ops_truthy(vm, a1)))
+    } else if !ops_truthy(vm, ns_get(mut vm, a0, "isOver") ?? SLOT_FALSE) {
+        let _ = ns_set(mut vm, a0, "isOver", SLOT_TRUE)
+        let failure = bi_core_arg(args, 2)
+        ns_destroyer(mut vm, a1, if ops_truthy(vm, failure) { failure } else { ns_stream_destroyed(mut vm, "pipe") })
+    }
+    SLOT_UNDEF
+}
+
+priv fn np_tail_prom_cb(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    if detail == 0 {
+        let ss = bi_core_arg(args, 0)
+        let out = bi_core_arg(args, 1)
+        let end = ops_truthy(vm, bi_core_arg(args, 2))
+        let finish = bi_core_arg(args, 3)
+        let got = bi_core_arg(args, 4)
+        let _ = ns_set(mut vm, ss, "value", got)
+        if !val_is_nullish(got) { let _ = js_call_method(mut vm, out, "write", [got]) }
+        if end { let _ = js_call_method(mut vm, out, "end", []) }
+        let _ = ns_next_tick(mut vm, finish, [])
+    } else {
+        let out = bi_core_arg(args, 0)
+        let finish = bi_core_arg(args, 1)
+        let failure = bi_core_arg(args, 2)
+        let _ = js_call_method(mut vm, out, "destroy", [failure])
+        let _ = ns_next_tick(mut vm, finish, [failure])
+    }
+    SLOT_UNDEF
+}
+
+priv fn np_pipeline(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    if args.is_empty() {
+        let _ = emit_check_listener(mut vm, SLOT_UNDEF)
+        return SLOT_UNDEF
+    }
+    let cb = args[args.len() - 1]
+    if !emit_check_listener(mut vm, cb) { return SLOT_UNDEF }
+    let list = args.slice(0, args.len() - 1)
+    np_run_pipeline(mut vm, js_array(mut vm, list), ns_only_once(mut vm, cb), SLOT_UNDEF)
+}
+
+priv fn np_pipeline_promise(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let pid = prom_new(mut vm)
+    let streams = args.clone()
+    let options = SLOT_UNDEF
+    if !streams.is_empty() {
+        let last = streams[streams.len() - 1]
+        let is_opts = ops_truthy(vm, last) && val_is_obj(last) && !js_is_function(vm, last) && !bi_arr_is_array(vm, last)
+            && !ns_is_node_stream(mut vm, last) && !ns_is_iterable(mut vm, last, "") && !ns_is_web_stream(mut vm, last)
+        if is_opts {
+            options = last
+            streams.truncate(streams.len() - 1)
+        }
+    }
+    let list = if streams.len() == 1 && bi_arr_is_array(vm, streams[0]) { streams[0] } else { js_array(mut vm, streams) }
+    let cb = js_closure(mut vm, "", ns_data(NP_PROM_CB, 0), [val_obj(pid)], 2u8)
+    let res = np_run_pipeline(mut vm, js_array(mut vm, streams), cb, options)
+    if vm.has_exception || vm.has_fatal { return js_rejected(mut vm) }
+    let n = ns_arr_len(vm, list)
+    if n > 0 && js_is_function(vm, ns_arr_get(vm, list, n - 1)) && ops_truthy(vm, ns_get(mut vm, res, "readable") ?? SLOT_FALSE) {
+        let _ = js_call_method(mut vm, res, "resume", [])
+    }
+    val_obj(pid)
+}
+
+priv fn np_compose(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    if args.is_empty() { let _ = lib_fail(mut vm, "ERR_MISSING_ARGS", [js_text(mut vm, "streams")]); return SLOT_UNDEF }
+    if args.len() == 1 { return nd_duplex_from(mut vm, args[0], "body") }
+    let last = args.len() - 1
+    let streams: Vec<Slot> = []
+    for i in 0..args.len() {
+        let s = args[i]
+        streams.push(if js_is_function(vm, s) && (i == 0 || i == last) { nd_duplex_from(mut vm, s, "body") } else { s })
+    }
+    for i in 0..streams.len() {
+        let s = streams[i]
+        if !ns_is_node_stream(mut vm, s) && !ns_is_web_stream(mut vm, s) { continue }
+        if i < last && !(ns_is_readable(mut vm, s) == SLOT_TRUE || ns_is_readable_web(mut vm, s) || ns_is_transform_web(mut vm, s)) {
+            vm_throw(mut vm, ns_coded_err(mut vm, "ERR_INVALID_ARG_VALUE", "The argument 'streams[${i}]' must be readable", "TypeError") ?? SLOT_UNDEF)
+            return SLOT_UNDEF
+        }
+        if i > 0 && !(ns_is_writable(mut vm, s) == SLOT_TRUE || ns_is_writable_web(mut vm, s) || ns_is_transform_web(mut vm, s)) {
+            vm_throw(mut vm, ns_coded_err(mut vm, "ERR_INVALID_ARG_VALUE", "The argument 'streams[${i}]' must be writable", "TypeError") ?? SLOT_UNDEF)
+            return SLOT_UNDEF
+        }
+    }
+    let st = js_object(mut vm)
+    let held = js_object(mut vm)
+    for k in ["drain", "finish", "close"] { lib_put(mut vm, held, k, SLOT_NULL) }
+    let ss = val_obj(st)
+    lib_put(mut vm, st, "held", val_obj(held))
+    lib_put(mut vm, st, "isOver", SLOT_FALSE)
+    let tail = np_run_pipeline(mut vm, js_array(mut vm, streams), js_closure(mut vm, "", ns_data(NP_COMPOSE_CB, 0), [ss], 1u8), SLOT_UNDEF)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let head = streams[0]
+    let writable = ns_is_writable(mut vm, head) == SLOT_TRUE || ns_is_writable_web(mut vm, head) || ns_is_transform_web(mut vm, head)
+    let readable = ns_is_readable(mut vm, tail) == SLOT_TRUE || ns_is_readable_web(mut vm, tail) || ns_is_transform_web(mut vm, tail)
+    lib_put(mut vm, st, "head", head)
+    lib_put(mut vm, st, "tail", tail)
+    lib_put(mut vm, st, "writable", val_bool(writable))
+    lib_put(mut vm, st, "readable", val_bool(readable))
+    let opts = js_object(mut vm)
+    lib_put(mut vm, opts, "writableObjectMode", val_bool(!val_is_nullish(head) && ops_truthy(vm, ns_get(mut vm, head, "writableObjectMode") ?? SLOT_FALSE)))
+    lib_put(mut vm, opts, "readableObjectMode", val_bool(!val_is_nullish(tail) && ops_truthy(vm, ns_get(mut vm, tail, "readableObjectMode") ?? SLOT_FALSE)))
+    lib_put(mut vm, opts, "writable", val_bool(writable))
+    lib_put(mut vm, opts, "readable", val_bool(readable))
+    lib_put(mut vm, opts, "destroy", js_closure(mut vm, "", ns_data(NP_COMPOSE_CB, 1), [ss], 2u8))
+    let composed = vm_construct(mut vm, js_kept(mut vm, "ns:duplexCtor"), [val_obj(opts)]) ?? return SLOT_UNDEF
+    lib_put(mut vm, st, "composed", composed)
+    if writable {
+        if ns_is_node_stream(mut vm, head) {
+            let _ = ns_set(mut vm, composed, "_write", js_closure(mut vm, "", ns_data(NP_COMPOSE_CB, 2), [ss], 3u8))
+            let _ = ns_set(mut vm, composed, "_final", js_closure(mut vm, "", ns_data(NP_COMPOSE_CB, 3), [ss], 1u8))
+            let _ = js_call_method(mut vm, head, "on", [js_text(mut vm, "drain"), js_closure(mut vm, "", ns_data(NP_COMPOSE_CB, 4), [ss], 0u8)])
+        } else {
+            let w_target = if ns_is_transform_web(mut vm, head) { js_get(mut vm, head, "writable") ?? return SLOT_UNDEF } else { head }
+            let writer = js_call_method(mut vm, w_target, "getWriter", []) ?? return SLOT_UNDEF
+            lib_put(mut vm, st, "writer", writer)
+            let _ = ns_set(mut vm, composed, "_write", js_closure(mut vm, "", ns_data(NP_COMPOSE_CB, 5), [ss], 3u8))
+            let _ = ns_set(mut vm, composed, "_final", js_closure(mut vm, "", ns_data(NP_COMPOSE_CB, 6), [ss], 1u8))
+        }
+        if ns_is_node_stream(mut vm, tail) { let _ = nf_finished(mut vm, tail, js_closure(mut vm, "", ns_data(NP_COMPOSE_CB, 7), [ss], 0u8), SLOT_UNDEF) }
+        else if !readable { let _ = nd_release(mut vm, val_obj(held), "finish", SLOT_UNDEF, false) }
+    }
+    if readable {
+        if ns_is_node_stream(mut vm, tail) {
+            let _ = ns_set(mut vm, composed, "_read", js_closure(mut vm, "", ns_data(NP_COMPOSE_CB, 8), [ss], 0u8))
+            let _ = js_call_method(mut vm, tail, "on", [js_text(mut vm, "data"), js_closure(mut vm, "", ns_data(NP_COMPOSE_CB, 9), [ss], 1u8)])
+            let _ = js_call_method(mut vm, tail, "on", [js_text(mut vm, "end"), js_closure(mut vm, "", ns_data(NP_COMPOSE_CB, 10), [ss], 0u8)])
+        } else {
+            let r_target = if ns_is_transform_web(mut vm, tail) { js_get(mut vm, tail, "readable") ?? return SLOT_UNDEF } else { tail }
+            let reader = js_call_method(mut vm, r_target, "getReader", []) ?? return SLOT_UNDEF
+            lib_put(mut vm, st, "reader", reader)
+            let _ = ns_set(mut vm, composed, "_read", js_closure(mut vm, "", ns_data(NP_COMPOSE_CB, 11), [ss], 0u8))
+        }
+    }
+    composed
+}
+
+priv fn np_compose_cb(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let ss = bi_core_arg(args, 0)
+    let held = ns_get(mut vm, ss, "held") ?? return SLOT_UNDEF
+    let composed = ns_get(mut vm, ss, "composed") ?? SLOT_UNDEF
+    let head = ns_get(mut vm, ss, "head") ?? SLOT_UNDEF
+    let tail = ns_get(mut vm, ss, "tail") ?? SLOT_UNDEF
+    if detail == 0 {
+        let _ = ns_set(mut vm, ss, "isOver", SLOT_TRUE)
+        let err = bi_core_arg(args, 1)
+        if nd_release(mut vm, held, "close", err, true) { return SLOT_UNDEF }
+        if ops_truthy(vm, err) { let _ = js_call_method(mut vm, composed, "destroy", [err]) }
+        else if !ops_truthy(vm, ns_get(mut vm, ss, "readable") ?? SLOT_FALSE) && !ops_truthy(vm, ns_get(mut vm, ss, "writable") ?? SLOT_FALSE) {
+            let _ = js_call_method(mut vm, composed, "destroy", [])
+        }
+        return SLOT_UNDEF
+    }
+    if detail == 1 {
+        let is_over = ops_truthy(vm, ns_get(mut vm, ss, "isOver") ?? SLOT_FALSE)
+        let given = bi_core_arg(args, 1)
+        let err = if !val_is_nullish(given) { given } else if is_over { SLOT_NULL } else { ns_new_abort_error(mut vm, SLOT_UNDEF) }
+        let _ = ns_set(mut vm, held, "drain", SLOT_NULL)
+        let _ = ns_set(mut vm, held, "finish", SLOT_NULL)
+        if is_over { let _ = js_call(mut vm, bi_core_arg(args, 2), SLOT_UNDEF, [err]); return SLOT_UNDEF }
+        let _ = ns_set(mut vm, held, "close", bi_core_arg(args, 2))
+        if ns_is_node_stream(mut vm, tail) { ns_destroyer(mut vm, tail, err) }
+        return SLOT_UNDEF
+    }
+    if detail == 2 {
+        let ok = js_call_method(mut vm, head, "write", [bi_core_arg(args, 1), bi_core_arg(args, 2)]) ?? return SLOT_UNDEF
+        if ops_truthy(vm, ok) { let _ = js_call(mut vm, bi_core_arg(args, 3), SLOT_UNDEF, []) }
+        else { let _ = ns_set(mut vm, held, "drain", bi_core_arg(args, 3)) }
+        return SLOT_UNDEF
+    }
+    if detail == 3 { let _ = js_call_method(mut vm, head, "end", []); let _ = ns_set(mut vm, held, "finish", bi_core_arg(args, 1)); return SLOT_UNDEF }
+    if detail == 4 { let _ = nd_release(mut vm, held, "drain", SLOT_UNDEF, false); return SLOT_UNDEF }
+    if detail == 5 || detail == 6 {
+        let writer = ns_get(mut vm, ss, "writer") ?? return SLOT_UNDEF
+        let ready = js_get(mut vm, writer, "ready") ?? return SLOT_UNDEF
+        let ok_d = if detail == 5 { 12i64 } else { 13i64 }
+        let cb = if detail == 5 { bi_core_arg(args, 3) } else { bi_core_arg(args, 1) }
+        let chunk = if detail == 5 { bi_core_arg(args, 1) } else { SLOT_UNDEF }
+        let _ = js_then(mut vm, ready, js_closure(mut vm, "", ns_data(NP_COMPOSE_CB, ok_d), [ss, chunk, cb], 0u8), cb)
+        return SLOT_UNDEF
+    }
+    if detail == 7 { let _ = nd_release(mut vm, held, "finish", SLOT_UNDEF, false); return SLOT_UNDEF }
+    if detail == 8 { let _ = js_call_method(mut vm, tail, "resume", []); return SLOT_UNDEF }
+    if detail == 9 {
+        let ok = js_call_method(mut vm, composed, "push", [bi_core_arg(args, 1)]) ?? return SLOT_UNDEF
+        if ok == SLOT_FALSE { let _ = js_call_method(mut vm, tail, "pause", []) }
+        return SLOT_UNDEF
+    }
+    if detail == 10 { let _ = js_call_method(mut vm, composed, "push", [SLOT_NULL]); return SLOT_UNDEF }
+    if detail == 11 {
+        let reader = ns_get(mut vm, ss, "reader") ?? return SLOT_UNDEF
+        let p = js_call_method(mut vm, reader, "read", []) ?? return SLOT_UNDEF
+        let _ = js_then(mut vm, p, js_closure(mut vm, "", ns_data(NP_COMPOSE_CB, 14), [ss], 1u8), js_kept(mut vm, "ns:nop"))
+        return SLOT_UNDEF
+    }
+    if detail == 12 {
+        let writer = ns_get(mut vm, ss, "writer") ?? return SLOT_UNDEF
+        let wp = js_call_method(mut vm, writer, "write", [bi_core_arg(args, 1)])
+        if wp is .Some(w) { let _ = js_then(mut vm, w, js_kept(mut vm, "ns:nop"), js_kept(mut vm, "ns:nop")) }
+        let _ = js_call(mut vm, bi_core_arg(args, 2), SLOT_UNDEF, [])
+        return SLOT_UNDEF
+    }
+    if detail == 13 {
+        let writer = ns_get(mut vm, ss, "writer") ?? return SLOT_UNDEF
+        let cp = js_call_method(mut vm, writer, "close", [])
+        if cp is .Some(c) { let _ = js_then(mut vm, c, js_kept(mut vm, "ns:nop"), js_kept(mut vm, "ns:nop")) }
+        let _ = ns_set(mut vm, held, "finish", bi_core_arg(args, 2))
+        return SLOT_UNDEF
+    }
+    let res = bi_core_arg(args, 1)
+    let done = ops_truthy(vm, js_get(mut vm, res, "done") ?? SLOT_FALSE)
+    if done { let _ = nd_release(mut vm, held, "finish", SLOT_UNDEF, false) }
+    let ok = js_call_method(mut vm, composed, "push", [if done { SLOT_NULL } else { js_get(mut vm, res, "value") ?? SLOT_UNDEF }]) ?? return SLOT_UNDEF
+    if ok == SLOT_TRUE && !done { return np_compose_cb(mut vm, 11, [ss]) }
+    SLOT_UNDEF
+}
