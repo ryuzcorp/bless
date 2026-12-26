@@ -94,6 +94,11 @@ priv struct GcState {
     str_base_len: u32
     /// Whether this collection frees names, see `gc_sweep_strs`.
     sweep_names: bool
+    /// Whether no call runs, so that no native code holds the index of a BigInt or of a combinator: it frees these too.
+    at_rest: bool
+    /// The coroutines that a reaction resumes, as they are found, and which of them are marked. Only `at_rest`.
+    waiting: Vec<u32>
+    coro_marked: Vec<u8>
     /// Whether the next collection says in `bytes` what it leaves behind.
     counts_bytes: bool
     bytes: u64
@@ -136,6 +141,9 @@ priv fn gc_new() -> GcState {
         str_marked
         str_base_len: 0u32
         sweep_names: false
+        at_rest: false
+        waiting: []
+        coro_marked: []
         counts_bytes: false
         bytes: 0u64
         cell_marked
@@ -157,17 +165,38 @@ priv fn gc_new() -> GcState {
 /// heap. `gc.cell_marked` says afterwards which cells are still in use.
 ///
 /// Returns how many objects this collection freed.
-priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: Vec<Slot>, cell_roots: Vec<u32>, roots: Vec<Slot>) -> u64 {
+priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: Vec<Slot>, coroutines: Vec<Coroutine>, cell_roots: Vec<u32>, roots: Vec<Slot>) -> u64 {
     str_clear_sole(mut strs)
     gc_reset_marks(mut gc, heap, strs, cells)
-    let big_marks: Vec<u8> = []
+    let big_count: u64 = if gc.at_rest { heap.bigints.len() } else { 0u64 }
+    let big_marks: Vec<u8> = gc_zeroes(big_count)
     let grey: Vec<u32> = []
     gc_mark_builtins(mut gc, heap, mut grey, strs)
     for r in roots {
-        gc_mark_slot(mut gc, mut grey, mut big_marks, 0u64, r)
+        gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, r)
     }
-    for cell in cell_roots { gc_mark_cell(mut gc, mut grey, mut big_marks, 0u64, cells, cell) }
-    gc_ephemerons(mut gc, heap, mut grey, cells, 0u64, mut big_marks)
+    for cell in cell_roots { gc_mark_cell(mut gc, mut grey, mut big_marks, big_count, cells, cell) }
+    let traced: u64 = gc_ephemerons(mut gc, heap, mut grey, 0, cells, big_count, mut big_marks)
+    if gc.at_rest {
+        gc.coro_marked = gc_zeroes(coroutines.len())
+        let found: u64 = 0
+        while found < gc.waiting.len() {
+            while found < gc.waiting.len() {
+                let at: u64 = gc.waiting[found].to_u64()
+                found += 1u64
+                if at >= coroutines.len() || gc.coro_marked[at] != GC_WHITE { continue }
+                gc.coro_marked[at] = GC_BLACK
+                let slots: Vec<Slot> = []
+                let named: Vec<u32> = []
+                gc_push_coroutine(coroutines[at], mut slots)
+                gc_push_coroutine_cells(coroutines[at], cells.len(), mut named)
+                for s in slots { gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, s) }
+                for cell in named { gc_mark_cell(mut gc, mut grey, mut big_marks, big_count, cells, cell) }
+            }
+            traced = gc_ephemerons(mut gc, heap, mut grey, traced, cells, big_count, mut big_marks)
+        }
+        gc_sweep_bigints(mut heap, big_marks)
+    }
     let stores: Vec<u32> = gc_live_stores(gc, heap)
     gc_weak_sweep(mut heap, gc)
     let freed: u64 = gc_sweep_objs(mut gc, mut heap, stores)
@@ -175,12 +204,94 @@ priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: V
     // Before names are marked that nothing but the table of names holds.
     if gc.counts_bytes { gc.bytes = gc_marked_bytes(gc, heap, strs) }
     gc_sweep_strs(mut gc, mut strs)
+    if gc.at_rest && heap.made_accessors { gc_sweep_accessors(mut heap) }
     let live: u64 = gc.live_objs
     if live > gc.peak_objs { gc.peak_objs = live }
     gc.collections += 1u64
     let growth: u64 = if live > GC_FLOOR { live } else { GC_FLOOR }
     gc.trigger = live + growth
     freed
+}
+
+/// Everything a coroutine holds: its promise and its saved frame.
+priv fn gc_push_coroutine(c: Coroutine, mut roots: Vec<Slot>) {
+    if c.promise_id >= 0i32 { roots.push(val_obj(c.promise_id.to_u32())) }
+    for s in c.saved.stack { roots.push(s) }
+    for s in c.saved.locals { roots.push(s) }
+    roots.push(c.saved.this_val)
+    roots.push(c.saved.callee_val)
+    roots.push(c.saved.ctor_obj)
+    if c.saved.args_obj >= 0i32 { roots.push(val_obj(c.saved.args_obj.to_u32())) }
+}
+
+priv fn gc_push_coroutine_cells(c: Coroutine, count: u64, mut cells: Vec<u32>) {
+    for s in c.saved.locals {
+        if gc_slot_cell(s, count) is .Some(cell) { cells.push(cell) }
+    }
+    for cell in c.saved.upvals { cells.push(cell) }
+}
+
+/// Frees the BigInts that nothing has marked. The arena ends after the last one that is left.
+priv fn gc_sweep_bigints(mut heap: Heap, marks: Vec<u8>) {
+    let n: u64 = marks.len()
+    while n > 0u64 && marks[n - 1u64] == 0u8 { n -= 1u64 }
+    heap.bigints.truncate(n)
+    heap.free_bigints.clear()
+    for i in 0..n {
+        if marks[i] != 0u8 { continue }
+        heap.bigints[i] = big_zero()
+        heap.free_bigints.push(i.to_u32())
+    }
+}
+
+/// Frees the accessors that are no property of an object any more.
+priv fn gc_sweep_accessors(mut heap: Heap) {
+    let n: u64 = heap.accessors.len()
+    let marks: Vec<u8> = gc_zeroes(n)
+    for i in 0..heap.objs.len() {
+        if !heap.objs[i].alive { continue }
+        for prop in heap.objs[i].props {
+            if (prop.flags & PROP_ACCESSOR) != 0u8 && val_as_id(prop.val).to_u64() < n { marks[val_as_id(prop.val).to_u64()] = 1u8 }
+        }
+    }
+    while n > 0u64 && marks[n - 1u64] == 0u8 { n -= 1u64 }
+    heap.accessors.truncate(n)
+    heap.free_accessors.clear()
+    for i in 0..n {
+        if marks[i] != 0u8 { continue }
+        heap.accessors[i] = AccessorObj { get: SLOT_UNDEF, set: SLOT_UNDEF }
+        heap.free_accessors.push(i.to_u32())
+    }
+    heap.made_accessors = false
+}
+
+/// Frees the combinators that no reaction names any more, neither one of a live promise nor one of a job in `queued`.
+priv fn gc_sweep_combinators(mut heap: Heap, queued: Vec<u32>) {
+    let n: u64 = heap.combinators.len()
+    if n == 0u64 { return }
+    let marks: Vec<u8> = gc_zeroes(n)
+    for at in queued { if at.to_u64() < n { marks[at.to_u64()] = 1u8 } }
+    for i in 0..heap.objs.len() {
+        if !heap.objs[i].alive || heap.objs[i].kind != KIND_PROMISE { continue }
+        let p: u64 = heap.objs[i].payload.to_u64()
+        if p >= heap.promises.len() { continue }
+        for r in heap.promises[p].reactions {
+            if heap_reacts_to_combinator(r.kind) && r.aux_id.to_u64() < n { marks[r.aux_id.to_u64()] = 1u8 }
+        }
+        if p < heap.prom_r0_set.len() && heap.prom_r0_set[p] && heap_reacts_to_combinator(heap.prom_r0[p].kind) {
+            let at: u64 = heap.prom_r0[p].aux_id.to_u64()
+            if at < n { marks[at] = 1u8 }
+        }
+    }
+    while n > 0u64 && marks[n - 1u64] == 0u8 { n -= 1u64 }
+    heap.combinators.truncate(n)
+    heap.free_combinators.clear()
+    for i in 0..n {
+        if marks[i] != 0u8 { continue }
+        heap.combinators[i].results = Vec.new<Slot>()
+        heap.combinators[i].done = true
+        heap.free_combinators.push(i.to_u32())
+    }
 }
 
 /// Measure the reachable heap in bytes, without mutating the heap or the string table.
@@ -193,8 +304,8 @@ priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: V
 /// * each grow buffer a live pinned string still reads exactly once, at its whole length, because
 ///   the pin list keeps every byte of it alive however short the slice that reaches it;
 /// * every bigint in the bigint arena whose limbs are wider than the inline value: its
-///   `heap_bigint_bytes`. The arena has no free list, so a dead bigint still occupies memory and
-///   must still count, or dead-BigInt churn would never respect `max_heap_bytes`.
+///   `heap_bigint_bytes`. During a call the arena only grows, so a dead bigint still occupies memory
+///   and must still count, or dead-BigInt churn would never respect `max_heap_bytes`.
 ///
 /// Built-in objects (below `heap.builtin_watermark` or flagged `OBJ_BUILTIN`), built-in prototypes,
 /// and the base atoms count zero: they are the runtime's fixed cost, identical for every program.
@@ -213,7 +324,7 @@ priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, cell_root
             gc_mark_slot(mut marks, mut grey, mut big_marks, big_count, cells[ci.to_u64()])
         }
     }
-    gc_ephemerons(mut marks, heap, mut grey, cells, big_count, mut big_marks)
+    let _ = gc_ephemerons(mut marks, heap, mut grey, 0, cells, big_count, mut big_marks)
     gc_add_saturating(log_bytes, gc_marked_bytes(marks, heap, strs))
 }
 
@@ -353,6 +464,9 @@ priv fn gc_marks_for(heap: Heap, strs: StrTable, cells: Vec<Slot>) -> GcState {
         str_marked: gc_str_marks(strs)
         str_base_len: strs.base_len
         sweep_names: false
+        at_rest: false
+        waiting: []
+        coro_marked: []
         counts_bytes: false
         bytes: 0u64
         // `GC_WHITE` is zero, so a zeroed vector is an unmarked cell arena.
@@ -665,7 +779,7 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
                     gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, rctx)
                     let child: i32 = heap.promises[p].reactions[j].child_promise
                     if child >= 0i32 { gc_mark_obj(mut gc, mut grey, child.to_u32()) }
-                    gc_mark_waiting_generator(mut gc, mut grey, heap.promises[p].reactions[j])
+                    gc_mark_waiting(mut gc, mut grey, heap.promises[p].reactions[j])
                 }
             }
         // The promise's single inline reaction lives beside the arena rather than in
@@ -681,7 +795,7 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
             gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, rctx)
             let child: i32 = heap.prom_r0[p].child_promise
             if child >= 0i32 { gc_mark_obj(mut gc, mut grey, child.to_u32()) }
-            gc_mark_waiting_generator(mut gc, mut grey, heap.prom_r0[p])
+            gc_mark_waiting(mut gc, mut grey, heap.prom_r0[p])
         }
         return
     }
@@ -957,9 +1071,10 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
     }
 }
 
-/// Keeps the async generator a reaction resumes alive: nothing else may refer to it while it waits.
-priv fn gc_mark_waiting_generator(mut gc: GcState, mut grey: Vec<u32>, r: Reaction) {
+/// Keeps the async function or generator that a reaction resumes alive: nothing else may refer to it while it waits.
+priv fn gc_mark_waiting(mut gc: GcState, mut grey: Vec<u32>, r: Reaction) {
     if r.kind == REACT_AWAIT_GEN || r.kind == REACT_GEN_RETURN { gc_mark_obj(mut gc, mut grey, r.aux_id) }
+    if gc.at_rest && r.kind == REACT_AWAIT { gc.waiting.push(r.aux_id) }
 }
 
 // --- ephemeron fixpoint ------------------------------------------------------------------------
@@ -978,7 +1093,7 @@ priv fn gc_has_weak_containers(heap: Heap) -> bool {
 
 /// Run the Hayes fixpoint: drain, then mark every value whose weak key is already marked, until a
 /// whole round marks nothing. The worklist cursor is local, so each round only traces what the
-/// previous one added.
+/// previous one added. `traced` says how much of `grey` was before; what the answer says is now.
 ///
 /// A key counts as live only when it is `GC_GREY` or `GC_BLACK`; a key that is `GC_WHITE` (or
 /// `GC_FREE`) is exactly the case the weak sweep drops. Primitive keys are strong, since only objects
@@ -989,13 +1104,13 @@ priv fn gc_has_weak_containers(heap: Heap) -> bool {
 /// `maps.len() == 0` proves there is no weak container to find — a program that only uses arrays,
 /// objects, promises or closures skips the whole object scan. The drain still happens first, because
 /// that is what traces the ordinary roots.
-priv fn gc_ephemerons(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, cells: Vec<Slot>, big_count: u64, mut big_marks: Vec<u8>) {
-    let at: u64 = 0
+priv fn gc_ephemerons(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, traced: u64, cells: Vec<Slot>, big_count: u64, mut big_marks: Vec<u8>) -> u64 {
+    let at: u64 = traced
     let changed: bool = true
     while changed {
         changed = false
         at = gc_drain(mut gc, heap, mut grey, at, cells, big_count, mut big_marks)
-        if !gc_has_weak_containers(heap) { return }
+        if !gc_has_weak_containers(heap) { return at }
         for oid in 0..heap.objs.len() {
             if !heap.objs[oid].alive { continue }
             let kind: u8 = heap.objs[oid].kind
@@ -1017,6 +1132,7 @@ priv fn gc_ephemerons(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, cells: Ve
             }
         }
     }
+    at
 }
 
 // --- sweep -------------------------------------------------------------------------------------
@@ -1054,8 +1170,8 @@ priv fn gc_has_weak_refs(heap: Heap) -> bool {
     heap.finregs.len() > 0u64 || heap.weak_ids.len() > 0u64
 }
 
-/// Drop every `WeakMap`/`WeakSet` entry whose key object did not survive. Dead entries are
-/// tombstoned rather than compacted, because callers may hold entry indexes.
+/// Drop every `WeakMap`/`WeakSet` entry whose key object did not survive. During a call dead entries
+/// only become tombstones, because callers may hold entry indexes.
 ///
 /// With no `OrderedMapObj` in the heap there is no weak container either, so the whole scan is
 /// skipped; see `gc_ephemerons` for why `maps.len()` settles the question.
@@ -1082,6 +1198,7 @@ priv fn gc_weak_sweep(mut heap: Heap, gc: GcState) {
             heap.maps[p].entries[j].alive = false
             if heap.maps[p].live_count > 0u64 { heap.maps[p].live_count -= 1u64 }
         }
+        if gc.at_rest { omap_maybe_compact(mut heap.maps[p]) }
     }
 }
 
@@ -1105,6 +1222,7 @@ priv fn gc_weak_sweep_refs(mut heap: Heap, gc: GcState) {
         for j in 0..heap.finregs[f].len() {
             if heap.finregs[f][j].alive && gc_target_dies(gc, heap.finregs[f][j].target) { heap.finregs[f][j].alive = false }
         }
+        if gc.at_rest { heap.finregs[f].retain(|r| r.alive) }
     }
 }
 

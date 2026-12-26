@@ -566,6 +566,12 @@ priv struct Heap {
     maps: Vec<OrderedMapObj>,
     promises: Vec<PromiseObj>,
     combinators: Vec<CombinatorObj>,
+    /// The places in `accessors`, `combinators` and `bigints` that the last collection between two calls has emptied, and
+    /// whether there are accessors since.
+    free_accessors: Vec<u32>,
+    made_accessors: bool,
+    free_combinators: Vec<u32>,
+    free_bigints: Vec<u32>,
     generators: Vec<GenObj>,
     storages: Vec<BytesStorage>,
     typed_views: Vec<TypedViewObj>,
@@ -658,6 +664,10 @@ priv fn heap_new() -> Heap {
         maps: [],
         promises: [],
         combinators: [],
+        free_accessors: [],
+        made_accessors: false,
+        free_combinators: [],
+        free_bigints: [],
         generators: [],
         storages: [],
         typed_views: [],
@@ -1288,6 +1298,11 @@ priv fn heap_alloc_proxy(mut heap: Heap, proto: i32, target: Slot, handler: Slot
 /// A getter/setter pair. Returns the *accessor arena index* (a `Prop.val` payload), not an
 /// object id: an accessor is not an object.
 priv fn heap_alloc_accessor(mut heap: Heap, get: Slot, set: Slot) -> u32 {
+    heap.made_accessors = true
+    if (try heap.free_accessors.pop()) is .Ok(at) {
+        heap.accessors[at.to_u64()] = AccessorObj { get: get, set: set }
+        return at
+    }
     let idx: u32 = heap.accessors.len().to_u32()
     heap.accessors.push(AccessorObj {
         get: get,
@@ -1484,18 +1499,25 @@ priv fn heap_flush_prom_r0(mut heap: Heap) {
     }
 }
 
+/// Whether the `aux_id` of such a reaction is that of a combinator.
+priv fn heap_reacts_to_combinator(kind: u8) -> bool { kind >= REACT_COMB_ALL && kind <= REACT_COMB_ANY }
+
 /// The accumulator of `Promise.all`/`allSettled`/`any`. Returns the *combinator arena index*
 /// (a `Reaction.aux_id`), not an object id: the visible object is `promise_id`.
 priv fn heap_alloc_combinator(mut heap: Heap, kind: u8, promise_id: u32) -> u32 {
-    let idx: u32 = heap.combinators.len().to_u32()
-    heap.combinators.push(CombinatorObj {
+    let made = CombinatorObj {
         kind: kind,
         promise_id: promise_id,
         results: [],
         remaining: 0u32,
         done: false,
-    })
-    idx
+    }
+    if (try heap.free_combinators.pop()) is .Ok(at) {
+        heap.combinators[at.to_u64()] = move made
+        return at
+    }
+    heap.combinators.push(move made)
+    heap.combinators.len().to_u32() - 1u32
 }
 
 /// A generator whose frame is still at `GEN_SUSPENDED_START`; `is_async` picks the object kind.
@@ -1610,14 +1632,17 @@ priv fn heap_store_u64_le(mut data: [u8], at: u64, v: u64) {
 
 /// A BigInt value. Returns the *bigint arena index* (a `TAG_BIG` payload), not an object id.
 priv fn heap_alloc_bigint(mut heap: Heap, move b: BigIntVal) -> u32 {
-    let idx: u32 = heap.bigints.len().to_u32()
-    heap.bigints.push(b)
-    idx
+    if (try heap.free_bigints.pop()) is .Ok(at) {
+        heap.bigints[at.to_u64()] = move b
+        return at
+    }
+    heap.bigints.push(move b)
+    heap.bigints.len().to_u32() - 1u32
 }
 
 /// The bytes one BigInt costs in the bigint arena: the value header plus four bytes per limb.
 ///
-/// The heap has no bigint free list, so a bigint's limbs live until the run ends; the meter charges
+/// A bigint's limbs live at least until the call ends; the meter charges
 /// them here so dead-BigInt churn still counts against `max_heap_bytes`.
 @overflow(wrap)
 priv fn heap_bigint_bytes(b: BigIntVal) -> u64 {

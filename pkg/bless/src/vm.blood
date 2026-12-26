@@ -2984,10 +2984,9 @@ priv fn vm_do_return(mut vm: Vm, value: Slot) needs { ps.Host, ps.Secrets, ps.Os
             prom_resolve(mut vm, pid.to_u32(), value)
         }
         // A synchronously completed async function never reaches `prom_after_resume`, so its slot
-        // used to stay in the arena forever. It is handed back here instead. `prom_recycle_coro`
-        // keeps it whenever the promise is still pending (a returned thenable being adopted), and
-        // does nothing for a slot it already recycled, so no path frees the same index twice: a
-        // body that throws leaves through `vm_unwind`/`prom_coro_escape` and never arrives here.
+        // used to stay in the arena forever. It is handed back here instead, also while the promise
+        // still waits for a returned one. `prom_recycle_coro` does nothing for a slot it already
+        // recycled, so no path frees the same index twice: a body that throws leaves through `vm_unwind`/`prom_coro_escape` and never arrives here.
         if known {
             prom_recycle_coro(mut vm, ci)
         }
@@ -3187,6 +3186,7 @@ priv fn vm_call_async_inner(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<
     let mark: u64 = vm.stack.len()
     if !vm_push_closure_frame(mut vm, callee, this_val, args, FRAME_ASYNC, coro, false, SLOT_UNDEF) {
         vm.coroutines[coro.to_u64()].done = true
+        prom_recycle_coro(mut vm, coro.to_u64())
         return .None
     }
     vm_resume_loop(mut vm)
@@ -3917,10 +3917,7 @@ priv fn vm_collect_cell_roots(vm: Vm) -> Vec<u32> {
         if f.this_cell >= 0i32 { roots.push(f.this_cell.to_u32()) }
     }
     for i in 0..vm.coroutines.len() {
-        for s in vm.coroutines[i].saved.locals {
-            if gc_slot_cell(s, count) is .Some(cell) { roots.push(cell) }
-        }
-        for cell in vm.coroutines[i].saved.upvals { roots.push(cell) }
+        if !vm.gc.at_rest || vm.coroutines[i].is_program { gc_push_coroutine_cells(vm.coroutines[i], count, mut roots) }
     }
     roots
 }
@@ -3929,7 +3926,27 @@ priv fn vm_collect_cell_roots(vm: Vm) -> Vec<u32> {
 priv fn vm_collect(mut vm: Vm) {
     let roots: Vec<Slot> = vm_collect_roots(vm)
     let cell_roots: Vec<u32> = vm_collect_cell_roots(vm)
-    let _ = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, cell_roots, roots)
+    // What waits for a promise, instead of a promise for it. A call that runs could have more of these in its hands.
+    let combinators: Vec<u32> = []
+    vm.gc.waiting.clear()
+    if vm.gc.at_rest {
+        for i in vm.jobs_head..vm.jobs.len() {
+            let r: Reaction = vm.jobs[i].reaction
+            if heap_reacts_to_combinator(r.kind) { combinators.push(r.aux_id) }
+            if r.kind == REACT_AWAIT && vm.jobs[i].kind == JOB_REACTION { vm.gc.waiting.push(r.aux_id) }
+        }
+        for f in vm.frames { if f.kind == FRAME_ASYNC { vm.gc.waiting.push(f.aux_id) } }
+    }
+    let _ = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, vm.coroutines, cell_roots, roots)
+    if vm.gc.at_rest {
+        gc_sweep_combinators(mut vm.heap, combinators)
+        // An async function whose promise nobody can settle any more never goes on.
+        for i in 1u64..vm.coroutines.len() {
+            if vm.gc.coro_marked[i] != GC_WHITE || vm.coroutines[i].promise_id < 0i32 { continue }
+            vm.coroutines[i].done = true
+            prom_recycle_coro(mut vm, i)
+        }
+    }
     vm.collections += 1u64
     vm.free_cells.clear()
     for i in 0..vm.cells.len() {
@@ -3956,6 +3973,7 @@ priv fn vm_new_cell(mut vm: Vm, v: Slot) -> u32 {
 
 /// Every `Slot` still reachable outside the heap: stack, globals, frames, coroutine resumes, jobs,
 /// the pending exception, the program result, the constant pool and what native code may hold.
+/// Between calls a coroutine is no root: `gc_collect` finds those that something can still resume.
 priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
     let roots: Vec<Slot> = []
     let i: u64 = 0u64
@@ -3994,31 +4012,8 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         if vm.frames[i].kind == FRAME_GENERATOR || vm.frames[i].kind == FRAME_GEN_ITER { roots.push(val_obj(vm.frames[i].aux_id)) }
         i += 1u64
     }
-    i = 0u64
-    n = vm.coroutines.len()
-    while i < n {
-        let pid: i32 = vm.coroutines[i].promise_id
-        if pid >= 0i32 {
-            roots.push(val_obj(pid.to_u32()))
-        }
-        let sc: u64 = vm.coroutines[i].saved.stack.len()
-        let j: u64 = 0u64
-        while j < sc {
-            roots.push(vm.coroutines[i].saved.stack[j])
-            j += 1u64
-        }
-        let lc: u64 = vm.coroutines[i].saved.locals.len()
-        j = 0u64
-        while j < lc {
-            roots.push(vm.coroutines[i].saved.locals[j])
-            j += 1u64
-        }
-        roots.push(vm.coroutines[i].saved.this_val)
-        roots.push(vm.coroutines[i].saved.callee_val)
-        roots.push(vm.coroutines[i].saved.ctor_obj)
-        let args_obj: i32 = vm.coroutines[i].saved.args_obj
-        if args_obj >= 0i32 { roots.push(val_obj(args_obj.to_u32())) }
-        i += 1u64
+    for i in 0..vm.coroutines.len() {
+        if !vm.gc.at_rest || vm.coroutines[i].is_program { gc_push_coroutine(vm.coroutines[i], mut roots) }
     }
     i = vm.jobs_head
     n = vm.jobs.len()

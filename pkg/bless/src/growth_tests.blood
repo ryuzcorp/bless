@@ -1,0 +1,110 @@
+/// A program that only repeats itself must not grow: a session may live for months.
+namespace ps
+
+/// What each pattern leaves behind per round once it has run a while: bytes of the heap, and of a snapshot, which also
+/// holds the tables that the heap's size does not count.
+priv fn tgrow_left(body: str) -> (u64, u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
+    let program: Runtime = tvm_session("const big = () => 'x'.repeat(1000) + Math.random(); let n = 0; const weak = new WeakMap(), set = new WeakSet(), reg = new FinalizationRegistry(() => {}); ({ round: async () => { ${body} } })")
+    // As a host runs it: a copy of a program that was started and frozen.
+    let _ = rt_gc_collect(mut program)
+    rt_freeze_strings(mut program)
+    let rt: Runtime = rt_fork(program, 7)
+    let sizes: Vec<(u64, u64)> = []
+    for lap in 0..3 {
+        for _ in 0..300 { assert rt_session_call(mut rt, "round", "[]").error.message == "" }
+        let heap: u64 = rt_gc_collect(mut rt)
+        let .Ok(saved) = rt_snapshot_to_bytes(rt) else { assert false; return (0, 0) }
+        if lap > 0 { sizes.push((heap, saved.len())) }
+    }
+    (std.u64.saturating_sub(sizes[1].0, sizes[0].0) / 300, std.u64.saturating_sub(sizes[1].1, sizes[0].1) / 300)
+}
+
+test "growth: nothing that a program repeats stays behind" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let patterns: [(str, str)] = [
+            ("nothing", ""),
+            ("await", "await 1"),
+            ("a returned promise", "const f = async () => { await 1; return big(); }; const g = async () => f(); await g()"),
+            ("a returned rejection", "const f = async () => { await 1; throw new Error(big()); }; const g = async () => f(); await g().catch(() => 1)"),
+            ("then", "await Promise.resolve(big()).then((x) => Promise.resolve(x + 1))"),
+            ("all", "await Promise.all([big(), Promise.resolve(big()), (async () => big())()])"),
+            ("allSettled, race and any", "await Promise.allSettled([Promise.reject(big())]); await Promise.race([big(), Promise.resolve(big())]); await Promise.any([Promise.reject(big()), big()])"),
+            ("async generator", "const g = async function* () { yield big(); yield big(); }; for await (const x of g()) if (n < 0) break"),
+            ("generator left early", "const g = function* () { yield big(); yield big(); }; for (const x of g()) break"),
+            ("closures", "const fs = []; for (let i = 0; i < 5; i++) { const b = big(); fs.push(() => b); } fs.map((f) => f().length)"),
+            ("classes", "class A { #x = big(); get x() { return this.#x; } } new A().x"),
+            ("maps", "const m = new Map([[big(), 1]]), w = new WeakMap(); const k = {}; w.set(k, { k, b: big() }); m.get(1)"),
+            ("old weak containers", "const k = { b: big() }; weak.set(k, k.b); set.add(k); reg.register(k, 1); weak.get(k)"),
+            ("weak references", "new WeakRef({ b: big() })"),
+            ("keys", "const o = {}; o[big()] = 1; JSON.parse('{\"' + big() + '\":1}'); delete o.x"),
+            ("symbols", "const o = {}; o[Symbol(big())] = 1"),
+            ("regular expressions", "const b = big(); b.replace(/x+/g, (m) => m.length); new RegExp('a' + b.slice(0, 20)).test(b)"),
+            ("errors", "try { null.x; } catch (e) { e.stack; } try { throw new TypeError(big()); } catch (e) { e.message; }"),
+            ("bytes", "const u = new Uint8Array(1000).fill(n++); new DataView(u.buffer).getUint8(1); u.slice().toBase64()"),
+            ("proxies", "const p = new Proxy({ b: big() }, { get: (t, k) => t[k] }); p.b; Reflect.ownKeys(p)"),
+            ("accessors", "const o = { get a() { return big(); }, set a(v) {} }; Object.defineProperty(o, 'b', { get: () => 1, configurable: true }); delete o.b; o.a"),
+            ("races that go on", "await Promise.race([big(), new Promise(() => {})]); Promise.all([new Promise(() => {}), big()])"),
+            ("an await without end", "(async () => { const b = big(); await new Promise(() => {}); return b; })()"),
+            ("iterators", "[1, 2].values().map((x) => x + 1).toArray(); const [a] = new Set([big()]); Object.groupBy([1, 2], (x) => x % 2)"),
+            ("templates", "((s, ...v) => s.raw[0] + v[0])`a$${big()}`"),
+            ("disposal", "{ using a = { [Symbol.dispose]() {} }; } const r = new FinalizationRegistry(() => {}); r.register({}, big())"),
+            ("dates and numbers", "new Date().toISOString(); (1234.5 + n++).toLocaleString('en'); BigInt(n) ** 30n"),
+        ]
+        let grown: str = ""
+        for (what, body) in patterns {
+            let (heap, saved) = tgrow_left(body)
+            if heap > 2 || saved > 2 { grown = "${grown}${what} ${heap}+${saved}; " }
+        }
+        assert grown == ""
+    }
+}
+
+test "growth: what can still go on stays, through collections and a snapshot" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let program: Runtime = tvm_session("""
+const weak = new WeakMap(), key = {}, seen = [];
+let go;
+const gate = new Promise((r) => { go = r; });
+const big = (x) => 'x'.repeat(100) + x;
+const inner = async (tag) => { const own = big(tag); await gate; seen.push(own.slice(100)); return own; };
+const gen = async function* () { const own = big('gen'); yield 1; await gate; seen.push(own.slice(100)); yield 2; };
+({
+  async start() {
+    const cell = big('cell');
+    inner('plain');
+    (async () => inner('returned'))().then((v) => seen.push('then ' + v.slice(100)));
+    (async () => { const n = 2n ** 70n; await inner('nested'); seen.push(String(n), cell.slice(100)); })();
+    (async () => { for await (const x of gen()) seen.push(x); })();
+    (async () => { seen.push((await Promise.all([gate, inner('all'), 3n ** 50n])).map((v) => String(v).slice(-3)).join('+')); })();
+    (async () => { let own; weak.set(key, new Promise((r) => { own = r; })); weak.set(own, 1); key.settle = own; seen.push(await weak.get(key)); })();
+    (async () => { try { await Promise.reject(await gate); } catch (e) { seen.push('caught ' + e); } finally { seen.push('finally'); } })();
+    const o = { get late() { return big('late'); } };
+    gate.then(() => seen.push(o.late.slice(100)));
+  },
+  churn() { for (let i = 0; i < 200; i++) { (async () => { await new Promise(() => {}); })(); Promise.race([i]); BigInt(i) ** 40n; ({ get a() { return i; } }); } },
+  async open() { go('open'); key.settle('weak'); },
+  async read() { return seen.map(String).sort().join(' | '); },
+})
+""")
+        let _ = rt_gc_collect(mut program)
+        rt_freeze_strings(mut program)
+        let want: str = ""
+        // As it is, with collections in between, and through a snapshot after each step.
+        for how in 0..3 {
+            let rt: Runtime = rt_fork(program, 7)
+            for name in ["start", "churn", "churn", "open", "read"] {
+                let out = rt_session_call(mut rt, name, "[]")
+                assert out.error.message == ""
+                if name == "read" && how == 0 { want = out.value_json.clone() }
+                if name == "read" { assert out.value_json == want }
+                if how > 0 { let _ = rt_gc_collect(mut rt) }
+                if how < 2 { continue }
+                let .Ok(saved) = rt_snapshot_to_bytes(rt) else { assert false; return }
+                let woken: Runtime = rt_fork(program, 8)
+                assert rt_snapshot_into_fork(mut woken, saved) is .None
+                rt = woken
+            }
+        }
+        assert want == "\"1 | 1180591620717411303424 | 2 | all | caught open | cell | finally | gen | late | nested | pen+all+249 | plain | returned | then returned | weak\""
+    }
+}
