@@ -194,3 +194,37 @@ const res3 = [readTag(a), readTag(b), readName(Math.tan)];
         assert j3 == "[null,\"own-cos\",\"tan\"]"
     }
 }
+
+priv fn saved_bytes(move saved: Result<Vec<u8>, str>) -> Vec<u8> {
+    match move saved { .Ok(bytes) => bytes, .Err(_) => { assert false; [] } }
+}
+
+priv fn started(src: str) -> Runtime needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let rt: Runtime = rt_new()
+    assert rt_session_start(mut rt, src).ok
+    rt_freeze_strings(mut rt)
+    rt
+}
+
+test "fork_base: bytes for a fork name the program by its hash, and no other program takes them" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt = started("const text = 'only in the program'; let n = 0; ({ next: () => [++n, text] })")
+        let other = started("const text = 'some other program'; let n = 0; ({ next: () => [++n, text] })")
+        assert rt_session_call(mut rt, "next", "[]").ok
+        let whole = saved_bytes(rt_snapshot_to_bytes(rt))
+        let bytes = saved_bytes(rt_snapshot_fork_bytes(rt))
+        assert bytes.len() + 60 < whole.len()
+        let woken = rt_fork(rt, 7)
+        assert rt_snapshot_into_fork(mut woken, bytes) is .None
+        assert rt_session_call(mut woken, "next", "[]").value_json == "[2,\"only in the program\"]"
+        assert rt_snapshot_into_fork(mut woken, whole) is .None
+        assert rt_session_call(mut woken, "next", "[]").value_json == "[2,\"only in the program\"]"
+        assert rt_snapshot_into_fork(mut other, bytes) is .Some("Snapshot source hash mismatch.")
+        assert rt_session_call(mut other, "next", "[]").value_json == "[1,\"some other program\"]"
+        for at in [16u64, bytes.len() / 2, bytes.len() - 1] {
+            let bad = bytes.clone()
+            bad[at] = bad[at] ^ 1
+            assert rt_snapshot_into_fork(mut woken, bad) is .Some("Corrupted snapshot checksum.")
+        }
+    }
+}

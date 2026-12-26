@@ -352,7 +352,13 @@ pub fn rt_snapshot_to_bytes(rt: Runtime) -> Result<Vec<u8>, str> {
     if !rt.has_active_vm {
         return .Err("This runtime has no active run to snapshot.")
     }
-    snap_to_bytes(rt.active_vm)
+    snap_to_bytes(rt.active_vm, true)
+}
+
+/// Only for `rt_snapshot_into_fork`: names the program instead of holding its text.
+pub fn rt_snapshot_fork_bytes(rt: Runtime) -> Result<Vec<u8>, str> {
+    if rt.session_failed || !rt.has_active_vm { return rt_snapshot_to_bytes(rt) }
+    snap_to_bytes(rt.active_vm, false)
 }
 
 /// Restores a run from `snap_to_bytes` bytes, re-attaching the host functions and namespaces this
@@ -365,9 +371,6 @@ pub fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs
 /// Like `rt_snapshot_from_bytes` for a fork, with the bytes of another fork of the same runtime. The
 /// two share a program and frozen strings, which `rt` has now, so nothing is compiled or copied again.
 pub fn rt_snapshot_into_fork(mut rt: Runtime, bytes: [u8]) -> Option<str> needs { std.sys.Clock } {
-    if snap_check_header(bytes) is .Some(why) {
-        return .Some(why)
-    }
     let program: ProgramData = std.mem.replace(mut rt.active_vm.program, ProgramData {})
     let wasms: Vec<wasm.Module> = std.mem.replace(mut rt.active_vm.wasm_modules, [])
     let str_base_len: u32 = rt.active_vm.strs.base_len
@@ -423,8 +426,6 @@ priv fn rt_restore_shared(
     }
     if vm.labels.live && !rt.label_cfg.enabled {
         rt.active_vm.program = std.mem.replace(mut vm.program, ProgramData {})
-        rt.active_vm.code_flat = std.mem.replace(mut vm.code_flat, [])
-        rt.active_vm.proto_code_off = std.mem.replace(mut vm.proto_code_off, [])
         rt.active_vm.wasm_modules = move wasms
         rt.active_vm.strs.base_len = vm.strs.base_len
         vm.strs.base_len = 0u32
@@ -440,8 +441,6 @@ priv fn rt_restore_shared(
     vm.wasm_modules = move wasms
     if snap_validate_wasm(mut vm) is .Some(why) {
         rt.active_vm.program = std.mem.replace(mut vm.program, ProgramData {})
-        rt.active_vm.code_flat = std.mem.replace(mut vm.code_flat, [])
-        rt.active_vm.proto_code_off = std.mem.replace(mut vm.proto_code_off, [])
         rt.active_vm.wasm_modules = std.mem.replace(mut vm.wasm_modules, [])
         rt.active_vm.strs.base_len = vm.strs.base_len
         vm.strs.base_len = 0u32
@@ -538,8 +537,6 @@ priv fn rt_session_run(mut rt: Runtime, move vm: Vm, move program: ProgramData) 
 /// per-VM state here, so forks share one between them: whichever runs has it.
 pub struct Program {
     priv data: ProgramData
-    priv code: Vec<Inst>
-    priv offsets: Vec<u64>
     priv wasms: Vec<wasm.Module>
     priv strs: StrBase
     priv str_base_len: u32
@@ -575,7 +572,7 @@ pub fn rt_freeze_strings(mut rt: Runtime) {
 }
 
 /// Snapshots the active VM with `rng_state` zeroed (so every process computes the same baseline),
-/// without cloning `rt`.
+/// without cloning `rt`. For `rt_snapshot_into_fork`, as those of `rt_snapshot_fork_bytes`.
 pub fn rt_snapshot_base_bytes(mut rt: Runtime) -> Result<Vec<u8>, str> {
     if rt.session_failed {
         return .Err("This session was stopped by a fatal limit and can no longer be snapshotted.")
@@ -585,7 +582,7 @@ pub fn rt_snapshot_base_bytes(mut rt: Runtime) -> Result<Vec<u8>, str> {
     }
     let old_rng: u64 = rt.active_vm.rng_state
     rt.active_vm.rng_state = 0u64
-    let res: Result<Vec<u8>, str> = snap_to_bytes(rt.active_vm)
+    let res: Result<Vec<u8>, str> = snap_to_bytes(rt.active_vm, false)
     rt.active_vm.rng_state = old_rng
     res
 }
@@ -601,8 +598,6 @@ pub fn rt_take_program(mut rt: Runtime) -> Program {
     rt.active_vm.heap.prop_idx_base_len = 0u32
     Program {
         data: std.mem.replace(mut rt.active_vm.program, ProgramData {})
-        code: std.mem.replace(mut rt.active_vm.code_flat, [])
-        offsets: std.mem.replace(mut rt.active_vm.proto_code_off, [])
         wasms: std.mem.replace(mut rt.active_vm.wasm_modules, [])
         strs: std.mem.replace(mut rt.active_vm.strs.base, str_base_empty())
         str_base_len: base_len
@@ -617,10 +612,8 @@ pub fn rt_take_program(mut rt: Runtime) -> Program {
 
 /// Puts the program and frozen bases into a runtime they were taken from, or into a fork of that.
 pub fn rt_give_program(mut rt: Runtime, move program: Program) {
-    let Program { data, code, offsets, wasms, strs, str_base_len, natives, native_base_len, prop_idxs, prop_idx_base_len, builtin_prints, host_out } = move program
+    let Program { data, wasms, strs, str_base_len, natives, native_base_len, prop_idxs, prop_idx_base_len, builtin_prints, host_out } = move program
     rt.active_vm.program = move data
-    rt.active_vm.code_flat = move code
-    rt.active_vm.proto_code_off = move offsets
     rt.active_vm.wasm_modules = move wasms
     rt.active_vm.strs.base = move strs
     rt.active_vm.strs.base_len = str_base_len
@@ -726,6 +719,7 @@ priv fn rt_session_eval_module(mut rt: Runtime, name: str, source: str) -> Outco
     let kept_coroutines: u64 = rt.active_vm.coroutines.len()
     let kept_pending: u64 = rt.active_vm.pending_calls.len()
     rt.active_vm.program = comp.program.clone()
+    rt.active_vm.program.ic_count = kept_program.ic_count
     vm_rebuild_code_flat(mut rt.active_vm)
     rt_reset_templates(mut rt.active_vm)
     vm_run_program(mut rt.active_vm)
@@ -885,7 +879,6 @@ priv fn rt_reset_templates(mut vm: Vm) {
 /// left behind, since a module's own continuations never outlive it).
 priv fn rt_active_restore_program(mut vm: Vm, move kept: ProgramData, jobs: u64, coroutines: u64, pending: u64) {
     vm.program = kept
-    vm_rebuild_code_flat(mut vm)
     rt_reset_templates(mut vm)
     if vm.jobs.len() > jobs { vm.jobs.truncate(jobs) }
     if vm.jobs_head > vm.jobs.len() { vm.jobs_head = vm.jobs.len() }

@@ -24,7 +24,7 @@ priv const SNAP_MAGIC_2: u8 = 0x42u8
 priv const SNAP_MAGIC_3: u8 = 0x31u8
 
 /// The only payload layout this build writes or reads.
-priv const SNAP_VERSION: u32 = 5u32
+priv const SNAP_VERSION: u32 = 6u32
 
 /// Magic (4) + version (4) + checksum (8).
 priv const SNAP_HEADER_BYTES: u64 = 16u64
@@ -56,13 +56,13 @@ priv const SNAP_MAX_CONSOLE_INDENT: u64 = 64u64
 /// have already spent. They are written from `vm.carried_active_us` / `vm.carried_slice_us` rather
 /// than read from a clock, so writing a snapshot never needs `Clock` and the restore can carry the
 /// remaining budget across a process boundary.
-priv fn snap_to_bytes(vm: Vm) -> Result<Vec<u8>, str> {
+priv fn snap_to_bytes(vm: Vm, with_source: bool) -> Result<Vec<u8>, str> {
     if vm.has_fatal {
         return .Err("Cannot snapshot a fatal runtime.")
     }
     let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
-    snap_write_state(mut body, vm)
-    let csum: u64 = snap_fnv_bytes(body)
+    snap_write_state(mut body, vm, with_source)
+    let csum: u64 = snap_hash(body.view_of())
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + SNAP_HEADER_BYTES)
     out.push_byte(SNAP_MAGIC_0)
     out.push_byte(SNAP_MAGIC_1)
@@ -124,10 +124,10 @@ priv fn snap_from_bytes_shared(
         return .Err { msg: "Unsupported snapshot version.", program: move program, str_base: move str_base, str_base_len, native_base: move native_base, native_base_len, prop_idx_base: move prop_idx_base, prop_idx_base_len }
     }
     let want: u64 = snap_u64_le(bytes, 8u64)
-    let payload: str = std.text.from_utf8_lossy(bytes[SNAP_HEADER_BYTES..bytes.len()])
-    if snap_fnv_str(payload) != want {
+    if snap_hash(bytes[SNAP_HEADER_BYTES..bytes.len()]) != want {
         return .Err { msg: "Corrupted snapshot checksum.", program: move program, str_base: move str_base, str_base_len, native_base: move native_base, native_base_len, prop_idx_base: move prop_idx_base, prop_idx_base_len }
     }
+    let payload: str = std.text.from_utf8_lossy(bytes[SNAP_HEADER_BYTES..bytes.len()])
     let vm: Vm = vm_new(limits, translate)
     if str_base_len > 0u32 {
         vm.strs = str_table_from_base(move str_base, str_base_len)
@@ -162,57 +162,27 @@ priv fn snap_refused(mut vm: Vm, msg: str, move program: Option<ProgramData>) ->
     }
 }
 
-/// Checks the snapshot header and checksum without consuming any borrowed `ProgramData`.
-priv fn snap_check_header(bytes: [u8]) -> Option<str> {
-    if bytes.len() < SNAP_HEADER_BYTES {
-        return .Some("Snapshot bytes are too short.")
-    }
-    if bytes[0u64] != SNAP_MAGIC_0 || bytes[1u64] != SNAP_MAGIC_1 || bytes[2u64] != SNAP_MAGIC_2 || bytes[3u64] != SNAP_MAGIC_3 {
-        return .Some("Invalid snapshot magic.")
-    }
-    if snap_u32_le(bytes, 4u64) != SNAP_VERSION {
-        return .Some("Unsupported snapshot version.")
-    }
-    let want: u64 = snap_u64_le(bytes, 8u64)
-    let payload: str = std.text.from_utf8_lossy(bytes[SNAP_HEADER_BYTES..bytes.len()])
-    if snap_fnv_str(payload) != want {
-        return .Some("Corrupted snapshot checksum.")
-    }
-    .None
-}
-
 // -- checksums and little-endian header reads ---------------------------------------------
 
-/// One FNV-1a step over byte `x`.
+/// Finds damage, nothing more. Each step is a bijection of the hash, so no single changed word can go unnoticed. The
+/// lanes are for speed: a program and a heap are hashed whenever an object wakes.
 @overflow(wrap)
-priv fn snap_fnv_step(h: u64, x: u8) -> u64 {
-    (h ^ x.to_u64()) * SNAP_FNV_PRIME
-}
-
-/// The FNV-1a hash of every byte `b` holds.
-@overflow(wrap)
-priv fn snap_fnv_bytes(b: std.bytes.Bytes) -> u64 {
-    let h: u64 = SNAP_FNV_OFFSET
-    let n: u64 = b.len()
+priv fn snap_hash(d: [u8]) -> u64 {
+    let (a, b, c, e) = (SNAP_FNV_OFFSET, SNAP_FNV_OFFSET + 1, SNAP_FNV_OFFSET + 2, SNAP_FNV_OFFSET + 3)
     let i: u64 = 0u64
-    while i < n {
-        h = snap_fnv_step(h, b.byte(i))
-        i += 1u64
+    while i + 32 <= d.len() {
+        a = (a ^ std.bytes.load_u64_le(d, i)) * SNAP_FNV_PRIME
+        b = (b ^ std.bytes.load_u64_le(d, i + 8)) * SNAP_FNV_PRIME
+        c = (c ^ std.bytes.load_u64_le(d, i + 16)) * SNAP_FNV_PRIME
+        e = (e ^ std.bytes.load_u64_le(d, i + 24)) * SNAP_FNV_PRIME
+        i += 32
     }
-    h
-}
-
-/// The FNV-1a hash of `s`'s UTF-8 bytes.
-@overflow(wrap)
-priv fn snap_fnv_str(s: str) -> u64 {
-    let h: u64 = SNAP_FNV_OFFSET
-    let d: [u8] = s
-    let i: u64 = 0u64
+    let h = ((((a * SNAP_FNV_PRIME) ^ b) * SNAP_FNV_PRIME) ^ c) * SNAP_FNV_PRIME ^ e
     while i < d.len() {
-        h = snap_fnv_step(h, d[i])
+        h = (h ^ d[i].to_u64()) * SNAP_FNV_PRIME
         i += 1u64
     }
-    h
+    (h ^ d.len()) * SNAP_FNV_PRIME
 }
 
 /// The little-endian `u32` at byte `at`.

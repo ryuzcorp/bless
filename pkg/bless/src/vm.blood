@@ -288,11 +288,9 @@ priv struct Vm {
     modules_loaded: Map<str, Slot>
     module_ns_cache: Map<str, Slot>
     module_roots: Vec<Slot>
-    /// One inline-cache slot per property site (sized lazily up to `ic_count`): index into
+    /// One inline-cache slot per property site (sized lazily up to `program.ic_count`): index into
     /// `ic_entries`, or `0xFFFF` for empty.
     ic: Vec<u16>
-    /// Number of inline-cache slots assigned to the loaded program.
-    ic_count: u32
     /// Populated inline-cache entries; grows only with sites that actually execute.
     ic_entries: Vec<IcEntry>
     /// Sites in `ic` that hold an index into `ic_entries`, for O(active) clearing on GC.
@@ -324,11 +322,6 @@ priv struct Vm {
     gen_resumer_dst: Vec<u32>
     /// Caller-frame local slot holding the iterator for `FRAME_GEN_ITER`, cleared to `SLOT_UNDEF` on completion/throw.
     gen_resumer_iter_slot: Vec<u32>
-    /// Flattened instruction pool for all prototypes of `vm.program`: removes double indirection
-    /// (`protos[at].code[pc]` -> `code_flat[cbase + pc]`) on every bytecode fetch.
-    code_flat: Vec<Inst>
-    /// Starting offset of each prototype's bytecode inside `code_flat`.
-    proto_code_off: Vec<u64>
     /// Whether the parked frame at this index belongs to a `for...of` loop, which walks it as an
     /// iterator rather than as a `next()` call.
     gen_resumer_is_iter: Vec<bool>
@@ -636,7 +629,6 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         module_ns_cache: Map.new()
         module_roots: []
         ic: []
-        ic_count: 0u32
         ic_entries: []
         ic_dirty: []
         shape_trans: Map.new()
@@ -654,8 +646,6 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         gen_resumer_exit: []
         gen_resumer_dst: []
         gen_resumer_iter_slot: []
-        code_flat: []
-        proto_code_off: []
         gen_resumer_is_iter: []
         coro_free: []
         gen_next_idx: 0xffff_ffffu32
@@ -901,7 +891,7 @@ priv fn vm_init_builtins(mut vm: Vm) {
     vm_seal_builtins(mut vm)
 }
 
-/// Rebuilds `vm.code_flat` and `vm.proto_code_off` from `vm.program.protos`.
+/// Rebuilds `code_flat` and `code_off` from `vm.program.protos`.
 priv fn vm_rebuild_code_flat(mut vm: Vm) {
     let np: u64 = vm.program.protos.len()
     let total: u64 = 0u64
@@ -910,17 +900,17 @@ priv fn vm_rebuild_code_flat(mut vm: Vm) {
         total += vm.program.protos[i].code.len()
         i += 1u64
     }
-    vm.code_flat.clear()
-    vm.code_flat.reserve(total)
-    vm.proto_code_off.clear()
-    vm.proto_code_off.reserve(np)
+    vm.program.code_flat.clear()
+    vm.program.code_flat.reserve(total)
+    vm.program.code_off.clear()
+    vm.program.code_off.reserve(np)
     i = 0u64
     while i < np {
-        vm.proto_code_off.push(vm.code_flat.len())
+        vm.program.code_off.push(vm.program.code_flat.len())
         let clen: u64 = vm.program.protos[i].code.len()
         let j: u64 = 0u64
         while j < clen {
-            vm.code_flat.push(vm.program.protos[i].code[j])
+            vm.program.code_flat.push(vm.program.protos[i].code[j])
             j += 1u64
         }
         i += 1u64
@@ -949,10 +939,12 @@ priv fn vm_deliver_gen_iter(mut vm: Vm, gi: u64, value: Slot) {
 priv fn vm_load_program(mut vm: Vm, move prog: ProgramData) {
     vm.program = prog
     // Every property site gets its own inline-cache slot, empty until the site resolves one.
-    let ic_count: u64 = bc_assign_ic_slots(mut vm.program)
-    vm_rebuild_code_flat(mut vm)
+    if vm.program.source_hash == 0 {
+        vm.program.source_hash = snap_hash(vm.program.source)
+        vm.program.ic_count = bc_assign_ic_slots(mut vm.program).to_u32()
+        vm_rebuild_code_flat(mut vm)
+    }
     vm.ic.clear()
-    vm.ic_count = ic_count.to_u32()
     vm.ic_entries.clear()
     vm.ic_dirty.clear()
     vm.shape_trans = Map.new()
@@ -1490,7 +1482,7 @@ priv fn vm_check_random(mut vm: Vm) -> bool {
 }
 
 /// Merges a freshly compiled module `prog` into `vm.program`, remapping all pool indices and
-/// appending its instructions to `vm.code_flat` without invalidating active frames' `cbase`.
+/// appending its instructions to `vm.program.code_flat` without invalidating active frames' `cbase`.
 /// Returns the merged entry prototype index (`proto_base`).
 priv fn vm_merge_module_program(mut vm: Vm, move prog: ProgramData, mod_name: str, source: str) -> u32 {
     let proto_base: u32 = vm.program.protos.len().to_u32()
@@ -1500,7 +1492,7 @@ priv fn vm_merge_module_program(mut vm: Vm, move prog: ProgramData, mod_name: st
     let glob_base: u32 = vm.program.globals.len().to_u32()
     let tpl_base: u32 = vm.program.templates.len().to_u32()
     let re_base: u32 = vm.program.regex_pats.len().to_u32()
-    let ic_base: u64 = vm.ic_count.to_u64()
+    let ic_base: u64 = vm.program.ic_count.to_u64()
 
     let mod_id: u32 = (vm.extra_mod_names.len() + 1u64).to_u32()
     vm.extra_mod_names.push(mod_name.clone())
@@ -1523,7 +1515,7 @@ priv fn vm_merge_module_program(mut vm: Vm, move prog: ProgramData, mod_name: st
     let next_ic: u64 = ic_base
     let np: u64 = prog.protos.len()
     vm.program.protos.reserve(np)
-    vm.proto_code_off.reserve(np)
+    vm.program.code_off.reserve(np)
     for pi in 0..np {
         let proto: FuncProto = std.mem.replace(mut prog.protos[pi], bc_proto_new(ATOM_EMPTY, false, false, false, false))
         proto.module_id = mod_id
@@ -1553,12 +1545,12 @@ priv fn vm_merge_module_program(mut vm: Vm, move prog: ProgramData, mod_name: st
                 proto.code[ci].b = slot | (bc_ic_slot_short(mut next_ic) << 16u32)
             }
         }
-        let off: u64 = vm.code_flat.len()
-        vm.proto_code_off.push(off)
-        for ci in 0..clen { vm.code_flat.push(proto.code[ci]) }
+        let off: u64 = vm.program.code_flat.len()
+        vm.program.code_off.push(off)
+        for ci in 0..clen { vm.program.code_flat.push(proto.code[ci]) }
         vm.program.protos.push(move proto)
     }
-    vm.ic_count = next_ic.to_u32()
+    vm.program.ic_count = next_ic.to_u32()
     proto_base
 }
 
@@ -5358,7 +5350,7 @@ priv fn vm_try_new_ic(mut vm: Vm, site_pc: u32, callee: Slot, send_at: u32, argc
 @inline
 priv fn vm_try_new_lit(mut vm: Vm, proto: i32, start_pc: u64, nfields: u64) -> bool {
     if vm.limits.has_max_steps { return false }
-    let op0: u8 = vm.code_flat[start_pc].op
+    let op0: u8 = vm.program.code_flat[start_pc].op
     if op0 != OP_INT && op0 != OP_STR && op0 != OP_TRUE && op0 != OP_FALSE
         && op0 != OP_NULL && op0 != OP_UNDEF && op0 != OP_CONST {
         return false
@@ -5366,8 +5358,8 @@ priv fn vm_try_new_lit(mut vm: Vm, proto: i32, start_pc: u64, nfields: u64) -> b
     let expect: u32 = SHAPE_EMPTY
     let i: u64 = 0u64
     while i < nfields {
-        let vp: Inst = vm.code_flat[start_pc + 2u64 * i]
-        let df: Inst = vm.code_flat[start_pc + 2u64 * i + 1u64]
+        let vp: Inst = vm.program.code_flat[start_pc + 2u64 * i]
+        let df: Inst = vm.program.code_flat[start_pc + 2u64 * i + 1u64]
         if df.op != OP_DEFINE_FIELD || df.a == ATOM_PROTO { return false }
         let vop: u8 = vp.op
         if vop == OP_CONST {
@@ -5391,8 +5383,8 @@ priv fn vm_try_new_lit(mut vm: Vm, proto: i32, start_pc: u64, nfields: u64) -> b
     vm.heap.objs[iat].props.reserve(nfields)
     let j: u64 = 0u64
     while j < nfields {
-        let vp: Inst = vm.code_flat[start_pc + 2u64 * j]
-        let df: Inst = vm.code_flat[start_pc + 2u64 * j + 1u64]
+        let vp: Inst = vm.program.code_flat[start_pc + 2u64 * j]
+        let df: Inst = vm.program.code_flat[start_pc + 2u64 * j + 1u64]
         let vop: u8 = vp.op
         let v: Slot = if vop == OP_INT {
             val_int(vp.a.to_i32())
@@ -5422,8 +5414,8 @@ priv fn vm_try_new_lit(mut vm: Vm, proto: i32, start_pc: u64, nfields: u64) -> b
 priv fn vm_new_ic_note_count(mut vm: Vm, fi: u64, ctor_obj: Slot, this_val: Slot) {
     if vm.new_ic.is_empty() || fi == 0u64 || !val_is_obj(this_val) || !val_is_obj(ctor_obj) { return }
     let cp: u64 = vm.frames[fi - 1u64].proto_id.to_u64()
-    if cp >= vm.proto_code_off.len() { return }
-    let site_pc: u32 = (vm.proto_code_off[cp] + vm.frames[fi - 1u64].pc.to_u64()).to_u32()
+    if cp >= vm.program.code_off.len() { return }
+    let site_pc: u32 = (vm.program.code_off[cp] + vm.frames[fi - 1u64].pc.to_u64()).to_u32()
     let slot: u64 = site_pc.to_u64() & NEW_IC_MASK
     let e: NewCache = vm.new_ic[slot]
     if e.site_pc == site_pc && e.ctor_id == val_as_id(ctor_obj) {
@@ -5700,7 +5692,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 vm_unwind_to(mut vm, stop)
                 break
             }
-            cbase = vm.proto_code_off[at]
+            cbase = vm.program.code_off[at]
             code_len = vm.program.protos[at].code.len()
             pc = vm.frames[fi].pc.to_u64()
             base = vm.frames[fi].base.to_u64()
@@ -5715,7 +5707,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
             frame_dirty = true
             continue
         }
-        let ins: Inst = vm.code_flat[cbase + pc]
+        let ins: Inst = vm.program.code_flat[cbase + pc]
         pc += 1u64
         fuel -= 1u32
         if fuel == 0u32 {
@@ -5889,7 +5881,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                             }
                             if !done_fast {
                                 let plen: u64 = vm.heap.objs[oid].props.len()
-                                if sh != 0u32 && !vm.heap.objs[oid].is_proto && s < vm.ic_count.to_u64() && plen < SHAPE_MAX_PROPS && obj_find_prop(vm.heap, val_as_id(obj), a, false) < 0i64 {
+                                if sh != 0u32 && !vm.heap.objs[oid].is_proto && s < vm.program.ic_count.to_u64() && plen < SHAPE_MAX_PROPS && obj_find_prop(vm.heap, val_as_id(obj), a, false) < 0i64 {
                                     let after: u32 = vm_shape_step(mut vm, sh, a, false, PROP_DEFAULT)
                                     if after != 0u32 {
                                         vm_ic_set(mut vm, b, IcEntry {
@@ -6111,7 +6103,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 }
                 vm.frames[fi].pc = pc.to_u32()
                 vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
-                let out: Option<Slot> = if b.to_u64() < vm.ic_count.to_u64() {
+                let out: Option<Slot> = if b.to_u64() < vm.program.ic_count.to_u64() {
                     ops_get_prop_ic(mut vm, obj, a, false, b)
                 } else {
                     ops_get_prop(mut vm, obj, a, false)
@@ -6129,7 +6121,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                     let value: Slot = vm.stack[n - 1u64]
                     let obj: Slot = vm.stack[n - 2u64]
                     if ops_try_set_ic(mut vm, obj, a, value, b) {
-                        if !vm.limits.has_max_steps && pc < code_len && vm.code_flat[cbase + pc].op == OP_POP {
+                        if !vm.limits.has_max_steps && pc < code_len && vm.program.code_flat[cbase + pc].op == OP_POP {
                             vm.stack.truncate(n - 2u64)
                             pc += 1u64
                         } else {
@@ -6143,7 +6135,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 let obj: Slot = vm_pop(mut vm)
                 vm.frames[fi].pc = pc.to_u32()
                 vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
-                if b.to_u64() < vm.ic_count.to_u64() {
+                if b.to_u64() < vm.program.ic_count.to_u64() {
                     let _ = ops_set_prop_ic(mut vm, obj, a, false, value, true, b)
                 } else {
                     ops_set_prop(mut vm, obj, a, false, value)
@@ -6346,7 +6338,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                         vm.stack.push(pushed)
                     }
                 } else {
-                    let out: Option<Slot> = if b.to_u64() < vm.ic_count.to_u64() {
+                    let out: Option<Slot> = if b.to_u64() < vm.program.ic_count.to_u64() {
                         ops_get_prop_ic(mut vm, obj, a, false, b)
                     } else {
                         ops_get_prop(mut vm, obj, a, false)
@@ -7527,7 +7519,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 }
                 vm.frames[fi].pc = pc.to_u32()
                 vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
-                let out: Option<Slot> = if ic.to_u64() < vm.ic_count.to_u64() {
+                let out: Option<Slot> = if ic.to_u64() < vm.program.ic_count.to_u64() {
                     ops_get_prop_ic(mut vm, obj, a, false, ic)
                 } else {
                     ops_get_prop(mut vm, obj, a, false)
@@ -7988,7 +7980,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                         gen_ret_valid = false
                         fi = vm.frames.len() - 1u64
                         at = pat
-                        cbase = vm.proto_code_off[pat]
+                        cbase = vm.program.code_off[pat]
                         code_len = vm.program.protos[pat].code.len()
                         pc = vm.frames[fi].pc.to_u64()
                         base = vm.frames[fi].base.to_u64()
@@ -8164,7 +8156,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                             call_pid = cpid
                                             call_cidx = payload.to_u32()
                                             call_nlocals = nlocals.to_u32()
-                                            call_cbase = vm.proto_code_off[cat]
+                                            call_cbase = vm.program.code_off[cat]
                                             call_clen = vm.program.protos[cat].code.len()
                                             call_this = bound
                                             call_is_arrow = arrow
@@ -8368,7 +8360,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                         if pid < vm.program.protos.len() {
                             gen_ret_valid = false
                             at = pid
-                            cbase = vm.proto_code_off[pid]
+                            cbase = vm.program.code_off[pid]
                             code_len = vm.program.protos[pid].code.len()
                             pc = vm.frames[fi].pc.to_u64()
                             base = vm.frames[fi].base.to_u64()
@@ -8449,7 +8441,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                         if pid < vm.program.protos.len() {
                             gen_ret_valid = false
                             at = pid
-                            cbase = vm.proto_code_off[pid]
+                            cbase = vm.program.code_off[pid]
                             code_len = vm.program.protos[pid].code.len()
                             pc = vm.frames[fi].pc.to_u64()
                             base = vm.frames[fi].base.to_u64()
@@ -8637,7 +8629,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                 if pat < vm.program.protos.len() {
                                     fi = f2
                                     at = pat
-                                    cbase = vm.proto_code_off[pat]
+                                    cbase = vm.program.code_off[pat]
                                     code_len = vm.program.protos[pat].code.len()
                                     pc = vm.frames[f2].pc.to_u64()
                                     base = vm.frames[f2].base.to_u64()
@@ -8795,7 +8787,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                 if pat < vm.program.protos.len() {
                                     fi = f2
                                     at = pat
-                                    cbase = vm.proto_code_off[pat]
+                                    cbase = vm.program.code_off[pat]
                                     code_len = vm.program.protos[pat].code.len()
                                     pc = vm.frames[f2].pc.to_u64()
                                     base = vm.frames[f2].base.to_u64()
@@ -8979,7 +8971,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                     gen_ret_valid = false
                                     fi = vm.frames.len() - 1u64
                                     at = cpid
-                                    cbase = vm.proto_code_off[cpid]
+                                    cbase = vm.program.code_off[cpid]
                                     code_len = clen
                                     pc = resume_pc.to_u64()
                                     base = gbase
@@ -9059,7 +9051,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                         gen_ret_valid = false
                         fi = vm.frames.len() - 1u64
                         at = pat
-                        cbase = vm.proto_code_off[pat]
+                        cbase = vm.program.code_off[pat]
                         code_len = vm.program.protos[pat].code.len()
                         pc = vm.frames[fi].pc.to_u64()
                         base = vm.frames[fi].base.to_u64()
@@ -9179,7 +9171,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                                 call_pid = cpid
                                                 call_cidx = payload.to_u32()
                                                 call_nlocals = nlocals.to_u32()
-                                                call_cbase = vm.proto_code_off[cat]
+                                                call_cbase = vm.program.code_off[cat]
                                                 call_clen = vm.program.protos[cat].code.len()
                                                 call_this = this_final
                                                 call_is_arrow = arrow
@@ -9306,7 +9298,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                             call_pid = cpid
                                             call_cidx = payload.to_u32()
                                             call_nlocals = nlocals.to_u32()
-                                            call_cbase = vm.proto_code_off[cat]
+                                            call_cbase = vm.program.code_off[cat]
                                             call_clen = vm.program.protos[cat].code.len()
                                             call_this = this_final
                                             call_is_arrow = arrow
@@ -9499,7 +9491,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                     call_pid = cpid
                                     call_cidx = payload.to_u32()
                                     call_nlocals = nlocals.to_u32()
-                                    call_cbase = vm.proto_code_off[cat]
+                                    call_cbase = vm.program.code_off[cat]
                                     call_clen = vm.program.protos[cat].code.len()
                                     call_this = this_final
                                     call_is_arrow = arrow
@@ -9612,7 +9604,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                         call_pid = cpid
                                         call_cidx = payload.to_u32()
                                         call_nlocals = nlocals.to_u32()
-                                        call_cbase = vm.proto_code_off[cat]
+                                        call_cbase = vm.program.code_off[cat]
                                         call_clen = vm.program.protos[cat].code.len()
                                         call_this = this_final
                                         call_is_arrow = arrow
@@ -11381,8 +11373,8 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
             let derived: bool = vm_fast_ctor_derived(vm, callee)
             if !derived {
                 let caller_p: u64 = vm.frames[fi].proto_id.to_u64()
-                if caller_p < vm.proto_code_off.len() {
-                    let site_pc: u32 = (vm.proto_code_off[caller_p] + vm.frames[fi].pc.to_u64()).to_u32()
+                if caller_p < vm.program.code_off.len() {
+                    let site_pc: u32 = (vm.program.code_off[caller_p] + vm.frames[fi].pc.to_u64()).to_u32()
                     vm_new_ic_record(mut vm, site_pc, callee)
                 }
             }
