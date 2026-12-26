@@ -1,4 +1,4 @@
-/// `node:zlib` in Blood: DEFLATE/gzip/raw and Brotli streams over Node streams and `__bless_compress`,
+/// `node:zlib` in Blood: DEFLATE/gzip/raw, Brotli and Zstandard streams over Node streams and `__bless_compress`,
 /// sync/async whole-buffer helpers, crc32, constants and codes.
 namespace ps
 
@@ -21,6 +21,8 @@ priv const ZMODE_INFLATERAW: i32 = 6
 priv const ZMODE_UNZIP: i32 = 7
 priv const ZMODE_BROTLI_DECODE: i32 = 8
 priv const ZMODE_BROTLI_ENCODE: i32 = 9
+priv const ZMODE_ZSTD_ENCODE: i32 = 10
+priv const ZMODE_ZSTD_DECODE: i32 = 11
 priv const BROTLI_OPERATION_FLUSH: i32 = 1
 priv const BROTLI_OPERATION_FINISH: i32 = 2
 priv const BROTLI_OPERATION_EMIT_METADATA: i32 = 3
@@ -31,6 +33,7 @@ priv const ZC_ID: u64 = 1
 priv const ZC_FIRST: u64 = 2
 priv const ZC_OVER: u64 = 3
 priv const ZC_SURPLUS: u64 = 4
+priv const ZC_LEVEL: u64 = 5
 
 priv const ZL_CTOR: i64 = 0
 priv const ZL_CREATE: i64 = 1
@@ -58,7 +61,6 @@ priv const ZL_READ_RESUME: i64 = 22
 priv const ZL_ASYNC_ERR: i64 = 23
 priv const ZL_ASYNC_DATA: i64 = 24
 priv const ZL_ASYNC_END: i64 = 25
-priv const ZL_STUB: i64 = 26
 
 priv const ZLIB_CONSTANTS: [(str, i32); 172] = [
     ("Z_NO_FLUSH", 0), ("Z_PARTIAL_FLUSH", 1), ("Z_SYNC_FLUSH", 2), ("Z_FULL_FLUSH", 3), ("Z_FINISH", 4),
@@ -143,12 +145,7 @@ priv const ZLIB_CODES: [(str, i32); 9] = [
     ("Z_DATA_ERROR", -3), ("Z_MEM_ERROR", -4), ("Z_BUF_ERROR", -5), ("Z_VERSION_ERROR", -6),
 ]
 
-priv const ZLIB_STUBS: [str; 8] = [
-    "ZstdCompress", "ZstdDecompress", "createZstdCompress", "createZstdDecompress",
-    "zstdCompress", "zstdCompressSync", "zstdDecompress", "zstdDecompressSync",
-]
-
-priv const ZLIB_CLASSES: [(str, i64, str, str, str); 9] = [
+priv const ZLIB_CLASSES: [(str, i64, str, str, str); 11] = [
     ("Deflate", 1, "createDeflate", "deflateSync", "deflate"),
     ("Inflate", 2, "createInflate", "inflateSync", "inflate"),
     ("Gzip", 3, "createGzip", "gzipSync", "gzip"),
@@ -158,21 +155,25 @@ priv const ZLIB_CLASSES: [(str, i64, str, str, str); 9] = [
     ("Unzip", 7, "createUnzip", "unzipSync", "unzip"),
     ("BrotliDecompress", 8, "createBrotliDecompress", "brotliDecompressSync", "brotliDecompress"),
     ("BrotliCompress", 9, "createBrotliCompress", "brotliCompressSync", "brotliCompress"),
+    ("ZstdCompress", 10, "createZstdCompress", "zstdCompressSync", "zstdCompress"),
+    ("ZstdDecompress", 11, "createZstdDecompress", "zstdDecompressSync", "zstdDecompress"),
 ]
 
 priv fn zl_data(op: i64, detail: i64) -> i64 { lib_data(LIB_ZLIB, op, detail) }
 priv fn zl_deps(mut vm: Vm) -> Slot { js_kept(mut vm, "zlib/deps") }
 priv fn zl_is_encoder(mode: i32) -> bool {
-    mode == ZMODE_DEFLATE || mode == ZMODE_GZIP || mode == ZMODE_DEFLATERAW || mode == ZMODE_BROTLI_ENCODE
+    mode == ZMODE_DEFLATE || mode == ZMODE_GZIP || mode == ZMODE_DEFLATERAW || mode == ZMODE_BROTLI_ENCODE || mode == ZMODE_ZSTD_ENCODE
 }
 priv fn zl_is_brotli(mode: i32) -> bool { mode == ZMODE_BROTLI_ENCODE || mode == ZMODE_BROTLI_DECODE }
-priv fn zl_finish_flag(mode: i32) -> i32 { if zl_is_brotli(mode) { BROTLI_OPERATION_FINISH } else { Z_FINISH } }
+priv fn zl_is_zstd(mode: i32) -> bool { mode == ZMODE_ZSTD_ENCODE || mode == ZMODE_ZSTD_DECODE }
+priv fn zl_finish_flag(mode: i32) -> i32 { if zl_is_brotli(mode) || zl_is_zstd(mode) { BROTLI_OPERATION_FINISH } else { Z_FINISH } }
 priv fn zl_format(mode: i32) -> str {
     match mode {
         1 | 2 => "deflate"
         3 | 4 => "gzip"
         5 | 6 => "deflate-raw"
         8 | 9 => "brotli"
+        10 | 11 => "zstd"
         _ => ""
     }
 }
@@ -276,8 +277,8 @@ priv fn zl_call_host(mut vm: Vm, data: Slot, op: str, a: str, b: str) -> Option<
     .Some(answer)
 }
 
-priv fn zl_codec_new(mut vm: Vm, mode: i32) -> Option<Slot> needs { Js } {
-    js_new(mut vm, CLASS_ZLIB_CODEC, false, [val_int(mode), SLOT_NULL, SLOT_NULL, SLOT_FALSE, SLOT_FALSE])
+priv fn zl_codec_new(mut vm: Vm, mode: i32, level: i32) -> Option<Slot> needs { Js } {
+    js_new(mut vm, CLASS_ZLIB_CODEC, false, [val_int(mode), SLOT_NULL, SLOT_NULL, SLOT_FALSE, SLOT_FALSE, val_int(level)])
 }
 
 priv fn zl_codec_close(mut vm: Vm, codec: Slot) needs { Js } {
@@ -317,6 +318,10 @@ priv fn zl_codec_pieces(mut vm: Vm, codec: Slot, op: str, input: Bytes, out: Slo
             let at2 = js_record(vm, codec, CLASS_ZLIB_CODEC) ?? return false
             js_set_field(mut vm, at2, ZC_ID, id_str)
             cid = id_str
+            let level = js_field(mut vm, at2, ZC_LEVEL)
+            if zl_is_encoder(mode) && mode != ZMODE_ZSTD_ENCODE {
+                let _ = zl_call_host(mut vm, empty, "level", lib_text(vm, cid), js_to_text(mut vm, level) ?? return false) ?? return false
+            }
         }
         let arg = if first_call && cur.to > cur.from { zl_u8_view(mut vm, cur) } else { zl_empty_u8(mut vm) }
         first_call = false
@@ -515,7 +520,6 @@ priv fn lib_zlib_open(mut vm: Vm, deps: Slot) -> Slot needs { Js } {
         lib_put_function(mut vm, out, async_name, zl_data(ZL_ASYNC, mode), 3u8)
     }
     lib_put_function(mut vm, out, "crc32", zl_data(ZL_CRC32, 0), 2u8)
-    for i in 0..ZLIB_STUBS.len() { lib_put_function(mut vm, out, ZLIB_STUBS[i], zl_data(ZL_STUB, i.to_i64()), 0u8) }
     val_obj(out)
 }
 
@@ -571,7 +575,7 @@ priv fn zl_init(mut vm: Vm, self_val: Slot, given: Slot, mode: i32) -> bool need
     let chunk_size = zl_setting(mut vm, js_get(mut vm, opts, "chunkSize") ?? return false, "options.chunkSize", 64.0, 1.0 / 0.0, Z_DEFAULT_CHUNK.to_f64()) ?? return false
     let br = zl_is_brotli(mode)
     if br && !zl_brotli_params(mut vm, opts, decodes) { return false }
-    let last = if br { BROTLI_OPERATION_EMIT_METADATA } else { Z_BLOCK }
+    let last = if br { BROTLI_OPERATION_EMIT_METADATA } else if zl_is_zstd(mode) { 2i32 } else { Z_BLOCK }
     let flush_flag = zl_setting(mut vm, js_get(mut vm, opts, "flush") ?? return false, "options.flush", 0.0, last.to_f64(), 0.0) ?? return false
     let finish_flag = zl_setting(mut vm, js_get(mut vm, opts, "finishFlush") ?? return false, "options.finishFlush", 0.0, last.to_f64(), zl_finish_flag(mode).to_f64()) ?? return false
     let max_out = zl_setting(mut vm, js_get(mut vm, opts, "maxOutputLength") ?? return false, "options.maxOutputLength", 1.0, Z_MAX_LEN, Z_MAX_LEN) ?? return false
@@ -602,7 +606,12 @@ priv fn zl_init(mut vm: Vm, self_val: Slot, given: Slot, mode: i32) -> bool need
         t_opts = val_obj(copy)
     }
     let _ = js_call(mut vm, transform, self_val, [t_opts]) ?? return false
-    let codec = zl_codec_new(mut vm, mode) ?? return false
+    let effort = if mode == ZMODE_BROTLI_ENCODE {
+        let params = js_get(mut vm, opts, "params") ?? return false
+        let quality = if ops_truthy(vm, params) { js_get(mut vm, params, "1") ?? return false } else { SLOT_UNDEF }
+        zl_setting(mut vm, quality, "options.params[1]", 0.0, 11.0, 6.0) ?? return false
+    } else if level < 0.0 { 6.0 } else { level }
+    let codec = zl_codec_new(mut vm, mode, effort.to_i32()) ?? return false
     let ws = bi_typed_new_ta(mut vm, ELEM_U32, 2, bi_typed_proto_of(vm, ELEM_U32)) ?? return false
     for (k, v) in [
         ("_outOffset", val_int(0)), ("_chunkSize", val_num(chunk_size)), ("_flushFlag", val_num(flush_flag)),
@@ -857,7 +866,7 @@ priv fn zl_process_chunk_op(mut vm: Vm, this_val: Slot, chunk: Slot, flag_s: Slo
 
 priv fn zl_flush_op(mut vm: Vm, this_val: Slot, given: Slot, cb_in: Slot) -> Slot needs { Js } {
     let mode = val_as_num(js_get(mut vm, this_val, "_mode") ?? return SLOT_UNDEF).to_i32()
-    let kind = if val_is_num(given) { given } else if zl_is_brotli(mode) { val_int(BROTLI_OPERATION_FLUSH) } else { val_int(Z_FULL_FLUSH) }
+    let kind = if val_is_num(given) { given } else if zl_is_brotli(mode) || zl_is_zstd(mode) { val_int(BROTLI_OPERATION_FLUSH) } else { val_int(Z_FULL_FLUSH) }
     let cb = if js_is_function(vm, given) { given } else { cb_in }
     if (js_get(mut vm, this_val, "writableFinished") ?? SLOT_FALSE) == SLOT_TRUE {
         if js_is_function(vm, cb) { let _ = js_call(mut vm, js_get(mut vm, zl_deps(mut vm), "nextTick") ?? return SLOT_UNDEF, SLOT_UNDEF, [cb]) }
@@ -876,7 +885,18 @@ priv fn zl_params_op(mut vm: Vm, this_val: Slot, lvl_s: Slot, st_s: Slot, cb: Sl
     let strat = zl_setting(mut vm, st_s, "strategy", 0.0, 4.0, 0.0) ?? return SLOT_UNDEF
     let changed = val_as_num(js_get(mut vm, this_val, "_level") ?? val_int(-1)) != level || val_as_num(js_get(mut vm, this_val, "_strategy") ?? val_int(0)) != strat
     let _ = js_set(mut vm, this_val, "_level", val_num(level)); let _ = js_set(mut vm, this_val, "_strategy", val_num(strat))
-    if changed { let _ = js_call_method(mut vm, this_val, "flush", [val_int(Z_SYNC_FLUSH), cb]) }
+    if changed {
+        let _ = js_call_method(mut vm, this_val, "flush", [val_int(Z_SYNC_FLUSH), cb])
+        let codec = js_get(mut vm, this_val, "_codec") ?? return SLOT_UNDEF
+        let at = js_record(vm, codec, CLASS_ZLIB_CODEC) ?? return SLOT_UNDEF
+        let mode = val_as_num(js_field(mut vm, at, ZC_MODE)).to_i32()
+        if zl_is_encoder(mode) && mode < ZMODE_BROTLI_DECODE {
+            let effort = val_int(if level < 0.0 { 6i32 } else { level.to_i32() })
+            js_set_field(mut vm, at, ZC_LEVEL, effort)
+            let id = js_field(mut vm, at, ZC_ID)
+            if !val_is_null(id) { let _ = zl_call_host(mut vm, zl_empty_u8(mut vm), "level", lib_text(vm, id), js_to_text(mut vm, effort) ?? return SLOT_UNDEF) }
+        }
+    }
     else if js_is_function(vm, cb) { let _ = js_call(mut vm, js_get(mut vm, zl_deps(mut vm), "nextTick") ?? return SLOT_UNDEF, SLOT_UNDEF, [cb]) }
     SLOT_UNDEF
 }
@@ -946,7 +966,6 @@ priv fn lib_zlib(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slo
         ZL_SYNC => zl_sync_op(mut vm, detail, a0, a1)
         ZL_ASYNC => zl_async(mut vm, detail, args)
         ZL_CRC32 => zl_crc32(mut vm, a0, a1)
-        ZL_STUB => zl_unsupported(mut vm, "node:zlib.${ZLIB_STUBS[detail.to_u64()]}")
         ZL_FINAL => { let _ = js_call(mut vm, a0, SLOT_UNDEF, []); SLOT_UNDEF }
         ZL_TRANSFORM => zl_transform_op(mut vm, this_val, a0, a2)
         ZL_FLUSH_STREAM => zl_flush_stream_op(mut vm, this_val, a0)

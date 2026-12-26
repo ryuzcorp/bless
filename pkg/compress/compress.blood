@@ -23,8 +23,6 @@ pub const ENCODE_SLICE: u64 = 32_768
 pub const DECODE_SLICE: u64 = 65_536
 priv const WINDOW: u64 = 32_768
 priv const WIN_MASK: u64 = 32_767
-priv const HASH_SIZE: u64 = 4096
-priv const HASH_MASK: u64 = 4095
 /// One token slot is reserved for the end of block. Buffer at most four
 /// literal blocks, letting a long match span more than one input slice.
 priv const BLOCK_TOKENS: u64 = 16_383
@@ -49,12 +47,13 @@ priv const DIST_EXTRA: [u64; 30] = [
 priv const CL_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
 @derive(Copy, Eq)
-pub enum Format { Gzip, Zlib, Raw, Brotli }
+pub enum Format { Gzip, Zlib, Raw, Brotli, Zstd }
 
 pub struct CodecError { pub kind: str, pub message: str }
 
 pub fn parse_format(name: str) -> Option<Format> {
-    if name == "brotli" { .Some(.Brotli) }
+    if name == "zstd" { .Some(.Zstd) }
+    else if name == "brotli" { .Some(.Brotli) }
     else if name == "gzip" { .Some(.Gzip) }
     else if name == "deflate" { .Some(.Zlib) }
     else if name == "deflate-raw" { .Some(.Raw) }
@@ -107,9 +106,11 @@ pub struct Encoder {
     bits: BitOut
     br: brotli.Writer = brotli.Writer.new()
     pending: Vec<u8>
-    win: Vec<u8>
-    head: Vec<u64>
-    pos: u64
+    matches: codecs.Matches = codecs.Matches.new()
+    level: u64 = 6
+    /// Whether a block of Brotli went out.
+    began: bool = false
+    zs: Option<std.compress.zstd.Encoder> = .None
     crc: u32
     adler: u32
     total_in: u32
@@ -118,7 +119,7 @@ pub struct Encoder {
 pub fn Encoder.new(format: Format) -> Encoder {
     Encoder {
         format, header_sent: false, bits: BitOut { acc: 0, nb: 0 }, pending: [],
-        win: [], head: [], pos: 0, crc: 0, adler: 1, total_in: 0,
+        zs: if format is .Zstd { .Some(codecs.zstd_writer()) } else { .None }, crc: 0, adler: 1, total_in: 0,
     }
 }
 
@@ -282,23 +283,18 @@ priv fn dynamic_block(mut b: BitOut, mut out: Vec<u8>, tokens: [Token], last: u6
     true
 }
 
-priv fn hash4(a: u8, b: u8, c: u8, d: u8) -> u64 {
-    let v = a.to_u64() | (b.to_u64() << 8) | (c.to_u64() << 16) | (d.to_u64() << 24)
-    ((v * 2_654_435_761) >> 20) & HASH_MASK
-}
-
 priv fn Encoder.emit_header(mut e: Encoder, mut out: Vec<u8>) {
     if e.header_sent { return }
     e.header_sent = true
     match e.format {
         .Gzip => out.append_move([0x1fu8, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03]),
         .Zlib => out.append_move([0x78u8, 0x9c]),
-        .Raw | .Brotli => (),
+        .Raw | .Brotli | .Zstd => (),
     }
 }
 
 priv fn Encoder.encode_piece(mut e: Encoder, piece: [u8], final_block: bool, mut out: Vec<u8>) {
-    if e.format is .Brotli { e.pos += piece.len(); return e.br.block(piece, mut out) }
+    if e.format is .Brotli { e.began = true; return e.br.block_quality(piece, e.level, mut out) }
     if piece.is_empty() {
         if final_block {
             e.bits.put(mut out, 3, 3)
@@ -307,71 +303,34 @@ priv fn Encoder.encode_piece(mut e: Encoder, piece: [u8], final_block: bool, mut
         }
         return
     }
-    if e.win.is_empty() {
-        e.win = Vec.filled(WINDOW, 0u8)
-        e.head = Vec.filled(HASH_SIZE, 0u64)
-    }
     let tokens: Vec<Token> = []
     let fixed_bits: u64 = 3 + 7 // block header + EOB
-    let i: u64 = 0
-    while i < piece.len() {
-        let g = e.pos + i
-        let best_len: u64 = 0
-        let best_dist: u64 = 0
-        if i + 4 <= piece.len() {
-            let h = hash4(piece[i], piece[i + 1], piece[i + 2], piece[i + 3])
-            let prev_plus1 = e.head[h]
-            e.head[h] = g + 1
-            if prev_plus1 > 1 {
-                let prev = prev_plus1 - 1
-                let dist = g - prev
-                if dist >= 1 && dist <= WINDOW && dist <= g {
-                    let max_len = std.num.min(258u64, piece.len() - i)
-                    let m: u64 = 0
-                    while m < max_len {
-                        let wb = if m < dist {
-                            e.win[(prev + m) & WIN_MASK]
-                        } else {
-                            piece[i + m - dist]
-                        }
-                        if wb != piece[i + m] { break }
-                        m += 1
-                    }
-                    if m >= 4 {
-                        best_len = m
-                        best_dist = dist
-                    }
-                }
+    if e.level == 0 {
+        e.matches = codecs.Matches.new()
+        fixed_bits = std.u64.MAX
+    } else {
+        let i: u64 = 0
+        for hit in e.matches.scan(piece, e.level, 258) {
+            for b in piece[i..hit.at] {
+                tokens.push(Token { len: 0, dist: 0, lit: b })
+                fixed_bits += fixed_lit_bits(b.to_u64())
             }
+            tokens.push(Token { len: hit.length.to_u16(), dist: hit.distance.to_u16(), lit: 0 })
+            fixed_bits += fixed_match_bits(hit.length, hit.distance)
+            i = hit.at + hit.length
         }
-        if best_len >= 4 {
-            tokens.push(Token { len: best_len.to_u16(), dist: best_dist.to_u16(), lit: 0 })
-            fixed_bits += fixed_match_bits(best_len, best_dist)
-            for k in 0..best_len {
-                let pos_k = g + k
-                e.win[pos_k & WIN_MASK] = piece[i + k]
-                if k > 0 && i + k + 4 <= piece.len() {
-                    let hk = hash4(piece[i + k], piece[i + k + 1], piece[i + k + 2], piece[i + k + 3])
-                    e.head[hk] = pos_k + 1
-                }
-            }
-            i += best_len
-        } else {
-            let b = piece[i]
+        for b in piece[i..piece.len()] {
             tokens.push(Token { len: 0, dist: 0, lit: b })
             fixed_bits += fixed_lit_bits(b.to_u64())
-            e.win[g & WIN_MASK] = b
-            i += 1
         }
     }
-    e.pos += piece.len()
 
     let last: u64 = if final_block { 1 } else { 0 }
     let pad = (8 - ((e.bits.nb + 3) & 7)) & 7
     let stored_bits = 3 + pad + 32 + piece.len() * 8
     let saved = e.bits
     let base = out.len()
-    if piece.len() >= 256 && tokens.len() <= BLOCK_TOKENS && dynamic_block(mut e.bits, mut out, tokens, last) {
+    if e.level > 0 && piece.len() >= 256 && tokens.len() <= BLOCK_TOKENS && dynamic_block(mut e.bits, mut out, tokens, last) {
         let cost = (out.len() - base) * 8 + e.bits.nb - saved.nb
         // With identical byte lengths the fixed tree saves the decoder a table build.
         if (cost + 7) / 8 < (fixed_bits + 7) / 8 && cost < stored_bits {
@@ -407,6 +366,12 @@ priv fn Encoder.encode_piece(mut e: Encoder, piece: [u8], final_block: bool, mut
 }
 
 pub fn Encoder.push(mut e: Encoder, chunk: [u8], mut out: Vec<u8>) {
+    if std.mem.replace(mut e.zs, .None) is .Some(stream) {
+        let zs = move stream
+        zs.push(chunk, mut out)
+        e.zs = .Some(move zs)
+        return
+    }
     e.emit_header(mut out)
     if chunk.is_empty() { return }
     match e.format {
@@ -415,7 +380,7 @@ pub fn Encoder.push(mut e: Encoder, chunk: [u8], mut out: Vec<u8>) {
             e.total_in = ((e.total_in.to_u64() + chunk.len()) & 0xffff_ffff).to_u32()
         },
         .Zlib => { e.adler = std.compress.deflate.adler32_from(e.adler, chunk) },
-        .Raw | .Brotli => (),
+        .Raw | .Brotli | .Zstd => (),
     }
     let at: u64 = 0
     while at < chunk.len() {
@@ -432,6 +397,12 @@ pub fn Encoder.push(mut e: Encoder, chunk: [u8], mut out: Vec<u8>) {
 
 /// Gives out everything so far, up to a whole byte: an empty block that is stored has that effect.
 pub fn Encoder.flush(mut e: Encoder, mut out: Vec<u8>) {
+    if std.mem.replace(mut e.zs, .None) is .Some(stream) {
+        let zs = move stream
+        zs.flush(mut out)
+        e.zs = .Some(move zs)
+        return
+    }
     e.emit_header(mut out)
     let tail = std.mem.replace(mut e.pending, [])
     e.encode_piece(tail, false, mut out)
@@ -442,9 +413,14 @@ pub fn Encoder.flush(mut e: Encoder, mut out: Vec<u8>) {
 }
 
 pub fn Encoder.finish(mut e: Encoder, mut out: Vec<u8>) {
+    if std.mem.replace(mut e.zs, .None) is .Some(stream) {
+        // Only a pledged content size can fail. The streaming writer pledges none.
+        let _ = try std.compress.zstd.Encoder.finish(move stream, mut out)
+        return
+    }
     e.emit_header(mut out)
     let tail = std.mem.replace(mut e.pending, [])
-    if e.format is .Brotli && e.pos == 0 && e.br.last(tail, mut out) { return }
+    if e.format is .Brotli && !e.began && e.br.last(tail, mut out) { return }
     e.encode_piece(tail, true, mut out)
     if e.format is .Brotli { return e.br.finish(mut out) }
     match e.format {
@@ -458,7 +434,7 @@ pub fn Encoder.finish(mut e: Encoder, mut out: Vec<u8>) {
             let a = e.adler.to_u64()
             for shift in [24u64, 16, 8, 0] { out.push(((a >> shift) & 0xff).to_u8()) }
         },
-        .Raw | .Brotli => (),
+        .Raw | .Brotli | .Zstd => (),
     }
 }
 
@@ -588,6 +564,7 @@ pub struct Decoder {
     surplus: bool
     phase: Phase
     br: Option<brotli.Reader> = .None
+    zs: Option<codecs.ZstdReader> = .None
     step: u64
     feed: Vec<u8>
     at: u64
@@ -621,7 +598,7 @@ pub fn Decoder.new(format: Format, lenient: bool) -> Decoder {
     let phase: Phase = match format {
         .Gzip => .GzipHeader,
         .Zlib => .ZlibHeader,
-        .Raw | .Brotli => .BlockHeader,
+        .Raw | .Brotli | .Zstd => .BlockHeader,
     }
     Decoder {
         format, lenient, surplus: false, phase, step: 0, feed: [], at: 0, bit_acc: 0, bit_nb: 0,
@@ -714,7 +691,7 @@ priv fn Decoder.finish_decoded_slice(mut d: Decoder, slice: [u8]) {
             d.member_out += slice.len()
         },
         .Zlib => { d.adler = std.compress.deflate.adler32_from(d.adler, slice) },
-        .Raw | .Brotli => (),
+        .Raw | .Brotli | .Zstd => (),
     }
 }
 
@@ -724,7 +701,7 @@ priv fn Decoder.end_block(mut d: Decoder) {
         d.phase = match d.format {
             .Gzip => .GzipCrc,
             .Zlib => .ZlibAdler,
-            .Raw | .Brotli => .Done,
+            .Raw | .Brotli | .Zstd => .Done,
         }
     } else {
         d.phase = .BlockHeader
@@ -753,6 +730,12 @@ priv fn Decoder.compact_feed(mut d: Decoder) {
 /// as more work left. One call is bounded in time and memory no matter how large the bomb
 /// behind the input is.
 pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u64) -> bool fails { CodecError } {
+    if d.format is .Zstd {
+        let zs = std.mem.replace(mut d.zs, .None) ?? codecs.ZstdReader.new()
+        let more = try { zs.push(chunk, mut out, out_limit)? } catch { _ => fail bad_data("Invalid Zstandard frame") }
+        d.zs = .Some(move zs)
+        return more
+    }
     if d.format is .Brotli {
         let reader = std.mem.replace(mut d.br, .None) ?? brotli.Reader.new()
         let more = try { reader.push(chunk, mut out, out_limit, false, d.lenient)? } catch {
@@ -1094,6 +1077,12 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
 /// `out` limit: `true` says more output waits, and the state stays for the next `finish`.
 /// Only a fully decoded stream with no trailing byte completes.
 pub fn Decoder.finish(mut d: Decoder, mut out: Vec<u8>, out_limit: u64) -> bool fails { CodecError } {
+    if d.format is .Zstd {
+        let zs = std.mem.replace(mut d.zs, .None) ?? codecs.ZstdReader.new()
+        let more = try { zs.finish(mut out, out_limit)? } catch { _ => fail incomplete_data() }
+        d.zs = .Some(move zs)
+        return more
+    }
     if d.push([], mut out, out_limit)? { return true }
     let complete = d.phase == .Done && d.bit_nb == 0 && d.at == d.feed.len()
     if !complete { fail incomplete_data() }
@@ -1144,6 +1133,9 @@ priv fn next_gen(gen: u32) -> u32 { if gen >= 0x7fff_ffff { 1 } else { gen + 1 }
 pub fn Table.open(mut t: Table, mode: str, format_name: str) -> u64 fails { CodecError } {
     let .Some(format) = parse_format(format_name) else {
         fail CodecError { kind: "TypeError", message: "Unsupported compression format: '${format_name}'" }
+    }
+    if format is .Zstd && (mode == "compress" || mode == "decompress") {
+        fail CodecError { kind: "TypeError", message: "Unsupported compression format" }
     }
     let entry: Entry = if mode == "compress" || mode == "deflate" { .Encode(Encoder.new(format)) }
         else if mode == "decompress" || mode == "inflate" { .Decode(Decoder.new(format, mode == "inflate")) }
@@ -1221,7 +1213,7 @@ pub fn Table.push(mut t: Table, handle: u64, chunk: [u8]) -> (Vec<u8>, bool) fai
                     fail dec.failure(move kind, move message)
                 }
             }
-            let remembers = dec.br is .Some(_)
+            let remembers = dec.br is .Some(_) || dec.zs is .Some(_)
             t.slots[idx].entry = .Decode(move dec)
             if remembers && t.history() > MAX_HISTORY {
                 t.slots[idx].entry = .Empty
@@ -1235,8 +1227,21 @@ pub fn Table.push(mut t: Table, handle: u64, chunk: [u8]) -> (Vec<u8>, bool) fai
 
 priv fn Table.history(t: Table) -> u64 {
     let sum: u64 = 0
-    for slot in t.slots { if slot.entry is .Decode(dec) && dec.br is .Some(reader) { sum += reader.remembered() } }
+    for slot in t.slots {
+        if slot.entry is .Decode(dec) {
+            if dec.br is .Some(reader) { sum += reader.remembered() }
+            if dec.zs is .Some(_) { sum += codecs.MAX_WINDOW + 262_144 }
+        }
+    }
     sum
+}
+
+priv fn Table.level(mut t: Table, handle: u64, level: u64) fails { CodecError } {
+    let (idx, gen) = unpack_handle(handle)
+    if idx >= t.slots.len() || t.slots[idx].gen != gen || level > 11 || !(t.slots[idx].entry is .Encode(_)) { fail closed_stream() }
+    let .Encode(enc) = std.mem.replace(mut t.slots[idx].entry, .Empty) else { fail closed_stream() }
+    enc.level = level
+    t.slots[idx].entry = .Encode(move enc)
 }
 
 /// Gives out what an encoder still holds. A decoder never holds anything.
@@ -1316,7 +1321,10 @@ pub fn call(mut t: Table, op: str, a: str, b: str, chunk: [u8]) -> str {
             "${id}"
         } else {
             let handle = std.num.parse_u64(a) ?? 0
-            if op == "close" {
+            if op == "level" {
+                t.level(handle, std.num.parse_u64(b) ?? 6)?
+                "true"
+            } else if op == "close" {
                 if t.close(handle) { "true" } else { "false" }
             } else {
                 let (bytes, more) = if op == "push" { t.push(handle, chunk)? }

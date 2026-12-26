@@ -20,7 +20,6 @@ export interface Zlib extends Transform {
 interface ZlibCtor { new (options?: ZlibOptions | null): Zlib; (options?: ZlibOptions | null): Zlib; prototype: Zlib }
 type SyncFn = (value: unknown, options?: ZlibOptions) => Buffer;
 type AsyncFn = (value: unknown, options: ZlibOptions | ((err: unknown, result?: unknown) => void), callback?: (err: unknown, result?: unknown) => void) => void;
-type StubFn = () => never;
 
 interface Native {
   constants: Record<string, number>;
@@ -39,8 +38,9 @@ interface Native {
   BrotliCompress: ZlibCtor; BrotliDecompress: ZlibCtor;
   createBrotliCompress: (options?: ZlibOptions) => Zlib; createBrotliDecompress: (options?: ZlibOptions) => Zlib;
   brotliCompress: AsyncFn; brotliCompressSync: SyncFn; brotliDecompress: AsyncFn; brotliDecompressSync: SyncFn;
-  ZstdCompress: StubFn; ZstdDecompress: StubFn; createZstdCompress: StubFn; createZstdDecompress: StubFn;
-  zstdCompress: StubFn; zstdCompressSync: StubFn; zstdDecompress: StubFn; zstdDecompressSync: StubFn;
+  ZstdCompress: ZlibCtor; ZstdDecompress: ZlibCtor;
+  createZstdCompress: (options?: ZlibOptions) => Zlib; createZstdDecompress: (options?: ZlibOptions) => Zlib;
+  zstdCompress: AsyncFn; zstdCompressSync: SyncFn; zstdDecompress: AsyncFn; zstdDecompressSync: SyncFn;
 }
 
 const native = __ps_lib("zlib", undefined, { Transform, nextTick, finished }) as Native;
