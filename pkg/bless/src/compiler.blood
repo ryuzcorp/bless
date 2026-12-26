@@ -272,6 +272,7 @@ priv const COMP_ELEM_K: u8         = 1u8
 priv const COMP_ELEM_LOCAL_OFF: u8 = 2u8
 priv const COMP_ELEM_SCALE_OFF: u8 = 3u8
 priv const COMP_ELEM_STRIDE: u8    = 4u8
+priv const COMP_ELEM_MASK: u8      = 5u8
 
 /// Marks a jump-patch handle whose target lives in operand `b`. The fused jumps keep
 /// their target there; `OP_JUMP_IF_FALSE` keeps it in `a`.
@@ -2205,16 +2206,16 @@ priv fn comp_call_core_body(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u
         comp_super_call(mut c, a, mut strs, eid)
         return
     }
-    // `f(x)` on a plain local or an upvalue: no receiver, no `OP_UNDEF`, no swap.
+    // `f()` or `f(x)` on a plain local or an upvalue: no receiver, no `OP_UNDEF`, no swap.
+    if comp_direct_call_0(mut c, a, mut strs, eid) { return }
     if comp_direct_call_1(mut c, a, mut strs, eid) { return }
     if ck == EXPR_MEMBER || ck == EXPR_OPT_MEMBER {
         comp_chain(mut c, a, mut strs, callee, true)
     } else if ck == EXPR_IDENT && c.unit.withs.len() > 0u64 {
         with_read(mut c, str_intern(mut strs, a.exprs[callee].str_val), WITH_CALLEE, pos)
     } else {
-        comp_expr(mut c, a, mut strs, callee)
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
-        comp_emit(mut c, OP_SWAP, 0u32, 0u32, pos)
+        comp_expr(mut c, a, mut strs, callee)
     }
     let spread: bool = comp_args(mut c, a, mut strs, a.exprs[eid].c, a.exprs[eid].d, pos)
     let cpc: u32 = if spread {
@@ -2223,6 +2224,32 @@ priv fn comp_call_core_body(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u
         comp_emit_at(mut c, OP_CALL, a.exprs[eid].d, 0u32, pos)
     }
     comp_record_callee(mut c, a, mut strs, callee, cpc)
+}
+
+/// `f()` where `f` is a plain local or an upvalue: one instruction instead of `OP_UNDEF`,
+/// callee load and `OP_CALL 0`.
+priv fn comp_direct_call_0(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -> bool {
+    let pos: u32 = a.exprs[eid].pos
+    let callee: u32 = a.exprs[eid].a
+    if callee == AST_NONE { return false }
+    if a.exprs[callee].kind != EXPR_IDENT { return false }
+    if a.exprs[eid].d != 0u32 { return false }
+    let nm: u32 = str_intern(mut strs, a.exprs[callee].str_val)
+    let hit: RefHit = comp_find(c, nm)
+    if hit.found == false { return false }
+    let lv: LocalVar = c.fns[hit.level].locals[hit.li]
+    if hit.level == c.cur_fn {
+        if lv.is_cell || lv.initialized == false || lv.switch_bound { return false }
+        let cpc: u32 = comp_emit_at(mut c, OP_CALL_LOCAL_0, lv.slot, 0u32, pos)
+        comp_record_callee(mut c, a, mut strs, callee, cpc)
+        return true
+    }
+    if lv.switch_bound { return false }
+    if lv.lexical && lv.initialized == false && comp_bind_pending(c, hit) == false { return false }
+    let uv: u32 = comp_upval_for(mut c, hit.level, lv.slot)
+    let cpc: u32 = comp_emit_at(mut c, OP_CALL_UPVAL_0, uv, if lv.lexical { lv.name } else { 0u32 }, pos)
+    comp_record_callee(mut c, a, mut strs, callee, cpc)
+    true
 }
 
 /// `f(x)` where `f` is a plain local or an upvalue and `x` is an orderly argument: one
@@ -2840,6 +2867,23 @@ priv fn comp_elem_key(c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -> Ele
     if op == TOK_STAR {
         return comp_elem_scaled(c, a, mut strs, eid, 0u32)
     }
+    if op == TOK_AMP {
+        let mask_r: u32 = comp_u32_const(c, a, mut strs, r, 2147483647u32)
+        if mask_r != COMP_NONE {
+            let idx_l: u32 = comp_small_local(c, a, mut strs, l)
+            if idx_l != COMP_NONE {
+                return ElemKey { kind: COMP_ELEM_MASK, slot: idx_l, scale: 0u32, offset: mask_r, row: 0u32 }
+            }
+        }
+        let mask_l: u32 = comp_u32_const(c, a, mut strs, l, 2147483647u32)
+        if mask_l != COMP_NONE {
+            let idx_r: u32 = comp_small_local(c, a, mut strs, r)
+            if idx_r != COMP_NONE {
+                return ElemKey { kind: COMP_ELEM_MASK, slot: idx_r, scale: 0u32, offset: mask_l, row: 0u32 }
+            }
+        }
+        return comp_elem_none()
+    }
     if op != TOK_PLUS { return comp_elem_none() }
     let off: u32 = comp_u32_const(c, a, mut strs, r, 65535u32)
     if off != COMP_NONE && off > 0u32 {
@@ -2881,6 +2925,8 @@ priv fn comp_emit_elem_get(mut c: Comp, arr: u32, key: ElemKey, pos: u32) {
         comp_emit(mut c, OP_GET_ELEM_SCALE_OFF, pair, key.scale | (key.offset << 16u32), pos)
     } else if key.kind == COMP_ELEM_STRIDE {
         comp_emit(mut c, OP_GET_ELEM_STRIDE, pair, key.scale | (key.row << 16u32), pos)
+    } else if key.kind == COMP_ELEM_MASK {
+        comp_emit(mut c, OP_GET_ELEM_MASK, pair, key.offset, pos)
     }
 }
 
@@ -2898,6 +2944,8 @@ priv fn comp_emit_elem_set(mut c: Comp, arr: u32, key: ElemKey, pos: u32) {
         comp_emit(mut c, OP_SET_ELEM_SCALE_OFF, pair, key.scale | (key.offset << 16u32), pos)
     } else if key.kind == COMP_ELEM_STRIDE {
         comp_emit(mut c, OP_SET_ELEM_STRIDE, pair, key.scale | (key.row << 16u32), pos)
+    } else if key.kind == COMP_ELEM_MASK {
+        comp_emit(mut c, OP_SET_ELEM_MASK, pair, key.offset, pos)
     }
 }
 
@@ -3237,13 +3285,18 @@ priv fn comp_update_drop(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32,
     let nm: u32 = str_intern(mut strs, a.exprs[target].str_val)
     let hit: RefHit = comp_find(c, nm)
     if hit.found == false { return false }
-    if hit.level != c.cur_fn { return false }
     let lv: LocalVar = c.fns[hit.level].locals[hit.li]
-    if lv.is_cell || lv.is_const { return false }
-    if lv.initialized == false { return false }
-    // Another `switch` case can jump here with the binding still uninitialised.
-    if lv.switch_bound { return false }
+    if lv.is_const || lv.switch_bound { return false }
     let inc: bool = a.exprs[eid].op == TOK_PLUSPLUS
+    if hit.level != c.cur_fn {
+        if lv.is_cell == false { return false }
+        let uv: u32 = comp_upval_for(mut c, hit.level, lv.slot)
+        let name_sid: u32 = if lv.lexical { lv.name } else { 0u32 }
+        comp_emit(mut c, if inc { OP_INC_UPVAL } else { OP_DEC_UPVAL }, uv, name_sid, pos)
+        return true
+    }
+    if lv.is_cell { return false }
+    if lv.initialized == false { return false }
     if lv.num_ok {
         if inc {
             comp_emit(mut c, OP_INC_LOCAL, lv.slot, 0u32, pos)
@@ -3549,12 +3602,17 @@ priv fn comp_assign_elem_drop(mut c: Comp, a: AstArena, mut strs: StrTable, mid:
     if a.exprs[mid].flag_a == false { return false }
     if a.exprs[mid].a != AST_NONE && a.exprs[a.exprs[mid].a].kind == EXPR_SUPER { return false }
     let arr: u32 = comp_small_local(c, a, mut strs, a.exprs[mid].a)
-    if arr == COMP_NONE { return false }
-    let key: ElemKey = comp_elem_key(c, a, mut strs, a.exprs[mid].b)
-    if key.kind == COMP_ELEM_NONE { return false }
-    if comp_orderly_expr(c, a, val, 0u32) == false { return false }
+    let key: ElemKey = if arr != COMP_NONE { comp_elem_key(c, a, mut strs, a.exprs[mid].b) } else { comp_elem_none() }
+    if arr != COMP_NONE && key.kind != COMP_ELEM_NONE && comp_orderly_expr(c, a, val, 0u32) {
+        comp_expr(mut c, a, mut strs, val)
+        comp_emit_elem_set(mut c, arr, key, pos)
+        return true
+    }
+    // Left-to-right `obj[key] = val` without leaving `val` on the stack.
+    comp_expr(mut c, a, mut strs, a.exprs[mid].a)
+    comp_expr(mut c, a, mut strs, a.exprs[mid].b)
     comp_expr(mut c, a, mut strs, val)
-    comp_emit_elem_set(mut c, arr, key, pos)
+    comp_emit(mut c, OP_SET_ELEM_DROP, 0u32, 0u32, pos)
     true
 }
 

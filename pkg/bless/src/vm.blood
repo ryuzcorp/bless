@@ -1145,7 +1145,7 @@ priv fn vm_closure_idx_of(vm: Vm, callee: Slot) -> u32 {
 /// Upvalue cell id `idx` of frame `fi`: the closure the frame names owns the list. `0` when the
 /// frame has no closure or the index is past the list, which is what a frame without a closure has
 /// always answered.
-@inline
+@inline(always)
 priv fn vm_frame_upval(vm: Vm, fi: u64, idx: u32) -> u32 {
     let cidx: u32 = vm.frames[fi].closure_idx
     if cidx == FRAME_NO_CLOSURE || cidx.to_u64() >= vm.heap.closures.len() {
@@ -2763,6 +2763,35 @@ priv fn vm_exec_fast_cb(mut vm: Vm, stop: u64, at: u64, base: u64) -> bool {
     false
 }
 
+/// The cold half of `OP_CALL_UPVAL_0` / `OP_CALL_LOCAL_0`: mirrors `vm_op_call1_slow` for 0 args.
+priv fn vm_op_call0_slow(mut vm: Vm, op: u8, a: u32, b: u32, fi: u64, base: u64, fuel_batch: u32, fuel: u32) -> (u8, u32, u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let callee: Slot = SLOT_UNDEF
+    if op == OP_CALL_UPVAL_0 {
+        let cid: u32 = vm_frame_upval(vm, fi, a)
+        if cid.to_u64() < vm.cells.len() {
+            callee = vm.cells[cid.to_u64()]
+        }
+        if b != 0u32 && val_is_uninit(callee) {
+            vm_throw_tdz(mut vm, b)
+            return (2u8, fuel_batch, fuel)
+        }
+    } else {
+        let cslot: u64 = base + a.to_u64()
+        if cslot < vm.stack.len() {
+            callee = vm.stack[cslot]
+        }
+    }
+    let settled: (u32, u32) = vm_fuel_settle(mut vm, fuel_batch, fuel)
+    let res: Option<Slot> = vm_call(mut vm, callee, SLOT_UNDEF, [])
+    if res is .Some(r) {
+        vm.stack.push(r)
+    }
+    if vm.has_exception || vm.has_fatal {
+        return (2u8, settled.0, settled.1)
+    }
+    (0u8, settled.0, settled.1)
+}
+
 /// The cold half of `OP_CALL_UPVAL_1` / `OP_CALL_LOCAL_1`: `vm_exec_loop` pushes a plain
 /// synchronous closure's frame itself, in its own registers, so a callee reaches this only when
 /// that shortcut does not apply - an async function, a generator, a class constructor, a closure
@@ -2938,7 +2967,7 @@ priv fn vm_ignores_refusal(mut vm: Vm) -> bool {
     // The instruction that ran is the one before `pc`.
     let op: u8 = vm.program.protos[f.proto_id].code[f.pc - 1u32].op
     let is_delete: bool = op == OP_DEL_PROP || op == OP_DEL_ELEM
-    let is_write: bool = op == OP_SET_PROP || op == OP_SET_ELEM || op == OP_SET_ELEM_DROP || op == OP_SET_ELEM_K || op == OP_SET_ELEM_LOCAL_OFF || op == OP_SET_ELEM_SCALE_OFF || op == OP_SET_ELEM_STRIDE
+    let is_write: bool = op == OP_SET_PROP || op == OP_SET_ELEM || op == OP_SET_ELEM_DROP || op == OP_SET_ELEM_K || op == OP_SET_ELEM_LOCAL_OFF || op == OP_SET_ELEM_SCALE_OFF || op == OP_SET_ELEM_STRIDE || op == OP_SET_ELEM_MASK
     if !is_delete && !is_write { return false }
     vm.has_exception = false
     if is_delete { vm.stack.push(val_bool(false)) }
@@ -5390,6 +5419,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
     let call_cbase: u64 = 0u64
     let call_clen: u64 = 0u64
     let call_this: Slot = SLOT_UNDEF
+    let call_is_arrow: bool = false
     // The last global a read resolved, kept here for the same reason: a global binding is an entry
     // in `vm.globals` that nothing but a cold instruction (a `let`/`var`/assignment) can rebind,
     // so a hit is one compare and a push. Every place that can run program code, write a global or
@@ -5660,6 +5690,70 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 vm.stack.push(v)
                 continue
             }
+            25u8 => { // OP_SET_UPVAL
+                let n: u64 = vm.stack.len()
+                if n > 0u64 {
+                    let v: Slot = vm.stack[n - 1u64]
+                    vm.stack.truncate(n - 1u64)
+                    let cid: u32 = vm_frame_upval(vm, fi, a)
+                    if cid.to_u64() < vm.cells.len() {
+                        vm.cells[cid.to_u64()] = v
+                    }
+                }
+                continue
+            }
+            186u8 => { // OP_INC_UPVAL
+                let cid: u32 = vm_frame_upval(vm, fi, a)
+                let ci: u64 = cid.to_u64()
+                if ci < vm.cells.len() {
+                    let cur: Slot = vm.cells[ci]
+                    if b != 0u32 && val_is_uninit(cur) {
+                        vm.frames[fi].pc = pc.to_u32()
+                        vm_throw_tdz(mut vm, b)
+                    } else if val_is_num(cur) {
+                        vm.cells[ci] = val_num(val_as_num(cur) + 1.0f64)
+                        continue
+                    } else {
+                        vm.frames[fi].pc = pc.to_u32()
+                        vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                        let out: Option<Slot> = ops_update(mut vm, cur, true)
+                        if out is .Some(r) && ci < vm.cells.len() {
+                            vm.cells[ci] = r
+                        }
+                        if !vm.has_exception && !vm.has_fatal {
+                            continue
+                        }
+                    }
+                } else {
+                    continue
+                }
+            }
+            187u8 => { // OP_DEC_UPVAL
+                let cid: u32 = vm_frame_upval(vm, fi, a)
+                let ci: u64 = cid.to_u64()
+                if ci < vm.cells.len() {
+                    let cur: Slot = vm.cells[ci]
+                    if b != 0u32 && val_is_uninit(cur) {
+                        vm.frames[fi].pc = pc.to_u32()
+                        vm_throw_tdz(mut vm, b)
+                    } else if val_is_num(cur) {
+                        vm.cells[ci] = val_num(val_as_num(cur) - 1.0f64)
+                        continue
+                    } else {
+                        vm.frames[fi].pc = pc.to_u32()
+                        vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                        let out: Option<Slot> = ops_update(mut vm, cur, false)
+                        if out is .Some(r) && ci < vm.cells.len() {
+                            vm.cells[ci] = r
+                        }
+                        if !vm.has_exception && !vm.has_fatal {
+                            continue
+                        }
+                    }
+                } else {
+                    continue
+                }
+            }
             27u8 => { // OP_GET_GLOBAL
                 // The binding the last read resolved, still in its binding slot: a compare and a
                 // push. A global declaration, an assignment, a helper that runs program code or a
@@ -5759,53 +5853,173 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 }
             }
             36u8 => { // OP_GET_ELEM
-                let key: Slot = vm_pop(mut vm)
-                let obj: Slot = vm_pop(mut vm)
+                let n: u64 = vm.stack.len()
                 let keep: bool = b == 1u32
-                // A number key on a cached Float32 view is three compares and one word load; a dense
-                // array or another element kind answers the same way it always did. Anything else is
-                // the general property path.
-                if val_is_num(key) {
-                    let idx_at: Option<u64> = vm_index_from_f64(val_as_num(key))
-                    if idx_at is .Some(idx) {
-                        let got: Option<Slot> = vm_tv_get(mut vm, mut c, obj, idx)
-                        if got is .Some(v) {
-                            if keep {
-                                vm.stack.push(obj)
+                if n >= 2u64 {
+                    let key: Slot = vm.stack[n - 1u64]
+                    let obj: Slot = vm.stack[n - 2u64]
+                    if vm_val_is_num(key) && val_is_obj(obj) {
+                        let kx: f64 = vm_val_as_num(key)
+                        if kx >= 0.0f64 && kx < 4294967296.0f64 {
+                            let idx: u64 = kx.to_u64()
+                            if idx.to_f64() == kx {
+                                let at: u64 = val_as_id(obj).to_u64()
+                                if at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == KIND_ARRAY && (vm.heap.objs[at].flags & OBJ_SPARSE) == 0u8 {
+                                    let p: u64 = vm.heap.objs[at].payload.to_u64()
+                                    if p < vm.heap.arrays.len() && idx < vm.heap.arrays[p].len() {
+                                        let s: Slot = vm.heap.arrays[p][idx]
+                                        if !val_is_uninit(s) {
+                                            if keep {
+                                                vm.stack[n - 1u64] = s
+                                            } else {
+                                                vm.stack[n - 2u64] = s
+                                                vm.stack.truncate(n - 1u64)
+                                            }
+                                            continue
+                                        }
+                                    }
+                                } else {
+                                    let got: Option<Slot> = vm_tv_get(mut vm, mut c, obj, idx)
+                                    if got is .Some(v) {
+                                        if keep {
+                                            vm.stack[n - 1u64] = v
+                                        } else {
+                                            vm.stack[n - 2u64] = v
+                                            vm.stack.truncate(n - 1u64)
+                                        }
+                                        continue
+                                    }
+                                }
                             }
-                            vm.stack.push(v)
-                            continue
                         }
                     }
-                }
-                vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
-                vm_slow_elem_get(mut vm, obj, key, keep)
-                if !vm.has_exception && !vm.has_fatal {
-                    continue
+                    vm.stack.truncate(n - 2u64)
+                    vm_hold(mut vm, obj)
+                    vm_hold(mut vm, key)
+                    vm.frames[fi].pc = pc.to_u32()
+                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                    vm_slow_elem_get(mut vm, obj, key, keep)
+                    if !vm.has_exception && !vm.has_fatal {
+                        continue
+                    }
+                } else {
+                    let key: Slot = vm_pop(mut vm)
+                    let obj: Slot = vm_pop(mut vm)
+                    vm.frames[fi].pc = pc.to_u32()
+                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                    vm_slow_elem_get(mut vm, obj, key, keep)
+                    if !vm.has_exception && !vm.has_fatal {
+                        continue
+                    }
                 }
             }
             37u8 => { // OP_SET_ELEM
-                let value: Slot = vm_pop(mut vm)
-                let key: Slot = vm_pop(mut vm)
-                let obj: Slot = vm_pop(mut vm)
-                // The write side of the same inline read: a number goes straight into a cached view's
-                // bytes (one word store for Float32) or a dense array's payload.
-                if val_is_num(key) {
-                    let idx_at: Option<u64> = vm_index_from_f64(val_as_num(key))
-                    if idx_at is .Some(idx) {
-                        if vm_tv_set(mut vm, mut c, obj, idx, value) {
-                            vm.stack.push(value)
-                            continue
+                let n: u64 = vm.stack.len()
+                if n >= 3u64 {
+                    let value: Slot = vm.stack[n - 1u64]
+                    let key: Slot = vm.stack[n - 2u64]
+                    let obj: Slot = vm.stack[n - 3u64]
+                    if vm_val_is_num(key) && val_is_obj(obj) {
+                        let kx: f64 = vm_val_as_num(key)
+                        if kx >= 0.0f64 && kx < 4294967296.0f64 {
+                            let idx: u64 = kx.to_u64()
+                            if idx.to_f64() == kx {
+                                let at: u64 = val_as_id(obj).to_u64()
+                                if at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == KIND_ARRAY && (vm.heap.objs[at].flags & (OBJ_SPARSE | OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) == 0u8 {
+                                    let p: u64 = vm.heap.objs[at].payload.to_u64()
+                                    if p < vm.heap.arrays.len() && idx < vm.heap.arrays[p].len() && !val_is_uninit(vm.heap.arrays[p][idx]) {
+                                        vm.heap.arrays[p][idx] = value
+                                        vm.stack[n - 3u64] = value
+                                        vm.stack.truncate(n - 2u64)
+                                        continue
+                                    }
+                                    if vm_array_append(mut vm, obj, p, idx, value) {
+                                        vm.stack[n - 3u64] = value
+                                        vm.stack.truncate(n - 2u64)
+                                        continue
+                                    }
+                                } else if vm_tv_set(mut vm, mut c, obj, idx, value) {
+                                    vm.stack[n - 3u64] = value
+                                    vm.stack.truncate(n - 2u64)
+                                    continue
+                                }
+                            }
                         }
                     }
+                    vm.stack.truncate(n - 3u64)
+                    vm_hold(mut vm, value)
+                    vm_hold(mut vm, key)
+                    vm_hold(mut vm, obj)
+                    vm.frames[fi].pc = pc.to_u32()
+                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                    vm_slow_elem_set(mut vm, obj, key, value)
+                    vm.stack.push(value)
+                    if !vm.has_exception && !vm.has_fatal {
+                        continue
+                    }
+                } else {
+                    let value: Slot = vm_pop(mut vm)
+                    let key: Slot = vm_pop(mut vm)
+                    let obj: Slot = vm_pop(mut vm)
+                    vm.frames[fi].pc = pc.to_u32()
+                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                    vm_slow_elem_set(mut vm, obj, key, value)
+                    vm.stack.push(value)
+                    if !vm.has_exception && !vm.has_fatal {
+                        continue
+                    }
                 }
-                vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
-                vm_slow_elem_set(mut vm, obj, key, value)
-                vm.stack.push(value)
-                if !vm.has_exception && !vm.has_fatal {
-                    continue
+            }
+            161u8 => { // OP_SET_ELEM_DROP
+                let n: u64 = vm.stack.len()
+                if n >= 3u64 {
+                    let value: Slot = vm.stack[n - 1u64]
+                    let key: Slot = vm.stack[n - 2u64]
+                    let obj: Slot = vm.stack[n - 3u64]
+                    if vm_val_is_num(key) && val_is_obj(obj) {
+                        let kx: f64 = vm_val_as_num(key)
+                        if kx >= 0.0f64 && kx < 4294967296.0f64 {
+                            let idx: u64 = kx.to_u64()
+                            if idx.to_f64() == kx {
+                                let at: u64 = val_as_id(obj).to_u64()
+                                if at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == KIND_ARRAY && (vm.heap.objs[at].flags & (OBJ_SPARSE | OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) == 0u8 {
+                                    let p: u64 = vm.heap.objs[at].payload.to_u64()
+                                    if p < vm.heap.arrays.len() && idx < vm.heap.arrays[p].len() && !val_is_uninit(vm.heap.arrays[p][idx]) {
+                                        vm.heap.arrays[p][idx] = value
+                                        vm.stack.truncate(n - 3u64)
+                                        continue
+                                    }
+                                    if vm_array_append(mut vm, obj, p, idx, value) {
+                                        vm.stack.truncate(n - 3u64)
+                                        continue
+                                    }
+                                } else if vm_tv_set(mut vm, mut c, obj, idx, value) {
+                                    vm.stack.truncate(n - 3u64)
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                    vm.stack.truncate(n - 3u64)
+                    vm_hold(mut vm, value)
+                    vm_hold(mut vm, key)
+                    vm_hold(mut vm, obj)
+                    vm.frames[fi].pc = pc.to_u32()
+                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                    vm_slow_elem_set(mut vm, obj, key, value)
+                    if !vm.has_exception && !vm.has_fatal {
+                        continue
+                    }
+                } else {
+                    let value: Slot = vm_pop(mut vm)
+                    let key: Slot = vm_pop(mut vm)
+                    let obj: Slot = vm_pop(mut vm)
+                    vm.frames[fi].pc = pc.to_u32()
+                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                    vm_slow_elem_set(mut vm, obj, key, value)
+                    if !vm.has_exception && !vm.has_fatal {
+                        continue
+                    }
                 }
             }
             43u8 => { // OP_GET_METHOD
@@ -6271,8 +6485,14 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 continue
             }
             106u8 => { // OP_JUMP_IF_FALSE
-                let cond: Slot = vm_pop(mut vm)
+                let n: u64 = vm.stack.len()
+                let cond: Slot = SLOT_UNDEF
+                if n > 0u64 {
+                    cond = vm.stack[n - 1u64]
+                    vm.stack.truncate(n - 1u64)
+                }
                 if val_is_lbl(cond) {
+                    vm_hold(mut vm, cond)
                     vm.frames[fi].pc = pc.to_u32()
                     vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                     let take_true: bool = lbl_branch(mut vm, cond, DEC_BRANCH, "")
@@ -6288,8 +6508,14 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 }
             }
             107u8 => { // OP_JUMP_IF_TRUE
-                let cond: Slot = vm_pop(mut vm)
+                let n: u64 = vm.stack.len()
+                let cond: Slot = SLOT_UNDEF
+                if n > 0u64 {
+                    cond = vm.stack[n - 1u64]
+                    vm.stack.truncate(n - 1u64)
+                }
                 if val_is_lbl(cond) {
+                    vm_hold(mut vm, cond)
                     vm.frames[fi].pc = pc.to_u32()
                     vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                     let take_true: bool = lbl_branch(mut vm, cond, DEC_BRANCH, "")
@@ -7507,9 +7733,104 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                     let callee: Slot = vm.stack[send_at - 1u64]
                     if val_is_obj(callee) {
                         let cid: u32 = val_as_id(callee)
+                        if cid == call_oid && vm.frames.len() <= VM_MAX_CALL_DEPTH {
+                            let nlocals: u64 = call_nlocals.to_u64()
+                            if argc < nlocals {
+                                let i: u64 = argc
+                                while i < nlocals {
+                                    vm.stack.push(SLOT_UNDEF)
+                                    i += 1u64
+                                }
+                            } else if argc > nlocals {
+                                vm.stack.truncate(send_at + nlocals)
+                            }
+                            let this_final: Slot = if call_is_arrow { call_this } else { this_val }
+                            vm.frames.push(Frame {
+                                proto_id: call_pid
+                                pc: 0u32
+                                base: send_at.to_u32()
+                                closure_idx: call_cidx
+                                hbase: vm.handlers.len().to_u32()
+                                this_val: this_final
+                                callee_val: callee
+                                argc: argc.to_u32()
+                                args_obj: -1i32
+                                kind: FRAME_NORMAL
+                                aux_id: 0u32
+                                is_ctor: false
+                                ctor_obj: SLOT_UNDEF
+                                is_base: false
+                                stack_drop: 2u32
+                                this_cell: -1i32
+                            })
+                            gen_ret_valid = false
+                            fi = vm.frames.len() - 1u64
+                            at = call_pid.to_u64()
+                            cbase = call_cbase
+                            code_len = call_clen
+                            pc = 0u64
+                            base = send_at
+                            continue
+                        }
                         if vm_obj_alive(vm, cid) {
                             let ckind: u8 = vm.heap.objs[cid.to_u64()].kind
                             if ckind == KIND_CLOSURE {
+                                let payload: u64 = vm.heap.objs[cid.to_u64()].payload.to_u64()
+                                if payload < vm.heap.closures.len() {
+                                    let cpid: u32 = vm.heap.closures[payload].proto_id
+                                    let cat: u64 = cpid.to_u64()
+                                    if cat < vm.program.protos.len() && vm.program.protos[cat].class_kind == CLASS_NONE && !vm.program.protos[cat].is_async && !vm.program.protos[cat].is_generator && vm.program.protos[cat].rest_slot < 0i32 && !vm.program.protos[cat].has_arguments && vm.frames.len() <= VM_MAX_CALL_DEPTH {
+                                        let arrow: bool = vm.program.protos[cat].is_arrow
+                                        if !arrow || vm.heap.closures[payload].bound_this_cell < 0i32 {
+                                            let nlocals: u64 = vm.program.protos[cat].nlocals.to_u64()
+                                            if argc < nlocals {
+                                                let i: u64 = argc
+                                                while i < nlocals {
+                                                    vm.stack.push(SLOT_UNDEF)
+                                                    i += 1u64
+                                                }
+                                            } else if argc > nlocals {
+                                                vm.stack.truncate(send_at + nlocals)
+                                            }
+                                            let bound: Slot = if arrow { vm.heap.closures[payload].bound_this } else { SLOT_UNDEF }
+                                            let this_final: Slot = if arrow { bound } else { this_val }
+                                            call_oid = cid
+                                            call_pid = cpid
+                                            call_cidx = payload.to_u32()
+                                            call_nlocals = nlocals.to_u32()
+                                            call_cbase = vm.proto_code_off[cat]
+                                            call_clen = vm.program.protos[cat].code.len()
+                                            call_this = bound
+                                            call_is_arrow = arrow
+                                            vm.frames.push(Frame {
+                                                proto_id: cpid
+                                                pc: 0u32
+                                                base: send_at.to_u32()
+                                                closure_idx: payload.to_u32()
+                                                hbase: vm.handlers.len().to_u32()
+                                                this_val: this_final
+                                                callee_val: callee
+                                                argc: argc.to_u32()
+                                                args_obj: -1i32
+                                                kind: FRAME_NORMAL
+                                                aux_id: 0u32
+                                                is_ctor: false
+                                                ctor_obj: SLOT_UNDEF
+                                                is_base: false
+                                                stack_drop: 2u32
+                                                this_cell: -1i32
+                                            })
+                                            gen_ret_valid = false
+                                            fi = vm.frames.len() - 1u64
+                                            at = cat
+                                            cbase = call_cbase
+                                            code_len = call_clen
+                                            pc = 0u64
+                                            base = send_at
+                                            continue
+                                        }
+                                    }
+                                }
                                 if vm_push_hot_frame(mut vm, callee, this_val, send_at.to_u32(), argc.to_u32(), 2u32) {
                                     frame_dirty = true
                                     continue
@@ -7521,9 +7842,26 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                 let ndata: i64 = vm.heap.natives[np].data
                                 let answered: bool = false
                                 let res: Slot = SLOT_UNDEF
-                                if nid == BI_MAP_PROTO && argc <= 2u64 {
-                                    // A missing argument is `undefined`, which is what the method
-                                    // reads for it, so no slot is peeked past the arguments.
+                                if nid == BI_ARR_PUSH && argc == 1u64 {
+                                    let out: Option<Slot> = bi_arr_push_one_direct(mut vm, this_val, vm.stack[send_at])
+                                    if out is .Some(r) {
+                                        res = r
+                                        answered = true
+                                    }
+                                } else if nid == BI_ARR_POP && argc == 0u64 {
+                                    let out: Option<Slot> = bi_arr_pop_direct(mut vm, this_val)
+                                    if out is .Some(r) {
+                                        res = r
+                                        answered = true
+                                    }
+                                } else if nid == BI_STR_ID_CHAR_CODE_AT && argc <= 1u64 {
+                                    let a0: Slot = if argc >= 1u64 { vm.stack[send_at] } else { SLOT_UNDEF }
+                                    let out: Option<Slot> = bi_str_char_code_at_direct(vm, this_val, a0)
+                                    if out is .Some(r) {
+                                        res = r
+                                        answered = true
+                                    }
+                                } else if nid == BI_MAP_PROTO && argc <= 2u64 {
                                     let a0: Slot = if argc >= 1u64 { vm.stack[send_at] } else { SLOT_UNDEF }
                                     let a1: Slot = if argc >= 2u64 { vm.stack[send_at + 1u64] } else { SLOT_UNDEF }
                                     let out: Option<Slot> = bi_col_map_direct(mut vm, ndata.to_u64(), this_val, argc, a0, a1)
@@ -7538,17 +7876,15 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                         res = r
                                         answered = true
                                     }
-                                } else if nid == BI_ARR_PUSH && argc == 1u64 {
-                                    let a0: Slot = vm.stack[send_at]
-                                    let out: Option<Slot> = bi_arr_push_one_direct(mut vm, this_val, a0)
+                                } else if nid == BI_MATH && argc <= 2u64 {
+                                    let a0: Slot = if argc >= 1u64 { vm.stack[send_at] } else { SLOT_UNDEF }
+                                    let a1: Slot = if argc >= 2u64 { vm.stack[send_at + 1u64] } else { SLOT_UNDEF }
+                                    let out: Option<Slot> = bi_core_math_direct(ndata.to_u64(), argc, a0, a1)
                                     if out is .Some(r) {
                                         res = r
                                         answered = true
                                     }
                                 } else if nid == BI_STR_ID_FROM_CHAR_CODE && argc == 1u64 {
-                                    // `String.fromCharCode(c)` for one ASCII code unit: the very id
-                                    // `bi_str_m_from_char_code` takes for a code below 128, with no
-                                    // argument vector and no `ToUint16` of a value already in range.
                                     let a0: Slot = vm.stack[send_at]
                                     if vm_val_is_num(a0) {
                                         let fx: f64 = vm_val_as_num(a0)
@@ -7560,16 +7896,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                             answered = true
                                         }
                                     }
-                                } else if nid == BI_MATH && argc == 1u64 && (ndata == BI_M_COS.to_i64() || ndata == BI_M_SIN.to_i64()) {
-                                    let a0: Slot = vm.stack[send_at]
-                                    if vm_val_is_num(a0) {
-                                        let fx: f64 = vm_val_as_num(a0)
-                                        res = vm_val_num(if ndata == BI_M_COS.to_i64() { fx.cos() } else { fx.sin() })
-                                        answered = true
-                                    }
                                 } else if nid == BI_STR_ID_CTOR && argc == 1u64 {
-                                    // `String(x)` on a primitive (number, string, bool, null, undefined):
-                                    // skips argument Vec allocation and native dispatch table walk.
                                     let a0: Slot = vm.stack[send_at]
                                     if val_is_str(a0) {
                                         res = a0
@@ -7583,8 +7910,8 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                     }
                                 }
                                 if answered {
-                                    vm.stack.truncate(send_at - 2u64)
-                                    vm.stack.push(res)
+                                    vm.stack[send_at - 2u64] = res
+                                    vm.stack.truncate(send_at - 1u64)
                                     if !vm.has_exception && !vm.has_fatal {
                                         continue
                                     }
@@ -7611,12 +7938,14 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 }
             }
             116u8 => { // OP_RETURN
-                let v: Slot = vm_pop(mut vm)
+                let n: u64 = vm.stack.len()
+                let v: Slot = SLOT_UNDEF
+                if n > 0u64 {
+                    v = vm.stack[n - 1u64]
+                    vm.stack.truncate(n - 1u64)
+                }
                 let rkind: u8 = vm.frames[fi].kind
                 if rkind == FRAME_GEN_ITER {
-                    // A generator the caller's own for..of stepped into: the body just ended, so the
-                    // generator is completed, its frame and try regions go, and the loop resumes at
-                    // the exit instruction the step parked on gen_resumer_exit.
                     let gid: u64 = vm.frames[fi].aux_id.to_u64()
                     let exit: u32 = 0u32
                     let islot: u32 = 0xffff_ffffu32
@@ -7653,8 +7982,6 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 }
                 let rbase: bool = vm.frames[fi].is_base
                 if rkind == FRAME_NORMAL && !rbase {
-                    // A plain frame returns in place: the value takes the slot the call site left
-                    // for it, and the frame and its try regions are cut.
                     let hbase: u64 = vm.frames[fi].hbase.to_u64()
                     if vm.handlers.len() > hbase {
                         vm.handlers.truncate(hbase)
@@ -7665,14 +7992,26 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                         vm.stack[dst] = v
                         vm.stack.truncate(dst + 1u64)
                     } else {
-                        // The result slot is the top of the stack already (a frame a native pushed
-                        // for itself): the value simply lands there.
                         vm.stack.push(v)
                     }
                     vm.frames.truncate(fi)
+                    if fi > stop {
+                        fi -= 1u64
+                        let pid: u64 = vm.frames[fi].proto_id.to_u64()
+                        if pid < vm.program.protos.len() {
+                            gen_ret_valid = false
+                            at = pid
+                            cbase = vm.proto_code_off[pid]
+                            code_len = vm.program.protos[pid].code.len()
+                            pc = vm.frames[fi].pc.to_u64()
+                            base = vm.frames[fi].base.to_u64()
+                            continue
+                        }
+                    }
                     frame_dirty = true
                     continue
                 }
+                vm_hold(mut vm, v)
                 vm.frames[fi].pc = pc.to_u32()
                 let st: (u32, u32) = vm_fuel_settle(mut vm, fuel_batch, fuel)
                 fuel_batch = st.0
@@ -7737,9 +8076,23 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                         vm.stack.push(v)
                     }
                     vm.frames.truncate(fi)
+                    if fi > stop {
+                        fi -= 1u64
+                        let pid: u64 = vm.frames[fi].proto_id.to_u64()
+                        if pid < vm.program.protos.len() {
+                            gen_ret_valid = false
+                            at = pid
+                            cbase = vm.proto_code_off[pid]
+                            code_len = vm.program.protos[pid].code.len()
+                            pc = vm.frames[fi].pc.to_u64()
+                            base = vm.frames[fi].base.to_u64()
+                            continue
+                        }
+                    }
                     frame_dirty = true
                     continue
                 }
+                vm_hold(mut vm, v)
                 vm.frames[fi].pc = pc.to_u32()
                 let st: (u32, u32) = vm_fuel_settle(mut vm, fuel_batch, fuel)
                 fuel_batch = st.0
@@ -8452,44 +8805,43 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                             if nlocals < 1u64 {
                                                 vm.stack.truncate(new_base)
                                             }
-                                            let this_final: Slot = SLOT_UNDEF
-                                            if vm.program.protos[cat].is_arrow {
-                                                this_final = vm.heap.closures[payload].bound_this
+                                            let arrow: bool = vm.program.protos[cat].is_arrow
+                                            if !arrow || vm.heap.closures[payload].bound_this_cell < 0i32 {
+                                                let this_final: Slot = if arrow { vm.heap.closures[payload].bound_this } else { SLOT_UNDEF }
+                                                call_oid = val_as_id(callee)
+                                                call_pid = cpid
+                                                call_cidx = payload.to_u32()
+                                                call_nlocals = nlocals.to_u32()
+                                                call_cbase = vm.proto_code_off[cat]
+                                                call_clen = vm.program.protos[cat].code.len()
+                                                call_this = this_final
+                                                call_is_arrow = arrow
+                                                vm.frames.push(Frame {
+                                                    proto_id: cpid
+                                                    pc: 0u32
+                                                    base: new_base.to_u32()
+                                                    closure_idx: payload.to_u32()
+                                                    hbase: vm.handlers.len().to_u32()
+                                                    this_val: this_final
+                                                    callee_val: callee
+                                                    argc: 1u32
+                                                    args_obj: -1i32
+                                                    kind: FRAME_NORMAL
+                                                    aux_id: 0u32
+                                                    is_ctor: false
+                                                    ctor_obj: SLOT_UNDEF
+                                                    is_base: false
+                                                    stack_drop: 0u32
+                                                })
+                                                gen_ret_valid = false
+                                                fi = vm.frames.len() - 1u64
+                                                at = cat
+                                                cbase = call_cbase
+                                                code_len = call_clen
+                                                pc = 0u64
+                                                base = new_base
+                                                continue
                                             }
-                                            // Remember the shape just proven: the next call through this
-                                            // same closure takes the register path above.
-                                            call_oid = val_as_id(callee)
-                                            call_pid = cpid
-                                            call_cidx = payload.to_u32()
-                                            call_nlocals = nlocals.to_u32()
-                                            call_cbase = vm.proto_code_off[cat]
-                                            call_clen = vm.program.protos[cat].code.len()
-                                            call_this = this_final
-                                            vm.frames.push(Frame {
-                                                proto_id: cpid
-                                                pc: 0u32
-                                                base: new_base.to_u32()
-                                                closure_idx: payload.to_u32()
-                                                hbase: vm.handlers.len().to_u32()
-                                                this_val: this_final
-                                                callee_val: callee
-                                                argc: 1u32
-                                                args_obj: -1i32
-                                                kind: FRAME_NORMAL
-                                                aux_id: 0u32
-                                                is_ctor: false
-                                                ctor_obj: SLOT_UNDEF
-                                                is_base: false
-                                                stack_drop: 0u32
-                                            })
-                                            gen_ret_valid = false
-                                            fi = vm.frames.len() - 1u64
-                                            at = cat
-                                            cbase = call_cbase
-                                            code_len = call_clen
-                                            pc = 0u64
-                                            base = new_base
-                                            continue
                                         }
                                     }
                                 }
@@ -8580,42 +8932,43 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                                         if nlocals < 1u64 {
                                             vm.stack.truncate(new_base)
                                         }
-                                        let this_final: Slot = SLOT_UNDEF
-                                        if vm.program.protos[cat].is_arrow {
-                                            this_final = vm.heap.closures[payload].bound_this
+                                        let arrow: bool = vm.program.protos[cat].is_arrow
+                                        if !arrow || vm.heap.closures[payload].bound_this_cell < 0i32 {
+                                            let this_final: Slot = if arrow { vm.heap.closures[payload].bound_this } else { SLOT_UNDEF }
+                                            call_oid = val_as_id(callee)
+                                            call_pid = cpid
+                                            call_cidx = payload.to_u32()
+                                            call_nlocals = nlocals.to_u32()
+                                            call_cbase = vm.proto_code_off[cat]
+                                            call_clen = vm.program.protos[cat].code.len()
+                                            call_this = this_final
+                                            call_is_arrow = arrow
+                                            vm.frames.push(Frame {
+                                                proto_id: cpid
+                                                pc: 0u32
+                                                base: new_base.to_u32()
+                                                closure_idx: payload.to_u32()
+                                                hbase: vm.handlers.len().to_u32()
+                                                this_val: this_final
+                                                callee_val: callee
+                                                argc: 1u32
+                                                args_obj: -1i32
+                                                kind: FRAME_NORMAL
+                                                aux_id: 0u32
+                                                is_ctor: false
+                                                ctor_obj: SLOT_UNDEF
+                                                is_base: false
+                                                stack_drop: 0u32
+                                            })
+                                            gen_ret_valid = false
+                                            fi = vm.frames.len() - 1u64
+                                            at = cat
+                                            cbase = call_cbase
+                                            code_len = call_clen
+                                            pc = 0u64
+                                            base = new_base
+                                            continue
                                         }
-                                        call_oid = val_as_id(callee)
-                                        call_pid = cpid
-                                        call_cidx = payload.to_u32()
-                                        call_nlocals = nlocals.to_u32()
-                                        call_cbase = vm.proto_code_off[cat]
-                                        call_clen = vm.program.protos[cat].code.len()
-                                        call_this = this_final
-                                        vm.frames.push(Frame {
-                                            proto_id: cpid
-                                            pc: 0u32
-                                            base: new_base.to_u32()
-                                            closure_idx: payload.to_u32()
-                                            hbase: vm.handlers.len().to_u32()
-                                            this_val: this_final
-                                            callee_val: callee
-                                            argc: 1u32
-                                            args_obj: -1i32
-                                            kind: FRAME_NORMAL
-                                            aux_id: 0u32
-                                            is_ctor: false
-                                            ctor_obj: SLOT_UNDEF
-                                            is_base: false
-                                            stack_drop: 0u32
-                                        })
-                                        gen_ret_valid = false
-                                        fi = vm.frames.len() - 1u64
-                                        at = cat
-                                        cbase = call_cbase
-                                        code_len = call_clen
-                                        pc = 0u64
-                                        base = new_base
-                                        continue
                                     }
                                 }
                             }
@@ -8632,6 +8985,314 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                 }
                 if call.0 == 0u8 {
                     continue
+                }
+            }
+            188u8 => { // OP_GET_ELEM_MASK
+                let arr: Slot = vm.stack[base + (a & 0xffffu32).to_u64()]
+                let iv: Slot = vm.stack[base + (a >> 16u32).to_u64()]
+                if vm_val_is_num(iv) && val_is_obj(arr) {
+                    let x: f64 = vm_val_as_num(iv)
+                    if x >= 0.0f64 && x < 4294967296.0f64 {
+                        let iu: u32 = x.to_u32()
+                        if iu.to_f64() == x {
+                            let idx: u64 = (iu & b).to_u64()
+                            let at: u64 = val_as_id(arr).to_u64()
+                            if at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == KIND_ARRAY && (vm.heap.objs[at].flags & OBJ_SPARSE) == 0u8 {
+                                let p: u64 = vm.heap.objs[at].payload.to_u64()
+                                if p < vm.heap.arrays.len() && idx < vm.heap.arrays[p].len() {
+                                    let s: Slot = vm.heap.arrays[p][idx]
+                                    if !val_is_uninit(s) {
+                                        vm.stack.push(s)
+                                        continue
+                                    }
+                                }
+                            } else {
+                                let got: Option<Slot> = vm_tv_get(mut vm, mut c, arr, idx)
+                                if got is .Some(v) {
+                                    vm.stack.push(v)
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                vm.frames[fi].pc = pc.to_u32()
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let key: Option<Slot> = ops_bitop(mut vm, OP_BIT_AND, iv, val_num(b.to_i32().to_f64()))
+                if key is .Some(k) {
+                    let out: Option<Slot> = ops_get_elem(mut vm, arr, k)
+                    if out is .Some(r) {
+                        vm.stack.push(r)
+                    }
+                }
+                if !vm.has_exception && !vm.has_fatal {
+                    continue
+                }
+            }
+            189u8 => { // OP_SET_ELEM_MASK
+                let arr: Slot = vm.stack[base + (a & 0xffffu32).to_u64()]
+                let iv: Slot = vm.stack[base + (a >> 16u32).to_u64()]
+                let sn: u64 = vm.stack.len()
+                let value: Slot = SLOT_UNDEF
+                if sn > 0u64 {
+                    value = vm.stack[sn - 1u64]
+                    vm.stack.truncate(sn - 1u64)
+                }
+                if vm_val_is_num(iv) && val_is_obj(arr) {
+                    let x: f64 = vm_val_as_num(iv)
+                    if x >= 0.0f64 && x < 4294967296.0f64 {
+                        let iu: u32 = x.to_u32()
+                        if iu.to_f64() == x {
+                            let idx: u64 = (iu & b).to_u64()
+                            let at: u64 = val_as_id(arr).to_u64()
+                            if at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == KIND_ARRAY && (vm.heap.objs[at].flags & (OBJ_SPARSE | OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) == 0u8 {
+                                let p: u64 = vm.heap.objs[at].payload.to_u64()
+                                if p < vm.heap.arrays.len() && idx < vm.heap.arrays[p].len() && !val_is_uninit(vm.heap.arrays[p][idx]) {
+                                    vm.heap.arrays[p][idx] = value
+                                    continue
+                                }
+                                if vm_array_append(mut vm, arr, p, idx, value) {
+                                    continue
+                                }
+                            } else if vm_tv_set(mut vm, mut c, arr, idx, value) {
+                                continue
+                            }
+                        }
+                    }
+                }
+                vm_hold(mut vm, value)
+                vm.frames[fi].pc = pc.to_u32()
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let key: Option<Slot> = ops_bitop(mut vm, OP_BIT_AND, iv, val_num(b.to_i32().to_f64()))
+                if key is .Some(k) {
+                    let _: bool = ops_set_elem(mut vm, arr, k, value)
+                }
+                if !vm.has_exception && !vm.has_fatal {
+                    continue
+                }
+            }
+            190u8 => { // OP_CALL_LOCAL_0
+                vm.frames[fi].pc = pc.to_u32()
+                let callee: Slot = vm.stack[base + a.to_u64()]
+                let sp: u64 = vm.stack.len()
+                if val_is_obj(callee) && vm.frames.len() <= VM_MAX_CALL_DEPTH {
+                    let cid: u32 = val_as_id(callee)
+                    if cid == call_oid {
+                        let pad: u64 = call_nlocals.to_u64()
+                        let pi: u64 = 0u64
+                        while pi < pad {
+                            vm.stack.push(SLOT_UNDEF)
+                            pi += 1u64
+                        }
+                        let this_final: Slot = if call_is_arrow { call_this } else { SLOT_UNDEF }
+                        vm.frames.push(Frame {
+                            proto_id: call_pid
+                            pc: 0u32
+                            base: sp.to_u32()
+                            closure_idx: call_cidx
+                            hbase: vm.handlers.len().to_u32()
+                            this_val: this_final
+                            callee_val: callee
+                            argc: 0u32
+                            args_obj: -1i32
+                            kind: FRAME_NORMAL
+                            aux_id: 0u32
+                            is_ctor: false
+                            ctor_obj: SLOT_UNDEF
+                            is_base: false
+                            stack_drop: 0u32
+                            this_cell: -1i32
+                        })
+                        gen_ret_valid = false
+                        fi = vm.frames.len() - 1u64
+                        at = call_pid.to_u64()
+                        cbase = call_cbase
+                        code_len = call_clen
+                        pc = 0u64
+                        base = sp
+                        continue
+                    }
+                    let oid: u64 = cid.to_u64()
+                    if oid < vm.heap.objs.len() && vm.heap.objs[oid].alive && vm.heap.objs[oid].kind == KIND_CLOSURE {
+                        let payload: u64 = vm.heap.objs[oid].payload.to_u64()
+                        if payload < vm.heap.closures.len() {
+                            let cpid: u32 = vm.heap.closures[payload].proto_id
+                            let cat: u64 = cpid.to_u64()
+                            if cat < vm.program.protos.len() && vm.program.protos[cat].class_kind == CLASS_NONE && !vm.program.protos[cat].is_async && !vm.program.protos[cat].is_generator && vm.program.protos[cat].rest_slot < 0i32 && !vm.program.protos[cat].has_arguments {
+                                let arrow: bool = vm.program.protos[cat].is_arrow
+                                if !arrow || vm.heap.closures[payload].bound_this_cell < 0i32 {
+                                    let nlocals: u64 = vm.program.protos[cat].nlocals.to_u64()
+                                    let i: u64 = 0u64
+                                    while i < nlocals {
+                                        vm.stack.push(SLOT_UNDEF)
+                                        i += 1u64
+                                    }
+                                    let this_final: Slot = if arrow { vm.heap.closures[payload].bound_this } else { SLOT_UNDEF }
+                                    call_oid = cid
+                                    call_pid = cpid
+                                    call_cidx = payload.to_u32()
+                                    call_nlocals = nlocals.to_u32()
+                                    call_cbase = vm.proto_code_off[cat]
+                                    call_clen = vm.program.protos[cat].code.len()
+                                    call_this = this_final
+                                    call_is_arrow = arrow
+                                    vm.frames.push(Frame {
+                                        proto_id: cpid
+                                        pc: 0u32
+                                        base: sp.to_u32()
+                                        closure_idx: payload.to_u32()
+                                        hbase: vm.handlers.len().to_u32()
+                                        this_val: this_final
+                                        callee_val: callee
+                                        argc: 0u32
+                                        args_obj: -1i32
+                                        kind: FRAME_NORMAL
+                                        aux_id: 0u32
+                                        is_ctor: false
+                                        ctor_obj: SLOT_UNDEF
+                                        is_base: false
+                                        stack_drop: 0u32
+                                        this_cell: -1i32
+                                    })
+                                    gen_ret_valid = false
+                                    fi = vm.frames.len() - 1u64
+                                    at = cat
+                                    cbase = call_cbase
+                                    code_len = call_clen
+                                    pc = 0u64
+                                    base = sp
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let call: (u8, u32, u32) = vm_op_call0_slow(mut vm, op, a, b, fi, base, fuel_batch, fuel)
+                fuel_batch = call.1
+                fuel = call.2
+                if call.0 == 1u8 {
+                    frame_dirty = true
+                    continue
+                }
+                if call.0 == 0u8 {
+                    continue
+                }
+            }
+            191u8 => { // OP_CALL_UPVAL_0
+                vm.frames[fi].pc = pc.to_u32()
+                let cid_u: u32 = vm_frame_upval(vm, fi, a)
+                let callee: Slot = SLOT_UNDEF
+                if cid_u.to_u64() < vm.cells.len() {
+                    callee = vm.cells[cid_u.to_u64()]
+                }
+                if b == 0u32 || !val_is_uninit(callee) {
+                    let sp: u64 = vm.stack.len()
+                    if val_is_obj(callee) && vm.frames.len() <= VM_MAX_CALL_DEPTH {
+                        let cid: u32 = val_as_id(callee)
+                        if cid == call_oid {
+                            let pad: u64 = call_nlocals.to_u64()
+                            let pi: u64 = 0u64
+                            while pi < pad {
+                                vm.stack.push(SLOT_UNDEF)
+                                pi += 1u64
+                            }
+                            let this_final: Slot = if call_is_arrow { call_this } else { SLOT_UNDEF }
+                            vm.frames.push(Frame {
+                                proto_id: call_pid
+                                pc: 0u32
+                                base: sp.to_u32()
+                                closure_idx: call_cidx
+                                hbase: vm.handlers.len().to_u32()
+                                this_val: this_final
+                                callee_val: callee
+                                argc: 0u32
+                                args_obj: -1i32
+                                kind: FRAME_NORMAL
+                                aux_id: 0u32
+                                is_ctor: false
+                                ctor_obj: SLOT_UNDEF
+                                is_base: false
+                                stack_drop: 0u32
+                                this_cell: -1i32
+                            })
+                            gen_ret_valid = false
+                            fi = vm.frames.len() - 1u64
+                            at = call_pid.to_u64()
+                            cbase = call_cbase
+                            code_len = call_clen
+                            pc = 0u64
+                            base = sp
+                            continue
+                        }
+                        let oid: u64 = cid.to_u64()
+                        if oid < vm.heap.objs.len() && vm.heap.objs[oid].alive && vm.heap.objs[oid].kind == KIND_CLOSURE {
+                            let payload: u64 = vm.heap.objs[oid].payload.to_u64()
+                            if payload < vm.heap.closures.len() {
+                                let cpid: u32 = vm.heap.closures[payload].proto_id
+                                let cat: u64 = cpid.to_u64()
+                                if cat < vm.program.protos.len() && vm.program.protos[cat].class_kind == CLASS_NONE && !vm.program.protos[cat].is_async && !vm.program.protos[cat].is_generator && vm.program.protos[cat].rest_slot < 0i32 && !vm.program.protos[cat].has_arguments {
+                                    let arrow: bool = vm.program.protos[cat].is_arrow
+                                    if !arrow || vm.heap.closures[payload].bound_this_cell < 0i32 {
+                                        let nlocals: u64 = vm.program.protos[cat].nlocals.to_u64()
+                                        let i: u64 = 0u64
+                                        while i < nlocals {
+                                            vm.stack.push(SLOT_UNDEF)
+                                            i += 1u64
+                                        }
+                                        let this_final: Slot = if arrow { vm.heap.closures[payload].bound_this } else { SLOT_UNDEF }
+                                        call_oid = cid
+                                        call_pid = cpid
+                                        call_cidx = payload.to_u32()
+                                        call_nlocals = nlocals.to_u32()
+                                        call_cbase = vm.proto_code_off[cat]
+                                        call_clen = vm.program.protos[cat].code.len()
+                                        call_this = this_final
+                                        call_is_arrow = arrow
+                                        vm.frames.push(Frame {
+                                            proto_id: cpid
+                                            pc: 0u32
+                                            base: sp.to_u32()
+                                            closure_idx: payload.to_u32()
+                                            hbase: vm.handlers.len().to_u32()
+                                            this_val: this_final
+                                            callee_val: callee
+                                            argc: 0u32
+                                            args_obj: -1i32
+                                            kind: FRAME_NORMAL
+                                            aux_id: 0u32
+                                            is_ctor: false
+                                            ctor_obj: SLOT_UNDEF
+                                            is_base: false
+                                            stack_drop: 0u32
+                                            this_cell: -1i32
+                                        })
+                                        gen_ret_valid = false
+                                        fi = vm.frames.len() - 1u64
+                                        at = cat
+                                        cbase = call_cbase
+                                        code_len = call_clen
+                                        pc = 0u64
+                                        base = sp
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                    let call: (u8, u32, u32) = vm_op_call0_slow(mut vm, op, a, b, fi, base, fuel_batch, fuel)
+                    fuel_batch = call.1
+                    fuel = call.2
+                    if call.0 == 1u8 {
+                        frame_dirty = true
+                        continue
+                    }
+                    if call.0 == 0u8 {
+                        continue
+                    }
+                } else {
+                    vm_throw_tdz(mut vm, b)
                 }
             }
             // ---------------------------------------------------------------- everything else

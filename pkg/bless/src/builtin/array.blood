@@ -1169,8 +1169,9 @@ priv fn bi_arr_reject_unsettled(mut vm: Vm, pid: u32) {
 ///
 /// A failed charge answers `.Some(undefined)` rather than `.None`: `vm.has_fatal` is already set,
 /// so the general `push` must not run and retry the same allocation.
+@inline
 priv fn bi_arr_push_one_direct(mut vm: Vm, this_val: Slot, v: Slot) -> Option<Slot> {
-    if val_is_obj(v) || !val_is_obj(this_val) { return Option.None }
+    if !val_is_obj(this_val) { return Option.None }
     let at: u64 = val_as_id(this_val).to_u64()
     if at >= vm.heap.objs.len() || !vm.heap.objs[at].alive { return Option.None }
     if vm.heap.objs[at].kind != KIND_ARRAY { return Option.None }
@@ -1180,11 +1181,30 @@ priv fn bi_arr_push_one_direct(mut vm: Vm, this_val: Slot, v: Slot) -> Option<Sl
     if p >= vm.heap.arrays.len() { return Option.None }
     let len: u64 = vm.heap.arrays[p].len()
     if len + 1u64 > vm.limits.max_array_length { return Option.None }
-    if !bi_arr_charge(mut vm, bi_arr_bytes(1u64)) { return Option.Some(SLOT_UNDEF) }
+    if vm.limits.has_max_heap_bytes && !bi_arr_charge(mut vm, bi_arr_bytes(1u64)) { return Option.Some(SLOT_UNDEF) }
     vm.heap.arrays[p].push(v)
     let new_len: u64 = len + 1u64
     if new_len >= 4294967296u64 { return Option.Some(val_num(new_len.to_f64())) }
     Option.Some(val_u32(new_len.to_u32()))
+}
+
+/// Fast path for `arr.pop()` on a dense writable array whose last element is not a hole.
+@inline
+priv fn bi_arr_pop_direct(mut vm: Vm, this_val: Slot) -> Option<Slot> {
+    if !val_is_obj(this_val) { return Option.None }
+    let at: u64 = val_as_id(this_val).to_u64()
+    if at >= vm.heap.objs.len() || !vm.heap.objs[at].alive { return Option.None }
+    if vm.heap.objs[at].kind != KIND_ARRAY { return Option.None }
+    let flags: u8 = vm.heap.objs[at].flags
+    if (flags & (OBJ_SPARSE | OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 { return Option.None }
+    let p: u64 = vm.heap.objs[at].payload.to_u64()
+    if p >= vm.heap.arrays.len() { return Option.None }
+    let len: u64 = vm.heap.arrays[p].len()
+    if len == 0u64 { return Option.Some(SLOT_UNDEF) }
+    let v: Slot = vm.heap.arrays[p][len - 1u64]
+    if val_is_uninit(v) { return Option.None }
+    vm.heap.arrays[p].truncate(len - 1u64)
+    Option.Some(v)
 }
 
 /// `push(...items)`: appends to the end and answers the new length.

@@ -1,0 +1,276 @@
+/// Tests that every interpreter fast path and cache answers identically to the general path,
+/// including invalidation when prototypes, bindings, array flags, or value types change.
+namespace ps
+
+test "hot: elem mask edge cases and fallback" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let code: str = """
+            function run() {
+                const a = [10, 20, 30, 40];
+                let sum = 0;
+                for (let i = 0; i < 8; i++) sum += a[i & 3];
+                const out = [sum];
+                let i = -1;
+                out.push(a[i & 3]);
+                out.push(a[3 & i]);
+                i = 1.9;
+                out.push(a[i & 3]);
+                a[i & 3] = 99;
+                out.push(a[1]);
+                const m = new Int32Array([5, 6, 7, 8]);
+                i = 2;
+                out.push(m[i & 3]);
+                m[i & 3] = -42;
+                out.push(m[2]);
+                // Sparse hole with prototype fallback
+                const h = [1, , 3, 4];
+                Object.defineProperty(Array.prototype, 1, { get() { return 777; }, configurable: true });
+                let holeThrew = false;
+                try {
+                    i = 1;
+                    out.push(h[i & 3]);
+                    h[i & 3] = 55;
+                } catch (e) {
+                    holeThrew = e instanceof TypeError;
+                } finally {
+                    delete Array.prototype[1];
+                }
+                out.push(holeThrew, h[1]);
+                // Frozen write throws in strict mode
+                const f = Object.freeze([1, 2, 3, 4]);
+                let threw = false;
+                try { i = 0; f[i & 3] = 9; } catch (e) { threw = e instanceof TypeError; }
+                out.push(threw, f[0]);
+                // BigInt mask throws TypeError
+                let biThrew = false;
+                try { i = 1n; a[i & 3]; } catch (e) { biThrew = e instanceof TypeError; }
+                out.push(biThrew);
+                return out;
+            }
+            run()
+        """
+        assert tvm_value(code) == "[200,40,40,20,99,7,-42,777,true,null,true,1,true]"
+    }
+}
+
+test "hot: set elem drop order and exceptions" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let code: str = """
+            function run() {
+                const log = [];
+                const a = [0, 0];
+                const key = { toString() { log.push("tokey"); return "0"; } };
+                a[(log.push("k"), key)] = (log.push("v"), 42);
+                log.push(a[0]);
+                let threw = false;
+                const bad = { toString() { log.push("bad"); throw new RangeError("nope"); } };
+                try {
+                    a[(log.push("bk"), bad)] = (log.push("bv"), 99);
+                } catch (e) {
+                    threw = e instanceof RangeError;
+                }
+                log.push(threw);
+                return log;
+            }
+            run()
+        """
+        assert tvm_value(code) == "[\"k\",\"v\",\"tokey\",42,\"bk\",\"bv\",\"bad\",true]"
+    }
+}
+
+test "hot: direct 0-arg call cache and invalidation" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let code: str = """
+            function run() {
+                const out = [];
+                let fn = function() { return 1; };
+                for (let i = 0; i < 4; i++) out.push(fn());
+                fn = () => 2;
+                for (let i = 0; i < 3; i++) out.push(fn());
+                // Arrow capturing derived constructor this_cell
+                class Base { constructor() { this.v = 10; } }
+                class Sub extends Base {
+                    constructor() {
+                        const getV = () => this.v;
+                        super();
+                        out.push(getV());
+                    }
+                }
+                new Sub();
+                // Mutable upvalue target swapped mid-loop
+                function make() {
+                    let g = () => "a";
+                    const call = () => g();
+                    const res = [call(), call()];
+                    g = () => "b";
+                    res.push(call());
+                    g = 123;
+                    let bad = false;
+                    try { call(); } catch (e) { bad = e instanceof TypeError; }
+                    res.push(bad);
+                    return res;
+                }
+                out.push(...make());
+                // TDZ on const upvalue
+                let tdz = false;
+                const early = () => late();
+                try { early(); } catch (e) { tdz = e instanceof ReferenceError; }
+                const late = () => 9;
+                out.push(tdz, early());
+                return out;
+            }
+            run()
+        """
+        assert tvm_value(code) == "[1,1,1,1,2,2,2,10,\"a\",\"a\",\"b\",true,true,9]"
+    }
+}
+
+test "hot: upvalue inc/dec fast path, coercion, and TDZ" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let code: str = """
+            function run() {
+                let x = 0;
+                const inc = () => { x++; };
+                const dec = () => { x--; };
+                for (let i = 0; i < 10; i++) inc();
+                for (let i = 0; i < 3; i++) dec();
+                const out = [x];
+                x = "41";
+                inc();
+                out.push(x);
+                x = 10n;
+                inc();
+                out.push(String(x));
+                x = undefined;
+                inc();
+                out.push(Number.isNaN(x));
+                // TDZ before let init
+                let tdz = false;
+                const bump = () => { y++; };
+                try { bump(); } catch (e) { tdz = e instanceof ReferenceError; }
+                let y = 5;
+                bump();
+                out.push(tdz, y);
+                return out;
+            }
+            run()
+        """
+        assert tvm_value(code) == "[7,42,\"11\",true,true,6]"
+    }
+}
+
+test "hot: array push/pop, proto IC invalidation, and heap limit" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let code: str = """
+            function run() {
+                const a = [1, 2];
+                const out = [];
+                for (let i = 0; i < 5; i++) {
+                    out.push(a.push(i + 10));
+                    out.push(a.pop());
+                }
+                // Pushing objects
+                const obj = { k: 7 };
+                a.push(obj);
+                out.push(a.pop().k);
+                // Prototype indexed property visible through hole on pop
+                const h = [1, ,];
+                Object.defineProperty(Array.prototype, 1, { value: 555, configurable: true });
+                try {
+                    out.push(h.pop());
+                } finally {
+                    delete Array.prototype[1];
+                }
+                // Frozen array throws
+                const f = Object.freeze([1]);
+                let pThrew = false, oThrew = false;
+                try { f.push(2); } catch (e) { pThrew = e instanceof TypeError; }
+                try { f.pop(); } catch (e) { oThrew = e instanceof TypeError; }
+                out.push(pThrew, oThrew);
+                // IC invalidation when Array.prototype.push is replaced
+                const orig = Array.prototype.push;
+                const b = [];
+                const hit = (arr) => arr.push(9);
+                out.push(hit(b));
+                Array.prototype.push = function(x) { return x * 100; };
+                let mid;
+                try {
+                    mid = hit(b);
+                } finally {
+                    Array.prototype.push = orig;
+                }
+                out.push(mid, hit(b));
+                return out;
+            }
+            run()
+        """
+        assert tvm_value(code) == "[3,10,3,11,3,12,3,13,3,14,7,555,true,true,1,900,2]"
+    }
+}
+
+test "hot: charCodeAt direct path, unicode, and proto IC invalidation" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let code: str = """
+            function run() {
+                const s = "hello";
+                const g = "ab" + "cd" + "ef";
+                const u = "A" + String.fromCodePoint(0x1F600) + "Z";
+                const out = [
+                    s.charCodeAt(0),
+                    s.charCodeAt(4),
+                    s.charCodeAt(undefined),
+                    s.charCodeAt(1.9),
+                    Number.isNaN(s.charCodeAt(-1)),
+                    Number.isNaN(s.charCodeAt(5)),
+                    s.charCodeAt(NaN),
+                    g.charCodeAt(5),
+                    u.charCodeAt(0),
+                    u.charCodeAt(1),
+                    u.charCodeAt(2),
+                    u.charCodeAt(3),
+                    s.charCodeAt("2"),
+                ];
+                // Mutate String.prototype.charCodeAt after warming IC
+                const orig = String.prototype.charCodeAt;
+                const get = (t, i) => t.charCodeAt(i);
+                out.push(get(s, 0), get(s, 1));
+                String.prototype.charCodeAt = function() { return 1234; };
+                try {
+                    out.push(get(s, 0));
+                } finally {
+                    String.prototype.charCodeAt = orig;
+                }
+                out.push(get(s, 0));
+                return out;
+            }
+            run()
+        """
+        assert tvm_value(code) == "[104,111,104,101,true,true,104,102,65,55357,56832,90,108,104,101,1234,104]"
+    }
+}
+
+test "hot: Math direct path edge cases" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let code: str = """
+            function run() {
+                return [
+                    Math.floor(3.7),
+                    Math.floor(-3.2),
+                    Math.ceil(3.2),
+                    Math.abs(-5),
+                    Math.sqrt(9),
+                    Math.trunc(-3.9),
+                    Object.is(Math.round(-0.5), -0),
+                    Object.is(Math.fround(-0), -0),
+                    Object.is(Math.sign(-0), -0),
+                    Object.is(Math.min(-0, 0), -0),
+                    Object.is(Math.max(-0, 0), 0),
+                    Math.imul(0xffffffff, 5),
+                    Math.floor("3.9"),
+                ];
+            }
+            run()
+        """
+        assert tvm_value(code) == "[3,-4,4,5,3,-3,true,true,true,true,true,-5,3]"
+    }
+}

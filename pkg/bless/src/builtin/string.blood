@@ -532,6 +532,58 @@ priv fn bi_str_m_char_at(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot ne
     val_str(str_slice_utf16(mut vm.strs, this_id, from, from + 1u64))
 }
 
+/// Fast path for `String.prototype.charCodeAt` on a string receiver with a numeric or undefined index.
+@inline
+priv fn bi_str_char_code_at_direct(vm: Vm, this_val: Slot, a0: Slot) -> Option<Slot> {
+    if !val_is_str(this_val) { return .None }
+    let pos: f64 = if vm_val_is_num(a0) {
+        let x: f64 = vm_val_as_num(a0)
+        if std.f64.is_nan(x) { 0.0 } else { x.trunc() }
+    } else if val_is_undef(a0) {
+        0.0
+    } else {
+        return .None
+    }
+    let id: u32 = val_as_id(this_val)
+    let base: u32 = vm.strs.base_len
+    if id < base {
+        if !vm.strs.base.entries[id].alive { return .None }
+        if vm.strs.base.entries[id].is_ascii {
+            let n: u64 = vm.strs.base.entries[id].utf8.len()
+            if pos < 0.0 || pos >= n.to_f64() { return .Some(SLOT_NAN) }
+            return .Some(val_num(vm.strs.base.entries[id].utf8.byte(pos.to_u64()).to_f64()))
+        }
+        let n: u64 = vm.strs.base.entries[id].utf16.len()
+        if pos < 0.0 || pos >= n.to_f64() { return .Some(SLOT_NAN) }
+        return .Some(val_num(vm.strs.base.entries[id].utf16[pos.to_u64()].to_f64()))
+    }
+    let at: u64 = (id - base).to_u64()
+    if at >= vm.strs.entries.len() || !vm.strs.entries[at].alive { return .None }
+    let is_ascii: bool = vm.strs.entries[at].is_ascii
+    let g: u32 = str_grow_buf_loc_typed(vm.strs, at, is_ascii)
+    if g != STR_NO_GROW {
+        let r: StrGrowRef = vm.strs.grow_refs[at]
+        if pos < 0.0 || pos >= r.len.to_f64() { return .Some(SLOT_NAN) }
+        let idx: u64 = pos.to_u64()
+        let gi: u64 = g.to_u64()
+        if is_ascii {
+            return .Some(val_num(vm.strs.grow_bufs[gi].byte(r.off.to_u64() + idx).to_f64()))
+        }
+        let b_off: u64 = r.off.to_u64() + idx * 2u64
+        let lo: u16 = vm.strs.grow_bufs[gi].byte(b_off).to_u16()
+        let hi: u16 = vm.strs.grow_bufs[gi].byte(b_off + 1u64).to_u16()
+        return .Some(val_num((lo | (hi << 8u16)).to_f64()))
+    }
+    if is_ascii {
+        let n: u64 = vm.strs.entries[at].utf8.len()
+        if pos < 0.0 || pos >= n.to_f64() { return .Some(SLOT_NAN) }
+        return .Some(val_num(vm.strs.entries[at].utf8.byte(pos.to_u64()).to_f64()))
+    }
+    let n: u64 = vm.strs.entries[at].utf16.len()
+    if pos < 0.0 || pos >= n.to_f64() { return .Some(SLOT_NAN) }
+    .Some(val_num(vm.strs.entries[at].utf16[pos.to_u64()].to_f64()))
+}
+
 /// String.prototype.charCodeAt.
 priv fn bi_str_m_char_code_at(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "charCodeAt") { .Some(v) => v, .None => return SLOT_UNDEF }
