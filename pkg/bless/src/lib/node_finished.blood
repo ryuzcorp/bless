@@ -75,10 +75,59 @@ priv fn nf_with_signal(mut vm: Vm, cb: Slot, signal: Slot, on_abort: Slot) -> Sl
     ns_only_once(mut vm, js_closure(mut vm, "", ns_data(NF_WITH_SIG_CB, 0), [disp, cb], 0u8))
 }
 
+priv fn st_web_closed_promise(mut vm: Vm, stream: Slot) -> Option<Slot> needs { Js } {
+    if js_record(vm, stream, CLASS_RS) is .Some(rat) {
+        let state = val_as_num(js_field(mut vm, rat, RS_STATE)).to_i32()
+        if state == RS_STATE_CLOSED { return .Some(st_prom_resolved(mut vm, SLOT_UNDEF)) }
+        if state == RS_STATE_ERRORED {
+            let p = st_prom_rejected(mut vm, js_field(mut vm, rat, RS_STORED_ERROR))
+            st_prom_set_handled(mut vm, p)
+            return .Some(p)
+        }
+    } else if js_record(vm, stream, CLASS_WS) is .Some(wat) {
+        let state = val_as_num(js_field(mut vm, wat, WS_STATE)).to_i32()
+        if state == WS_STATE_CLOSED { return .Some(st_prom_resolved(mut vm, SLOT_UNDEF)) }
+        if state == WS_STATE_ERRORED {
+            let p = st_prom_rejected(mut vm, js_field(mut vm, wat, WS_STORED_ERROR))
+            st_prom_set_handled(mut vm, p)
+            return .Some(p)
+        }
+    } else {
+        return .None
+    }
+    let held = js_kept(mut vm, "st:closed")
+    let map = if val_is_obj(held) { held } else {
+        let made = val_obj(heap_alloc_weakmap(mut vm.heap, vm.protos.weakmap_proto.to_i32()))
+        js_keep(mut vm, "st:closed", made)
+        made
+    }
+    let at = vm.heap.objs[val_as_id(map)].payload.to_u64()
+    if omap_get(vm.heap.maps[at], vm.strs, vm.heap, stream) is .Some(existing) { return .Some(existing) }
+    let p = st_prom_new(mut vm)
+    omap_set(mut vm.heap.maps[at], vm.strs, vm.heap, stream, p)
+    .Some(p)
+}
+
+priv fn st_web_closed_settle(mut vm: Vm, stream: Slot, reason: Slot, is_err: bool) needs { Js } {
+    let held = js_kept(mut vm, "st:closed")
+    if !val_is_obj(held) { return }
+    let at = vm.heap.objs[val_as_id(held)].payload.to_u64()
+    let p = omap_get(vm.heap.maps[at], vm.strs, vm.heap, stream) ?? return
+    if is_err {
+        st_prom_reject(mut vm, p, reason)
+        st_prom_set_handled(mut vm, p)
+    } else {
+        st_prom_resolve(mut vm, p, SLOT_UNDEF)
+    }
+}
+
 priv fn nf_finished_web(mut vm: Vm, stream: Slot, options: Slot, callback: Slot) -> Slot needs { Js } {
     let key = ns_sym(mut vm, "webClosed")
     let holder = js_get_key(mut vm, stream, val_as_id(key), true) ?? return SLOT_UNDEF
     let closed = if !val_is_nullish(holder) { js_get(mut vm, holder, "promise") ?? SLOT_UNDEF } else { SLOT_UNDEF }
+    if val_is_undef(closed) {
+        closed = st_web_closed_promise(mut vm, stream) ?? SLOT_UNDEF
+    }
     if val_is_undef(closed) {
         vm_throw(mut vm, ns_coded_err(mut vm, "ERR_INVALID_ARG_TYPE", "Cannot tell when a web stream is finished; use one of node:stream", "TypeError") ?? SLOT_UNDEF)
         return SLOT_UNDEF

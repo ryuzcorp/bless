@@ -262,7 +262,9 @@ priv fn event_new(mut vm: Vm, class: u32, args: Vec<Slot>, is_new: bool) -> Slot
         let given = js_option(mut vm, options, field.name) ?? return SLOT_UNDEF
         fields.push(if val_is_undef(given) {
             // The one that is a fresh array for each.
-            if field.name == "ports" { js_array(mut vm, []) } else { field.otherwise }
+            if field.name == "ports" { events_frozen_empty(mut vm) } else { field.otherwise }
+        } else if field.name == "ports" && bi_arr_is_array(vm, given) && array_length(vm, given) == 0 {
+            events_frozen_empty(mut vm)
         } else if field.is_text { js_string_of(mut vm, given) ?? return SLOT_UNDEF } else if field.name == "wasClean" { val_bool(ops_truthy(vm, given)) } else { given })
     }
     let made = js_new(mut vm, class, false, fields) ?? return SLOT_UNDEF
@@ -272,7 +274,8 @@ priv fn event_new(mut vm: Vm, class: u32, args: Vec<Slot>, is_new: bool) -> Slot
 /// The methods of an event, and its two accessors from before there were methods, which `detail` says are written.
 priv fn event_do(mut vm: Vm, at: u64, op: i64, detail: i64, given: Slot) -> Slot {
     if op == EVENTS_PATH {
-        // With no tree above the target it is all there is.
+        // With no tree above the target it is all there is, and empty outside dispatch.
+        if js_field(mut vm, at, EV_PHASE) == val_int(0) { return js_array(mut vm, []) }
         let target = js_field(mut vm, at, EV_TARGET)
         return js_array(mut vm, if val_is_null(target) { [] } else { [target] })
     }
@@ -297,12 +300,25 @@ priv fn event_simple(mut vm: Vm, kind: str) -> Slot needs { Js } {
 // Targets
 // ---------------------------------------------------------------------------
 
-/// The event of a message. A program cannot make one with `undefined`, but it can send that.
+/// A fresh frozen empty array, matching WebIDL `MessageEvent.ports` when empty.
+priv fn events_frozen_empty(mut vm: Vm) -> Slot {
+    let arr = js_array(mut vm, [])
+    let id = val_as_id(arr)
+    vm.heap.objs[id].flags |= OBJ_NON_EXTENSIBLE | OBJ_FROZEN
+    obj_define_prop(mut vm.heap, id, ATOM_LENGTH, false, val_int(0), PROP_FIXED)
+    arr
+}
+
+/// The event of a message. WebIDL normalizes `undefined` `data` to `null` and freezes empty `ports`.
 priv fn message_event(mut vm: Vm, data: Slot, ports: Slot) -> Option<Slot> needs { Js } {
     let event = event_new(mut vm, CLASS_MESSAGE_EVENT, [val_str(js_key(mut vm, "message"))], true)
     let at = js_record(vm, event, CLASS_MESSAGE_EVENT)?
-    js_set_field(mut vm, at, EV_OWN, data)
-    js_set_field(mut vm, at, EV_OWN + 4, ports)
+    js_set_field(mut vm, at, EV_OWN, if val_is_undef(data) { SLOT_NULL } else { data })
+    if val_is_undef(data) { js_note(mut vm, event, SLOT_TRUE) }
+    let frozen_ports = if !val_is_obj(ports) || (bi_arr_is_array(vm, ports) && array_length(vm, ports) == 0) {
+        events_frozen_empty(mut vm)
+    } else { ports }
+    js_set_field(mut vm, at, EV_OWN + 4, frozen_ports)
     .Some(event)
 }
 
@@ -422,12 +438,11 @@ priv fn target_handler(mut vm: Vm, target: Slot, kind: Slot, given: Option<Slot>
 /// event does not hear of it. Answers whether nobody prevented what the event is about.
 priv fn target_dispatch(mut vm: Vm, target: Slot, event: Slot, at: u64) -> bool needs { Js } {
     if js_record(vm, target, CLASS_EVENT_TARGET) is .None { vm_throw_type(mut vm, "Illegal invocation"); return true }
-    // A dispatch of an event that is under way already puts back what it found.
-    let was_running = js_field(mut vm, at, EV_RUNNING) == SLOT_TRUE
-    let before = (js_field(mut vm, at, EV_TARGET), js_field(mut vm, at, EV_CURRENT), js_field(mut vm, at, EV_PHASE))
-    vm_hold(mut vm, before.0)
-    vm_hold(mut vm, before.1)
     let kind = js_field(mut vm, at, EV_TYPE)
+    if js_field(mut vm, at, EV_RUNNING) == SLOT_TRUE {
+        let _ = lib_fail(mut vm, "ERR_EVENT_RECURSION", [kind])
+        return true
+    }
     for (field, value) in [(EV_RUNNING, SLOT_TRUE), (EV_TARGET, target), (EV_CURRENT, target), (EV_PHASE, val_int(2)), (EV_STOPPED, SLOT_FALSE), (EV_STOPPED_NOW, SLOT_FALSE)] { js_set_field(mut vm, at, field, value) }
 
     let errors: Vec<Slot> = []
@@ -451,11 +466,7 @@ priv fn target_dispatch(mut vm: Vm, target: Slot, event: Slot, at: u64) -> bool 
         if done is .None { errors.push(js_catch(mut vm) ?? return true) }
     }
 
-    if was_running {
-        for (field, value) in [(EV_TARGET, before.0), (EV_CURRENT, before.1), (EV_PHASE, before.2)] { js_set_field(mut vm, at, field, value) }
-    } else {
-        for (field, value) in [(EV_CURRENT, SLOT_NULL), (EV_PHASE, val_int(0)), (EV_RUNNING, SLOT_FALSE)] { js_set_field(mut vm, at, field, value) }
-    }
+    for (field, value) in [(EV_CURRENT, SLOT_NULL), (EV_PHASE, val_int(0)), (EV_RUNNING, SLOT_FALSE)] { js_set_field(mut vm, at, field, value) }
     for error in errors {
         let host = js_kept(mut vm, "events")
         if js_own(mut vm, host, "failed") is .Some(failed) { if js_call(mut vm, failed, SLOT_UNDEF, [error]) is .None { return true } }
