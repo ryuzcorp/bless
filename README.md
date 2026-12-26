@@ -69,7 +69,7 @@ It takes about twice as long for a program as `bin/bless` does.
 
 | | |
 |---|---|
-| [test262](https://github.com/tc39/test262), the language | 38,733 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
+| [test262](https://github.com/tc39/test262), the language | 38,739 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
 | [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), without those of modules that Bless leaves out | 1,406 of 2,683 pass; `tests/node/passing.txt` lists them |
 | [TypeScript's own tests](https://github.com/microsoft/TypeScript/tree/v5.9.3/tests/cases), for its compiler | 11,856 of 12,068 files become what TypeScript makes of them; most of the others are no valid programs |
 | [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |
