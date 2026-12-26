@@ -110,6 +110,14 @@ priv fn pcre_trail_push(mut sc: PcreScratch, t: PcreTrail) -> bool {
     true
 }
 
+/// Push one backtrack choice frame, refusing once `PCRE_MAX_CHOICES` is reached.
+@inline
+priv fn pcre_choice_push(mut sc: PcreScratch, c: PcreChoice) -> bool {
+    if sc.choices.len() >= PCRE_MAX_CHOICES { return false }
+    sc.choices.push(c)
+    true
+}
+
 /// Evaluate lookaround sub-program `sub` at `pos`, propagating budget exhaustion faithfully.
 priv fn pcre_eval_look_scratch(
     m: PcreMatcher,
@@ -396,7 +404,7 @@ priv fn pcre_run_sub_scratch(
                     ok = false
                 } else {
                     if !possessive && matched > min_u {
-                        sc.choices.push(PcreChoice {
+                        if !pcre_choice_push(mut sc, PcreChoice {
                             pc: pc + 1u32,
                             trail_len: sc.trail.len().to_u32(),
                             // A byte-mode `RepSet` moved one byte per unit, so its pop steps
@@ -404,7 +412,10 @@ priv fn pcre_run_sub_scratch(
                             back_step: if byte_unit { 1u32 } else { 0u32 },
                             pos: prev_pos,
                             back_min: .Some(min_pos),
-                        })
+                        }) {
+                            sc.choices.truncate(choice_base)
+                            return .BudgetExceeded
+                        }
                     }
                     pc += 1u32
                 }
@@ -436,13 +447,16 @@ priv fn pcre_run_sub_scratch(
                         let next_w: u64 = pcre_set_unit(set, hay, pos)
                         if next_w > 0 {
                             let next_rem: Option<u64> = if max == std.u32.MAX { .None } else { .Some((max - min - 1).to_u64()) }
-                            sc.choices.push(PcreChoice {
+                            if !pcre_choice_push(mut sc, PcreChoice {
                                 pc: pc + 1u32,
                                 trail_len: sc.trail.len().to_u32(),
                                 back_step: set_id | PCRE_BACK_LAZY,
                                 pos: pos + next_w,
                                 back_min: next_rem,
-                            })
+                            }) {
+                                sc.choices.truncate(choice_base)
+                                return .BudgetExceeded
+                            }
                         }
                     }
                     pc += 1u32
@@ -473,13 +487,16 @@ priv fn pcre_run_sub_scratch(
                     ok = false
                 } else {
                     if !possessive && matched > min_u {
-                        sc.choices.push(PcreChoice {
+                        if !pcre_choice_push(mut sc, PcreChoice {
                             pc: pc + 1u32,
                             trail_len: sc.trail.len().to_u32(),
                             back_step: l.to_u32(),
                             pos: pos - l,
                             back_min: .Some(base_pos + min_u * l),
-                        })
+                        }) {
+                            sc.choices.truncate(choice_base)
+                            return .BudgetExceeded
+                        }
                     }
                     pc += 1u32
                 }
@@ -520,7 +537,10 @@ priv fn pcre_run_sub_scratch(
                     return .BudgetExceeded
                 }
                 sc.steps += 1
-                sc.choices.push(PcreChoice { pc: second, trail_len: sc.trail.len().to_u32(), back_step: 0u32, pos, back_min: .None })
+                if !pcre_choice_push(mut sc, PcreChoice { pc: second, trail_len: sc.trail.len().to_u32(), back_step: 0u32, pos, back_min: .None }) {
+                    sc.choices.truncate(choice_base)
+                    return .BudgetExceeded
+                }
                 pc = first
             },
             .Save { slot } => {

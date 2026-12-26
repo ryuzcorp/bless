@@ -88,11 +88,25 @@ priv fn crypto_store_view(vm: Vm, slot: Slot) -> [u8] {
     vm.heap.storages[sid].data.view_of()
 }
 
+priv fn crypto_charge(mut vm: Vm, bytes: u64) -> bool {
+    if !vm.limits.has_max_heap_bytes || bytes == 0 { return true }
+    if bytes > vm.limits.max_heap_bytes { vm_set_heap_fatal(mut vm); return false }
+    if gc_meter_charge(mut vm.meter, bytes) {
+        vm_gc_if_needed(mut vm)
+        if vm.has_fatal { return false }
+    }
+    true
+}
+
 priv fn crypto_b64_slot(mut vm: Vm, bytes: [u8]) -> Slot {
+    let enc_len = (bytes.len() + 2) / 3 * 4
+    if !crypto_charge(mut vm, enc_len) { return SLOT_UNDEF }
     js_text(mut vm, bi_typed_b64_encode(bytes, false, true))
 }
 
 priv fn crypto_store_b64(mut vm: Vm, slot: Slot) -> Slot {
+    let enc_len = (crypto_store_view(vm, slot).len() + 2) / 3 * 4
+    if !crypto_charge(mut vm, enc_len) { return SLOT_UNDEF }
     let text = bi_typed_b64_encode(crypto_store_view(vm, slot), false, true)
     js_text(mut vm, text)
 }
@@ -193,11 +207,13 @@ priv fn crypto_host_bool(mut vm: Vm, op: str, data: Slot, params: Vec<Slot>) -> 
 priv fn crypto_bytes_of(mut vm: Vm, value: Slot) -> Option<Vec<u8>> {
     if val_is_obj(value) && bi_typed_view_of(vm, val_as_id(value)) is .Some(view) {
         if !bi_typed_view_fits(vm, view) { return .Some([]) }
+        if !crypto_charge(mut vm, view.byte_len) { return .None }
         return .Some(vm.heap.storages[view.store_id.to_u64()].data.view_range(view.byte_offset, view.byte_offset + view.byte_len).to_vec())
     }
     if bi_typed_array_buffer_of(vm, value) is .Some(id) {
         let store = vm.heap.objs[id].payload.to_u64()
         if vm.heap.storages[store].detached { return .Some([]) }
+        if !crypto_charge(mut vm, vm.heap.storages[store].data.len()) { return .None }
         return .Some(vm.heap.storages[store].data.clone())
     }
     vm_throw_type(mut vm, "Expected an ArrayBuffer or a view of one")
@@ -527,11 +543,18 @@ priv fn der_parse(bytes: [u8]) -> Option<Vec<Vec<u8>>> {
         at += 2
         if size > 128 {
             let count = size - 128
-            if count > 8 || at + count > bytes.len() { return .None }
+            if count > 8 || count > bytes.len() - at { return .None }
+            let left = bytes.len() - at - count
             size = 0
-            for _ in 0..count { size = size * 256 + bytes[at].to_u64(); at += 1 }
+            for _ in 0..count {
+                let b = bytes[at].to_u64()
+                if size > left / 256 { return .None }
+                size = size * 256 + b
+                if size > left { return .None }
+                at += 1
+            }
         }
-        if at + size > bytes.len() { return .None }
+        if size > bytes.len() - at { return .None }
         out.push(bytes[at..at + size].to_vec())
         at += size
     }

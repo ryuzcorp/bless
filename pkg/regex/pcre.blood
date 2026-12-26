@@ -34,6 +34,11 @@ priv const PCRE_INSN_BUDGET: u64 = 33_554_432;
 /// refuses that attempt cleanly instead of growing the trail for every byte of input.
 priv const PCRE_MAX_TRAIL: u64 = 2_097_152;
 
+/// Maximum backtrack choice frames one attempt may hold (40 bytes each, ~20 MiB). A pattern like
+/// `(?:a|a)+b` over millions of `a`s pushes a choice per byte without unwinding until the end,
+/// so this refuses that attempt cleanly instead of growing `choices` to hundreds of MiB.
+priv const PCRE_MAX_CHOICES: u64 = 524_288;
+
 /// Backtracking steps one whole search may spend across every candidate start offset: four times
 /// `PCRE_STEP_BUDGET`, the ratio the instruction ceilings share. The per-attempt
 /// `PCRE_STEP_BUDGET` cannot see a pattern like `(?:a+)+b` that fails inside its budget at each of
@@ -492,7 +497,7 @@ pub fn PcreMatcher.capture_index(m: PcreMatcher, name: str) -> Option<u32> {
 pub fn PcreMatcher.is_match(m: PcreMatcher, hay: [u8]) -> bool {
     if m.is_linear {
         // An infallible probe stops on the work ceiling like a miss instead of hanging.
-        return pcre_search_linear(m, hay, 0) is .Hit { .. }
+        return pcre_search_linear(m, hay, 0, pcre_search_insn_ceiling(hay.len, m.ops.len())) is .Hit { .. }
     }
     m.find_at(hay, 0) is .Some(_)
 }
@@ -509,7 +514,7 @@ pub fn PcreMatcher.find_at_scratch(m: PcreMatcher, hay: [u8], at: u64, mut sc: P
     if at > hay.len { return .None }
     if m.anchored && at > 0 { return .None }
     if m.is_linear {
-        let out: LinearSearch = pcre_search_linear(m, hay, at)
+        let out: LinearSearch = pcre_search_linear(m, hay, at, sc.insn_ceiling)
         // Keep `try_*` honest: the ceiling stopped a linear search, so `sc` reports it.
         if out is .OverBudget {
             pcre_mark_budget_hit(mut sc)
@@ -528,7 +533,7 @@ pub fn PcreMatcher.find_at(m: PcreMatcher, hay: [u8], at: u64) -> Option<Span> {
     if m.anchored && at > 0 { return .None }
     if hay.len < m.plan.min_line_bytes { return .None }
     if m.is_linear {
-        if pcre_search_linear(m, hay, at) is .Hit { span } { return .Some(span) }
+        if pcre_search_linear(m, hay, at, pcre_search_insn_ceiling(hay.len, m.ops.len())) is .Hit { span } { return .Some(span) }
         return .None
     }
     let sc: PcreScratch = m.scratch()
@@ -540,7 +545,7 @@ pub fn PcreMatcher.find_at(m: PcreMatcher, hay: [u8], at: u64) -> Option<Span> {
 pub fn PcreMatcher.has_multiline_match(m: PcreMatcher, hay: [u8], drop_eof_after_nl: bool) -> bool {
     if hay.len < m.plan.min_line_bytes { return false }
     if m.is_linear {
-        if pcre_search_linear(m, hay, 0) is .Hit { span } {
+        if pcre_search_linear(m, hay, 0, pcre_search_insn_ceiling(hay.len, m.ops.len())) is .Hit { span } {
             let end_hi: u64 = if span.hi < span.lo { span.lo } else { span.hi }
             return !(span.lo == end_hi && span.lo == hay.len && drop_eof_after_nl)
         }
@@ -565,7 +570,7 @@ priv fn pcre_find_continue(m: PcreMatcher, hay: [u8], at: u64, mut sc: PcreScrat
     if at > hay.len { return .None }
     if m.anchored && at > 0 { return .None }
     if m.is_linear {
-        let out: LinearSearch = pcre_search_linear(m, hay, at)
+        let out: LinearSearch = pcre_search_linear(m, hay, at, sc.insn_ceiling)
         if out is .OverBudget {
             pcre_mark_budget_hit(mut sc)
             return .None
@@ -616,7 +621,7 @@ pub fn PcreMatcher.captures_at_scratch(
     if hay.len < m.plan.min_line_bytes { return .None }
     let groups: u64 = m.captures + 1
     if m.is_linear {
-        let out: LinearSearch = pcre_search_linear(m, hay, at)
+        let out: LinearSearch = pcre_search_linear(m, hay, at, sc.insn_ceiling)
         if out is .OverBudget {
             pcre_mark_budget_hit(mut sc)
             return .None
@@ -656,7 +661,7 @@ pub fn PcreMatcher.try_captures_at(
     if m.anchored && at > 0 { return .None }
     if hay.len < m.plan.min_line_bytes { return .None }
     if m.is_linear {
-        let out: LinearSearch = pcre_search_linear(m, hay, at)
+        let out: LinearSearch = pcre_search_linear(m, hay, at, pcre_search_insn_ceiling(hay.len, m.ops.len()))
         if out is .OverBudget { fail MatchLimitExceeded {} }
         if out is .Hit { span } { return .Some(pcre_linear_caps(m.captures + 1, span)) }
         return .None
@@ -674,7 +679,7 @@ pub fn PcreMatcher.captures_at(m: PcreMatcher, hay: [u8], at: u64) -> Option<Vec
 /// Whether `hay` contains a match of `m`, failing explicitly on `MatchLimitExceeded`.
 pub fn PcreMatcher.try_is_match(m: PcreMatcher, hay: [u8]) -> bool fails { MatchLimitExceeded } {
     if m.is_linear {
-        let out: LinearSearch = pcre_search_linear(m, hay, 0)
+        let out: LinearSearch = pcre_search_linear(m, hay, 0, pcre_search_insn_ceiling(hay.len, m.ops.len()))
         if out is .OverBudget { fail MatchLimitExceeded {} }
         return out is .Hit { .. }
     }
@@ -701,7 +706,7 @@ pub fn PcreMatcher.try_find_at(m: PcreMatcher, hay: [u8], at: u64) -> Option<Spa
     if m.anchored && at > 0 { return .None }
     if hay.len < m.plan.min_line_bytes { return .None }
     if m.is_linear {
-        let out: LinearSearch = pcre_search_linear(m, hay, at)
+        let out: LinearSearch = pcre_search_linear(m, hay, at, pcre_search_insn_ceiling(hay.len, m.ops.len()))
         if out is .OverBudget { fail MatchLimitExceeded {} }
         if out is .Hit { span } { return .Some(span) }
         return .None
@@ -716,7 +721,7 @@ pub fn PcreMatcher.try_has_multiline_match(
 ) -> bool fails { MatchLimitExceeded } {
     if hay.len < m.plan.min_line_bytes { return false }
     if m.is_linear {
-        let out: LinearSearch = pcre_search_linear(m, hay, 0)
+        let out: LinearSearch = pcre_search_linear(m, hay, 0, pcre_search_insn_ceiling(hay.len, m.ops.len()))
         if out is .OverBudget { fail MatchLimitExceeded {} }
         if out is .Hit { span } {
             let end_hi: u64 = if span.hi < span.lo { span.lo } else { span.hi }

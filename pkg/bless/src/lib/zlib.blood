@@ -265,10 +265,11 @@ priv fn zl_codec_reset(mut vm: Vm, codec: Slot, mode: i32) needs { Js } {
     js_set_field(mut vm, at, ZC_SURPLUS, SLOT_FALSE)
 }
 
-priv fn zl_codec_pieces(mut vm: Vm, codec: Slot, op: str, input: Bytes, out: Slot) -> bool needs { Js } {
+priv fn zl_codec_pieces(mut vm: Vm, codec: Slot, op: str, input: Bytes, out: Slot, mut produced: u64, limit: f64) -> bool needs { Js } {
     let cur = input
     let first_call = true
     while true {
+        if !vm_check_limits(mut vm, 64) { zl_codec_close(mut vm, codec); return false }
         let at = js_record(vm, codec, CLASS_ZLIB_CODEC) ?? return false
         let cid = js_field(mut vm, at, ZC_ID)
         let mode = val_as_num(js_field(mut vm, at, ZC_MODE)).to_i32()
@@ -296,6 +297,17 @@ priv fn zl_codec_pieces(mut vm: Vm, codec: Slot, op: str, input: Bytes, out: Slo
         if js_own(mut vm, ans, "d") is .Some(d) {
             if val_is_str(d) && str_len_utf16(vm.strs, val_as_id(d)) > 0 {
                 let bytes = buf_from_base64(std.bytes.of_str(lib_text(vm, d)))
+                let blen = bytes.len()
+                produced += blen
+                if produced.to_f64() > limit {
+                    zl_codec_close(mut vm, codec)
+                    vm_throw(mut vm, zl_too_large(mut vm, limit))
+                    return false
+                }
+                if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, blen) {
+                    vm_gc_if_needed(mut vm)
+                    if vm.has_fatal { zl_codec_close(mut vm, codec); return false }
+                }
                 let buf_id = bn_alloc_from_bytes(mut vm, move bytes) ?? return false
                 let arr_at = vm.heap.objs[val_as_id(out).to_u64()].payload.to_u64()
                 vm.heap.arrays[arr_at].push(val_obj(buf_id))
@@ -331,7 +343,7 @@ priv fn zl_codec_detect(mut vm: Vm, codec: Slot, given: Bytes, is_last: bool) ->
 }
 
 /// Runs `codec` over `given` with `flush`, returning an array of `Buffer` chunks merged to at least `Z_DEFAULT_CHUNK`.
-priv fn zl_codec_run(mut vm: Vm, codec: Slot, given: Bytes, flush: i32) -> Option<Slot> needs { Js } {
+priv fn zl_codec_run(mut vm: Vm, codec: Slot, given: Bytes, flush: i32, limit: f64) -> Option<Slot> needs { Js } {
     let raw = js_array(mut vm, [])
     vm_hold(mut vm, raw)
     let at = js_record(vm, codec, CLASS_ZLIB_CODEC) ?? return .None
@@ -346,22 +358,24 @@ priv fn zl_codec_run(mut vm: Vm, codec: Slot, given: Bytes, flush: i32) -> Optio
     }
     let encodes = zl_is_encoder(mode)
     let slice = if encodes { Z_ENCODE_SLICE } else { Z_DECODE_SLICE }
+    let produced = 0u64
     let pos = input.from
     while pos < input.to {
+        if !vm_check_limits(mut vm, 64) { return .None }
         let at3 = js_record(vm, codec, CLASS_ZLIB_CODEC) ?? return .None
         if js_field(mut vm, at3, ZC_SURPLUS) == SLOT_TRUE { break }
         let end = std.num.min(pos + slice, input.to)
-        if !zl_codec_pieces(mut vm, codec, "push", Bytes { store: input.store, from: pos, to: end }, raw) { return .None }
+        if !zl_codec_pieces(mut vm, codec, "push", Bytes { store: input.store, from: pos, to: end }, raw, mut produced, limit) { return .None }
         pos = end
     }
     let at4 = js_record(vm, codec, CLASS_ZLIB_CODEC) ?? return .None
     if flush == Z_FINISH || js_field(mut vm, at4, ZC_SURPLUS) == SLOT_TRUE {
-        if !zl_codec_pieces(mut vm, codec, "finish", Bytes { store: input.store, from: 0, to: 0 }, raw) { return .None }
+        if !zl_codec_pieces(mut vm, codec, "finish", Bytes { store: input.store, from: 0, to: 0 }, raw, mut produced, limit) { return .None }
         let at5 = js_record(vm, codec, CLASS_ZLIB_CODEC) ?? return .None
         js_set_field(mut vm, at5, ZC_OVER, SLOT_TRUE)
         js_set_field(mut vm, at5, ZC_ID, SLOT_NULL)
     } else if encodes && flush != Z_NO_FLUSH && flush != Z_BLOCK {
-        if !zl_codec_pieces(mut vm, codec, "flush", Bytes { store: input.store, from: 0, to: 0 }, raw) { return .None }
+        if !zl_codec_pieces(mut vm, codec, "flush", Bytes { store: input.store, from: 0, to: 0 }, raw, mut produced, limit) { return .None }
     }
     let raw_at = vm.heap.objs[val_as_id(raw).to_u64()].payload.to_u64()
     if vm.heap.arrays[raw_at].len() <= 1 { return .Some(raw) }
@@ -392,7 +406,7 @@ priv fn zl_codec_run(mut vm: Vm, codec: Slot, given: Bytes, flush: i32) -> Optio
 }
 
 priv fn zl_collect(mut vm: Vm, codec: Slot, input: Bytes, flush: i32, limit: f64) -> Slot needs { Js } {
-    let chunks = zl_codec_run(mut vm, codec, input, flush) ?? return SLOT_UNDEF
+    let chunks = zl_codec_run(mut vm, codec, input, flush, limit) ?? return SLOT_UNDEF
     let at = vm.heap.objs[val_as_id(chunks).to_u64()].payload.to_u64()
     let total = 0u64
     for i in 0..vm.heap.arrays[at].len() {
@@ -579,7 +593,7 @@ priv fn zl_finish_chunks(mut vm: Vm, self_val: Slot, chunks: Slot, idx: u64, is_
 
 priv fn zl_tick_finish(mut vm: Vm, self_val: Slot, input: Bytes, flag: i32, is_last: bool, cb: Slot) -> Slot needs { Js } {
     let codec = js_get(mut vm, self_val, "_codec") ?? return SLOT_UNDEF
-    let res = zl_codec_run(mut vm, codec, input, flag)
+    let res = zl_codec_run(mut vm, codec, input, flag, Z_MAX_LEN)
     if res is .None {
         let err = js_catch(mut vm) ?? return SLOT_UNDEF
         let _ = js_call_method(mut vm, self_val, "destroy", [err])
@@ -609,7 +623,7 @@ priv fn zl_handle_write(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
         let codec = js_get(mut vm, self_val, "_codec") ?? return SLOT_UNDEF
         let src = buf_range(mut vm, in_slot) ?? return SLOT_UNDEF
         let part = Bytes { store: src.store, from: src.from + in_off, to: src.from + in_off + in_len }
-        let res = zl_codec_run(mut vm, codec, part, flush)
+        let res = zl_codec_run(mut vm, codec, part, flush, Z_MAX_LEN)
         if res is .None {
             let err = js_catch(mut vm) ?? return SLOT_UNDEF
             let _ = js_call_method(mut vm, self_val, "destroy", [err])
@@ -667,15 +681,16 @@ priv fn zl_crc32_table(mut vm: Vm) -> u64 {
 }
 
 priv fn zl_crc32(mut vm: Vm, data: Slot, value_arg: Slot) -> Slot needs { Js } {
-    let bytes: Vec<u8> = if val_is_str(data) {
+    let is_str = val_is_str(data)
+    let str_bytes: Vec<u8> = if is_str {
         buf_encoded(mut vm, val_as_id(data), ENC_UTF8)
     } else if bn_is_view(vm, data) {
-        let r = buf_range(mut vm, data) ?? return SLOT_UNDEF
-        buf_view(vm, r).to_vec()
+        []
     } else {
         let _ = zl_bytes(mut vm, SLOT_UNDEF, "data")
         return SLOT_UNDEF
     }
+    let range = if is_str { Bytes { store: 0, from: 0, to: 0 } } else { buf_range(mut vm, data) ?? return SLOT_UNDEF }
     let value = if val_is_undef(value_arg) { 0.0 } else {
         if !val_is_num(value_arg) { return lib_wrong_type(mut vm, "value", "of type number", value_arg) }
         let n = val_as_num(value_arg)
@@ -684,10 +699,20 @@ priv fn zl_crc32(mut vm: Vm, data: Slot, value_arg: Slot) -> Slot needs { Js } {
     }
     let tbl = zl_crc32_table(mut vm)
     let crc = ~value.to_u32()
-    for b in bytes {
-        let idx = ((crc ^ b.to_u32()) & 255u32).to_u64()
-        let entry = val_as_num(vm.heap.arrays[tbl][idx]).to_u32()
-        crc = entry ^ (crc >> 8)
+    if is_str {
+        for i in 0..str_bytes.len() {
+            if (i & 4095) == 0 && !vm_check_limits(mut vm, 64) { return SLOT_UNDEF }
+            let idx = ((crc ^ str_bytes[i].to_u32()) & 255u32).to_u64()
+            crc = val_as_num(vm.heap.arrays[tbl][idx]).to_u32() ^ (crc >> 8)
+        }
+    } else {
+        let i = range.from
+        while i < range.to {
+            if (i & 4095) == 0 && !vm_check_limits(mut vm, 64) { return SLOT_UNDEF }
+            let idx = ((crc ^ vm.heap.storages[range.store].data[i].to_u32()) & 255u32).to_u64()
+            crc = val_as_num(vm.heap.arrays[tbl][idx]).to_u32() ^ (crc >> 8)
+            i += 1
+        }
     }
     val_num((~crc).to_f64())
 }

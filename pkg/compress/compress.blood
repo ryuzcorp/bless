@@ -469,6 +469,9 @@ pub struct Decoder {
     cl_huff: Huff
     lit_huff: Huff
     dist_huff: Huff
+    use_fixed: bool
+    fixed_lit: Huff
+    fixed_dist: Huff
     win: Vec<u8>
     win_pos: u64
     member_crc: u32
@@ -487,6 +490,7 @@ pub fn Decoder.new(format: Format, lenient: bool) -> Decoder {
         flags: 0, first_byte: 0, hcrc: 0, extra_left: 0, stored_left: 0, last_block: false,
         hlit: 0, hdist: 0, hclen: 0, cl_lens: [], dyn_lens: [], dyn_idx: 0,
         cl_huff: Huff.empty(), lit_huff: Huff.empty(), dist_huff: Huff.empty(),
+        use_fixed: false, fixed_lit: Huff.empty(), fixed_dist: Huff.empty(),
         win: [], win_pos: 0, member_crc: 0, member_out: 0, adler: 1,
     }
 }
@@ -712,8 +716,11 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                     d.align_bits()
                     d.phase = .StoredHeader
                 } else if btype == 1 {
-                    d.lit_huff = fixed_lit_huff()
-                    d.dist_huff = fixed_dist_huff()
+                    if d.fixed_lit.max_bits == 0 {
+                        d.fixed_lit = fixed_lit_huff()
+                        d.fixed_dist = fixed_dist_huff()
+                    }
+                    d.use_fixed = true
                     d.phase = .Compressed
                 } else if btype == 2 {
                     d.phase = .DynHeader
@@ -814,6 +821,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                 let .Some(dh) = Huff.build(d.dyn_lens[d.hlit..total]) else { fail bad_data("invalid distances set") }
                 d.lit_huff = move lh
                 d.dist_huff = move dh
+                d.use_fixed = false
                 d.phase = .Compressed
             },
             .Compressed => {
@@ -822,7 +830,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                 while true {
                     if out.len() >= out_limit { break }
                     d.refill()
-                    let lit_dec = match d.lit_huff.decode(d.bit_acc, d.bit_nb, 0) {
+                    let lit_dec = match (if d.use_fixed { d.fixed_lit } else { d.lit_huff }).decode(d.bit_acc, d.bit_nb, 0) {
                         .Ok(.Some(pair)) => pair,
                         .Ok(.None) => { stalled = true; break },
                         .Err(_) => fail bad_data("invalid literal/length code"),
@@ -845,7 +853,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                         let lex = LEN_EXTRA[li]
                         if !d.ensure_bits(lw + lex) { stalled = true; break }
                         d.refill()
-                        let dist_dec = match d.dist_huff.decode(d.bit_acc, d.bit_nb, lw + lex) {
+                        let dist_dec = match (if d.use_fixed { d.fixed_dist } else { d.dist_huff }).decode(d.bit_acc, d.bit_nb, lw + lex) {
                             .Ok(.Some(pair)) => pair,
                             .Ok(.None) => { stalled = true; break },
                             .Err(_) => fail bad_data("invalid distance code"),
