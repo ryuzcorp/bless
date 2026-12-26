@@ -279,7 +279,7 @@ const _prepare = ({ env, execPath, argv0, arch, pid }: Started): void => {
     });
   }
 };
-const _startedAt = (__bless_system("clock") as [number])[0];
+const [_startedAt, _startedOn] = __bless_system("clock") as [ns: number, ofTheDay: number];
 
 /// The name of code that was given as an option, as if it were a file where the program was started.
 const _EVAL = "[eval]";

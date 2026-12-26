@@ -73,7 +73,7 @@ const _sourceExpression = (stack: string): string | undefined => {
 
 /// The modules that are made here.
 const _made: Record<string, () => Record<string, unknown>> = {
-  "internal/command": () => ({ loader: { clock: performance, Module: _Module, exportsOf: _builtinExports, names: _builtinNames, formatOf: _formatOfCode, registerHooks: _registerHooks, syncBuiltins: _syncBuiltins, clearUncaught: (handler: ((e: unknown) => void) | null) => { _capture = handler; }, events: _events, cwd: () => _cwd, encode: _encode, decode: _decode, ports: _ports } }),
+  "internal/command": () => ({ loader: { clock: { now: () => ((__bless_system("clock") as [number])[0] - _startedAt) / 1e6, timeOrigin: _startedOn / 1e6 }, Module: _Module, exportsOf: _builtinExports, names: _builtinNames, formatOf: _formatOfCode, registerHooks: _registerHooks, syncBuiltins: _syncBuiltins, clearUncaught: (handler: ((e: unknown) => void) | null) => { _capture = handler; }, events: _events, cwd: () => _cwd, encode: _encode, decode: _decode, ports: _ports } }),
   "internal/host": () => ({
     sourceExpression: _sourceExpression,
     isInsidePackage: (stack: string) => _FRAME.exec(stack)?.[1].includes("/node_modules/") === true,

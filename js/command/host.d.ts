@@ -25,7 +25,7 @@ declare function __bless_system(operation: string, ...args: unknown[]): unknown;
 /// What the command knows of itself, for the modules of Node that are its own.
 declare module "node:internal/command" {
   export const loader: {
-    /// `performance` as the runtime has it.
+    /// Milliseconds since the program started, and when that was.
     clock: { now: () => number; timeOrigin: number };
     Module: unknown;
     exportsOf: (name: string) => unknown;

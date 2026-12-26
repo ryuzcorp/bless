@@ -86,7 +86,16 @@ export class Bless {
     timer(id, delay) {
         clearTimeout(this.#timers.get(id));
         this.#timers.delete(id);
-        if (delay !== null) this.#timers.set(id, setTimeout(() => { this.#timers.delete(id); this.#call('timer', id); }, delay));
+        if (delay === null) return;
+        // Node counts from the start of its turn, so that its timers can be early for one who has worked since.
+        const due = performance.now() + delay;
+        const ring = () => {
+            const left = due - performance.now();
+            if (left > 0) { this.#timers.set(id, setTimeout(ring, left)); return; }
+            this.#timers.delete(id);
+            this.#call('timer', id);
+        };
+        this.#timers.set(id, setTimeout(ring, delay));
     }
 
     settled(id, isOk, value) {

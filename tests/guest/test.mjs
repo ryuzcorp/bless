@@ -28,7 +28,7 @@ await show('the platform', `
     for await (const chunk of new Blob(['a'.repeat(1000)]).stream().pipeThrough(new CompressionStream('gzip'))) packed += chunk.length;
     export default [digest.toHex().slice(0, 8), packed > 0 && packed < 100, crypto.randomUUID().length, new URL('/x', 'http://a.b').href, new Date(0).toISOString(), structuredClone(new Map([[1, 2]])).get(1)];
 `);
-await show('time passes', 'const a = performance.now(); await new Promise((r) => setTimeout(r, 5)); export default performance.now() - a >= 4');
+await show('time passes', 'const a = performance.now(); while (performance.now() - a < 20); const b = performance.now(); await new Promise((r) => setTimeout(r, 5)); export default performance.now() - b >= 5');
 await show('what is left of the last one', 'export default typeof v');
 await show('a deep recursion', 'const f = () => f() + 1; try { f(); } catch (e) { globalThis.kind = e.name; } export default kind');
 await show('much memory', 'const all = []; for (let i = 0; i < 2e5; i++) all.push({ i, text: "x" + i }); export default all.length');

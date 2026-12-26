@@ -11,3 +11,6 @@ console.log(kinds(process.memoryUsage()), process.memoryUsage.rss() > 1e6, kinds
 const before = process.umask(0o27);
 console.log(process.umask().toString(8), process.umask(before).toString(8), process.umask() === before);
 for (const run of [() => os.getPriority("1"), () => os.setPriority(99), () => os.getPriority(99999999), () => os.getPriority(-1), () => process.cpuUsage(1), () => process.cpuUsage({ user: -1, system: 1 }), () => process.umask("9")]) try { console.log(run()); } catch (e) { console.log(e.name, e.code, e.message); }
+// The time of a program starts with it, and is finer than milliseconds.
+const times = Array.from({ length: 200 }, () => performance.now());
+console.log(times[0] > 0 && times[0] < 60_000, times.some((time) => time % 1 !== 0), Math.abs(performance.timeOrigin + performance.now() - Date.now()) < 50, times.every((time, i) => i === 0 || time >= times[i - 1]));
