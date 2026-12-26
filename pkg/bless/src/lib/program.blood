@@ -1,0 +1,982 @@
+/// Command startup, CLI options, `process.nextTick`, uncaught errors, `Error.prepareStackTrace`, and event-loop entry.
+namespace ps
+
+priv const PRG_VERSION: str = "0.1.0"
+priv const PRG_HELP: str = """
+Usage: bless [options] FILE [arguments]
+       bless [options] -e CODE [arguments]
+
+Runs a program with the modules of Node that Bless has.
+
+  -e, --eval CODE        run CODE instead of a file
+  -p, --print CODE       the same, and print what it comes to
+  -r, --require MODULE   load a module first
+  --import MODULE        the same with import
+  -C, --conditions NAME  also use this condition of a package's "exports"
+  --input-type TYPE      what CODE is: "module", which it is anyway, or "commonjs"
+  -v, --version          print the version
+  -h, --help             print this
+"""
+
+// Ops 0..59 inside LIB_PROGRAM.
+priv const PRG_START: i64 = 0
+priv const PRG_TIMER: i64 = 1
+priv const PRG_SETTLE: i64 = 2
+priv const PRG_IDLE: i64 = 3
+priv const PRG_READY: i64 = 4
+priv const PRG_ENDED: i64 = 5
+priv const PRG_SIGNAL: i64 = 6
+priv const PRG_EXIT: i64 = 7
+priv const PRG_NEXT_TICK: i64 = 8
+priv const PRG_EMIT_WARNING: i64 = 9
+priv const PRG_WARNING_TICK: i64 = 10
+priv const PRG_LISTENER_FAILED: i64 = 11
+priv const PRG_THROW_ERROR: i64 = 12
+priv const PRG_TIMER_REF: i64 = 13
+priv const PRG_MAIN_DONE: i64 = 14
+priv const PRG_MAIN_FAIL: i64 = 15
+priv const PRG_IMPORT_AFTER: i64 = 16
+priv const PRG_STACK_HOOK: i64 = 17
+priv const PRG_CS_METHOD: i64 = 18
+priv const PRG_HAPPENED: i64 = 19
+priv const PRG_PRELOAD_RUN: i64 = 20
+priv const PRG_PATH_CWD: i64 = 21
+
+priv fn prg_data(op: i64, detail: i64) -> i64 { lib_data(LIB_PROGRAM, op, detail) }
+
+priv fn prg_cwd(mut vm: Vm) -> str {
+    let v = js_kept(mut vm, "prg cwd")
+    if val_is_str(v) { str_get_utf8(vm.strs, val_as_id(v)) } else { "/" }
+}
+
+priv fn prg_system_call(mut vm: Vm, op: str, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let f = vm.globals.lookup(js_key(mut vm, "__bless_system")) ?? return .None
+    let all: Vec<Slot> = [js_text(mut vm, op)]
+    for a in args { all.push(a) }
+    js_call(mut vm, f, SLOT_UNDEF, all)
+}
+
+priv fn prg_clock_now(mut vm: Vm) -> Option<Slot> needs { Js } {
+    let clock = prg_system_call(mut vm, "clock", [])?
+    let now = val_as_num(js_at(mut vm, clock, 0)?)
+    let start = val_as_num(js_kept(mut vm, "prg started_at"))
+    .Some(val_num((now - start) / 1e6))
+}
+
+priv fn prg_clock_origin(mut vm: Vm) -> Slot {
+    val_num(val_as_num(js_kept(mut vm, "prg started_on")) / 1e6)
+}
+
+priv fn prg_write(mut vm: Vm, fd: i32, text: str) needs { Js } {
+    let bytes = std.bytes.of_str(text)
+    let view = bi_typed_new_u8_from_bytes(mut vm, move bytes)
+    let arg = match view { .Some(id) => val_obj(id), .None => SLOT_NULL }
+    let f = vm.globals.lookup(js_key(mut vm, "__bless_file")) ?? return
+    let ans = js_call(mut vm, f, SLOT_UNDEF, [arg, js_text(mut vm, "writeFile"), val_int(fd)]) ?? SLOT_UNDEF
+    if ldr_is_refusal(mut vm, ans) && lib_text(vm, js_get(mut vm, ans, "code") ?? SLOT_UNDEF) == "EPIPE" {
+        let _ = prg_system_call(mut vm, "exit", [val_int(0)])
+    }
+}
+
+priv fn prg_flag(mut vm: Vm, name: str) -> bool {
+    let v = js_kept(mut vm, name)
+    val_is_bool(v) && val_as_bool(v)
+}
+
+priv fn prg_set_flag(mut vm: Vm, name: str, on: bool) { js_keep(mut vm, name, val_bool(on)) }
+
+priv fn prg_exit_code(mut vm: Vm) -> i32 needs { Js } {
+    let proc = js_kept(mut vm, "prg process")
+    if !val_is_obj(proc) { return 0 }
+    let raw = js_get(mut vm, proc, "exitCode") ?? SLOT_UNDEF
+    if val_is_nullish(raw) { return 0 }
+    let n = ops_to_number(mut vm, raw) ?? 0.0
+    if n.is_nan() { 0 } else { (n.to_i64() & 255).to_i32() }
+}
+
+priv fn prg_exit(mut vm: Vm, code: Slot) -> Slot needs { Js } {
+    let proc = js_kept(mut vm, "prg process")
+    if !val_is_nullish(code) && val_is_obj(proc) {
+        let _ = js_set(mut vm, proc, "exitCode", code)
+    }
+    let ec = prg_exit_code(mut vm)
+    if !prg_flag(mut vm, "prg exiting") {
+        prg_set_flag(mut vm, "prg exiting", true)
+        let _ = js_emit(mut vm, proc, "exit", [val_int(ec)])
+    }
+    let ec2 = prg_exit_code(mut vm)
+    let _ = prg_system_call(mut vm, "exit", [val_int(ec2)])
+    SLOT_UNDEF
+}
+
+priv fn prg_where(mut vm: Vm, error: Slot) -> str needs { Js } {
+    let stack = js_get(mut vm, error, "stack") ?? return ""
+    let s = js_to_text(mut vm, stack) ?? return ""
+    let .Some((file, ln, col)) = ldr_first_user_frame(s) else { return "" }
+    if !file.starts_with("/") { return "" }
+    let text = match ldr_read_file(mut vm, file) { .Some(t) => t, .None => { let _ = js_catch(mut vm); return "" } }
+    let lines = text.split("\n")
+    if ln == 0 || ln > lines.len() { return "" }
+    let line = lines[ln - 1]
+    if line.len() > 500 { return "${file}:${ln}\n" }
+    let byte_col = ldr_col_to_byte(line, if col > 0 { col - 1 } else { 0 })
+    let caret = ""
+    for i in 0..byte_col {
+        let b = line.byte(i)
+        caret = "${caret}${if cjs_is_ws(b) { line[i..i + 1].clone() } else { " " }}"
+    }
+    "${file}:${ln}\n${line}\n${caret}^\n\n"
+}
+
+priv fn prg_uncaught(mut vm: Vm, error: Slot, origin: str) needs { Js } {
+    let proc = js_kept(mut vm, "prg process")
+    if !val_is_obj(proc) {
+        let stack = js_get(mut vm, error, "stack") ?? error
+        prg_write(mut vm, 2, "${js_to_text(mut vm, stack) ?? ""}\n")
+        let _ = prg_system_call(mut vm, "exit", [val_int(70)])
+        return
+    }
+    let cap = js_kept(mut vm, "prg capture")
+    if js_is_function(vm, cap) {
+        let _ = js_call(mut vm, cap, SLOT_UNDEF, [error])
+        return
+    }
+    let err = error
+    let handled = false
+    let origin_s = js_text(mut vm, origin)
+    if js_call_method(mut vm, proc, "emit", [js_text(mut vm, "uncaughtExceptionMonitor"), err, origin_s]) is .None {
+        err = js_catch(mut vm) ?? err
+    } else if js_call_method(mut vm, proc, "emit", [js_text(mut vm, "uncaughtException"), err, origin_s]) is .Some(res) {
+        handled = ops_truthy(vm, res)
+    } else {
+        err = js_catch(mut vm) ?? err
+    }
+    if handled { return }
+    let threads = js_kept(mut vm, "prg threads")
+    if val_is_obj(threads) {
+        let _ = js_call_method(mut vm, threads, "fail", [err])
+        let _ = js_set(mut vm, proc, "exitCode", val_int(1))
+        let _ = prg_exit(mut vm, SLOT_UNDEF)
+        return
+    }
+    let is_err = if val_is_obj(err) {
+        match vm_global_prop(mut vm, js_key(mut vm, "Error")) {
+            .Some(ec) => ops_instanceof(mut vm, err, ec) ?? false,
+            .None => false,
+        }
+    } else { false }
+    let text = match ldr_builtin_exports(mut vm, "util") {
+        .Some(util) => {
+            let insp = js_call_method(mut vm, util, "inspect", [err]) ?? SLOT_UNDEF
+            if val_is_str(insp) {
+                let body = str_get_utf8(vm.strs, val_as_id(insp))
+                if is_err { "${prg_where(mut vm, err)}${body}" } else { "Uncaught:\n${body}" }
+            } else { js_to_text(mut vm, err) ?? "" }
+        }
+        .None => { let _ = js_catch(mut vm); js_to_text(mut vm, err) ?? "" },
+    }
+    prg_write(mut vm, 2, "${text}\n\nBless v${PRG_VERSION}\n")
+    let _ = js_set(mut vm, proc, "exitCode", val_int(1))
+    let _ = prg_exit(mut vm, SLOT_UNDEF)
+}
+
+priv fn prg_ticks(mut vm: Vm) -> Slot {
+    let kept = js_kept(mut vm, "prg ticks")
+    if val_is_obj(kept) { return kept }
+    let arr = js_array(mut vm, [])
+    js_keep(mut vm, "prg ticks", arr)
+    arr
+}
+
+priv fn prg_next_tick(mut vm: Vm, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let run = bi_core_arg(args, 0)
+    if !js_is_function(vm, run) {
+        let got = if val_is_null(run) { "null" } else { str_get_utf8(vm.strs, ops_typeof(mut vm, run)) }
+        vm_throw_type(mut vm, "The \"callback\" argument must be of type function. Received ${got}")
+        if val_is_obj(vm.exception) {
+            let ex = vm.exception
+            let _ = js_set(mut vm, ex, "code", js_text(mut vm, "ERR_INVALID_ARG_TYPE"))
+        }
+        return .None
+    }
+    if prg_flag(mut vm, "prg exiting") { return .Some(SLOT_UNDEF) }
+    let rest = js_rest(args, 1)
+    let entry = js_array(mut vm, [vm.async_ctx, run, js_array(mut vm, rest)])
+    let ticks = prg_ticks(mut vm)
+    array_push(mut vm, ticks, entry)
+    .Some(SLOT_UNDEF)
+}
+
+priv fn prg_run_ticks(mut vm: Vm) -> bool needs { Js } {
+    let ticks = prg_ticks(mut vm)
+    if array_len(vm, ticks) == 0 { return false }
+    let done = val_as_num(js_kept(mut vm, "prg ticks_done")).to_u64()
+    while done < array_len(vm, ticks) {
+        let entry = array_item(mut vm, ticks, done)
+        done += 1
+        js_keep(mut vm, "prg ticks_done", val_num(done.to_f64()))
+        if done > 500 && done * 2 > array_len(vm, ticks) {
+            let at = vm.heap.objs[val_as_id(ticks)].payload.to_u64()
+            let remaining: Vec<Slot> = []
+            for i in done..vm.heap.arrays[at].len() { remaining.push(vm.heap.arrays[at][i]) }
+            vm.heap.arrays[at] = remaining
+            done = 0
+            js_keep(mut vm, "prg ticks_done", val_num(0.0))
+        }
+        let ctx = array_item(mut vm, entry, 0)
+        let run = array_item(mut vm, entry, 1)
+        let call_args = js_list(mut vm, array_item(mut vm, entry, 2)) ?? []
+        let before = vm.async_ctx
+        vm.async_ctx = ctx
+        let res = js_call(mut vm, run, SLOT_UNDEF, call_args)
+        vm.async_ctx = before
+        if res is .None {
+            if js_catch(mut vm) is .Some(err) { prg_uncaught(mut vm, err, "uncaughtException") }
+        }
+        ticks = prg_ticks(mut vm)
+        done = val_as_num(js_kept(mut vm, "prg ticks_done")).to_u64()
+    }
+    let at = vm.heap.objs[val_as_id(ticks)].payload.to_u64()
+    vm.heap.arrays[at] = []
+    js_keep(mut vm, "prg ticks_done", val_num(0.0))
+    true
+}
+
+priv fn prg_settle(mut vm: Vm) -> Slot needs { Js } {
+    if prg_run_ticks(mut vm) { return SLOT_TRUE }
+    let rej_slot = bi_unit_rejections(mut vm)
+    let count = array_len(vm, rej_slot)
+    let proc = js_kept(mut vm, "prg process")
+    for i in 0..count {
+        let pair = array_item(mut vm, rej_slot, i)
+        let promise = array_item(mut vm, pair, 0)
+        let reason = array_item(mut vm, pair, 1)
+        let emitted = js_call_method(mut vm, proc, "emit", [js_text(mut vm, "unhandledRejection"), reason, promise])
+        if emitted is .None {
+            if js_catch(mut vm) is .Some(e) { prg_uncaught(mut vm, e, "uncaughtException") }
+            continue
+        }
+        if ops_truthy(vm, emitted ?? SLOT_FALSE) { continue }
+        let is_err = if val_is_obj(reason) {
+            match vm_global_prop(mut vm, js_key(mut vm, "Error")) {
+                .Some(ec) => ops_instanceof(mut vm, reason, ec) ?? false,
+                .None => false,
+            }
+        } else { false }
+        if is_err {
+            prg_uncaught(mut vm, reason, "unhandledRejection")
+            continue
+        }
+        let shown = match ldr_builtin_exports(mut vm, "util") {
+            .Some(util) => js_to_text(mut vm, js_call_method(mut vm, util, "inspect", [reason]) ?? reason) ?? "",
+            .None => { let _ = js_catch(mut vm); js_to_text(mut vm, reason) ?? "" },
+        }
+        let err = vm_make_error(mut vm, "Error", "This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"${shown}\".")
+        let _ = js_set(mut vm, err, "code", js_text(mut vm, "ERR_UNHANDLED_REJECTION"))
+        prg_uncaught(mut vm, err, "unhandledRejection")
+    }
+    val_bool(prg_run_ticks(mut vm))
+}
+
+priv fn prg_idle(mut vm: Vm) -> Slot needs { Js } {
+    let proc = js_kept(mut vm, "prg process")
+    if !prg_flag(mut vm, "prg was_idle") {
+        prg_set_flag(mut vm, "prg was_idle", true)
+        if js_call_method(mut vm, proc, "emit", [js_text(mut vm, "beforeExit"), val_int(prg_exit_code(mut vm))]) is .None {
+            if js_catch(mut vm) is .Some(e) { prg_uncaught(mut vm, e, "uncaughtException") }
+        }
+        let _ = prg_run_ticks(mut vm)
+        return SLOT_NULL
+    }
+    let main_p = js_kept(mut vm, "prg main")
+    let cur_ec = js_get(mut vm, proc, "exitCode") ?? SLOT_UNDEF
+    if !val_is_undef(main_p) && !prg_flag(mut vm, "prg main_done") && val_is_undef(cur_ec) {
+        prg_write(mut vm, 2, "Warning: Detected unsettled top-level await\n")
+        let _ = js_set(mut vm, proc, "exitCode", val_int(13))
+    }
+    prg_set_flag(mut vm, "prg exiting", true)
+    let ec = prg_exit_code(mut vm)
+    if js_call_method(mut vm, proc, "emit", [js_text(mut vm, "exit"), val_int(ec)]) is .None {
+        if js_catch(mut vm) is .Some(e) { prg_uncaught(mut vm, e, "uncaughtException") }
+    }
+    val_int(prg_exit_code(mut vm))
+}
+
+priv fn prg_is_word(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8) { return false }
+    }
+    true
+}
+
+priv fn prg_is_ignored_flag(name: str) -> bool {
+    for prefix in ["--disable-warning", "--enable-source-maps", "--experimental-", "--no-experimental-", "--trace-", "--js-", "--harmony", "--stack-trace-limit", "--max-old-space-size"] {
+        if name == prefix || (prefix.ends_with("-") || prefix == "--harmony") && name.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn prg_words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        while i < n && cjs_is_ws(text.byte(i)) { i += 1 }
+        if i >= n { break }
+        let word = ""
+        while i < n && !cjs_is_ws(text.byte(i)) {
+            if text.byte(i) == 34u8 {
+                i += 1
+                while i < n && text.byte(i) != 34u8 {
+                    if text.byte(i) == 92u8 && i + 1 < n {
+                        let next_i = i + 2
+                        while next_i < n && !text.is_char_boundary(next_i) { next_i += 1 }
+                        word = "${word}${text[i + 1..next_i]}"
+                        i = next_i
+                    } else {
+                        let next_i = i + 1
+                        while next_i < n && !text.is_char_boundary(next_i) { next_i += 1 }
+                        word = "${word}${text[i..next_i]}"
+                        i = next_i
+                    }
+                }
+                if i < n { i += 1 }
+            } else {
+                let next_i = i + 1
+                while next_i < n && !text.is_char_boundary(next_i) { next_i += 1 }
+                word = "${word}${text[i..next_i]}"
+                i = next_i
+            }
+        }
+        if word != "" { out.push(word) }
+    }
+    out
+}
+
+priv struct PrgOptions {
+    has_code: bool
+    code: str
+    is_printed: bool
+    input_type: str
+    preloads: Vec<str>
+    imports: Vec<str>
+    own: Vec<str>
+    rest: Vec<str>
+}
+
+priv fn prg_options_of(mut vm: Vm, args: Vec<str>, is_node: bool, from_env: bool) -> Option<PrgOptions> needs { Js } {
+    let opts = PrgOptions { has_code: false, code: "", is_printed: false, input_type: "", preloads: [], imports: [], own: [], rest: args.clone() }
+    let wanted = js_kept(mut vm, "prg wanted")
+    let wanted_id = if val_is_obj(wanted) { val_as_id(wanted) } else {
+        let obj = js_object(mut vm)
+        js_keep(mut vm, "prg wanted", val_obj(obj))
+        obj
+    }
+    while opts.rest.len() > 0 && opts.rest[0].starts_with("-") && opts.rest[0] != "-" {
+        let given = opts.rest[0].clone()
+        let _ = (try opts.rest.remove(0)).ok()
+        opts.own.push(given.clone())
+        if given == "--" { break }
+        let eq = -1i64
+        if given.starts_with("--") {
+            for i in 0..given.len() { if given.byte(i) == 61u8 { eq = i.to_i64(); break } }
+        }
+        let name = if eq < 0 { given.clone() } else { given[0..eq.to_u64()].clone() }
+        let val = ""
+        let need_val = name == "-e" || name == "--eval" || name == "-p" || name == "--print" || name == "-pe" || name == "-r" || name == "--require" || name == "--import" || name == "-C" || name == "--conditions" || name == "--input-type"
+        if need_val {
+            if eq >= 0 { val = given[eq.to_u64() + 1..given.len()].clone() }
+            else if opts.rest.len() == 0 {
+                prg_write(mut vm, 2, "bless: ${name} requires an argument\n")
+                let _ = prg_system_call(mut vm, "exit", [val_int(9)])
+                return .None
+            } else {
+                val = opts.rest[0].clone()
+                let _ = (try opts.rest.remove(0)).ok()
+                opts.own.push(val.clone())
+            }
+        }
+        if name == "-v" || name == "--version" {
+            let ver = if is_node {
+                let pm = ldr_builtin_exports(mut vm, "process")?
+                js_to_text(mut vm, js_get(mut vm, pm, "version")?)?
+            } else { "v${PRG_VERSION}" }
+            prg_write(mut vm, 1, "${ver}\n")
+            let _ = prg_system_call(mut vm, "exit", [val_int(0)])
+            return .None
+        } else if name == "-h" || name == "--help" {
+            prg_write(mut vm, 1, PRG_HELP)
+            let _ = prg_system_call(mut vm, "exit", [val_int(0)])
+            return .None
+        } else if name == "-e" || name == "--eval" { opts.has_code = true; opts.code = val }
+        else if name == "-p" || name == "--print" || name == "-pe" { opts.has_code = true; opts.code = val; opts.is_printed = true }
+        else if name == "-r" || name == "--require" { opts.preloads.push(val) }
+        else if name == "--import" { opts.imports.push(val) }
+        else if name == "-C" || name == "--conditions" {
+            let conds = js_kept(mut vm, "loader user_conditions")
+            if val_is_obj(conds) { array_push(mut vm, conds, js_text(mut vm, val)) }
+        } else if name == "--input-type" { opts.input_type = val }
+        else if name == "--no-warnings" { lib_put(mut vm, wanted_id, "noWarnings", SLOT_TRUE) }
+        else if name == "--no-deprecation" { lib_put(mut vm, wanted_id, "noDeprecation", SLOT_TRUE) }
+        else if name == "--trace-warnings" { lib_put(mut vm, wanted_id, "traceWarnings", SLOT_TRUE) }
+        else if !prg_is_ignored_flag(name) && !from_env {
+            prg_write(mut vm, 2, "bless: bad option: ${name}\n")
+            let _ = prg_system_call(mut vm, "exit", [val_int(9)])
+            return .None
+        }
+    }
+    .Some(opts)
+}
+
+priv fn prg_emit_warning(mut vm: Vm, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let warning = bi_core_arg(args, 0)
+    let opt = bi_core_arg(args, 1)
+    let code_arg = bi_core_arg(args, 2)
+    let is_err = if val_is_obj(warning) {
+        match vm_global_prop(mut vm, js_key(mut vm, "Error")) {
+            .Some(ec) => ops_instanceof(mut vm, warning, ec) ?? false,
+            .None => false,
+        }
+    } else { false }
+    if !val_is_str(warning) && !is_err {
+        let got = str_get_utf8(vm.strs, ops_typeof(mut vm, warning))
+        ldr_throw_coded(mut vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"warning\" argument must be of type string or an instance of Error. Received ${got}")
+        return .None
+    }
+    let made = if is_err { warning } else {
+        let e = vm_make_error(mut vm, "Error", lib_text(vm, warning))
+        let type_val = if val_is_str(opt) { opt } else if val_is_obj(opt) {
+            let t = js_get(mut vm, opt, "type")?
+            if val_is_nullish(t) { js_text(mut vm, "Warning") } else { js_string_of(mut vm, t)? }
+        } else { js_text(mut vm, "Warning") }
+        let _ = js_set(mut vm, e, "name", type_val)
+        let wcode = if val_is_str(opt) { code_arg } else if val_is_obj(opt) { js_get(mut vm, opt, "code")? } else { SLOT_UNDEF }
+        if !val_is_undef(wcode) && !js_is_function(vm, wcode) { let _ = js_set(mut vm, e, "code", wcode) }
+        if val_is_obj(opt) {
+            let detail = js_get(mut vm, opt, "detail")?
+            if !val_is_undef(detail) { let _ = js_set(mut vm, e, "detail", detail) }
+        }
+        e
+    }
+    let proc = js_kept(mut vm, "prg process")
+    let name = lib_text(vm, js_get(mut vm, made, "name")?)
+    if name == "DeprecationWarning" && ops_truthy(vm, js_get(mut vm, proc, "noDeprecation")?) { return .Some(SLOT_UNDEF) }
+    let tick_fn = js_closure(mut vm, "", prg_data(PRG_WARNING_TICK, 0), [made], 0u8)
+    let _ = prg_next_tick(mut vm, [tick_fn])
+    .Some(SLOT_UNDEF)
+}
+
+priv fn prg_warning_tick(mut vm: Vm, made: Slot) -> Slot needs { Js } {
+    let proc = js_kept(mut vm, "prg process")
+    if !ops_truthy(vm, js_get(mut vm, proc, "noWarnings") ?? SLOT_FALSE) {
+        let pid = val_as_num(js_get(mut vm, proc, "pid") ?? val_int(0)).to_i64()
+        let about = js_get(mut vm, made, "code") ?? SLOT_UNDEF
+        let about_s = if val_is_undef(about) { "" } else { "[${js_to_text(mut vm, about) ?? ""}] " }
+        let trace = ops_truthy(vm, js_get(mut vm, proc, "traceWarnings") ?? SLOT_FALSE)
+        let body = if trace {
+            js_to_text(mut vm, js_get(mut vm, made, "stack") ?? SLOT_UNDEF) ?? ""
+        } else {
+            "${lib_text(vm, js_get(mut vm, made, "name") ?? SLOT_UNDEF)}: ${lib_text(vm, js_get(mut vm, made, "message") ?? SLOT_UNDEF)}"
+        }
+        let detail = js_get(mut vm, made, "detail") ?? SLOT_UNDEF
+        let detail_s = if val_is_undef(detail) { "" } else { "\n${js_to_text(mut vm, detail) ?? ""}" }
+        prg_write(mut vm, 2, "(bless:${pid}) ${about_s}${body}${detail_s}\n")
+    }
+    let _ = js_call_method(mut vm, proc, "emit", [js_text(mut vm, "warning"), made])
+    SLOT_UNDEF
+}
+
+priv fn prg_compiles(mut vm: Vm, code: str) -> bool needs { Js } {
+    let wrapped = cjs_wrapped(mut vm)
+    if ldr_compile_unit(mut vm, code, "[eval]", wrapped) is .Some(_) { return true }
+    let _ = js_catch(mut vm)
+    false
+}
+
+priv fn prg_run_code(mut vm: Vm, given: str, is_printed: bool, input_type: str) -> Option<Slot> needs { Js } {
+    let cwd = prg_cwd(mut vm)
+    let from = "${cwd}/[eval]"
+    let code = given.clone()
+    js_keep(mut vm, "loader evalText", js_text(mut vm, given))
+    if !prg_compiles(mut vm, code) {
+        let mode = if input_type == "" && !ldr_looks_like_module(code) { "commonjs" } else { input_type.clone() }
+        let f = vm.globals.lookup(js_key(mut vm, "__bless_module")) ?? return .None
+        let stripped = js_call(mut vm, f, SLOT_UNDEF, [js_text(mut vm, "transform"), js_text(mut vm, code), js_text(mut vm, "[eval]"), js_text(mut vm, mode)])?
+        if val_is_str(stripped) { code = str_get_utf8(vm.strs, val_as_id(stripped)) }
+    }
+    let is_module = input_type == "module"
+    if input_type == "" && ldr_looks_like_module(code) { is_module = !prg_compiles(mut vm, code) }
+    prc_define_eval_builtins(mut vm)
+    if is_module {
+        let url = "file://${from}"
+        let imp = ldr_import_into(mut vm, from, .None)?
+        let find = js_closure(mut vm, "find", ldr_data(LDR_IMPORTED_FROM, 0), [js_text(mut vm, from), SLOT_UNDEF], 2u8)
+        let rec = ldr_source_module(mut vm, url, js_text(mut vm, code), from, ldr_import_meta(mut vm, from, url), imp, find, from)?
+        gr_link(mut vm, rec)?
+        return gr_evaluate(mut vm, rec)
+    }
+    let module = cjs_new_instance(mut vm, SLOT_UNDEF, from, SLOT_UNDEF, false)?
+    let _ = js_set(mut vm, module, "filename", js_text(mut vm, from))
+    let _ = js_set(mut vm, module, "paths", cjs_node_module_paths(mut vm, cwd))
+    let req = cjs_require_for(mut vm, module)?
+    let g = val_obj(vm.global_obj)
+    let _ = js_set(mut vm, g, "require", req)
+    let _ = js_set(mut vm, g, "module", module)
+    let _ = js_set(mut vm, g, "exports", js_get(mut vm, module, "exports")?)
+    let _ = js_set(mut vm, g, "__filename", js_text(mut vm, "[eval]"))
+    let _ = js_set(mut vm, g, "__dirname", js_text(mut vm, "."))
+    let compiled = ldr_compile_unit(mut vm, code, "[eval]", val_int(0))?
+    let unit = js_at(mut vm, compiled, 0)?
+    let imp = ldr_import_into(mut vm, from, .None)?
+    let _ = ldr_cell_set(mut vm, unit, 0, imp)
+    let value = js_call(mut vm, unit, g, [])?
+    if is_printed {
+        let con = ldr_builtin_exports(mut vm, "console")?
+        let _ = js_call_method(mut vm, con, "log", [value])?
+    }
+    .Some(SLOT_UNDEF)
+}
+
+priv fn prg_run_hooked(mut vm: Vm, spec: str) -> Option<Slot> needs { Js } {
+    let conds = ldr_import_conditions(mut vm)
+    let attrs = ldr_attributes(mut vm, false)
+    let ctx = js_object(mut vm)
+    lib_put(mut vm, ctx, "parentURL", SLOT_UNDEF)
+    lib_put(mut vm, ctx, "importAttributes", attrs)
+    lib_put(mut vm, ctx, "conditions", conds)
+    let last_r = bi_core_new_native(mut vm, "resolve", BI_LIB, ldr_data(LDR_RESOLVE_URL, 0), 2u8, false)
+    let res = hk_resolve_with_hooks(mut vm, spec, val_obj(ctx), last_r)?
+    let url = js_to_text(mut vm, js_get(mut vm, res, "url")?)?
+    let fmt = js_get(mut vm, res, "format")?
+    let path = if url.starts_with("file:") { ldr_to_path(mut vm, ldr_strip_query(url))? } else { url.clone() }
+    let lctx = js_object(mut vm)
+    lib_put(mut vm, lctx, "format", if val_is_null(fmt) { SLOT_UNDEF } else { fmt })
+    lib_put(mut vm, lctx, "importAttributes", attrs)
+    lib_put(mut vm, lctx, "conditions", conds)
+    let last_l = bi_core_new_native(mut vm, "load", BI_LIB, ldr_data(LDR_LOAD_URL, 0), 2u8, false)
+    let found = ldr_code_at(mut vm, url, path, val_obj(lctx), last_l)?
+    ldr_given_set(mut vm, path, found)
+    if lib_text(vm, js_get(mut vm, found, "format")?) != "module" {
+        let _ = cjs_load_file(mut vm, path, SLOT_NULL, true, .Some(url))?
+        return .Some(SLOT_UNDEF)
+    }
+    prg_set_flag(mut vm, "prg module_main", true)
+    let rec = ldr_module_at(mut vm, url, js_text(mut vm, "module"), attrs)?
+    gr_link(mut vm, rec)?
+    gr_evaluate(mut vm, rec)
+}
+
+priv fn prg_is_js_ext(path: str) -> bool {
+    for ext in [".js", ".cjs", ".mjs", ".ts", ".cts", ".mts", ".tsx", ".jsx"] {
+        if path.ends_with(ext) { return true }
+    }
+    false
+}
+
+priv fn prg_run_file(mut vm: Vm, name: str) -> Option<Slot> needs { Js } {
+    if name.starts_with("data:") {
+        let cwd = prg_cwd(mut vm)
+        let imp = ldr_import_into(mut vm, "${cwd}/_", .None)?
+        return js_call(mut vm, imp, SLOT_UNDEF, [js_text(mut vm, name)])
+    }
+    let cwd = prg_cwd(mut vm)
+    let ctor = cjs_module_ctor(mut vm)
+    let req_name = if name.starts_with("/") { name.clone() } else { "./${name}" }
+    let main_slot = js_call_method(mut vm, ctor, "_resolveFilename", [js_text(mut vm, req_name), SLOT_NULL, SLOT_TRUE])?
+    let main_path = js_to_text(mut vm, main_slot)?
+    js_keep(mut vm, "loader mainPath", js_text(mut vm, main_path))
+    if hk_has_resolve(mut vm) || hk_has_load(mut vm) {
+        return prg_run_hooked(mut vm, ldr_to_url(mut vm, main_path)?)
+    }
+    if prg_is_js_ext(main_path) {
+        let code_opt = ldr_read_file(mut vm, main_path)
+        let fmt = if code_opt is .Some(text) {
+            let code = ldr_to_code(mut vm, text, main_path, ldr_is_ts(main_path), .None)?
+            ldr_format_of_with(mut vm, main_path, code)?
+        } else { let _ = js_catch(mut vm); "" }
+        if fmt == "module" {
+            prg_set_flag(mut vm, "prg module_main", true)
+            let rec = ldr_file_module(mut vm, main_path, "", false)?
+            gr_link(mut vm, rec)?
+            return gr_evaluate(mut vm, rec)
+        }
+    }
+    let _ = js_call_method(mut vm, ctor, "_load", [js_text(mut vm, main_path), SLOT_NULL, SLOT_TRUE])?
+    .Some(SLOT_UNDEF)
+}
+
+priv fn prg_run_main(mut vm: Vm, has_code: bool, code: str, is_printed: bool, input_type: str, file: str) -> Option<Slot> needs { Js } {
+    if has_code { prg_run_code(mut vm, code, is_printed, input_type) }
+    else { prg_run_file(mut vm, file) }
+}
+
+priv fn prg_run_imports(mut vm: Vm, imports: Vec<str>, idx: u64, has_code: bool, code: str, is_printed: bool, input_type: str, file: str) -> Slot needs { Js } {
+    if idx >= imports.len() {
+        return match prg_run_main(mut vm, has_code, code, is_printed, input_type, file) {
+            .Some(v) => v,
+            .None => js_rejected(mut vm),
+        }
+    }
+    let cwd = prg_cwd(mut vm)
+    let imp = match ldr_import_into(mut vm, "${cwd}/_", .None) { .Some(f) => f, .None => return js_rejected(mut vm) }
+    let p = match js_call(mut vm, imp, SLOT_UNDEF, [js_text(mut vm, imports[idx])]) { .Some(v) => v, .None => return js_rejected(mut vm) }
+    let rest_slots: Vec<Slot> = []
+    for i in idx + 1..imports.len() { rest_slots.push(js_text(mut vm, imports[i])) }
+    let next = js_closure(mut vm, "", prg_data(PRG_IMPORT_AFTER, 0), [
+        js_array(mut vm, rest_slots), val_bool(has_code), js_text(mut vm, code),
+        val_bool(is_printed), js_text(mut vm, input_type), js_text(mut vm, file),
+    ], 1u8)
+    js_then(mut vm, p, next, SLOT_UNDEF)
+}
+
+priv fn prg_start_inner(mut vm: Vm, started: Slot) -> Option<()> needs { Js } {
+    let cwd = js_to_text(mut vm, js_get(mut vm, started, "cwd")?)?
+    js_keep(mut vm, "prg cwd", js_text(mut vm, cwd))
+    let argv0 = js_to_text(mut vm, js_get(mut vm, started, "argv0")?)?
+    let exec_raw = js_to_text(mut vm, js_get(mut vm, started, "execPath")?)?
+    let env = js_get(mut vm, started, "env")?
+    let exec_path = prc_exec_path(mut vm, argv0, exec_raw, env, cwd)?
+    let is_node = ops_truthy(vm, js_get(mut vm, started, "isNode")?)
+    let arch = js_to_text(mut vm, js_get(mut vm, started, "arch")?)?
+    let pid = js_get(mut vm, started, "pid")?
+    let raw_args_slots = js_list(mut vm, js_get(mut vm, started, "args")?)?
+    let raw_args: Vec<str> = []
+    for a in raw_args_slots { raw_args.push(js_to_text(mut vm, a)?) }
+    let opts = prg_options_of(mut vm, raw_args, is_node, false)?
+    let more_val = js_get(mut vm, env, "NODE_OPTIONS")?
+    if val_is_str(more_val) && str_get_utf8(vm.strs, val_as_id(more_val)) != "" {
+        let env_opts = prg_options_of(mut vm, prg_words_of(str_get_utf8(vm.strs, val_as_id(more_val))), false, true)?
+        let merged_r: Vec<str> = env_opts.preloads.clone()
+        for r in opts.preloads { merged_r.push(r.clone()) }
+        opts.preloads = merged_r
+        let merged_i: Vec<str> = env_opts.imports.clone()
+        for im in opts.imports { merged_i.push(im.clone()) }
+        opts.imports = merged_i
+        if opts.input_type == "" { opts.input_type = env_opts.input_type }
+    }
+    let worker_link = js_get(mut vm, env, "BLESS_WORKER")?
+    if !is_node && !opts.is_printed && val_is_undef(worker_link) && opts.input_type == "" { opts.input_type = "module" }
+    prc_prepare(mut vm, env, exec_path, argv0, arch, pid)?
+    let proc = js_kept(mut vm, "prg process")
+    let path_int = ldr_builtin_exports(mut vm, "internal/path")?
+    let where_obj = js_get(mut vm, path_int, "where")?
+    let _ = js_set(mut vm, where_obj, "cwd", bi_core_new_native(mut vm, "cwd", BI_LIB, prg_data(PRG_PATH_CWD, 0), 0u8, false))
+    let proc_env = js_get(mut vm, proc, "env")?
+    let chan_fd = js_get(mut vm, proc_env, "NODE_CHANNEL_FD")?
+    let chan_mode = js_get(mut vm, proc_env, "NODE_CHANNEL_SERIALIZATION_MODE")?
+    let link_val = js_get(mut vm, proc_env, "BLESS_WORKER")?
+    if !val_is_undef(link_val) {
+        let _ = obj_delete_prop(mut vm.heap, val_as_id(env), js_key(mut vm, "BLESS_WORKER"), false)
+        let threads = ldr_builtin_exports(mut vm, "internal/threads")?
+        js_keep(mut vm, "prg threads", threads)
+        let info = js_call_method(mut vm, threads, "begin", [val_num(ops_to_number(mut vm, link_val) ?? 0.0)])?
+        let began = val_as_num(js_get(mut vm, info, "began")?)
+        let start_at = val_as_num(js_kept(mut vm, "prg started_at"))
+        let start_on = val_as_num(js_kept(mut vm, "prg started_on"))
+        js_keep(mut vm, "prg started_at", val_num(start_at - (start_on - began)))
+        js_keep(mut vm, "prg started_on", val_num(began))
+        let wcode = js_get(mut vm, info, "code")?
+        if val_is_str(wcode) { opts.has_code = true; opts.code = str_get_utf8(vm.strs, val_as_id(wcode)) }
+        else { opts.has_code = false }
+        let wfile = js_to_text(mut vm, js_get(mut vm, info, "file")?)?
+        let wargv = js_list(mut vm, js_get(mut vm, info, "argv")?)?
+        opts.rest = [wfile]
+        for a in wargv { opts.rest.push(js_to_text(mut vm, a)?) }
+        let _ = js_set(mut vm, proc, "pid", js_get(mut vm, info, "pid")?)
+        let _ = js_set(mut vm, proc, "chdir", js_closure(mut vm, "chdir", prc_data(PRC_WORKER_REFUSE, 0), [js_text(mut vm, "chdir")], 0u8))
+        let _ = js_set(mut vm, proc, "abort", js_closure(mut vm, "abort", prc_data(PRC_WORKER_REFUSE, 0), [js_text(mut vm, "abort")], 0u8))
+    }
+    if !opts.has_code {
+        let read_stdin = (opts.rest.len() > 0 && opts.rest[0] == "-") || (opts.rest.len() == 0 && !ops_truthy(vm, ldr_ask_file(mut vm, "isTerminal", [val_int(0)])?))
+        if read_stdin {
+            if opts.rest.len() > 0 { let _ = (try opts.rest.remove(0)).ok() }
+            let fs_mod = ldr_builtin_exports(mut vm, "fs")?
+            let stdin_code = js_call_method(mut vm, fs_mod, "readFileSync", [val_int(0), js_text(mut vm, "utf8")])?
+            opts.has_code = true
+            opts.code = js_to_text(mut vm, stdin_code)?
+        }
+    }
+    let own_slots: Vec<Slot> = []
+    for o in opts.own { own_slots.push(js_text(mut vm, o)) }
+    let _ = js_set(mut vm, proc, "execArgv", js_array(mut vm, own_slots))
+    let file = if opts.rest.len() > 0 { opts.rest[0].clone() } else { "" }
+    if !opts.has_code && opts.rest.len() == 0 {
+        prg_write(mut vm, 2, PRG_HELP)
+        let _ = prg_system_call(mut vm, "exit", [val_int(9)])
+        return .None
+    }
+    let cwd_now = prg_cwd(mut vm)
+    let argv_slots: Vec<Slot> = [js_text(mut vm, exec_path)]
+    if opts.has_code {
+        for r in opts.rest { argv_slots.push(js_text(mut vm, r)) }
+    } else {
+        let entry = if file.starts_with("/") || file.starts_with("data:") { file.clone() } else { prc_normalize(mut vm, "${cwd_now}/${file}")? }
+        argv_slots.push(js_text(mut vm, entry))
+        for i in 1..opts.rest.len() { argv_slots.push(js_text(mut vm, opts.rest[i])) }
+    }
+    let _ = js_set(mut vm, proc, "argv", js_array(mut vm, argv_slots))
+    let _ = lib_cmd_events(mut vm, CEV_LISTEN, 0, [])
+    let node_path = js_get(mut vm, env, "NODE_PATH")?
+    let gp_slots: Vec<Slot> = []
+    if val_is_str(node_path) {
+        for dir in str_get_utf8(vm.strs, val_as_id(node_path)).split(":") {
+            if dir != "" { gp_slots.push(js_text(mut vm, dir)) }
+        }
+    }
+    let ctor = cjs_module_ctor(mut vm)
+    let _ = js_set(mut vm, ctor, "globalPaths", js_array(mut vm, gp_slots))
+    if !val_is_undef(chan_fd) {
+        let _ = obj_delete_prop(mut vm.heap, val_as_id(env), js_key(mut vm, "NODE_CHANNEL_FD"), false)
+        let _ = obj_delete_prop(mut vm.heap, val_as_id(env), js_key(mut vm, "NODE_CHANNEL_SERIALIZATION_MODE"), false)
+        let cp_mod = ldr_builtin_exports(mut vm, "child_process")?
+        let _ = js_call_method(mut vm, cp_mod, "_forkChild", [val_num(ops_to_number(mut vm, chan_fd) ?? 0.0), chan_mode])?
+    }
+    let before = cjs_new_instance(mut vm, SLOT_UNDEF, "${cwd_now}/_", SLOT_UNDEF, false)?
+    let _ = js_set(mut vm, before, "filename", js_text(mut vm, "${cwd_now}/_"))
+    for name in opts.preloads { let _ = js_call_method(mut vm, before, "require", [js_text(mut vm, name)])? }
+    let main_p = if opts.imports.len() > 0 {
+        prg_run_imports(mut vm, opts.imports, 0, opts.has_code, opts.code, opts.is_printed, opts.input_type, file)
+    } else {
+        prg_run_main(mut vm, opts.has_code, opts.code, opts.is_printed, opts.input_type, file)?
+    }
+    if val_is_obj(main_p) {
+        js_keep(mut vm, "prg main", main_p)
+        let ok_fn = bi_core_new_native(mut vm, "", BI_LIB, prg_data(PRG_MAIN_DONE, 0), 0u8, false)
+        let err_fn = bi_core_new_native(mut vm, "", BI_LIB, prg_data(PRG_MAIN_FAIL, 0), 1u8, false)
+        let _ = js_then(mut vm, main_p, ok_fn, err_fn)
+    }
+    .Some(())
+}
+
+// ---------------------------------------------------------------------------
+// `Error.prepareStackTrace` (stack.ts)
+// ---------------------------------------------------------------------------
+
+priv fn prg_callsite_proto(mut vm: Vm) -> u32 {
+    let kept = js_kept(mut vm, "prg callsite_proto")
+    if val_is_obj(kept) { return val_as_id(kept) }
+    let proto = bi_core_new_object(mut vm, vm.protos.object_proto.to_i32())
+    for (name, detail) in [
+        ("getThis", 0i64), ("getTypeName", 1), ("getFunction", 2), ("getFunctionName", 3),
+        ("getMethodName", 4), ("getFileName", 5), ("getLineNumber", 6), ("getColumnNumber", 7),
+        ("getEvalOrigin", 8), ("isToplevel", 9), ("isEval", 10), ("isNative", 11),
+        ("isConstructor", 12), ("isAsync", 13), ("isPromiseAll", 14), ("getPromiseIndex", 15),
+        ("getScriptNameOrSourceURL", 5), ("getScriptHash", 16), ("getEnclosingLineNumber", 6),
+        ("getEnclosingColumnNumber", 7), ("getPosition", 17), ("toString", 18),
+    ] {
+        lib_put_function(mut vm, proto, name, prg_data(PRG_CS_METHOD, detail), 0u8)
+    }
+    js_keep(mut vm, "prg callsite_proto", val_obj(proto))
+    proto
+}
+
+priv fn prg_parse_site(line: str) -> Option<(str, str, u64, u64)> {
+    let i = 0u64
+    let n = line.len()
+    while i < n && cjs_is_ws(line.byte(i)) { i += 1 }
+    if !ldr_bytes_eq(line, i, "at ") { return .None }
+    let rest = line[i + 3..n].clone()
+    let name = ""
+    let loc = rest.clone()
+    let open = -1i64
+    for k in 0..rest.len() { if rest.byte(k) == 40u8 { open = k.to_i64() } }
+    if open >= 0 && rest.ends_with(")") {
+        let ne = open.to_u64()
+        while ne > 0 && rest.byte(ne - 1) == 32u8 { ne -= 1 }
+        name = rest[0..ne].clone()
+        loc = rest[open.to_u64() + 1..rest.len() - 1].clone()
+    }
+    let c2 = -1i64
+    let c1 = -1i64
+    let k = loc.len()
+    while k > 0 {
+        k -= 1
+        if loc.byte(k) == 58u8 {
+            if c2 < 0 { c2 = k.to_i64() } else { c1 = k.to_i64(); break }
+        }
+    }
+    if c1 < 0 || c2 < 0 { return .None }
+    let file = loc[0..c1.to_u64()].clone()
+    let ln = ldr_parse_u64(loc[c1.to_u64() + 1..c2.to_u64()]) ?? return .None
+    let col = ldr_parse_u64(loc[c2.to_u64() + 1..loc.len()]) ?? return .None
+    .Some((name, file, ln, col))
+}
+
+priv fn prg_make_callsite(mut vm: Vm, name: str, file: str, ln: u64, col: u64) -> Slot {
+    let proto = prg_callsite_proto(mut vm)
+    let obj = bi_core_new_object(mut vm, proto.to_i32())
+    obj_define_prop(mut vm.heap, obj, js_key(mut vm, "_n"), false, js_text(mut vm, name), 0u8)
+    obj_define_prop(mut vm.heap, obj, js_key(mut vm, "_f"), false, js_text(mut vm, file), 0u8)
+    obj_define_prop(mut vm.heap, obj, js_key(mut vm, "_l"), false, val_num(ln.to_f64()), 0u8)
+    obj_define_prop(mut vm.heap, obj, js_key(mut vm, "_c"), false, val_num(col.to_f64()), 0u8)
+    val_obj(obj)
+}
+
+priv fn prg_cs_method(mut vm: Vm, detail: i64, this_val: Slot) -> Slot needs { Js } {
+    if !val_is_obj(this_val) { return SLOT_UNDEF }
+    let name = lib_text(vm, js_own(mut vm, this_val, "_n") ?? SLOT_UNDEF)
+    let file = lib_text(vm, js_own(mut vm, this_val, "_f") ?? SLOT_UNDEF)
+    let ln = js_own(mut vm, this_val, "_l") ?? val_int(0)
+    let col = js_own(mut vm, this_val, "_c") ?? val_int(0)
+    let is_top = name == "" || name == "<anonymous>"
+    match detail {
+        0 => SLOT_UNDEF
+        1 => if is_top { js_text(mut vm, "Object") } else { SLOT_NULL }
+        2 => SLOT_UNDEF
+        3 => if is_top { SLOT_NULL } else { js_text(mut vm, name) }
+        4 => SLOT_NULL
+        5 => js_text(mut vm, file)
+        6 => ln
+        7 => col
+        8 => SLOT_UNDEF
+        9 => val_bool(is_top)
+        10 => SLOT_FALSE
+        11 => SLOT_FALSE
+        12 => val_bool(name.starts_with("new "))
+        13 => SLOT_FALSE
+        14 => SLOT_FALSE
+        15 => SLOT_NULL
+        16 => js_text(mut vm, "")
+        17 => val_int(0)
+        _ => {
+            let l_n = val_as_num(ln).to_u64()
+            let c_n = val_as_num(col).to_u64()
+            js_text(mut vm, if is_top { "${file}:${l_n}:${c_n}" } else { "${name} (${file}:${l_n}:${c_n})" })
+        }
+    }
+}
+
+priv fn prg_stack_hook(mut vm: Vm, error: Slot, text: Slot) -> Slot needs { Js } {
+    let err_ctor = vm_global_prop(mut vm, js_key(mut vm, "Error")) ?? return text
+    let prepare = js_own(mut vm, err_ctor, "prepareStackTrace") ?? return text
+    if !js_is_function(vm, prepare) { return text }
+    let s = js_to_text(mut vm, text) ?? return text
+    let sites: Vec<Slot> = []
+    for line in s.split("\n") {
+        if prg_parse_site(line) is .Some((name, file, ln, col)) {
+            sites.push(prg_make_callsite(mut vm, name, file, ln, col))
+        }
+    }
+    js_call(mut vm, prepare, SLOT_UNDEF, [error, js_array(mut vm, sites)]) ?? text
+}
+
+priv fn prg_install_stack_hook(mut vm: Vm) {
+    let hook = bi_core_new_native(mut vm, "", BI_LIB, prg_data(PRG_STACK_HOOK, 0), 2u8, false)
+    vm.stack_hook = hook
+    if vm.globals.lookup(js_key(mut vm, "Error")) is .Some(err_ctor) && val_is_obj(err_ctor) {
+        obj_define_prop(mut vm.heap, val_as_id(err_ctor), js_key(mut vm, "stackTraceLimit"), false, val_int(10), PROP_DEFAULT)
+    }
+}
+
+priv fn lib_program_open(mut vm: Vm, bridge: Slot) -> Slot needs { Js } {
+    prg_install_stack_hook(mut vm)
+    let def_fn = js_own(mut vm, bridge, "defineGlobals") ?? SLOT_UNDEF
+    let shared = js_own(mut vm, bridge, "shared") ?? SLOT_UNDEF
+    let events_host = js_own(mut vm, bridge, "eventsHost") ?? SLOT_UNDEF
+    let timers_host = js_own(mut vm, bridge, "timersHost") ?? SLOT_UNDEF
+    js_keep(mut vm, "prg defineGlobals", def_fn)
+    js_keep(mut vm, "prg shared", shared)
+    js_keep(mut vm, "prg ports", js_own(mut vm, bridge, "ports") ?? SLOT_UNDEF)
+    js_keep(mut vm, "prg encode", js_own(mut vm, bridge, "encode") ?? SLOT_UNDEF)
+    js_keep(mut vm, "prg decode", js_own(mut vm, bridge, "decode") ?? SLOT_UNDEF)
+    js_keep(mut vm, "prg events", js_own(mut vm, bridge, "events") ?? SLOT_UNDEF)
+    js_keep(mut vm, "prg cwd", js_text(mut vm, "/"))
+    js_keep(mut vm, "prg ticks_done", val_num(0.0))
+    if val_is_obj(events_host) {
+        let _ = js_set(mut vm, events_host, "abortWords", js_text(mut vm, "This operation was aborted"))
+        let _ = js_set(mut vm, events_host, "failed", bi_core_new_native(mut vm, "", BI_LIB, prg_data(PRG_LISTENER_FAILED, 0), 1u8, false))
+    }
+    if val_is_obj(timers_host) {
+        let _ = js_set(mut vm, timers_host, "ref", bi_core_new_native(mut vm, "", BI_LIB, prg_data(PRG_TIMER_REF, 0), 2u8, false))
+    }
+    if prg_system_call(mut vm, "clock", []) is .Some(clock) {
+        js_keep(mut vm, "prg started_at", js_at(mut vm, clock, 0) ?? val_num(0.0))
+        js_keep(mut vm, "prg started_on", js_at(mut vm, clock, 1) ?? val_num(0.0))
+    }
+    // Note: keep loader bridge pointing at nil so loader uses Blood directly.
+    let out = js_object(mut vm)
+    lib_put_function(mut vm, out, "start", prg_data(PRG_START, 0), 1u8)
+    lib_put_function(mut vm, out, "timer", prg_data(PRG_TIMER, 0), 1u8)
+    lib_put_function(mut vm, out, "settle", prg_data(PRG_SETTLE, 0), 0u8)
+    lib_put_function(mut vm, out, "idle", prg_data(PRG_IDLE, 0), 0u8)
+    lib_put_function(mut vm, out, "ready", prg_data(PRG_READY, 0), 3u8)
+    lib_put_function(mut vm, out, "ended", prg_data(PRG_ENDED, 0), 3u8)
+    lib_put_function(mut vm, out, "signal", prg_data(PRG_SIGNAL, 0), 1u8)
+    lib_put_function(mut vm, out, "happened", prg_data(PRG_HAPPENED, 0), 1u8)
+    val_obj(out)
+}
+
+priv fn lib_program(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    if op >= 60 && op < 100 { return lib_process_object(mut vm, op, detail, this_val, args) }
+    let first = bi_core_arg(args, 0)
+    match op {
+        PRG_START => {
+            if prg_start_inner(mut vm, first) is .None {
+                if js_catch(mut vm) is .Some(e) { prg_uncaught(mut vm, e, "uncaughtException") }
+            }
+            if !prg_flag(mut vm, "prg module_main") { let _ = prg_run_ticks(mut vm) }
+            js_resolved(mut vm, SLOT_UNDEF)
+        }
+        PRG_TIMER => {
+            prg_set_flag(mut vm, "prg was_idle", false)
+            let _ = timer_fire(mut vm, first)
+            if js_catch(mut vm) is .Some(e) { prg_uncaught(mut vm, e, "uncaughtException") }
+            let _ = prg_run_ticks(mut vm)
+            js_resolved(mut vm, SLOT_UNDEF)
+        }
+        PRG_SETTLE => js_resolved(mut vm, prg_settle(mut vm))
+        PRG_IDLE => js_resolved(mut vm, prg_idle(mut vm))
+        PRG_READY => {
+            let _ = lib_cmd_events(mut vm, CEV_READY, 0, args)
+            js_resolved(mut vm, SLOT_UNDEF)
+        }
+        PRG_ENDED => {
+            let _ = lib_cmd_events(mut vm, CEV_ENDED, 0, args)
+            js_resolved(mut vm, SLOT_UNDEF)
+        }
+        PRG_SIGNAL => {
+            let _ = lib_cmd_events(mut vm, CEV_SIGNALLED, 0, args)
+            js_resolved(mut vm, SLOT_UNDEF)
+        }
+        PRG_HAPPENED => {
+            prg_set_flag(mut vm, "prg was_idle", false)
+            if js_call(mut vm, first, SLOT_UNDEF, []) is .None {
+                if js_catch(mut vm) is .Some(e) { prg_uncaught(mut vm, e, "uncaughtException") }
+            }
+            let _ = prg_run_ticks(mut vm)
+            SLOT_UNDEF
+        }
+        PRG_EXIT => prg_exit(mut vm, first)
+        PRG_NEXT_TICK => prg_next_tick(mut vm, args) ?? SLOT_UNDEF
+        PRG_EMIT_WARNING => prg_emit_warning(mut vm, args) ?? SLOT_UNDEF
+        PRG_WARNING_TICK => prg_warning_tick(mut vm, first)
+        PRG_LISTENER_FAILED => {
+            let throw_fn = js_closure(mut vm, "", prg_data(PRG_THROW_ERROR, 0), [first], 0u8)
+            let _ = prg_next_tick(mut vm, [throw_fn])
+            SLOT_UNDEF
+        }
+        PRG_THROW_ERROR => { vm.exception = first; vm.has_exception = true; SLOT_UNDEF }
+        PRG_TIMER_REF => {
+            let _ = prg_system_call(mut vm, "ref", [first, bi_core_arg(args, 1)])
+            SLOT_UNDEF
+        }
+        PRG_MAIN_DONE => { prg_set_flag(mut vm, "prg main_done", true); SLOT_UNDEF }
+        PRG_MAIN_FAIL => { prg_uncaught(mut vm, first, "uncaughtException"); SLOT_UNDEF }
+        PRG_IMPORT_AFTER => {
+            let rest_slots = js_list(mut vm, first) ?? []
+            let rest: Vec<str> = []
+            for r in rest_slots { rest.push(lib_text(vm, r)) }
+            prg_run_imports(
+                mut vm, rest, 0, ops_truthy(vm, bi_core_arg(args, 1)),
+                lib_text(vm, bi_core_arg(args, 2)), ops_truthy(vm, bi_core_arg(args, 3)),
+                lib_text(vm, bi_core_arg(args, 4)), lib_text(vm, bi_core_arg(args, 5)),
+            )
+        }
+        PRG_STACK_HOOK => prg_stack_hook(mut vm, first, bi_core_arg(args, 1))
+        PRG_CS_METHOD => prg_cs_method(mut vm, detail, this_val)
+        PRG_PATH_CWD => js_kept(mut vm, "prg cwd")
+        _ => SLOT_UNDEF,
+    }
+}

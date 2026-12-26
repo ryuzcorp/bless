@@ -1,5 +1,5 @@
 // Other processes, their pipes, and signals: implemented in Blood (pkg/bless/src/lib/process_events.blood).
-const _happened = (run: () => void): void => { _wasIdle = false; _guarded(run); _runTicks(); };
+const _happened = (run: () => void): void => { (_entry as unknown as { happened: (run: () => void) => void }).happened(run); };
 interface CmdEvents {
   events: {
     watch(fd: number, readable: boolean, writable: boolean, isAwaited: boolean, run: (readable: boolean, writable: boolean) => void): void;

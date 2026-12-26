@@ -1,0 +1,900 @@
+/// ES module graph: `ModuleRecord` cells, linking, Tarjan SCC evaluation with top-level await,
+/// live namespace Proxies, and dynamic `import()`.
+namespace ps
+
+priv const MR_URL: u64 = 0
+priv const MR_STATE: u64 = 1
+priv const MR_ERROR: u64 = 2
+priv const MR_REQUESTED: u64 = 3
+priv const MR_NAMES: u64 = 4
+priv const MR_PASSED: u64 = 5
+priv const MR_STARS: u64 = 6
+priv const MR_UNIT: u64 = 7
+priv const MR_BODY: u64 = 8
+priv const MR_RUN: u64 = 9
+priv const MR_IS_ASYNC: u64 = 10
+priv const MR_INDEX: u64 = 11
+priv const MR_ANCESTOR: u64 = 12
+priv const MR_CYCLE_ROOT: u64 = 13
+priv const MR_ORDER: u64 = 14
+priv const MR_PENDING: u64 = 15
+priv const MR_WAITING: u64 = 16
+priv const MR_SETTLED: u64 = 17
+priv const MR_NAMESPACE: u64 = 18
+priv const MR_NAMESPACE_CELL: u64 = 19
+priv const MR_LATE: u64 = 20
+priv const MR_IMPORTS: u64 = 21
+priv const MR_REQUEST_SPECS: u64 = 22
+priv const MR_FIELDS: u64 = 23
+
+priv const MS_NEW: i32 = 0
+priv const MS_LINKING: i32 = 1
+priv const MS_LINKED: i32 = 2
+priv const MS_RUNNING: i32 = 3
+priv const MS_WAITING: i32 = 4
+priv const MS_DONE: i32 = 5
+priv const MS_FAILED: i32 = 6
+
+// Ops 100..149 inside LIB_LOADER.
+priv const GR_SOURCE_MODULE: i64 = 100
+priv const GR_MADE_MODULE: i64 = 101
+priv const GR_LINK: i64 = 102
+priv const GR_EVALUATE: i64 = 103
+priv const GR_NAMESPACE_OF: i64 = 104
+priv const GR_DYNAMIC_IMPORT: i64 = 105
+priv const GR_MADE_SET: i64 = 106
+priv const GR_RUN_ASYNC_DONE: i64 = 107
+priv const GR_RUN_ASYNC_FAIL: i64 = 108
+priv const GR_RUN_ASYNC_CALL: i64 = 109
+priv const GR_DYN_CALL: i64 = 110
+priv const GR_DYN_AFTER_TICK: i64 = 111
+priv const GR_DYN_AFTER_EVAL: i64 = 112
+priv const GR_NS_GET: i64 = 113
+priv const GR_NS_HAS: i64 = 114
+priv const GR_NS_OWN_KEYS: i64 = 115
+priv const GR_NS_GET_DESC: i64 = 116
+priv const GR_NS_DEF_PROP: i64 = 117
+priv const GR_NS_DEL_PROP: i64 = 118
+priv const GR_NS_SET: i64 = 119
+priv const GR_NS_IS_EXT: i64 = 120
+priv const GR_NS_PREVENT_EXT: i64 = 121
+priv const GR_NS_GET_PROTO: i64 = 122
+priv const GR_NS_SET_PROTO: i64 = 123
+priv const GR_GET_NAMES: i64 = 124
+priv const GR_GET_LATE: i64 = 125
+priv const GR_SET_LATE: i64 = 126
+priv const GR_DYN_FAIL: i64 = 127
+
+priv fn gr_data(op: i64, detail: i64) -> i64 { lib_data(LIB_LOADER, op, detail) }
+
+priv fn gr_ensure_class(mut vm: Vm) {
+    if val_is_obj(js_kept(mut vm, "class ${CLASS_MODULE_RECORD}")) { return }
+    let (_, proto) = js_class(mut vm, "ModuleRecord", CLASS_MODULE_RECORD, gr_data(GR_SOURCE_MODULE, 0), 0u8, SLOT_UNDEF)
+    js_accessor(mut vm, proto, "names", gr_data(GR_GET_NAMES, 0), 0, false)
+    js_accessor(mut vm, proto, "late", gr_data(GR_GET_LATE, 0), gr_data(GR_SET_LATE, 0), false)
+}
+
+priv fn array_len(vm: Vm, array: Slot) -> u64 { vm.heap.arrays[vm.heap.objs[val_as_id(array)].payload.to_u64()].len() }
+
+priv fn gr_at(vm: Vm, rec: Slot) -> u64 { vm.heap.objs[val_as_id(rec)].payload.to_u64() }
+
+priv fn gr_get(mut vm: Vm, rec: Slot, field: u64) -> Slot { js_field(mut vm, gr_at(vm, rec), field) }
+
+priv fn gr_set(mut vm: Vm, rec: Slot, field: u64, value: Slot) {
+    let at = gr_at(vm, rec)
+    js_set_field(mut vm, at, field, value)
+}
+
+priv fn gr_state(mut vm: Vm, rec: Slot) -> i32 { val_as_num(gr_get(mut vm, rec, MR_STATE)).to_i32() }
+
+priv fn gr_set_state(mut vm: Vm, rec: Slot, state: i32) { gr_set(mut vm, rec, MR_STATE, val_int(state)) }
+
+priv fn gr_names_map(mut vm: Vm, rec: Slot) -> Slot { gr_get(mut vm, rec, MR_NAMES) }
+
+priv fn gr_set_late(mut vm: Vm, rec: Slot, late: Slot) { gr_set(mut vm, rec, MR_LATE, late) }
+
+priv fn gr_next_order(mut vm: Vm) -> i32 {
+    let cur = js_kept(mut vm, "graph order")
+    let next = (if val_is_num(cur) { val_as_num(cur).to_i32() } else { 0 }) + 1
+    js_keep(mut vm, "graph order", val_int(next))
+    next
+}
+
+priv fn gr_new_record(mut vm: Vm, url: str) -> Slot needs { Js } {
+    gr_ensure_class(mut vm)
+    let fields: Vec<Slot> = []
+    for _ in 0..MR_FIELDS { fields.push(SLOT_UNDEF) }
+    fields[MR_URL] = js_text(mut vm, url)
+    fields[MR_STATE] = val_int(MS_NEW)
+    fields[MR_REQUESTED] = js_array(mut vm, [])
+    fields[MR_NAMES] = val_obj(heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32()))
+    fields[MR_PASSED] = js_array(mut vm, [])
+    fields[MR_STARS] = js_array(mut vm, [])
+    fields[MR_IS_ASYNC] = SLOT_FALSE
+    fields[MR_INDEX] = val_int(0)
+    fields[MR_ANCESTOR] = val_int(0)
+    fields[MR_ORDER] = val_int(0)
+    fields[MR_PENDING] = val_int(0)
+    fields[MR_WAITING] = js_array(mut vm, [])
+    fields[MR_IMPORTS] = js_array(mut vm, [])
+    fields[MR_REQUEST_SPECS] = js_array(mut vm, [])
+    let rec = js_new(mut vm, CLASS_MODULE_RECORD, false, fields) ?? SLOT_UNDEF
+    gr_set(mut vm, rec, MR_CYCLE_ROOT, rec)
+    rec
+}
+
+priv fn gr_names_set(mut vm: Vm, rec: Slot, name: str, cell: Slot) {
+    let m = vm.heap.objs[val_as_id(gr_get(mut vm, rec, MR_NAMES))].payload
+    let k = js_text(mut vm, name)
+    omap_set(mut vm.heap.maps[m], vm.strs, vm.heap, k, cell)
+}
+
+priv fn gr_names_get(mut vm: Vm, rec: Slot, name: str) -> Option<Slot> {
+    let m = vm.heap.objs[val_as_id(gr_get(mut vm, rec, MR_NAMES))].payload
+    omap_get(vm.heap.maps[m], vm.strs, vm.heap, js_text(mut vm, name))
+}
+
+priv fn gr_cell_get_slot(mut vm: Vm, pair: Slot) -> Option<Slot> {
+    let unit = array_item(mut vm, pair, 0)
+    let idx = val_as_num(array_item(mut vm, pair, 1)).to_u64()
+    if !val_is_obj(unit) || vm_obj_kind(vm, val_as_id(unit)) != KIND_CLOSURE {
+        vm_throw_type(mut vm, "There is no such cell")
+        return .None
+    }
+    let upvals = vm.heap.closures[vm.heap.objs[val_as_id(unit)].payload].upvals
+    if idx >= upvals.len() { vm_throw_type(mut vm, "There is no such cell"); return .None }
+    let value = vm.cells[upvals[idx]]
+    if val_is_uninit(value) {
+        vm_throw_err(mut vm, "ReferenceError", "Cannot access an export before initialization")
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn gr_cell_bind(mut vm: Vm, unit: Slot, cell_idx: u64, target_pair: Slot) -> bool {
+    let other = array_item(mut vm, target_pair, 0)
+    let other_idx = val_as_num(array_item(mut vm, target_pair, 1)).to_u64()
+    if !val_is_obj(unit) || vm_obj_kind(vm, val_as_id(unit)) != KIND_CLOSURE { return false }
+    if !val_is_obj(other) || vm_obj_kind(vm, val_as_id(other)) != KIND_CLOSURE { return false }
+    let other_at = vm.heap.objs[val_as_id(other)].payload
+    if other_idx >= vm.heap.closures[other_at].upvals.len() { return false }
+    let target_cell = vm.heap.closures[other_at].upvals[other_idx]
+    let at = vm.heap.objs[val_as_id(unit)].payload
+    if cell_idx >= vm.heap.closures[at].upvals.len() { return false }
+    vm.heap.closures[at].upvals[cell_idx] = target_cell
+    true
+}
+
+priv fn gr_same_cell(mut vm: Vm, a: Slot, b: Slot) -> bool {
+    let ua = array_item(mut vm, a, 0)
+    let ub = array_item(mut vm, b, 0)
+    let ia = val_as_num(array_item(mut vm, a, 1)).to_u64()
+    let ib = val_as_num(array_item(mut vm, b, 1)).to_u64()
+    ua.raw == ub.raw && ia == ib
+}
+
+priv fn gr_same_value(a: Slot, b: Slot) -> bool {
+    if a.raw == b.raw {
+        if val_is_num(a) && val_as_num(a).is_nan() { return true }
+        return true
+    }
+    if val_is_num(a) && val_is_num(b) {
+        return val_same_value_num(val_as_num(a), val_as_num(b))
+    }
+    false
+}
+
+priv fn gr_namespace_cell(mut vm: Vm, rec: Slot) -> Option<Slot> needs { Js } {
+    let existing = gr_get(mut vm, rec, MR_NAMESPACE_CELL)
+    if val_is_obj(existing) { return .Some(existing) }
+    let cell = ldr_alloc_cells(mut vm, 1)
+    let pair = js_array(mut vm, [cell, val_int(0)])
+    gr_set(mut vm, rec, MR_NAMESPACE_CELL, pair)
+    let ns = gr_namespace_of(mut vm, rec)?
+    let _ = ldr_cell_set(mut vm, cell, 0, ns)
+    .Some(pair)
+}
+
+/// Result: `Some(Some(cell))` found, `Some(None)` missing, `None` conflicting star exports (`null` in JS) or thrown.
+priv fn gr_find_inner(mut vm: Vm, rec: Slot, name: str, mut seen: Vec<(u64, str)>, mut conflict: bool) -> Option<Option<Slot>> needs { Js } {
+    for (rid, n) in seen { if rid == rec.raw && n == name { return .Some(.None) } }
+    seen.push((rec.raw, name.clone()))
+    if gr_names_get(mut vm, rec, name) is .Some(own) { return .Some(.Some(own)) }
+    let passed = gr_get(mut vm, rec, MR_PASSED)
+    let p_len = array_len(vm, passed)
+    for i in 0..p_len {
+        let entry = array_item(mut vm, passed, i)
+        if lib_text(vm, array_item(mut vm, entry, 0)) == name {
+            let req_i = val_as_num(array_item(mut vm, entry, 1)).to_u64()
+            let from_name = lib_text(vm, array_item(mut vm, entry, 2))
+            let from_rec = array_item(mut vm, gr_get(mut vm, rec, MR_REQUESTED), req_i)
+            if from_name == "*" { return .Some(.Some(gr_namespace_cell(mut vm, from_rec)?)) }
+            return gr_find_inner(mut vm, from_rec, from_name, mut seen, mut conflict)
+        }
+    }
+    let late = gr_get(mut vm, rec, MR_LATE)
+    if name == "default" && !js_is_function(vm, late) { return .Some(.None) }
+    let has_found = false
+    let found = SLOT_UNDEF
+    let stars = gr_get(mut vm, rec, MR_STARS)
+    let s_len = array_len(vm, stars)
+    for i in 0..s_len {
+        let req_i = val_as_num(array_item(mut vm, stars, i)).to_u64()
+        let star_rec = array_item(mut vm, gr_get(mut vm, rec, MR_REQUESTED), req_i)
+        let sub = gr_find_inner(mut vm, star_rec, name, mut seen, mut conflict)?
+        if conflict { return .None }
+        if sub is .Some(other) {
+            if has_found && !gr_same_cell(mut vm, found, other) { conflict = true; return .None }
+            has_found = true
+            found = other
+        }
+    }
+    if has_found { return .Some(.Some(found)) }
+    if js_is_function(vm, late) {
+        let is_sure = seen.len() > 1
+        let ans = js_call(mut vm, late, SLOT_UNDEF, [js_text(mut vm, name), val_bool(is_sure)])?
+        if val_is_obj(ans) { return .Some(.Some(ans)) }
+    }
+    .Some(.None)
+}
+
+priv fn gr_find(mut vm: Vm, rec: Slot, name: str) -> (u8, Slot) needs { Js } {
+    // 0 = missing, 1 = found, 2 = conflict, 3 = exception pending.
+    let seen: Vec<(u64, str)> = []
+    let conflict = false
+    match gr_find_inner(mut vm, rec, name, mut seen, mut conflict) {
+        .Some(.Some(cell)) => (1u8, cell),
+        .Some(.None) => (0u8, SLOT_UNDEF),
+        .None => if conflict { (2u8, SLOT_UNDEF) } else { (3u8, SLOT_UNDEF) },
+    }
+}
+
+priv fn gr_collect_export_names(mut vm: Vm, rec: Slot, mut seen: Vec<u64>, mut out: Vec<str>) {
+    for r in seen { if r == rec.raw { return } }
+    seen.push(rec.raw)
+    let m = vm.heap.objs[val_as_id(gr_get(mut vm, rec, MR_NAMES))].payload
+    for i in 0..vm.heap.maps[m].entries.len() {
+        let e = vm.heap.maps[m].entries[i]
+        if e.alive && val_is_str(e.key) { gr_push_unique(mut out, str_get_utf8(vm.strs, val_as_id(e.key))) }
+    }
+    let passed = gr_get(mut vm, rec, MR_PASSED)
+    for i in 0..array_len(vm, passed) {
+        let entry = array_item(mut vm, passed, i)
+        gr_push_unique(mut out, lib_text(vm, array_item(mut vm, entry, 0)))
+    }
+    let stars = gr_get(mut vm, rec, MR_STARS)
+    for i in 0..array_len(vm, stars) {
+        let req_i = val_as_num(array_item(mut vm, stars, i)).to_u64()
+        let star_rec = array_item(mut vm, gr_get(mut vm, rec, MR_REQUESTED), req_i)
+        let sub: Vec<str> = []
+        gr_collect_export_names(mut vm, star_rec, mut seen, mut sub)
+        for s in sub { if s != "default" { gr_push_unique(mut out, s) } }
+    }
+}
+
+priv fn gr_push_unique(mut list: Vec<str>, name: str) {
+    for i in 0..list.len() { if list[i] == name { return } }
+    list.push(name.clone())
+}
+
+priv fn gr_namespace_of(mut vm: Vm, rec: Slot) -> Option<Slot> needs { Js } {
+    let existing = gr_get(mut vm, rec, MR_NAMESPACE)
+    if val_is_obj(existing) { return .Some(existing) }
+    let cells = val_obj(heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32()))
+    let target = val_obj(bi_core_new_object(mut vm, -1))
+    let handler = js_object(mut vm)
+    lib_put(mut vm, handler, "get", js_closure(mut vm, "get", gr_data(GR_NS_GET, 0), [cells], 2u8))
+    lib_put(mut vm, handler, "has", js_closure(mut vm, "has", gr_data(GR_NS_HAS, 0), [cells], 2u8))
+    lib_put(mut vm, handler, "ownKeys", js_closure(mut vm, "ownKeys", gr_data(GR_NS_OWN_KEYS, 0), [cells], 1u8))
+    lib_put(mut vm, handler, "getOwnPropertyDescriptor", js_closure(mut vm, "getOwnPropertyDescriptor", gr_data(GR_NS_GET_DESC, 0), [cells, target], 2u8))
+    lib_put(mut vm, handler, "defineProperty", js_closure(mut vm, "defineProperty", gr_data(GR_NS_DEF_PROP, 0), [cells, target], 3u8))
+    lib_put(mut vm, handler, "deleteProperty", js_closure(mut vm, "deleteProperty", gr_data(GR_NS_DEL_PROP, 0), [cells], 2u8))
+    lib_put_function(mut vm, handler, "set", gr_data(GR_NS_SET, 0), 0u8)
+    lib_put_function(mut vm, handler, "isExtensible", gr_data(GR_NS_IS_EXT, 0), 0u8)
+    lib_put_function(mut vm, handler, "preventExtensions", gr_data(GR_NS_PREVENT_EXT, 0), 0u8)
+    lib_put_function(mut vm, handler, "getPrototypeOf", gr_data(GR_NS_GET_PROTO, 0), 0u8)
+    lib_put_function(mut vm, handler, "setPrototypeOf", gr_data(GR_NS_SET_PROTO, 0), 2u8)
+    let proxy = val_obj(heap_alloc_proxy(mut vm.heap, -1, target, val_obj(handler)))
+    gr_set(mut vm, rec, MR_NAMESPACE, proxy)
+    let seen: Vec<u64> = []
+    let names: Vec<str> = []
+    gr_collect_export_names(mut vm, rec, mut seen, mut names)
+    let name_slots: Vec<Slot> = []
+    for n in names { name_slots.push(js_text(mut vm, n)) }
+    let arr = js_array(mut vm, name_slots)
+    let _ = js_call_method(mut vm, arr, "sort", [])?
+    let sorted = js_list(mut vm, arr)?
+    let tid = val_as_id(target)
+    for name_slot in sorted {
+        let name = lib_text(vm, name_slot)
+        let (status, cell) = gr_find(mut vm, rec, name)
+        if status == 3 { return .None }
+        if status != 1 { continue }
+        let cm = vm.heap.objs[val_as_id(cells)].payload
+        omap_set(mut vm.heap.maps[cm], vm.strs, vm.heap, name_slot, cell)
+        obj_define_prop(mut vm.heap, tid, js_key(mut vm, name), false, SLOT_UNDEF, PROP_ENUM | PROP_WRIT | PROP_FIXED)
+    }
+    obj_define_prop(mut vm.heap, tid, SYM_TO_STRING_TAG, true, js_text(mut vm, "Module"), PROP_FIXED)
+    vm.heap.objs[tid].flags |= OBJ_NON_EXTENSIBLE
+    .Some(proxy)
+}
+
+priv fn gr_fill_from_unit(mut vm: Vm, rec: Slot, unit_id: u32, links: UnitLinks, has_await: bool) {
+    let unit = val_obj(unit_id)
+    gr_set(mut vm, rec, MR_UNIT, unit)
+    gr_set(mut vm, rec, MR_IS_ASYNC, val_bool(has_await))
+    for e in links.exports {
+        gr_names_set(mut vm, rec, e.name, js_array(mut vm, [unit, val_int(e.cell.to_i32())]))
+    }
+    let passed = gr_get(mut vm, rec, MR_PASSED)
+    for p in links.passed {
+        array_push(mut vm, passed, js_array(mut vm, [js_text(mut vm, p.name), val_int(p.request.to_i32()), js_text(mut vm, p.from)]))
+    }
+    let stars = gr_get(mut vm, rec, MR_STARS)
+    for s in links.stars { array_push(mut vm, stars, val_int(s.to_i32())) }
+    let imports = gr_get(mut vm, rec, MR_IMPORTS)
+    for imp in links.imports {
+        array_push(mut vm, imports, js_array(mut vm, [val_int(imp.request.to_i32()), js_text(mut vm, imp.name), val_int(imp.cell.to_i32())]))
+    }
+    let reqs = gr_get(mut vm, rec, MR_REQUEST_SPECS)
+    for r in links.requests {
+        array_push(mut vm, reqs, js_array(mut vm, [js_text(mut vm, r.specifier), val_bool(r.is_json)]))
+    }
+}
+
+priv fn gr_fill_from_json(mut vm: Vm, rec: Slot, unit_id: u32, json_str: str) -> Option<()> needs { Js } {
+    let unit = val_obj(unit_id)
+    let parsed = bi_json_parse_str(mut vm, json_str)?
+    let links = js_at(mut vm, parsed, 0)?
+    gr_set(mut vm, rec, MR_UNIT, unit)
+    gr_set(mut vm, rec, MR_IS_ASYNC, js_get(mut vm, links, "async")?)
+    let exps = js_list(mut vm, js_get(mut vm, links, "exports")?)?
+    for e in exps {
+        let name = lib_text(vm, array_item(mut vm, e, 0))
+        let cell = array_item(mut vm, e, 1)
+        gr_names_set(mut vm, rec, name, js_array(mut vm, [unit, cell]))
+    }
+    gr_set(mut vm, rec, MR_PASSED, js_get(mut vm, links, "passed")?)
+    gr_set(mut vm, rec, MR_STARS, js_get(mut vm, links, "stars")?)
+    gr_set(mut vm, rec, MR_IMPORTS, js_get(mut vm, links, "imports")?)
+    gr_set(mut vm, rec, MR_REQUEST_SPECS, js_get(mut vm, links, "requests")?)
+    .Some(())
+}
+
+priv fn gr_source_module(mut vm: Vm, url: str, source: Slot, file: str, meta: Slot, dyn_imp: Slot, find: Slot, add_key: Option<str>, add_fn: Slot) -> Option<Slot> needs { Js } {
+    let rec = gr_new_record(mut vm, url)
+    if val_is_obj(source) {
+        let bytes = bi_typed_any_bytes(mut vm, source)?
+        let made = unpack_module(bytes, mut vm.strs)
+        let src_text = std.mem.replace(mut made.program.source, "")
+        let (unit_id, json_text) = bi_unit_place(mut vm, move made, src_text, file, UNIT_MODULE)
+        let unit = val_obj(unit_id)
+        let _ = ldr_cell_set(mut vm, unit, 0, dyn_imp)
+        let _ = ldr_cell_set(mut vm, unit, 1, meta)
+        gr_fill_from_json(mut vm, rec, unit_id, json_text)?
+    } else if val_is_str(source) {
+        let src_text = str_get_utf8(vm.strs, val_as_id(source))
+        let compiled = match unit_compile(src_text, file, UNIT_MODULE, [], vm.limits.max_source_bytes, mut vm.strs) {
+            .Ok(u) => u,
+            .Err(why) => {
+                let shown = diag_format_parse_error(why, src_text, file).message.replace(". Code must be plain JavaScript written as a program body.", "")
+                vm_throw_syntax(mut vm, if shown.starts_with("SyntaxError: ") { shown[13..shown.len()].clone() } else { shown })
+                return .None
+            }
+        }
+        let lexical: Vec<bool> = []
+        for n in compiled.names { lexical.push(unit_is_lexical(n)) }
+        let Unit { program, links, has_await, .. } = move compiled
+        let (unit_id, _) = bi_unit_place(mut vm, UnitMade { program: move program, lexical, has_await, json: "" }, src_text, file, UNIT_MODULE)
+        let unit = val_obj(unit_id)
+        let _ = ldr_cell_set(mut vm, unit, 0, dyn_imp)
+        let _ = ldr_cell_set(mut vm, unit, 1, meta)
+        gr_fill_from_unit(mut vm, rec, unit_id, links, has_await)
+    } else {
+        vm_throw_type(mut vm, "A unit has a source and a file name")
+        return .None
+    }
+    if add_key is .Some(k) { ldr_map_set(mut vm, "loader records", k, rec) }
+    else if js_is_function(vm, add_fn) { let _ = js_call(mut vm, add_fn, SLOT_UNDEF, [rec])? }
+    let req_specs = gr_get(mut vm, rec, MR_REQUEST_SPECS)
+    let requested = gr_get(mut vm, rec, MR_REQUESTED)
+    let count = array_len(vm, req_specs)
+    for i in 0..count {
+        let pair = array_item(mut vm, req_specs, i)
+        let spec = array_item(mut vm, pair, 0)
+        let is_json = array_item(mut vm, pair, 1)
+        let dep = js_call(mut vm, find, SLOT_UNDEF, [spec, is_json])?
+        array_push(mut vm, requested, dep)
+    }
+    .Some(rec)
+}
+
+priv fn gr_made_module(mut vm: Vm, url: str, names: Slot, fill: Slot) -> Option<Slot> needs { Js } {
+    let rec = gr_new_record(mut vm, url)
+    let list = js_list(mut vm, names)?
+    let cells = ldr_alloc_cells(mut vm, list.len())
+    for i in 0..list.len() {
+        gr_names_set(mut vm, rec, lib_text(vm, list[i]), js_array(mut vm, [cells, val_int(i.to_i32())]))
+    }
+    gr_set(mut vm, rec, MR_RUN, fill)
+    .Some(rec)
+}
+
+priv fn gr_collect_new(mut vm: Vm, each: Slot, mut reached: Vec<Slot>) {
+    if gr_state(mut vm, each) != MS_NEW { return }
+    gr_set_state(mut vm, each, MS_LINKING)
+    reached.push(each)
+    let reqs = gr_get(mut vm, each, MR_REQUESTED)
+    let n = array_len(vm, reqs)
+    for i in 0..n { gr_collect_new(mut vm, array_item(mut vm, reqs, i), mut reached) }
+}
+
+priv fn gr_link_one(mut vm: Vm, each: Slot) -> Option<()> needs { Js } {
+    let unit = gr_get(mut vm, each, MR_UNIT)
+    if !val_is_obj(unit) { return .Some(()) }
+    let imports = gr_get(mut vm, each, MR_IMPORTS)
+    let requested = gr_get(mut vm, each, MR_REQUESTED)
+    let specs = gr_get(mut vm, each, MR_REQUEST_SPECS)
+    for i in 0..array_len(vm, imports) {
+        let entry = array_item(mut vm, imports, i)
+        let req_i = val_as_num(array_item(mut vm, entry, 0)).to_u64()
+        let name = lib_text(vm, array_item(mut vm, entry, 1))
+        let cell_i = val_as_num(array_item(mut vm, entry, 2)).to_u64()
+        let from = array_item(mut vm, requested, req_i)
+        let req_spec = lib_text(vm, array_item(mut vm, array_item(mut vm, specs, req_i), 0))
+        let target = if name == "*" {
+            gr_namespace_cell(mut vm, from)?
+        } else {
+            let (status, cell) = gr_find(mut vm, from, name)
+            if status == 3 { return .None }
+            if status == 2 {
+                vm_throw_syntax(mut vm, "The requested module '${req_spec}' contains conflicting star exports for name '${name}'")
+                return .None
+            }
+            if status == 0 {
+                vm_throw_syntax(mut vm, "The requested module '${req_spec}' does not provide an export named '${name}'")
+                return .None
+            }
+            cell
+        }
+        let _ = gr_cell_bind(mut vm, unit, cell_i, target)
+    }
+    let passed = gr_get(mut vm, each, MR_PASSED)
+    for i in 0..array_len(vm, passed) {
+        let entry = array_item(mut vm, passed, i)
+        let name = lib_text(vm, array_item(mut vm, entry, 0))
+        let req_i = val_as_num(array_item(mut vm, entry, 1)).to_u64()
+        let req_spec = lib_text(vm, array_item(mut vm, array_item(mut vm, specs, req_i), 0))
+        let (status, _) = gr_find(mut vm, each, name)
+        if status == 3 { return .None }
+        if status != 1 {
+            let why = if status == 2 { "contains conflicting star exports for name" } else { "does not provide an export named" }
+            vm_throw_syntax(mut vm, "The requested module '${req_spec}' ${why} '${name}'")
+            return .None
+        }
+    }
+    .Some(())
+}
+
+priv fn gr_run_sync(mut vm: Vm, rec: Slot) -> Option<Slot> needs { Js } {
+    let unit = gr_get(mut vm, rec, MR_UNIT)
+    if val_is_obj(unit) {
+        let body = gr_get(mut vm, rec, MR_BODY)
+        let step = js_call_method(mut vm, body, "next", [])?
+        return .Some(if ops_truthy(vm, gr_get(mut vm, rec, MR_IS_ASYNC)) { step } else { SLOT_UNDEF })
+    }
+    let fill = gr_get(mut vm, rec, MR_RUN)
+    if !js_is_function(vm, fill) { return .Some(SLOT_UNDEF) }
+    let setter = js_closure(mut vm, "", gr_data(GR_MADE_SET, 0), [rec], 2u8)
+    js_call(mut vm, fill, SLOT_UNDEF, [setter])
+}
+
+priv fn gr_link(mut vm: Vm, rec: Slot) -> Option<Slot> needs { Js } {
+    let reached: Vec<Slot> = []
+    gr_collect_new(mut vm, rec, mut reached)
+    let ok = true
+    for each in reached {
+        if gr_link_one(mut vm, each) is .None { ok = false; break }
+    }
+    if ok {
+        for each in reached {
+            let unit = gr_get(mut vm, each, MR_UNIT)
+            if val_is_obj(unit) {
+                match js_call(mut vm, unit, SLOT_UNDEF, []) {
+                    .Some(body) => gr_set(mut vm, each, MR_BODY, body),
+                    .None => { ok = false; break },
+                }
+            }
+        }
+    }
+    if !ok {
+        for each in reached { gr_set_state(mut vm, each, MS_NEW) }
+        return .None
+    }
+    for each in reached { gr_set_state(mut vm, each, MS_LINKED) }
+    .Some(SLOT_UNDEF)
+}
+
+priv fn gr_mark_settled_handled(mut vm: Vm, prom: u32) {
+    let at = vm.heap.objs[prom].payload
+    vm.heap.promises[at].handled = true
+}
+
+priv fn gr_evaluate(mut vm: Vm, rec: Slot) -> Option<Slot> needs { Js } {
+    let target = rec
+    let st = gr_state(mut vm, target)
+    if st == MS_DONE || st == MS_WAITING { target = gr_get(mut vm, target, MR_CYCLE_ROOT) }
+    if gr_state(mut vm, target) == MS_FAILED {
+        vm.exception = gr_get(mut vm, target, MR_ERROR)
+        vm.has_exception = true
+        return .None
+    }
+    let settled = gr_get(mut vm, target, MR_SETTLED)
+    if val_is_obj(settled) { return .Some(settled) }
+    if gr_state(mut vm, target) == MS_DONE { return .Some(SLOT_UNDEF) }
+    let stack: Vec<Slot> = []
+    let idx = 0i32
+    if gr_eval_inner(mut vm, target, mut stack, mut idx) is .None {
+        let err = vm.exception
+        for each in stack {
+            gr_set_state(mut vm, each, MS_FAILED)
+            gr_set(mut vm, each, MR_ERROR, err)
+        }
+        return .None
+    }
+    if gr_state(mut vm, target) == MS_DONE { return .Some(SLOT_UNDEF) }
+    let pid = prom_new(mut vm)
+    gr_mark_settled_handled(mut vm, pid)
+    let pslot = val_obj(pid)
+    gr_set(mut vm, target, MR_SETTLED, pslot)
+    .Some(pslot)
+}
+
+priv fn gr_eval_inner(mut vm: Vm, rec: Slot, mut stack: Vec<Slot>, mut index: i32) -> Option<()> needs { Js } {
+    let st = gr_state(mut vm, rec)
+    if st == MS_FAILED {
+        vm.exception = gr_get(mut vm, rec, MR_ERROR)
+        vm.has_exception = true
+        return .None
+    }
+    if st != MS_LINKED { return .Some(()) }
+    gr_set_state(mut vm, rec, MS_RUNNING)
+    let my_idx = index
+    index += 1
+    gr_set(mut vm, rec, MR_INDEX, val_int(my_idx))
+    gr_set(mut vm, rec, MR_ANCESTOR, val_int(my_idx))
+    stack.push(rec)
+    let reqs = gr_get(mut vm, rec, MR_REQUESTED)
+    let count = array_len(vm, reqs)
+    for i in 0..count {
+        let asked = array_item(mut vm, reqs, i)
+        gr_eval_inner(mut vm, asked, mut stack, mut index)?
+        let each = asked
+        if gr_state(mut vm, each) == MS_RUNNING {
+            let a1 = val_as_num(gr_get(mut vm, rec, MR_ANCESTOR)).to_i32()
+            let a2 = val_as_num(gr_get(mut vm, each, MR_ANCESTOR)).to_i32()
+            gr_set(mut vm, rec, MR_ANCESTOR, val_int(if a1 < a2 { a1 } else { a2 }))
+        } else {
+            each = gr_get(mut vm, each, MR_CYCLE_ROOT)
+            if gr_state(mut vm, each) == MS_FAILED {
+                vm.exception = gr_get(mut vm, each, MR_ERROR)
+                vm.has_exception = true
+                return .None
+            }
+        }
+        if val_as_num(gr_get(mut vm, each, MR_ORDER)).to_i32() > 0 && gr_state(mut vm, each) != MS_DONE {
+            let pending = val_as_num(gr_get(mut vm, rec, MR_PENDING)).to_i32() + 1
+            gr_set(mut vm, rec, MR_PENDING, val_int(pending))
+            array_push(mut vm, gr_get(mut vm, each, MR_WAITING), rec)
+        }
+    }
+    let pending_now = val_as_num(gr_get(mut vm, rec, MR_PENDING)).to_i32()
+    let is_async = ops_truthy(vm, gr_get(mut vm, rec, MR_IS_ASYNC))
+    if pending_now > 0 || is_async {
+        let order = gr_next_order(mut vm)
+        gr_set(mut vm, rec, MR_ORDER, val_int(order))
+        if pending_now == 0 { gr_run_async(mut vm, rec) }
+    } else {
+        let _ = gr_run_sync(mut vm, rec)?
+    }
+    if val_as_num(gr_get(mut vm, rec, MR_ANCESTOR)).to_i32() == val_as_num(gr_get(mut vm, rec, MR_INDEX)).to_i32() {
+        while stack.len() > 0 {
+            let each = stack[stack.len() - 1]
+            let _ = (try stack.remove(stack.len() - 1)).ok()
+            let ord = val_as_num(gr_get(mut vm, each, MR_ORDER)).to_i32()
+            gr_set_state(mut vm, each, if ord > 0 { MS_WAITING } else { MS_DONE })
+            gr_set(mut vm, each, MR_CYCLE_ROOT, rec)
+            if each.raw == rec.raw { break }
+        }
+    }
+    .Some(())
+}
+
+priv fn gr_run_async(mut vm: Vm, rec: Slot) needs { Js } {
+    // Wrap in a resolved promise chain matching `(async () => { await record.run(); })()`.
+    let start_pid = prom_new(mut vm)
+    let run_fn = js_closure(mut vm, "", gr_data(GR_RUN_ASYNC_CALL, 0), [rec], 1u8)
+    let ok_fn = js_closure(mut vm, "", gr_data(GR_RUN_ASYNC_DONE, 0), [rec], 1u8)
+    let err_fn = js_closure(mut vm, "", gr_data(GR_RUN_ASYNC_FAIL, 0), [rec], 1u8)
+    let step_p = prom_then(mut vm, start_pid, run_fn, SLOT_UNDEF)
+    let _ = prom_then(mut vm, step_p, ok_fn, err_fn)
+    prom_resolve(mut vm, start_pid, SLOT_UNDEF)
+}
+
+priv fn gr_gather_ready(mut vm: Vm, each: Slot, mut ready: Vec<Slot>) {
+    let waiting = gr_get(mut vm, each, MR_WAITING)
+    let count = array_len(vm, waiting)
+    for i in 0..count {
+        let parent = array_item(mut vm, waiting, i)
+        let already = false
+        for r in ready { if r.raw == parent.raw { already = true } }
+        if already { continue }
+        if gr_state(mut vm, gr_get(mut vm, parent, MR_CYCLE_ROOT)) == MS_FAILED { continue }
+        let pending = val_as_num(gr_get(mut vm, parent, MR_PENDING)).to_i32() - 1
+        gr_set(mut vm, parent, MR_PENDING, val_int(pending))
+        if pending > 0 { continue }
+        ready.push(parent)
+        if !ops_truthy(vm, gr_get(mut vm, parent, MR_IS_ASYNC)) { gr_gather_ready(mut vm, parent, mut ready) }
+    }
+}
+
+priv fn gr_finished(mut vm: Vm, rec: Slot) needs { Js } {
+    if gr_state(mut vm, rec) == MS_FAILED { return }
+    gr_set_state(mut vm, rec, MS_DONE)
+    let settled = gr_get(mut vm, rec, MR_SETTLED)
+    if val_is_obj(settled) { prom_resolve(mut vm, val_as_id(settled), SLOT_UNDEF) }
+    let ready: Vec<Slot> = []
+    gr_gather_ready(mut vm, rec, mut ready)
+    // Sort ready by MR_ORDER ascending (simple insertion sort; SCC ready lists are small).
+    for i in 1..ready.len() {
+        let cur = ready[i]
+        let cur_ord = val_as_num(gr_get(mut vm, cur, MR_ORDER)).to_i32()
+        let j = i
+        while j > 0 && val_as_num(gr_get(mut vm, ready[j - 1], MR_ORDER)).to_i32() > cur_ord {
+            ready[j] = ready[j - 1]
+            j -= 1
+        }
+        ready[j] = cur
+    }
+    for each in ready {
+        let st = gr_state(mut vm, each)
+        if st == MS_DONE || st == MS_FAILED { continue }
+        if ops_truthy(vm, gr_get(mut vm, each, MR_IS_ASYNC)) { gr_run_async(mut vm, each); continue }
+        if gr_run_sync(mut vm, each) is .None {
+            let err = js_catch(mut vm) ?? SLOT_UNDEF
+            gr_failed(mut vm, each, err)
+            continue
+        }
+        gr_set_state(mut vm, each, MS_DONE)
+        let s = gr_get(mut vm, each, MR_SETTLED)
+        if val_is_obj(s) { prom_resolve(mut vm, val_as_id(s), SLOT_UNDEF) }
+    }
+}
+
+priv fn gr_failed(mut vm: Vm, rec: Slot, err: Slot) needs { Js } {
+    if gr_state(mut vm, rec) == MS_FAILED { return }
+    gr_set_state(mut vm, rec, MS_FAILED)
+    gr_set(mut vm, rec, MR_ERROR, err)
+    let waiting = gr_get(mut vm, rec, MR_WAITING)
+    for i in 0..array_len(vm, waiting) { gr_failed(mut vm, array_item(mut vm, waiting, i), err) }
+    let settled = gr_get(mut vm, rec, MR_SETTLED)
+    if val_is_obj(settled) { prom_reject(mut vm, val_as_id(settled), err) }
+}
+
+priv fn gr_dynamic_import(mut vm: Vm, find: Slot) -> Slot {
+    js_closure(mut vm, "", gr_data(GR_DYN_CALL, 0), [find], 1u8)
+}
+
+priv fn gr_dyn_call(mut vm: Vm, find: Slot, spec_arg: Slot, options: Slot) -> Slot needs { Js } {
+    let spec = match js_to_text(mut vm, spec_arg) { .Some(s) => s, .None => return js_rejected(mut vm) }
+    let is_json = false
+    if !val_is_undef(options) {
+        if !val_is_obj(options) {
+            vm_throw_type(mut vm, "The second argument of import() must be an object")
+            return js_rejected(mut vm)
+        }
+        let given = match js_get(mut vm, options, "with") { .Some(v) => v, .None => return js_rejected(mut vm) }
+        if !val_is_undef(given) {
+            if !val_is_obj(given) {
+                vm_throw_type(mut vm, "The 'with' option of import() must be an object")
+                return js_rejected(mut vm)
+            }
+            let keys = match ops_own_keys_full(mut vm, val_as_id(given), false, false) { .Some(k) => k, .None => return js_rejected(mut vm) }
+            for k in keys {
+                if k.is_sym { continue }
+                let val = match js_get_key(mut vm, given, k.key, false) { .Some(v) => v, .None => return js_rejected(mut vm) }
+                if !val_is_str(val) {
+                    vm_throw_type(mut vm, "An import attribute must be a string")
+                    return js_rejected(mut vm)
+                }
+                let kname = str_get_utf8(vm.strs, k.key)
+                if kname != "type" {
+                    vm_throw_type(mut vm, "Import attribute \"${kname}\" is not supported")
+                    return js_rejected(mut vm)
+                }
+                is_json = str_get_utf8(vm.strs, val_as_id(val)) == "json"
+            }
+        }
+    }
+    let rec = match js_call(mut vm, find, SLOT_UNDEF, [js_text(mut vm, spec), val_bool(is_json)]) { .Some(r) => r, .None => return js_rejected(mut vm) }
+    let tick = prom_new(mut vm)
+    let after_tick = js_closure(mut vm, "", gr_data(GR_DYN_AFTER_TICK, 0), [rec], 1u8)
+    let out_p = prom_then(mut vm, tick, after_tick, SLOT_UNDEF)
+    prom_resolve(mut vm, tick, SLOT_UNDEF)
+    val_obj(out_p)
+}
+
+priv fn gr_ns_has_key(vm: Vm, cells: Slot, key: Slot) -> bool {
+    if !val_is_str(key) { return false }
+    let m = vm.heap.objs[val_as_id(cells)].payload
+    omap_get(vm.heap.maps[m], vm.strs, vm.heap, key) is .Some(_)
+}
+
+priv fn gr_ns_get_cell(vm: Vm, cells: Slot, key: Slot) -> Option<Slot> {
+    if !val_is_str(key) { return .None }
+    let m = vm.heap.objs[val_as_id(cells)].payload
+    omap_get(vm.heap.maps[m], vm.strs, vm.heap, key)
+}
+
+priv fn lib_loader_graph(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, _is_new: bool) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    match op {
+        GR_SOURCE_MODULE => {
+            let url = js_to_text(mut vm, first) ?? return SLOT_UNDEF
+            let src = bi_core_arg(args, 1)
+            let file = js_to_text(mut vm, bi_core_arg(args, 2)) ?? return SLOT_UNDEF
+            let meta = bi_core_arg(args, 3)
+            let dyn_imp = bi_core_arg(args, 4)
+            let find = bi_core_arg(args, 5)
+            let add_fn = bi_core_arg(args, 6)
+            gr_source_module(mut vm, url, src, file, meta, dyn_imp, find, .None, add_fn) ?? SLOT_UNDEF
+        }
+        GR_MADE_MODULE => {
+            let url = js_to_text(mut vm, first) ?? return SLOT_UNDEF
+            gr_made_module(mut vm, url, bi_core_arg(args, 1), bi_core_arg(args, 2)) ?? SLOT_UNDEF
+        }
+        GR_LINK => gr_link(mut vm, first) ?? SLOT_UNDEF
+        GR_EVALUATE => gr_evaluate(mut vm, first) ?? SLOT_UNDEF
+        GR_NAMESPACE_OF => gr_namespace_of(mut vm, first) ?? SLOT_UNDEF
+        GR_DYNAMIC_IMPORT => gr_dynamic_import(mut vm, first)
+        GR_MADE_SET => {
+            let rec = first
+            let name = lib_text(vm, bi_core_arg(args, 1))
+            if gr_names_get(mut vm, rec, name) is .Some(pair) {
+                let unit = array_item(mut vm, pair, 0)
+                let idx = val_as_num(array_item(mut vm, pair, 1)).to_u64()
+                let _ = ldr_cell_set(mut vm, unit, idx, bi_core_arg(args, 2))
+            }
+            SLOT_UNDEF
+        }
+        GR_RUN_ASYNC_CALL => gr_run_sync(mut vm, first) ?? SLOT_UNDEF
+        GR_RUN_ASYNC_DONE => { gr_finished(mut vm, first); SLOT_UNDEF }
+        GR_RUN_ASYNC_FAIL => { gr_failed(mut vm, first, bi_core_arg(args, 1)); SLOT_UNDEF }
+        GR_DYN_CALL => gr_dyn_call(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2))
+        GR_DYN_AFTER_TICK => {
+            let rec = first
+            if gr_link(mut vm, rec) is .None { return SLOT_UNDEF }
+            let eval_res = gr_evaluate(mut vm, rec) ?? return SLOT_UNDEF
+            if val_is_obj(eval_res) {
+                let after_eval = js_closure(mut vm, "", gr_data(GR_DYN_AFTER_EVAL, 0), [rec], 1u8)
+                return js_then(mut vm, eval_res, after_eval, SLOT_UNDEF)
+            }
+            gr_namespace_of(mut vm, rec) ?? SLOT_UNDEF
+        }
+        GR_DYN_AFTER_EVAL => gr_namespace_of(mut vm, first) ?? SLOT_UNDEF
+        GR_NS_GET => {
+            let cells = first
+            let key = bi_core_arg(args, 2)
+            if val_is_sym(key) { return if val_as_id(key) == SYM_TO_STRING_TAG { js_text(mut vm, "Module") } else { SLOT_UNDEF } }
+            match gr_ns_get_cell(vm, cells, key) {
+                .Some(pair) => gr_cell_get_slot(mut vm, pair) ?? SLOT_UNDEF,
+                .None => SLOT_UNDEF,
+            }
+        }
+        GR_NS_HAS => {
+            let key = bi_core_arg(args, 2)
+            if val_is_sym(key) { return val_bool(val_as_id(key) == SYM_TO_STRING_TAG) }
+            val_bool(gr_ns_has_key(vm, first, key))
+        }
+        GR_NS_OWN_KEYS => {
+            let m = vm.heap.objs[val_as_id(first)].payload
+            let items: Vec<Slot> = []
+            for i in 0..vm.heap.maps[m].entries.len() {
+                let e = vm.heap.maps[m].entries[i]
+                if e.alive { items.push(e.key) }
+            }
+            items.push(val_sym(SYM_TO_STRING_TAG))
+            js_array(mut vm, items)
+        }
+        GR_NS_GET_DESC => {
+            let cells = first
+            let target = bi_core_arg(args, 1)
+            let key = bi_core_arg(args, 3)
+            if !val_is_sym(key) {
+                if gr_ns_get_cell(vm, cells, key) is .Some(pair) {
+                    let val = gr_cell_get_slot(mut vm, pair) ?? return SLOT_UNDEF
+                    let desc = js_object(mut vm)
+                    lib_put(mut vm, desc, "value", val)
+                    lib_put(mut vm, desc, "writable", SLOT_TRUE)
+                    lib_put(mut vm, desc, "enumerable", SLOT_TRUE)
+                    lib_put(mut vm, desc, "configurable", SLOT_FALSE)
+                    return val_obj(desc)
+                }
+            }
+            let kid = val_as_id(key)
+            let is_sym = val_is_sym(key)
+            match obj_get_own(vm.heap, val_as_id(target), kid, is_sym) {
+                .Some(own) => {
+                    let desc = js_object(mut vm)
+                    lib_put(mut vm, desc, "value", own.val)
+                    lib_put(mut vm, desc, "writable", val_bool((own.flags & PROP_WRIT) != 0u8))
+                    lib_put(mut vm, desc, "enumerable", val_bool((own.flags & PROP_ENUM) != 0u8))
+                    lib_put(mut vm, desc, "configurable", val_bool((own.flags & PROP_FIXED) == 0u8))
+                    val_obj(desc)
+                }
+                .None => SLOT_UNDEF,
+            }
+        }
+        GR_NS_DEF_PROP => {
+            let cells = first
+            let target = bi_core_arg(args, 1)
+            let key = bi_core_arg(args, 3)
+            let given = bi_core_arg(args, 4)
+            let is_sym = val_is_sym(key)
+            let cell_opt: Option<Slot> = if is_sym { .None } else { gr_ns_get_cell(vm, cells, key) }
+            if cell_opt is .None {
+                if !is_sym { return SLOT_FALSE }
+                if val_as_id(key) == SYM_TO_STRING_TAG {
+                    let has_val = ops_in(mut vm, js_text(mut vm, "value"), given) ?? return SLOT_UNDEF
+                    if !has_val { return SLOT_TRUE }
+                    let val = js_get(mut vm, given, "value") ?? return SLOT_UNDEF
+                    return val_bool(val_is_str(val) && str_get_utf8(vm.strs, val_as_id(val)) == "Module")
+                }
+                return SLOT_FALSE
+            }
+            let .Some(pair) = cell_opt else { return SLOT_FALSE }
+            let cfg = js_get(mut vm, given, "configurable") ?? return SLOT_UNDEF
+            let enm = js_get(mut vm, given, "enumerable") ?? return SLOT_UNDEF
+            let gtr = js_get(mut vm, given, "get") ?? return SLOT_UNDEF
+            let str_p = js_get(mut vm, given, "set") ?? return SLOT_UNDEF
+            let wrt = js_get(mut vm, given, "writable") ?? return SLOT_UNDEF
+            if (val_is_bool(cfg) && val_as_bool(cfg)) || (val_is_bool(enm) && !val_as_bool(enm)) || ops_truthy(vm, gtr) || ops_truthy(vm, str_p) || (val_is_bool(wrt) && !val_as_bool(wrt)) {
+                return SLOT_FALSE
+            }
+            let has_val = ops_in(mut vm, js_text(mut vm, "value"), given) ?? return SLOT_UNDEF
+            if !has_val { return SLOT_TRUE }
+            let val = js_get(mut vm, given, "value") ?? return SLOT_UNDEF
+            let cur = gr_cell_get_slot(mut vm, pair) ?? return SLOT_UNDEF
+            val_bool(gr_same_value(val, cur))
+        }
+        GR_NS_DEL_PROP => {
+            let key = bi_core_arg(args, 2)
+            if val_is_sym(key) { return val_bool(val_as_id(key) != SYM_TO_STRING_TAG) }
+            val_bool(!gr_ns_has_key(vm, first, key))
+        }
+        GR_NS_SET => SLOT_FALSE
+        GR_NS_IS_EXT => SLOT_FALSE
+        GR_NS_PREVENT_EXT => SLOT_TRUE
+        GR_NS_GET_PROTO => SLOT_NULL
+        GR_NS_SET_PROTO => val_bool(val_is_null(bi_core_arg(args, 1)))
+        GR_GET_NAMES => match js_record(vm, this_val, CLASS_MODULE_RECORD) { .Some(at) => js_field(mut vm, at, MR_NAMES), .None => SLOT_UNDEF }
+        GR_GET_LATE => match js_record(vm, this_val, CLASS_MODULE_RECORD) { .Some(at) => js_field(mut vm, at, MR_LATE), .None => SLOT_UNDEF }
+        GR_SET_LATE => {
+            if js_record(vm, this_val, CLASS_MODULE_RECORD) is .Some(at) { js_set_field(mut vm, at, MR_LATE, first) }
+            SLOT_UNDEF
+        }
+        _ => SLOT_UNDEF,
+    }
+}
+
+priv fn lib_graph_open(mut vm: Vm) -> Slot needs { Js } {
+    gr_ensure_class(mut vm)
+    let out = js_object(mut vm)
+    lib_put_function(mut vm, out, "sourceModule", gr_data(GR_SOURCE_MODULE, 0), 7u8)
+    lib_put_function(mut vm, out, "madeModule", gr_data(GR_MADE_MODULE, 0), 3u8)
+    lib_put_function(mut vm, out, "link", gr_data(GR_LINK, 0), 1u8)
+    lib_put_function(mut vm, out, "evaluate", gr_data(GR_EVALUATE, 0), 1u8)
+    lib_put_function(mut vm, out, "namespaceOf", gr_data(GR_NAMESPACE_OF, 0), 1u8)
+    lib_put_function(mut vm, out, "dynamicImport", gr_data(GR_DYNAMIC_IMPORT, 0), 1u8)
+    val_obj(out)
+}

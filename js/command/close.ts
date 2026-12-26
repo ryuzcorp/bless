@@ -1,8 +1,21 @@
 _defineIntl();
-/// What pkg/command/main.blood calls. The files of the runtime are one function, which ends with this.
-/// Each answers with a promise, because the host then runs everything that waits for one before it goes on.
-const _entry = {
-  start: async (started: Started) => { _start(started); }, timer: async (id: number) => { _timer(id); }, settle: async () => _settle(), idle: async () => _idle(),
-  ready: async (fd: number, readable: boolean, writable: boolean) => { _ready_(fd, readable, writable); },
-  ended: async (pid: number, code: number, signal: number) => { _ended(pid, code, signal); }, signal: async (number: number) => { _signalled(number); },
+/// What pkg/command/main.blood calls.
+const _entry = __ps_lib("command/program", undefined, {
+  defineGlobals: _defineGlobals,
+  eventsHost: _eventsHost,
+  timersHost: _timerHost,
+  shared: { SharedArrayBuffer: _SharedArrayBuffer, Atomics: _Atomics },
+  ports: _ports,
+  encode: _encode,
+  decode: _decode,
+  events: _events,
+}) as {
+  start: (started: unknown) => Promise<void>;
+  timer: (id: number) => Promise<void>;
+  settle: () => Promise<boolean>;
+  idle: () => Promise<number | null>;
+  ready: (fd: number, readable: boolean, writable: boolean) => Promise<void>;
+  ended: (pid: number, code: number, signal: number) => Promise<void>;
+  signal: (number: number) => Promise<void>;
+  happened: (run: () => void) => void;
 };

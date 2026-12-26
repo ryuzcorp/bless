@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 # In dependency order: a class must come after the one it extends.
 shared=(web clone base streams form global names)
-command=(intl command/graph command/answers command/hooks command/shared command/stack command/load command/events command/start command/close)
+command=(intl command/shared command/events command/close)
 guest=(command/graph guest/start)
 
 # Blood reads all of the packages to build one of them.

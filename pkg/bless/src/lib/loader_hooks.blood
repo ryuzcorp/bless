@@ -1,0 +1,217 @@
+/// `module.registerHooks`: synchronous resolve/load hook chains following Node's customization_hooks.js.
+namespace ps
+
+// Ops 150..179 inside LIB_LOADER.
+priv const HK_REGISTER: i64 = 150
+priv const HK_DEREGISTER: i64 = 151
+priv const HK_STEP: i64 = 152
+priv const HK_RESOLVE_WITH: i64 = 153
+
+priv fn hk_data(op: i64, detail: i64) -> i64 { lib_data(LIB_LOADER, op, detail) }
+
+priv fn hk_list(mut vm: Vm, name: str) -> Slot {
+    let kept = js_kept(mut vm, name)
+    if val_is_obj(kept) { return kept }
+    let arr = js_array(mut vm, [])
+    js_keep(mut vm, name, arr)
+    arr
+}
+
+priv fn hk_has_resolve(mut vm: Vm) -> bool {
+    let arr = js_kept(mut vm, "loader resolve_hooks")
+    val_is_obj(arr) && array_len(vm, arr) > 0
+}
+
+priv fn hk_has_load(mut vm: Vm) -> bool {
+    let arr = js_kept(mut vm, "loader load_hooks")
+    val_is_obj(arr) && array_len(vm, arr) > 0
+}
+
+priv fn hk_bad_answer(mut vm: Vm, expected: str, hook: str, prop: str, value: Slot) -> Slot needs { Js } {
+    let _ = lib_fail(mut vm, "ERR_INVALID_RETURN_PROPERTY_VALUE", [
+        js_text(mut vm, expected), js_text(mut vm, hook), js_text(mut vm, prop), value,
+    ])
+    SLOT_UNDEF
+}
+
+priv fn hk_check_resolved(mut vm: Vm, answer: Slot) -> bool needs { Js } {
+    let url = js_get(mut vm, answer, "url") ?? return false
+    if !val_is_str(url) {
+        let _ = hk_bad_answer(mut vm, "a URL string", "resolve", "url", url)
+        return false
+    }
+    let fmt = js_get(mut vm, answer, "format") ?? return false
+    if ops_truthy(vm, fmt) && !val_is_str(fmt) {
+        let _ = hk_bad_answer(mut vm, "a string", "resolve", "format", fmt)
+        return false
+    }
+    let attrs = js_get(mut vm, answer, "importAttributes") ?? return false
+    if ops_truthy(vm, attrs) && (!val_is_obj(attrs) || js_is_function(vm, attrs)) {
+        let _ = hk_bad_answer(mut vm, "an object", "resolve", "importAttributes", attrs)
+        return false
+    }
+    true
+}
+
+priv fn hk_is_bytes(vm: Vm, value: Slot) -> bool {
+    if !val_is_obj(value) { return false }
+    let kind = vm_obj_kind(vm, val_as_id(value))
+    kind == KIND_STORAGE || kind == KIND_TYPED_VIEW
+}
+
+priv fn hk_check_loaded(mut vm: Vm, url: str, answer: Slot) -> bool needs { Js } {
+    let fmt = js_get(mut vm, answer, "format") ?? return false
+    let src = js_get(mut vm, answer, "source") ?? return false
+    let fmt_str = if val_is_str(fmt) { str_get_utf8(vm.strs, val_as_id(fmt)) } else { "" }
+    let is_missing = !val_is_str(src) && !hk_is_bytes(vm, src)
+    if is_missing && !url.starts_with("node:") && fmt_str != "addon" && !(fmt_str == "commonjs" && val_is_nullish(src)) {
+        let _ = hk_bad_answer(mut vm, "a string, an ArrayBuffer, or a TypedArray", "load", "source", src)
+        return false
+    }
+    if !val_is_str(fmt) && !val_is_nullish(fmt) {
+        let _ = hk_bad_answer(mut vm, "a string", "load", "format", fmt)
+        return false
+    }
+    true
+}
+
+priv fn hk_assign(mut vm: Vm, target: Slot, source: Slot) -> bool needs { Js } {
+    if !val_is_obj(source) { return true }
+    let keys = ops_own_keys_full(mut vm, val_as_id(source), false, true) ?? return false
+    for k in keys {
+        let v = js_get_key(mut vm, source, k.key, k.is_sym) ?? return false
+        if !ops_set_prop(mut vm, target, k.key, k.is_sym, v) { return false }
+    }
+    true
+}
+
+/// Runs one step of the hook chain (last registered hook runs first).
+priv fn hk_step(mut vm: Vm, is_load: bool, state: Slot, index: u64, of_slot: Slot, given: Slot) -> Option<Slot> needs { Js } {
+    let ctx = js_get(mut vm, state, "context")?
+    let last = js_get(mut vm, state, "last")?
+    let hooks = js_get(mut vm, state, "hooks")?
+    let _ = js_set(mut vm, state, "reached", val_int(index.to_i32()))
+    if val_is_obj(given) && given.raw != ctx.raw {
+        if !hk_assign(mut vm, ctx, given) { return .None }
+    }
+    let answer = if index == 0 {
+        js_call(mut vm, last, SLOT_UNDEF, [of_slot, ctx])?
+    } else {
+        let next = js_closure(mut vm, "", hk_data(HK_STEP, if is_load { 1 } else { 0 }), [state, val_int((index - 1).to_i32())], 2u8)
+        let entry = js_at(mut vm, hooks, index - 1)?
+        let hook_fn = js_get(mut vm, entry, "fn")?
+        js_call(mut vm, hook_fn, SLOT_UNDEF, [of_slot, ctx, next])?
+    }
+    let reached = val_as_num(js_get(mut vm, state, "reached")?).to_u64()
+    if index > 0 && reached == index {
+        let sc = js_get(mut vm, answer, "shortCircuit")?
+        if !ops_truthy(vm, sc) {
+            let name = if is_load { "load" } else { "resolve" }
+            let _ = hk_bad_answer(mut vm, "true", name, "shortCircuit", sc)
+            return .None
+        }
+    }
+    let ok = if is_load {
+        hk_check_loaded(mut vm, lib_text(vm, of_slot), answer)
+    } else {
+        hk_check_resolved(mut vm, answer)
+    }
+    if !ok { return .None }
+    .Some(answer)
+}
+
+priv fn hk_run(mut vm: Vm, is_load: bool, of_str: str, ctx: Slot, last: Slot) -> Option<Slot> needs { Js } {
+    let hooks = hk_list(mut vm, if is_load { "loader load_hooks" } else { "loader resolve_hooks" })
+    // Snapshot the current hook list so deregister inside a hook doesn't shift indices.
+    let copy_items: Vec<Slot> = []
+    for i in 0..array_len(vm, hooks) { copy_items.push(array_item(mut vm, hooks, i)) }
+    let copy = js_array(mut vm, copy_items)
+    let len = array_len(vm, copy)
+    let state = js_object(mut vm)
+    lib_put(mut vm, state, "context", ctx)
+    lib_put(mut vm, state, "last", last)
+    lib_put(mut vm, state, "hooks", copy)
+    lib_put(mut vm, state, "reached", val_int(len.to_i32()))
+    hk_step(mut vm, is_load, val_obj(state), len, js_text(mut vm, of_str), ctx)
+}
+
+priv fn hk_resolve_with_hooks(mut vm: Vm, spec: str, ctx: Slot, last: Slot) -> Option<Slot> needs { Js } {
+    hk_run(mut vm, false, spec, ctx, last)
+}
+
+priv fn hk_load_with_hooks(mut vm: Vm, url: str, ctx: Slot, last: Slot) -> Option<Slot> needs { Js } {
+    hk_run(mut vm, true, url, ctx, last)
+}
+
+priv fn hk_remove(mut vm: Vm, list_name: str, entry: Slot) {
+    if !val_is_obj(entry) { return }
+    let arr = hk_list(mut vm, list_name)
+    let at = vm.heap.objs[val_as_id(arr)].payload.to_u64()
+    for i in 0..vm.heap.arrays[at].len() {
+        if vm.heap.arrays[at][i].raw == entry.raw {
+            let _ = (try vm.heap.arrays[at].remove(i)).ok()
+            return
+        }
+    }
+}
+
+priv fn hk_register(mut vm: Vm, hooks: Slot) -> Option<Slot> needs { Js } {
+    let resolve = js_get(mut vm, hooks, "resolve")?
+    let load = js_get(mut vm, hooks, "load")?
+    if ops_truthy(vm, resolve) {
+        let _ = error_check(mut vm, "validateFunction", [resolve, js_text(mut vm, "hooks.resolve")])
+        if vm.has_exception || vm.has_fatal { return .None }
+    }
+    if ops_truthy(vm, load) {
+        let _ = error_check(mut vm, "validateFunction", [load, js_text(mut vm, "hooks.load")])
+        if vm.has_exception || vm.has_fatal { return .None }
+    }
+    // Wrap each registration in a distinct object so the same fn can be registered twice.
+    let res_entry = SLOT_UNDEF
+    let load_entry = SLOT_UNDEF
+    if ops_truthy(vm, resolve) {
+        let e = js_object(mut vm)
+        lib_put(mut vm, e, "fn", resolve)
+        res_entry = val_obj(e)
+        array_push(mut vm, hk_list(mut vm, "loader resolve_hooks"), res_entry)
+    }
+    if ops_truthy(vm, load) {
+        let e = js_object(mut vm)
+        lib_put(mut vm, e, "fn", load)
+        load_entry = val_obj(e)
+        array_push(mut vm, hk_list(mut vm, "loader load_hooks"), load_entry)
+    }
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "resolve", resolve)
+    lib_put(mut vm, out, "load", load)
+    lib_put(mut vm, out, "deregister", js_closure(mut vm, "deregister", hk_data(HK_DEREGISTER, 0), [res_entry, load_entry], 0u8))
+    vm.heap.objs[out].flags |= OBJ_FROZEN
+    .Some(val_obj(out))
+}
+
+priv fn lib_loader_hooks(mut vm: Vm, op: i64, detail: i64, _this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    match op {
+        HK_REGISTER => hk_register(mut vm, first) ?? SLOT_UNDEF
+        HK_DEREGISTER => {
+            hk_remove(mut vm, "loader resolve_hooks", first)
+            hk_remove(mut vm, "loader load_hooks", bi_core_arg(args, 1))
+            SLOT_UNDEF
+        }
+        HK_STEP => {
+            let idx = val_as_num(bi_core_arg(args, 1)).to_u64()
+            hk_step(mut vm, detail == 1, first, idx, bi_core_arg(args, 2), bi_core_arg(args, 3)) ?? SLOT_UNDEF
+        }
+        HK_RESOLVE_WITH => hk_resolve_with_hooks(mut vm, lib_text(vm, first), bi_core_arg(args, 1), bi_core_arg(args, 2)) ?? SLOT_UNDEF
+        _ => SLOT_UNDEF,
+    }
+}
+
+priv fn lib_hooks_open(mut vm: Vm) -> Slot needs { Js } {
+    let out = js_object(mut vm)
+    lib_put_function(mut vm, out, "registerHooks", hk_data(HK_REGISTER, 0), 1u8)
+    lib_put_function(mut vm, out, "resolveWithHooks", hk_data(HK_RESOLVE_WITH, 0), 3u8)
+    lib_put(mut vm, out, "resolveHooks", hk_list(mut vm, "loader resolve_hooks"))
+    lib_put(mut vm, out, "loadHooks", hk_list(mut vm, "loader load_hooks"))
+    val_obj(out)
+}

@@ -1,0 +1,121 @@
+/// Unit tests for the Blood module loader, CJS export scanner, ESM graph, and customization hooks.
+namespace ps
+
+test "loader: cjs export scanner matches cjs-module-lexer patterns" {
+    let src = """
+#!/usr/bin/env node
+// exports.commented = 1
+/* module.exports = { blocked: 1 } */
+const s = "exports.inStr = 1";
+const t = `exports.inTpl = 1 $${"{"} /* exports.inExpr = 1 */ 1 }`;
+const r = /exports.inRe = 1/;
+const obj = { exports: {} };
+obj.exports.notModule = 1;
+exports.a = 1;
+exports["b"] = 2;
+exports['c'] = exports.d = 3;
+exports.eq == 1;
+exports.__esModule = true;
+exports.default = 0;
+module.exports.e = 4;
+module.exports = {
+  f,
+  g: () => 1,
+  "h": 2,
+  get i() { return 3; },
+  async j() {},
+  *k() {},
+  ...require('./spread'),
+};
+Object.defineProperty(exports, "l", { value: 1 });
+Object.defineProperty(exports, "m", { enumerable: true, get() { return local; } });
+Object.defineProperty(exports, "n", { enumerable: !0, get: function() { return a.b; } });
+Object.defineProperty(exports, "sideEffect", { enumerable: true, get() { side(); return a; } });
+__export(require("./r1"));
+__exportStar(require("./r2"));
+Object.assign(exports, require("./r3"));
+const u = "héllo exports.afterUtf8 = 1";
+exports.afterUtf8Real = 9;
+"""
+    let scan = cjs_scan_exports(src)
+    let expected = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "afterUtf8Real"]
+    assert scan.exports.len() == expected.len()
+    for name in expected {
+        let found = false
+        for got in scan.exports { if got == name { found = true } }
+        assert found
+    }
+    let expected_re = ["./spread", "./r1", "./r2", "./r3"]
+    assert scan.reexports.len() == expected_re.len()
+    for spec in expected_re {
+        let found = false
+        for got in scan.reexports { if got == spec { found = true } }
+        assert found
+    }
+}
+
+test "loader: looksLikeModule and UTF-16 column extraction" {
+    assert ldr_looks_like_module("import x from './a.js';")
+    assert ldr_looks_like_module("export const y = 1;")
+    assert ldr_looks_like_module("const u = import.meta.url;")
+    assert ldr_looks_like_module("const z = await foo();")
+    assert ldr_looks_like_module("for await (const x of y) {}")
+    assert !ldr_looks_like_module("const m = import('./a.js');")
+    assert !ldr_looks_like_module("module.exports = { a: 1 };")
+    assert !ldr_looks_like_module("const café = 'ärg'; exports.x = 1;")
+    assert ldr_looks_like_module("const café = 'ärg';\nexport const x = 1;")
+
+    let stack = "Error: x\n    at f (node:internal/foo:1:1)\n    at <anonymous> (/a/b.mjs:2:5)"
+    let .Some((file, ln, col)) = ldr_first_user_frame(stack) else { assert false; return }
+    assert file == "/a/b.mjs"
+    assert ln == 2
+    assert col == 5
+
+    let line = "e); ässört.ok(''); ässört(null);"
+    assert ldr_extract_expr(line, 4) == "ässört.ok('')"
+}
+
+test "loader: graph namespace proxy traps and hooks validation" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt = rt_new()
+        rt_allow_units(mut rt)
+        let out = rt_eval(mut rt, """
+const g = __ps_lib("command/graph");
+const h = __ps_lib("command/hooks");
+const recs = new Map();
+const find = (from) => (spec) => {
+  if (recs.has(spec)) return recs.get(spec);
+  throw new Error("missing " + spec);
+};
+const a = g.sourceModule("a", "export let n = 1; export const inc = () => { n++; }; export const v = NaN;", "a", {}, undefined, find("a"), (r) => recs.set("a", r));
+const b = g.sourceModule("b", "import { n, inc } from 'a'; export const val = () => n; export { inc };", "b", {}, undefined, find("b"), (r) => recs.set("b", r));
+g.link(b);
+g.evaluate(b);
+const ns = g.namespaceOf(a);
+const out = [
+  Object.prototype.toString.call(ns),
+  Object.keys(ns).join(","),
+  ns.n,
+  Object.isExtensible(ns),
+  Object.getPrototypeOf(ns),
+  Reflect.set(ns, "n", 9),
+  Reflect.deleteProperty(ns, "n"),
+  Reflect.defineProperty(ns, "v", { value: NaN, writable: true, enumerable: true, configurable: false }),
+  Reflect.defineProperty(ns, "extra", { value: 1 }),
+];
+ns.inc();
+out.push(g.namespaceOf(b).val());
+const fn = (s, c, next) => next(s, c);
+const r1 = h.registerHooks({ resolve: fn });
+const r2 = h.registerHooks({ resolve: fn });
+out.push(h.resolveHooks.length);
+r1.deregister();
+out.push(h.resolveHooks.length);
+r2.deregister();
+out.push(h.resolveHooks.length);
+return JSON.stringify(out);
+""")
+        assert out.ok
+        assert out.value_json == "\"[\\\"[object Module]\\\",\\\"inc,n,v\\\",1,false,null,false,false,true,false,2,2,1,0]\""
+    }
+}

@@ -1,0 +1,48 @@
+/// Unit tests for command startup helpers, stack traces, and `internal/nub` checks.
+namespace ps
+
+test "program: option word splitting and ignored flags" {
+    let words = prg_words_of("--conditions \"my cond\" -r \"a\\\"b\" --no-warnings")
+    assert words.len() == 5
+    assert words[0] == "--conditions"
+    assert words[1] == "my cond"
+    assert words[2] == "-r"
+    assert words[3] == "a\"b"
+    assert words[4] == "--no-warnings"
+    assert prg_is_ignored_flag("--experimental-strip-types")
+    assert prg_is_ignored_flag("--enable-source-maps")
+    assert !prg_is_ignored_flag("--unknown-flag")
+}
+
+test "program: stack line parsing and nub detection helpers" {
+    let .Some((n1, f1, l1, c1)) = prg_parse_site("    at foo (/a/b.js:12:3)") else { assert false; return }
+    assert n1 == "foo" && f1 == "/a/b.js" && l1 == 12 && c1 == 3
+    let .Some((n2, f2, l2, c2)) = prg_parse_site("    at /a/b.js:4:5") else { assert false; return }
+    assert n2 == "" && f2 == "/a/b.js" && l2 == 4 && c2 == 5
+    assert prg_parse_site("Error: boom") is .None
+
+    assert nub_has_decorators("  @dec\nclass A {}")
+    assert !nub_has_decorators("const mail = 'a@b';")
+    assert nub_blocks_commonjs("const u = import.meta.url;")
+    assert nub_blocks_commonjs("const x = await f();")
+    assert !nub_blocks_commonjs("const café = 1; export const x = 2;")
+}
+
+test "program: Error.prepareStackTrace hook and stackTraceLimit" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt = rt_new()
+        rt_allow_units(mut rt)
+        let out = rt_eval(mut rt, """
+__ps_lib("command/program", undefined, {
+  defineGlobals() {}, eventsHost: {}, timersHost: {},
+  shared: {}, ports: {}, encode() {}, decode() {}, events: {},
+});
+const limit = Error.stackTraceLimit;
+Error.prepareStackTrace = (err, sites) => sites.map((s) => ({ fn: s.getFunctionName(), line: s.getLineNumber(), top: s.isToplevel() }));
+const err = __ps_compile("new Error('x')", "/a/b.js", 0)[0]();
+return JSON.stringify([limit, Array.isArray(err.stack), err.stack.length > 0 && err.stack[0].line === 1]);
+""")
+        assert out.ok
+        assert out.value_json == "\"[10,true,true]\""
+    }
+}
