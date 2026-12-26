@@ -27,4 +27,6 @@ if [[ -n ${TRAIN:-} ]]; then "$TRAIN" "$work/counting"; else
 fi
 unset LLVM_PROFILE_FILE
 find "$work/counts" -name '*.profraw' -size +0 -exec llvm-profdata merge -o "$work/profile" {} +
+# For another target than its own, clang may not find what it takes from GCC.
+[[ ${#target[@]} -eq 0 ]] || export CCC_OVERRIDE_OPTIONS="# ^--gcc-install-dir=$(dirname "$(gcc -print-libgcc-file-name)")"
 blood build "$entry" --lto thin --pgo "use=$work/profile" -o "$out" "${target[@]}"
