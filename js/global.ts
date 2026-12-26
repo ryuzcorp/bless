@@ -3,4 +3,4 @@ const { copyKey: _copyKey } = __ps_lib("crypto", undefined, { crypto: __bless_cr
 
 const _navigator = { userAgent: "Cloudflare-Workers", language: "en", languages: ["en"], hardwareConcurrency: 1, platform: "" };
 
-_defineGlobals({ reportError });
+_defineGlobals({ SubtleCrypto, reportError });
