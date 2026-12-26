@@ -321,7 +321,8 @@ test "resumable host call, tail call to import, and fuel exhaustion" {
         .OutOfFuel => {},
         _ => assert_msg(false, "expected OutOfFuel"),
     }
-    let more_fuel: u64 = 100
+    // Ten instructions per iteration and five to leave the loop and return.
+    let more_fuel: u64 = 25 * 10 + 5 - 10
     match r3.go(m, mut s, mut more_fuel) {
         .Done(vals) => assert(vals.len() == 1 && vals[0] == 0),
         _ => assert_msg(false, "expected Done(0)"),
@@ -329,7 +330,7 @@ test "resumable host call, tail call to import, and fuel exhaustion" {
 
     // Deep tail recursion (25,000 calls, above MAX_CALL_DEPTH=20_000).
     let r4 = Run.start(m, 4, [25_000, 0]) catch { CallError { why } => { assert_msg(false, why); return } }
-    let big_fuel: u64 = 100_000
+    let big_fuel: u64 = 25_000 * 12 + 6
     match r4.go(m, mut s, mut big_fuel) {
         .Done(vals) => assert(vals.len() == 1 && vals[0] == 25_000),
         _ => assert_msg(false, "expected Done(25000)"),
@@ -470,3 +471,109 @@ test "a jump back costs as much as the code that it repeats" {
     assert_msg(run.go(m, mut s, mut fuel) is .OutOfFuel, "out of fuel")
     assert_msg(s.globals[0] > 0 && s.globals[0] < 200 * steps, "ran ${s.globals[0]} steps")
 }
+
+/// One function with the given body and a page of memory. Part of the
+/// instruction stream is built by hand so the compiler sees the copies.
+priv fn example(params: Vec<u8>, results: Vec<u8>, body: Vec<u8>) -> Module fails { Invalid } {
+    let ty: Vec<u8> = [1, 0x60, params.len().to_u8()]
+    for p in params { ty.push(p) }
+    ty.push(results.len().to_u8())
+    for r in results { ty.push(r) }
+    let code: Vec<u8> = [1]
+    push_leb_u32(mut code, body.len().to_u32() + 2)
+    code.push(0)
+    for b in body { code.push(b) }
+    code.push(0x0b)
+    parse(make_module([(1u8, ty), (3u8, [1, 0]), (5u8, [1, 0, 1]), (10u8, code)]).view_of())?
+}
+
+test "local copies survive a swap and a tee over a saved value" {
+    let m = example([0x7f, 0x7f], [0x7f, 0x7f, 0x7f], [
+        0x20,0, 0x20,1, 0x21,0, 0x21,1,
+        0x20,0, 0x20,1, 0x41,1, 0x6a, 0x22,0, 0x20,1,
+    ])?
+    let s = instantiate(m, 1, [], [], [], .None, 2, 0)?
+    assert(run_to_done(m, mut s, 0, [8, 14]) is .Done(v) && v[0] == 14 && v[1] == 9 && v[2] == 8)
+}
+
+test "a span cannot move a fault ahead of a store or an arithmetic trap" {
+    let faults: Vec<Vec<u8>> = [[0x20,0, 0x28,2,4, 0x1a], [0x20,0, 0x41,7, 0x36,2,4]]
+    for fault in faults {
+        let body: Vec<u8> = [0x20,0, 0x41,42, 0x36,2,0]
+        for b in fault { body.push(b) }
+        body.append_move([0x20,0, 0x41,9, 0x36,2,0])
+        let m = example([0x7f], [], body)?
+        let s = instantiate(m, 1, [], [], [], .None, 2, 0)?
+        assert_trap_eq(m, mut s, 0, [65532], MEM_OOB)
+        assert(std.bytes.load_u32_le(s.memory.view_of(), 65532) == 42)
+    }
+    let m = example([0x7f], [], [
+        0x20,0, 0x28,2,0, 0x41,0, 0x6e, 0x1a,
+        0x20,0, 0x28,2,4, 0x1a,
+    ])?
+    let s = instantiate(m, 1, [], [], [], .None, 2, 0)?
+    assert_trap_eq(m, mut s, 0, [65532], "divide by zero")
+}
+
+test "a changed base and memory.grow both end a span" {
+    let m = example([0x7f], [0x7f], [
+        0x20,0, 0x28,2,0, 0x1a, 0x41,1, 0x40,0, 0x1a,
+        0x20,0, 0x41,4, 0x6a, 0x21,0,
+        0x20,0, 0x41,55, 0x36,2,0, 0x20,0, 0x28,2,0,
+    ])?
+    let s = instantiate(m, 1, [], [], [], .None, 2, 0)?
+    assert(run_to_done(m, mut s, 0, [65532]) is .Done(v) && v[0] == 55)
+    assert(s.memory.len() == 131072 && s.memory[65536] == 55 && s.memory[65532] == 0)
+    let change = example([0x7f], [0x7f], [0x20,0, 0x28,2,0, 0x1a, 0x41,0x7f, 0x22,0, 0x28,2,1])?
+    assert_trap_eq(change, mut s, 0, [0], MEM_OOB)
+}
+
+test "br_table moves two loop arguments down over an unwanted slot" {
+    // All three constructs take and return a pair. The table chooses a
+    // back edge once, then leaves the block. The if consumes its parameters.
+    let m = example([0x7f, 0x7f], [0x7f, 0x7f], [
+        0x20,0, 0x20,1, 0x02,0, 0x03,0,
+        0x21,1, 0x21,0, 0x41,42,
+        0x20,0, 0x41,1, 0x6a, 0x20,1, 0x41,2, 0x6a,
+        0x20,0, 0x0e,1,0,1, 0x0b, 0x0b,
+        0x20,0, 0x04,0, 0x41,3, 0x6a, 0x05, 0x41,7, 0x6a, 0x0b,
+    ])?
+    let s = instantiate(m, 1, [], [], [], .None, 1, 0)?
+    assert(run_to_done(m, mut s, 0, [0, 10]) is .Done(v) && v[0] == 2 && v[1] == 17)
+}
+
+test "a parked import keeps the saved externref across a second invocation" {
+    // f1 saves its argument, clears the local and calls the host. f2 grows memory.
+    let m = parse(make_module([
+        (1u8, [3, 0x60,0,0, 0x60,1,0x6f,1,0x6f, 0x60,0,1,0x7f]),
+        (2u8, [1, 1,101, 1,102, 0,0]),
+        (3u8, [2,1,2]), (5u8, [1,0,1]),
+        (10u8, [2, 10,0, 0x20,0, 0xd0,0x6f, 0x21,0, 0x10,0, 0x0b,
+                    6,0, 0x41,1, 0x40,0, 0x0b]),
+    ]).view_of())?
+    let s = instantiate(m, 1, [], [], [], .None, 2, 0)?
+    let run = Run.start(m, 1, [12345])?
+    let fuel: u64 = 20
+    assert(run.go(m, mut s, mut fuel) is .Call { import: 0, args: _ })
+    assert(run.active_stack().len() == 2 && run.active_stack()[0] == REF_NULL && run.active_stack()[1] == 12345)
+    assert(run_to_done(m, mut s, 2, []) is .Done(g) && g[0] == 1)
+    run.resume([])?
+    assert(run.go(m, mut s, mut fuel) is .Done(v) && v[0] == 12345)
+    assert(s.memory.len() == 131072)
+}
+
+test "loop headers charge the original instructions exactly even with one unit refills" {
+    // loop { local 0 += 1; br 0 }. Five instructions including the branch.
+    let m = example([0x7f], [], [0x03,0x40, 0x20,0, 0x41,1, 0x6a, 0x21,0, 0x0c,0, 0x0b])?
+    let s = instantiate(m, 1, [], [], [], .None, 1, 0)?
+    let run = Run.start(m, 0, [0])?
+    for i in 1..26u64 {
+        let fuel: u64 = 1
+        assert(run.go(m, mut s, mut fuel) is .OutOfFuel)
+        assert(fuel == 0 && run.active_stack()[0] == i / 5)
+    }
+    run.reset_start(m, 0, [99])?
+    let fuel: u64 = 4
+    assert(run.go(m, mut s, mut fuel) is .OutOfFuel && run.active_stack()[0] == 99)
+}
+

@@ -1,0 +1,352 @@
+/// Registers 0..locals are the locals. Above them each operand has one home,
+/// the slot it has at a join. Only the copies still owed need a name here.
+namespace wasm
+
+@derive(Copy)
+priv struct Alias { home: u32, local: u32 }
+
+priv fn source(mut aliases: Vec<Alias>, home: u32) -> u32 {
+    if !aliases.is_empty() && aliases[aliases.len() - 1].home == home {
+        let a = aliases.pop() ?? Alias { home, local: home }
+        return a.local
+    }
+    home
+}
+
+priv fn spill(mut aliases: Vec<Alias>, mut out: Vec<Inst>) {
+    for a in aliases { out.push(Inst { op: OP_MOVE, aux: a.home, imm: a.local.to_u64() }) }
+    aliases.clear()
+}
+
+/// A saved local.get must still see the old value after a write to its local.
+priv fn preserve(mut aliases: Vec<Alias>, dst: u32, mut out: Vec<Inst>) {
+    for i in 0..aliases.len() {
+        if aliases[i].local == dst {
+            spill(mut aliases, mut out)
+            return
+        }
+    }
+}
+
+priv fn pair(x: u32, y: u32) -> u64 { x.to_u64() | (y.to_u64() << 32) }
+
+priv fn binary(op: u32) -> bool {
+    (op >= OP_I32_EQ && op <= OP_I32_GE_U) || (op >= OP_I64_EQ && op <= OP_F64_GE) ||
+    (op >= OP_I32_ADD && op <= OP_I32_ROTR) || (op >= OP_I64_ADD && op <= OP_I64_ROTR) ||
+    (op >= OP_F32_ADD && op <= OP_F32_COPYSIGN) || (op >= OP_F64_ADD && op <= OP_F64_COPYSIGN)
+}
+
+priv fn immediate(op: u32) -> u32 {
+    match op {
+        OP_I32_ADD => OP_I32_ADD_IMM,
+        OP_I32_SUB => OP_I32_SUB_IMM,
+        OP_I32_MUL => OP_I32_MUL_IMM,
+        OP_I32_AND => OP_I32_AND_IMM,
+        OP_I32_OR => OP_I32_OR_IMM,
+        OP_I32_XOR => OP_I32_XOR_IMM,
+        OP_I32_SHL => OP_I32_SHL_IMM,
+        OP_I32_SHR_S => OP_I32_SHR_S_IMM,
+        OP_I32_SHR_U => OP_I32_SHR_U_IMM,
+        OP_I32_ROTL => OP_I32_ROTL_IMM,
+        OP_I32_ROTR => OP_I32_ROTR_IMM,
+        OP_I32_EQ => OP_I32_EQ_IMM,
+        OP_I32_NE => OP_I32_NE_IMM,
+        OP_I32_LT_U => OP_I32_LT_U_IMM,
+        OP_I32_LT_S => OP_I32_LT_S_IMM,
+        OP_I32_GE_U => OP_I32_GE_U_IMM,
+        OP_I32_GE_S => OP_I32_GE_S_IMM,
+        OP_I64_ADD => OP_I64_ADD_IMM,
+        OP_I64_SUB => OP_I64_SUB_IMM,
+        OP_I64_MUL => OP_I64_MUL_IMM,
+        OP_I64_AND => OP_I64_AND_IMM,
+        OP_I64_OR => OP_I64_OR_IMM,
+        OP_I64_XOR => OP_I64_XOR_IMM,
+        OP_I64_SHL => OP_I64_SHL_IMM,
+        OP_I64_SHR_S => OP_I64_SHR_S_IMM,
+        OP_I64_SHR_U => OP_I64_SHR_U_IMM,
+        OP_I64_ROTL => OP_I64_ROTL_IMM,
+        OP_I64_ROTR => OP_I64_ROTR_IMM,
+        _ => OP_NOP,
+    }
+}
+
+priv fn width(op: u32) -> u64 {
+    match op {
+        OP_I64_LOAD | OP_F64_LOAD | OP_I64_STORE | OP_F64_STORE => 8,
+        OP_I32_LOAD | OP_F32_LOAD | OP_I64_LOAD32_S | OP_I64_LOAD32_U |
+        OP_I32_STORE | OP_F32_STORE | OP_I64_STORE32 => 4,
+        OP_I32_LOAD16_S | OP_I32_LOAD16_U | OP_I64_LOAD16_S | OP_I64_LOAD16_U |
+        OP_I32_STORE16 | OP_I64_STORE16 => 2,
+        _ => 1,
+    }
+}
+
+priv fn direct(op: u32) -> bool {
+    op == OP_BR_KEEP0 || op == OP_BR_KEEP1 || op == OP_BR_IF_KEEP0 || op == OP_BR_IF_KEEP1 ||
+    op == OP_JZ || op == OP_DEC_BR || op == OP_GE_U_BR || op == OP_GE_S_BR
+}
+
+/// Each branch lands on a charge, even a jump to itself. Long straight runs
+/// also stop every 128 instructions. That bounds the alias list and the work
+/// before the next deadline check independently of the size of the function.
+priv fn compile_func(
+    src: [Inst], heights: [u32], fc: FuncCode, imports: u32, first_target: u64,
+    mut targets: Vec<BrTarget>, mut out: Vec<Inst>,
+) {
+    let n = src.len()
+    let start = out.len()
+    let labels: Vec<u32> = Vec.filled(n + 1, 0)
+    for i in first_target..targets.len() { labels[targets[i].pc.to_u64()] = 1 }
+    for i in 0..n {
+        let ins = src[i]
+        if direct(ins.op) { labels[ins.imm] = 1 }
+        if ins.op <= OP_RETURN_CALL_INDIRECT { labels[i + 1] = 1 }
+    }
+    let aliases: Vec<Alias> = []
+    let at: u64 = 0
+    while at < n {
+        let end = at + 1
+        while end < n && end - at < 128 && labels[end] == 0 { end += 1 }
+        labels[at] = out.len().to_u32()
+        out.push(Inst { op: OP_BLOCK, aux: (end - at).to_u32(), imm: heights[at].to_u64() })
+        lower_block(src, heights, at, end, fc, imports, mut aliases, mut out)
+        at = end
+    }
+    labels[n] = out.len().to_u32()
+    for i in first_target..targets.len() { targets[i].pc = labels[targets[i].pc.to_u64()] }
+    for i in start..out.len() {
+        if direct(out[i].op) {
+            let old = out[i].imm
+            out[i].imm = pair(labels[old & 0xffff_ffff], (old >> 32).to_u32())
+        }
+    }
+}
+
+priv fn lower_block(
+    src: [Inst], heights: [u32], start: u64, end: u64, fc: FuncCode, imports: u32,
+    mut aliases: Vec<Alias>, mut out: Vec<Inst>,
+) {
+    let span: u64 = 0
+    let i = start
+    while i < end {
+        let ins = src[i]
+        let op = ins.op
+        let top = heights[i]
+        i += 1
+        if op == OP_LOCAL_GET {
+            aliases.push(Alias { home: top, local: ins.aux })
+            continue
+        }
+        if op == OP_DROP {
+            let _ = source(mut aliases, top - 1)
+            continue
+        }
+        if op == OP_BR_IF_KEEP0 || (op == OP_I32_EQZ && i < end && src[i].op == OP_BR_IF_KEEP0) {
+            let cond = source(mut aliases, top - 1)
+            spill(mut aliases, mut out)
+            if op == OP_I32_EQZ {
+                let last = out[out.len() - 1]
+                if cond == top - 1 && last.aux == cond && (last.op == OP_I32_LT_U_IMM || last.op == OP_I32_LT_S_IMM) {
+                    let branch = if last.op == OP_I32_LT_U_IMM { OP_GE_U_BR } else { OP_GE_S_BR }
+                    out[out.len() - 1] = Inst { op: branch, aux: last.imm.to_u32(), imm: pair(src[i].imm.to_u32(), (last.imm >> 32).to_u32()) }
+                } else {
+                    out.push(Inst { op: OP_JZ, aux: cond, imm: src[i].imm })
+                }
+                i += 1
+            } else {
+                out.push(Inst { op, aux: cond, imm: ins.imm })
+            }
+            continue
+        }
+        if op == OP_RETURN {
+            let base = top - fc.results
+            let first = if fc.results == 1 { source(mut aliases, base) } else { base }
+            spill(mut aliases, mut out)
+            out.push(Inst { op, aux: first, imm: pair(top, fc.results) })
+            continue
+        }
+        // Calls share their argument slots with the callee. At every suspension
+        // point the whole live prefix is in place, including references below them.
+        if op <= OP_RETURN_CALL_INDIRECT || op == OP_SIMD ||
+           (op >= OP_TABLE_GET && op <= OP_TABLE_FILL) || (op >= OP_MEMORY_GROW && op <= OP_MEMORY_FILL) {
+            spill(mut aliases, mut out)
+            span = 0
+            if op == OP_CALL && ins.imm >= imports.to_u64() {
+                out.push(Inst { op: OP_DEFINED, aux: top, imm: ins.imm - imports.to_u64() })
+            } else {
+                out.push(Inst { op, aux: ins.aux, imm: pair(ins.imm.to_u32(), top) })
+            }
+            continue
+        }
+        if op == OP_GLOBAL_SET {
+            out.push(Inst { op, aux: ins.aux, imm: source(mut aliases, top - 1).to_u64() })
+            span = 0
+            continue
+        }
+        let home = top
+        let emit = op
+        let args = ins.imm
+        if op == OP_LOCAL_SET || op == OP_LOCAL_TEE {
+            home -= 1
+            args = source(mut aliases, home).to_u64()
+            emit = OP_MOVE
+        } else if op == OP_SELECT {
+            home -= 3
+            // A live frame has at most 2^18 slots.
+            let cond = source(mut aliases, top - 1)
+            let rhs = source(mut aliases, top - 2)
+            let lhs = source(mut aliases, home)
+            args = lhs.to_u64() | (rhs.to_u64() << 21) | (cond.to_u64() << 42)
+        } else if op == OP_GLOBAL_GET {
+            args = ins.aux.to_u64()
+        } else if op >= OP_I32_LOAD && op <= OP_I64_STORE32 {
+            let store = op >= OP_I32_STORE
+            let value = if store { source(mut aliases, top - 1) } else { 0u32 }
+            home -= if store { 2u32 } else { 1u32 }
+            let base = source(mut aliases, home)
+            let limit = ins.aux.to_u64() + width(op)
+            // Widen a guard only across reads and non-trapping computation.
+            // A store may use the guard, but nothing after it may widen it.
+            if span == 0 || out[span].aux != base {
+                span = out.len()
+                out.push(Inst { op: OP_SPAN, aux: base, imm: limit })
+            } else if limit > out[span].imm {
+                out[span].imm = limit
+            }
+            args = ins.aux.to_u64()
+            if store {
+                out.push(Inst { op, aux: value, imm: args })
+                span = 0
+                continue
+            }
+            if base >= fc.params + fc.non_param_locals { span = 0 }
+        } else if op >= OP_I32_CONST && op <= OP_F64_CONST {
+            if i < end && ins.imm <= 0xffff_ffff && immediate(src[i].op) != OP_NOP {
+                home -= 1
+                let lhs = source(mut aliases, home)
+                emit = immediate(src[i].op)
+                args = pair(lhs, ins.imm.to_u32())
+                i += 1
+            }
+        } else if binary(op) {
+            home -= 2
+            let rhs = source(mut aliases, top - 1)
+            args = pair(source(mut aliases, home), rhs)
+            if (op >= OP_I32_DIV_S && op <= OP_I32_REM_U) || (op >= OP_I64_DIV_S && op <= OP_I64_REM_U) { span = 0 }
+        } else if op == OP_REF_IS_NULL || (op >= OP_I32_EQZ && op <= OP_I64_TRUNC_SAT_F64_U) {
+            home -= 1
+            args = source(mut aliases, home).to_u64()
+            if (op >= OP_I32_TRUNC_F32_S && op <= OP_I32_TRUNC_F64_U) ||
+               (op >= OP_I64_TRUNC_F32_S && op <= OP_I64_TRUNC_F64_U) { span = 0 }
+        }
+
+        let dst = home
+        let tee = false
+        if emit == OP_MOVE {
+            dst = ins.aux
+            tee = op == OP_LOCAL_TEE
+        } else if i < end && (src[i].op == OP_LOCAL_SET || src[i].op == OP_LOCAL_TEE) {
+            dst = src[i].aux
+            tee = src[i].op == OP_LOCAL_TEE
+            i += 1
+        }
+        if dst != home {
+            preserve(mut aliases, dst, mut out)
+            if span != 0 && out[span].aux == dst { span = 0 }
+            if tee {
+                if emit == OP_I32_SUB_IMM && args == pair(dst, 1) && i < end && src[i].op == OP_BR_IF_KEEP0 {
+                    spill(mut aliases, mut out)
+                    out.push(Inst { op: OP_DEC_BR, aux: dst, imm: src[i].imm })
+                    i += 1
+                    continue
+                }
+                aliases.push(Alias { home, local: dst })
+            }
+        }
+        if emit != OP_MOVE || args != dst.to_u64() {
+            let result = Inst { op: emit, aux: dst, imm: args }
+            if !combine(mut out, result, home, fc.params + fc.non_param_locals) { out.push(result) }
+        }
+    }
+    spill(mut aliases, mut out)
+}
+
+/// Two adjacent producers can disappear when their results are temporaries
+/// consumed here. No jump can enter the middle of a block.
+priv fn combine(mut out: Vec<Inst>, ins: Inst, home: u32, locals: u32) -> bool {
+    let n = out.len()
+    let last = out[n - 1]
+    let op = ins.op
+    if op == OP_SELECT && n >= 3 && last.op == OP_I32_AND_IMM && last.aux == home + 2 {
+        let yes = out[n - 3]
+        let no = out[n - 2]
+        let mask = last.imm >> 32
+        if yes.op == OP_I32_CONST && no.op == OP_I32_CONST && no.imm == 0 &&
+           yes.aux == home && no.aux == home + 1 && mask <= 0xff &&
+           ins.imm == (home.to_u64() | ((home.to_u64() + 1) << 21) | ((home.to_u64() + 2) << 42)) {
+            let reg = last.imm & 0xffff_ffff
+            if reg < locals && reg < 0x100_0000 {
+                out.truncate(n - 3)
+                out.push(Inst { op: OP_MASK, aux: ins.aux, imm: reg | (mask << 24) | (yes.imm << 32) })
+                return true
+            }
+        }
+    }
+    if last.aux != home + 1 || ins.imm >> 32 != last.aux.to_u64() { return false }
+    if op == OP_I32_ADD || op == OP_I32_XOR {
+        let load = match last.op {
+            OP_I32_LOAD => if op == OP_I32_ADD { OP_ADD32 } else { OP_XOR32 },
+            OP_I32_LOAD16_U => if op == OP_I32_ADD { OP_ADD16 } else { OP_XOR16 },
+            OP_I32_LOAD8_U => if op == OP_I32_ADD { OP_ADD8 } else { OP_XOR8 },
+            _ => OP_NOP,
+        }
+        if load != OP_NOP {
+            out[n - 1] = Inst { op: load, aux: ins.aux, imm: pair(ins.imm.to_u32(), last.imm.to_u32()) }
+            return true
+        }
+    }
+    if n < 2 || ins.imm.to_u32() != home { return false }
+    let prev = out[n - 2]
+    if prev.aux != home || prev.op != last.op || ((prev.imm | last.imm) & 0xffff_0000_ffff_0000) != 0 { return false }
+    let dot = match op {
+        OP_F64_ADD => if prev.op == OP_F64_MUL { OP_DOT64 } else { OP_NOP },
+        OP_F64_SUB => if prev.op == OP_F64_MUL { OP_DIFF64 } else { OP_NOP },
+        OP_F32_ADD => if prev.op == OP_F32_MUL { OP_DOT32 } else { OP_NOP },
+        OP_F32_SUB => if prev.op == OP_F32_MUL { OP_DIFF32 } else { OP_NOP },
+        _ => OP_NOP,
+    }
+    if dot == OP_NOP { return false }
+    out.truncate(n - 2)
+    out.push(Inst { op: dot, aux: ins.aux, imm: prev.imm | (last.imm << 16) })
+    true
+}
+
+/// Resolve forward calls once all functions have addresses. Where the callee
+/// has no locals to clear, the arguments themselves are the whole frame.
+priv fn link_calls(funcs: [FuncCode], mut code: Vec<Inst>) {
+    let block: u64 = 0
+    for i in 0..code.len() {
+        let ins = code[i]
+        if ins.op == OP_BLOCK { block = i }
+        if ins.op != OP_DEFINED { continue }
+        let fc = funcs[ins.imm]
+        if fc.non_param_locals != 0 { continue }
+        let base = ins.aux - fc.params
+        let needed = ins.aux + fc.max_operands + 1
+        let entry = fc.code_start.to_u64()
+        // A pure binary leaf needs neither a copy nor a frame. Keep the
+        // depth and stack checks, and include its weight in the caller's.
+        if fc.params == 2 && fc.results == 1 && fc.code_len == 3 &&
+           code[entry + 1].imm == pair(0, 1) && code[entry + 1].aux == 2 &&
+           code[entry + 2].op == OP_RETURN && code[entry + 2].aux == 2 {
+            let op = code[entry + 1].op
+            if op == OP_I32_ADD || op == OP_I32_SUB || op == OP_I32_MUL ||
+               op == OP_I64_ADD || op == OP_I64_SUB || op == OP_I64_MUL {
+                code[block].aux += code[entry].aux
+                code[i] = Inst { op: OP_LEAF, aux: base, imm: pair(op, needed) }
+                continue
+            }
+        }
+        code[i] = Inst { op: OP_FRAME, aux: base, imm: pair(fc.code_start, needed) }
+    }
+}

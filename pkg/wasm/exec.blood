@@ -1,4 +1,4 @@
-/// Resumable stack-based WebAssembly bytecode interpreter.
+/// Resumable register WebAssembly bytecode interpreter.
 namespace wasm
 
 priv const TRAP_STACK_OVERFLOW: str = "Maximum call stack size exceeded"
@@ -9,11 +9,8 @@ priv const TRAP_UNREACHABLE: str = "unreachable"
 
 @derive(Copy)
 priv struct Frame {
-    func_idx: u32
     ret_pc: u32
-    bp: u32
     caller_bp: u32
-    results: u32
 }
 
 /// Resumable execution state for one WebAssembly invocation.
@@ -24,6 +21,7 @@ pub struct Run {
     pc: u64
     frames: Vec<Frame>
     done: bool
+    credit: u64 = 0
     pending_call: bool
     pending_tail: bool
     pending_results: u32
@@ -78,11 +76,8 @@ pub fn Run.start(m: Module, func_idx: u32, args: [u64]) -> Run fails { CallError
         bp: 0,
         pc: fc.code_start.to_u64(),
         frames: [Frame {
-            func_idx,
             ret_pc: 0,
-            bp: 0,
             caller_bp: 0,
-            results: fc.results,
         }],
         done: false,
         pending_call: false,
@@ -121,6 +116,7 @@ pub fn Run.reset_start(mut run: Run, m: Module, func_idx: u32, args: [u64]) fail
     }
     run.frames.clear()
     run.done = false
+    run.credit = 0
     run.pending_call = false
     run.pending_done = .None
     if func_idx < m.func_imports {
@@ -162,11 +158,8 @@ pub fn Run.reset_start(mut run: Run, m: Module, func_idx: u32, args: [u64]) fail
     run.pending_results = 0
     run.initial_import = .None
     run.frames.push(Frame {
-        func_idx,
         ret_pc: 0,
-        bp: 0,
         caller_bp: 0,
-        results: fc.results,
     })
 }
 
@@ -202,14 +195,14 @@ pub fn Run.resume(mut run: Run, results: [u64]) fails { CallError } {
             run.pending_done = .Some(out)
             return
         }
-        let f = run.frames.pop() ?? Frame { func_idx: 0, ret_pc: 0, bp: 0, caller_bp: 0, results: 0 }
+        let f = run.frames.pop() ?? Frame { ret_pc: 0, caller_bp: 0 }
         if run.frames.is_empty() {
             let out: Vec<u64> = Vec.with_capacity(results.len())
             for i in 0..results.len() { out.push(results[i]) }
             run.pending_done = .Some(out)
             return
         }
-        let dst = f.bp.to_u64()
+        let dst = run.bp
         ensure_stack(mut run.stack, dst + results.len())
         for i in 0..results.len() {
             run.stack[dst + i] = results[i]
@@ -247,13 +240,8 @@ priv fn charge_fuel(mut fuel: u64, cost: u64) -> bool {
     true
 }
 
-/// What a jump back costs: the code between may all have run since the last one. Calls pay for that of their function.
-@inline
-@overflow(wrap)
-priv fn jump_cost(pc: u64, target: u64) -> u64 { 1 + (pc - target) / 256 }
-
 /// Runs instructions until completion, trap, external call, or fuel exhaustion.
-/// Fuel is charged on calls, backward branches, and size-proportional operations.
+/// Each block pays for the source instructions in it. Bulk work pays by size as well.
 pub fn Run.go(mut run: Run, m: Module, mut state: State, mut fuel: u64) -> Outcome {
     if run.done {
         return .Trap("execution already finished")
@@ -273,6 +261,17 @@ pub fn Run.go(mut run: Run, m: Module, mut state: State, mut fuel: u64) -> Outco
         return .Call { import: imp_idx, args: args.clone() }
     }
 
+    if run.credit != 0 {
+        let missing = m.code[run.pc].aux.to_u64() - run.credit
+        if fuel < missing {
+            run.credit += fuel
+            fuel = 0
+            return .OutOfFuel
+        }
+        fuel -= missing
+        run.credit = 0
+        run.pc += 1
+    }
     // Move `stack` into a local variable for the dispatch loop so Blood does not reload it through `run`.
     let stack = std.mem.replace(mut run.stack, [])
     let outcome = run_loop(mut run, m, mut state, mut stack, mut fuel)
@@ -311,13 +310,17 @@ priv fn run_loop(mut run: Run, m: Module, mut state: State, mut stack: Vec<u64>,
 priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut fuel: u64) -> LoopExit {
     let code = m.code.view_of()
     let br_targets = m.br_targets.view_of()
-    let sp = run.sp
+    let mem_len = state.memory.len()
+    let addr: u64 = 0
     let bp = run.bp
     let pc = run.pc
 
     loop {
         let ins = code[pc]
         let op = ins.op
+        let dst = bp + ins.aux.to_u64()
+        let x = bp + (ins.imm & 0xffff_ffff)
+        let y = bp + (ins.imm >> 32)
         match op {
             OP_UNREACHABLE => {
                 run.done = true
@@ -327,226 +330,151 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 pc += 1
             },
 
-            // --- Branches ---
-            OP_BR_KEEP0 => {
-                let target = ins.imm
-                if target <= pc {
-                    if !charge_fuel(mut fuel, jump_cost(pc, target)) {
-                        run.sp = sp
-                        run.bp = bp
-                        run.pc = pc
-                        return .Done(.OutOfFuel)
-                    }
+            OP_BLOCK => {
+                // A short refill can pay part of a block, without running it twice.
+                let cost = ins.aux.to_u64()
+                if fuel < cost {
+                    run.credit = fuel
+                    fuel = 0
+                    run.sp = x
+                    run.bp = bp
+                    run.pc = pc
+                    return .Done(.OutOfFuel)
                 }
-                sp -= ins.aux.to_u64()
-                pc = target
+                fuel -= cost
+                pc += 1
             },
-            OP_BR_KEEP1 => {
-                let target = ins.imm
-                if target <= pc {
-                    if !charge_fuel(mut fuel, jump_cost(pc, target)) {
-                        run.sp = sp
-                        run.bp = bp
-                        run.pc = pc
-                        return .Done(.OutOfFuel)
-                    }
-                }
-                let v = st[sp - 1]
-                sp -= ins.aux.to_u64()
-                st[sp - 1] = v
-                pc = target
+            OP_BR_KEEP0 => { pc = ins.imm & 0xffff_ffff },
+            OP_BR_IF_KEEP0 => { pc = if st[dst].to_u32() != 0 { ins.imm } else { pc + 1 } },
+            OP_JZ => { pc = if st[dst].to_u32() == 0 { ins.imm } else { pc + 1 } },
+            OP_GE_U_BR => {
+                pc = if st[dst].to_u32() >= (ins.imm >> 32).to_u32() { ins.imm & 0xffff_ffff } else { pc + 1 }
             },
-            OP_BR_GENERAL => {
-                let bt = br_targets[ins.imm]
-                let target = bt.pc.to_u64()
-                if target <= pc {
-                    if !charge_fuel(mut fuel, jump_cost(pc, target)) {
-                        run.sp = sp
-                        run.bp = bp
-                        run.pc = pc
-                        return .Done(.OutOfFuel)
+            OP_GE_S_BR => {
+                pc = if st[dst].to_u32().to_i32() >= (ins.imm >> 32).to_u32().to_i32() { ins.imm & 0xffff_ffff } else { pc + 1 }
+            },
+            OP_DEC_BR => {
+                let v = st[dst].to_u32() - 1
+                st[dst] = v.to_u64()
+                pc = if v != 0 { ins.imm } else { pc + 1 }
+            },
+            OP_BR_KEEP1 | OP_BR_IF_KEEP1 => {
+                let cond = op == OP_BR_IF_KEEP1
+                if cond && st[y - 1].to_u32() == 0 {
+                    pc += 1
+                } else {
+                    let src = if cond { y - 2 } else { y - 1 }
+                    st[src - ins.aux.to_u64()] = st[src]
+                    pc = ins.imm & 0xffff_ffff
+                }
+            },
+            OP_BR_GENERAL | OP_BR_IF_GENERAL | OP_BR_TABLE => {
+                let idx = ins.imm & 0xffff_ffff
+                let sp = y
+                if op != OP_BR_GENERAL {
+                    sp -= 1
+                    let c = st[sp].to_u32().to_u64()
+                    if op == OP_BR_TABLE {
+                        idx += std.num.min(c, ins.aux.to_u64())
+                    } else if c == 0 {
+                        pc += 1
+                        continue
                     }
                 }
+                let bt = br_targets[idx]
                 let keep = bt.keep.to_u64()
                 let drop = bt.drop.to_u64()
                 if keep > 8 && !charge_fuel(mut fuel, keep / 8) {
-                    run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel)
+                    run.sp = y; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel)
                 }
                 if drop > 0 {
                     let src = sp - keep
-                    let dst = src - drop
-                    for k in 0..keep {
-                        st[dst + k] = st[src + k]
-                    }
-                    sp -= drop
+                    let first = src - drop
+                    for k in 0..keep { st[first + k] = st[src + k] }
                 }
-                pc = target
-            },
-            OP_BR_IF_KEEP0 => {
-                let cond = st[sp - 1]
-                if cond.to_u32() != 0 {
-                    let target = ins.imm
-                    if target <= pc {
-                        if !charge_fuel(mut fuel, jump_cost(pc, target)) {
-                            run.sp = sp
-                            run.bp = bp
-                            run.pc = pc
-                            return .Done(.OutOfFuel)
-                        }
-                    }
-                    sp = sp - 1 - ins.aux.to_u64()
-                    pc = target
-                } else {
-                    sp -= 1
-                    pc += 1
-                }
-            },
-            OP_BR_IF_KEEP1 => {
-                let cond = st[sp - 1]
-                if cond.to_u32() != 0 {
-                    let target = ins.imm
-                    if target <= pc {
-                        if !charge_fuel(mut fuel, jump_cost(pc, target)) {
-                            run.sp = sp
-                            run.bp = bp
-                            run.pc = pc
-                            return .Done(.OutOfFuel)
-                        }
-                    }
-                    sp -= 1
-                    let v = st[sp - 1]
-                    sp -= ins.aux.to_u64()
-                    st[sp - 1] = v
-                    pc = target
-                } else {
-                    sp -= 1
-                    pc += 1
-                }
-            },
-            OP_BR_IF_GENERAL => {
-                let cond = st[sp - 1]
-                if cond.to_u32() != 0 {
-                    let bt = br_targets[ins.imm]
-                    let target = bt.pc.to_u64()
-                    if target <= pc {
-                        if !charge_fuel(mut fuel, jump_cost(pc, target)) {
-                            run.sp = sp
-                            run.bp = bp
-                            run.pc = pc
-                            return .Done(.OutOfFuel)
-                        }
-                    }
-                    sp -= 1
-                    let keep = bt.keep.to_u64()
-                    let drop = bt.drop.to_u64()
-                    if drop > 0 {
-                        let src = sp - keep
-                        let dst = src - drop
-                        for k in 0..keep {
-                            st[dst + k] = st[src + k]
-                        }
-                        sp -= drop
-                    }
-                    pc = target
-                } else {
-                    sp -= 1
-                    pc += 1
-                }
-            },
-            OP_BR_TABLE => {
-                let idx = st[sp - 1].to_u32().to_u64()
-                let count = ins.aux.to_u64()
-                let sel = if idx < count { idx } else { count }
-                let bt = br_targets[ins.imm + sel]
-                let target = bt.pc.to_u64()
-                if target <= pc {
-                    if !charge_fuel(mut fuel, jump_cost(pc, target)) {
-                        run.sp = sp
-                        run.bp = bp
-                        run.pc = pc
-                        return .Done(.OutOfFuel)
-                    }
-                }
-                sp -= 1
-                let keep = bt.keep.to_u64()
-                let drop = bt.drop.to_u64()
-                if keep > 8 && !charge_fuel(mut fuel, keep / 8) {
-                    run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel)
-                }
-                if drop > 0 {
-                    let src = sp - keep
-                    let dst = src - drop
-                    for k in 0..keep {
-                        st[dst + k] = st[src + k]
-                    }
-                    sp -= drop
-                }
-                pc = target
+                pc = bt.pc.to_u64()
             },
 
             // --- Returns & Calls ---
             OP_RETURN => {
-                let f = run.frames.pop() ?? Frame { func_idx: 0, ret_pc: 0, bp: 0, caller_bp: 0, results: 0 }
-                let res = f.results.to_u64()
-                if res > 8 {
-                    let cost = 1 + res / 8
-                    if !charge_fuel(mut fuel, cost) {
-                        run.frames.push(f)
-                        run.sp = sp
-                        run.bp = bp
-                        run.pc = pc
-                        return .Done(.OutOfFuel)
-                    }
+                let res = ins.imm >> 32
+                if res > 8 && !charge_fuel(mut fuel, 1 + res / 8) {
+                    run.sp = x; run.bp = bp; run.pc = pc
+                    return .Done(.OutOfFuel)
                 }
-                let src = sp - res
-                if run.frames.is_empty() {
+                let depth = run.frames.len()
+                if depth == 1 {
                     let out: Vec<u64> = Vec.with_capacity(res)
-                    for k in 0..res {
-                        out.push(st[src + k])
-                    }
+                    for k in 0..res { out.push(st[dst + k]) }
                     run.done = true
                     return .Done(.Done(out))
                 }
-                let dst = f.bp.to_u64()
-                for k in 0..res {
-                    st[dst + k] = st[src + k]
-                }
-                sp = dst + res
+                let f = run.frames[depth - 1]
+                run.frames.truncate(depth - 1)
+                if res == 1 { st[bp] = st[dst] }
+                else { for k in 0..res { st[bp + k] = st[dst + k] } }
                 bp = f.caller_bp.to_u64()
                 pc = f.ret_pc.to_u64()
             },
-            OP_CALL => {
-                let callee_idx = ins.imm.to_u32()
-                if callee_idx < m.func_imports {
-                    let ft = m.types[m.func_types[callee_idx.to_u64()].to_u64()]
-                    let p = val_types_slots(ft.params)
-                    if !charge_fuel(mut fuel, 1 + p / 8) {
-                        run.sp = sp
-                        run.bp = bp
-                        run.pc = pc
-                        return .Done(.OutOfFuel)
-                    }
-                    let args: Vec<u64> = Vec.with_capacity(p)
-                    let base = sp - p
-                    for k in 0..p { args.push(st[base + k]) }
-                    run.sp = base
-                    run.bp = bp
-                    run.pc = pc + 1
-                    run.pending_call = true
-                    run.pending_tail = false
-                    run.pending_results = val_types_slots(ft.results).to_u32()
-                    return .Done(.Call { import: callee_idx, args })
-                }
-                if run.frames.len() >= MAX_CALL_DEPTH {
+            OP_LEAF => {
+                if y > MAX_VALUE_STACK || run.frames.len() >= MAX_CALL_DEPTH {
                     run.done = true
                     return .Done(.Trap(TRAP_STACK_OVERFLOW))
                 }
-                let fc = m.funcs[(callee_idx - m.func_imports).to_u64()]
-                let p = fc.params.to_u64()
+                let a = st[dst]
+                let b = st[dst + 1]
+                st[dst] = match ins.imm.to_u32() {
+                    OP_I32_ADD => (a.to_u32() + b.to_u32()).to_u64(),
+                    OP_I32_SUB => (a.to_u32() - b.to_u32()).to_u64(),
+                    OP_I32_MUL => (a.to_u32() * b.to_u32()).to_u64(),
+                    OP_I64_ADD => a + b,
+                    OP_I64_SUB => a - b,
+                    _ => a * b,
+                }
+                pc += 1
+            },
+            OP_FRAME => {
+                if y > MAX_VALUE_STACK || run.frames.len() >= MAX_CALL_DEPTH {
+                    run.done = true
+                    return .Done(.Trap(TRAP_STACK_OVERFLOW))
+                }
+                if st.len() < y {
+                    run.bp = bp; run.pc = pc
+                    return .Grow(y)
+                }
+                run.frames.push(Frame { ret_pc: (pc + 1).to_u32(), caller_bp: bp.to_u32() })
+                bp = dst
+                pc = ins.imm & 0xffff_ffff
+            },
+            OP_CALL => {
+                let callee_idx = ins.imm.to_u32()
+                let sp = y
+                let ft = m.types[m.func_types[callee_idx.to_u64()].to_u64()]
+                let p = val_types_slots(ft.params)
+                if !charge_fuel(mut fuel, 1 + p / 8) {
+                    run.sp = sp
+                    run.bp = bp
+                    run.pc = pc
+                    return .Done(.OutOfFuel)
+                }
+                let args: Vec<u64> = Vec.with_capacity(p)
+                let base = sp - p
+                for k in 0..p { args.push(st[base + k]) }
+                run.sp = base
+                run.bp = bp
+                run.pc = pc + 1
+                run.pending_call = true
+                run.pending_tail = false
+                run.pending_results = val_types_slots(ft.results).to_u32()
+                return .Done(.Call { import: callee_idx, args })
+            },
+            OP_DEFINED => {
+                let sp = dst
+                let fc = m.funcs[ins.imm]
+                let base = sp - fc.params.to_u64()
                 let np = fc.non_param_locals.to_u64()
-                let new_bp = sp - p
-                let needed = new_bp + p + np + fc.max_operands.to_u64() + 1
-                if needed > MAX_VALUE_STACK {
+                let needed = sp + np + fc.max_operands.to_u64() + 1
+                if needed > MAX_VALUE_STACK || run.frames.len() >= MAX_CALL_DEPTH {
                     run.done = true
                     return .Done(.Trap(TRAP_STACK_OVERFLOW))
                 }
@@ -554,27 +482,20 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.sp = sp; run.bp = bp; run.pc = pc
                     return .Grow(needed)
                 }
-                if !charge_fuel(mut fuel, 1 + np / 8 + fc.code_len.to_u64() / 256) {
-                    run.sp = sp
-                    run.bp = bp
-                    run.pc = pc
-                    return .Done(.OutOfFuel)
+                if np != 0 {
+                    if np >= 8 && !charge_fuel(mut fuel, np / 8) {
+                        run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel)
+                    }
+                    for k in 0..np { st[sp + k] = 0 }
                 }
-                for k in 0..np {
-                    st[sp + k] = 0
-                }
-                sp += np
                 run.frames.push(Frame {
-                    func_idx: callee_idx,
-                    ret_pc: (pc + 1).to_u32(),
-                    bp: new_bp.to_u32(),
-                    caller_bp: bp.to_u32(),
-                    results: fc.results,
+                    ret_pc: (pc + 1).to_u32(), caller_bp: bp.to_u32(),
                 })
-                bp = new_bp
+                bp = base
                 pc = fc.code_start.to_u64()
             },
             OP_CALL_INDIRECT => {
+                let sp = y
                 let elem_idx = st[sp - 1].to_u32().to_u64()
                 let ti = ins.aux.to_u64()
                 if elem_idx >= state.tables[ti].entries.len() {
@@ -586,7 +507,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.done = true
                     return .Done(.Trap(TRAP_NULL_FUNC))
                 }
-                let expect_ti = ins.imm
+                let expect_ti = ins.imm & 0xffff_ffff
                 if !ref_is_func(r) {
                     run.done = true
                     return .Done(.Trap(TRAP_SIG_MISMATCH))
@@ -660,7 +581,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.sp = sp; run.bp = bp; run.pc = pc
                     return .Grow(needed)
                 }
-                if !charge_fuel(mut fuel, 1 + np / 8 + fc.code_len.to_u64() / 256) {
+                if !charge_fuel(mut fuel, 1 + np / 8) {
                     run.sp = sp
                     run.bp = bp
                     run.pc = pc
@@ -670,18 +591,15 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 for k in 0..np {
                     st[sp + k] = 0
                 }
-                sp += np
                 run.frames.push(Frame {
-                    func_idx: callee_idx,
                     ret_pc: (pc + 1).to_u32(),
-                    bp: new_bp.to_u32(),
                     caller_bp: bp.to_u32(),
-                    results: fc.results,
                 })
                 bp = new_bp
                 pc = fc.code_start.to_u64()
             },
             OP_RETURN_CALL => {
+                let sp = y
                 let callee_idx = ins.imm.to_u32()
                 if callee_idx < m.func_imports {
                     let ft = m.types[m.func_types[callee_idx.to_u64()].to_u64()]
@@ -716,7 +634,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.sp = sp; run.bp = bp; run.pc = pc
                     return .Grow(needed)
                 }
-                if !charge_fuel(mut fuel, 1 + p / 8 + np / 8 + fc.code_len.to_u64() / 256) {
+                if !charge_fuel(mut fuel, 1 + p / 8 + np / 8) {
                     run.sp = sp
                     run.bp = bp
                     run.pc = pc
@@ -728,13 +646,10 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 for k in 0..np {
                     st[bp + p + k] = 0
                 }
-                sp = bp + p + np
-                let top = run.frames.len() - 1
-                run.frames[top].func_idx = callee_idx
-                run.frames[top].results = fc.results
                 pc = fc.code_start.to_u64()
             },
             OP_RETURN_CALL_INDIRECT => {
+                let sp = y
                 let elem_idx = st[sp - 1].to_u32().to_u64()
                 let ti = ins.aux.to_u64()
                 if elem_idx >= state.tables[ti].entries.len() {
@@ -746,7 +661,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.done = true
                     return .Done(.Trap(TRAP_NULL_FUNC))
                 }
-                let expect_ti = ins.imm
+                let expect_ti = ins.imm & 0xffff_ffff
                 if !ref_is_func(r) {
                     run.done = true
                     return .Done(.Trap(TRAP_SIG_MISMATCH))
@@ -815,7 +730,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                     run.sp = sp; run.bp = bp; run.pc = pc
                     return .Grow(needed)
                 }
-                if !charge_fuel(mut fuel, 1 + p / 8 + np / 8 + fc.code_len.to_u64() / 256) {
+                if !charge_fuel(mut fuel, 1 + p / 8 + np / 8) {
                     run.sp = sp
                     run.bp = bp
                     run.pc = pc
@@ -829,68 +744,82 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 for k in 0..np {
                     st[bp + p + k] = 0
                 }
-                sp = bp + p + np
-                let top = run.frames.len() - 1
-                run.frames[top].func_idx = callee_idx
-                run.frames[top].results = fc.results
                 pc = fc.code_start.to_u64()
             },
 
-            // --- Parametric & references ---
-            OP_DROP => { sp -= 1; pc += 1 },
+            OP_MASK => {
+                let bits = st[bp + (ins.imm & 0xff_ffff)] & ((ins.imm >> 24) & 0xff)
+                st[dst] = if bits != 0 { ins.imm >> 32 } else { 0 }
+                pc += 1
+            },
+            OP_ADD8 => {
+                let ea = addr + (ins.imm >> 32)
+                st[dst] = (st[x].to_u32() + state.memory[ea].to_u32()).to_u64()
+                pc += 1
+            },
+            OP_ADD16 => {
+                let ea = addr + (ins.imm >> 32)
+                st[dst] = (st[x].to_u32() + std.bytes.load_u16_le(state.memory.view_of(), ea).to_u32()).to_u64()
+                pc += 1
+            },
+            OP_ADD32 => {
+                let ea = addr + (ins.imm >> 32)
+                st[dst] = (st[x].to_u32() + std.bytes.load_u32_le(state.memory.view_of(), ea)).to_u64()
+                pc += 1
+            },
+            OP_XOR8 => {
+                let ea = addr + (ins.imm >> 32)
+                st[dst] = (st[x].to_u32() ^ state.memory[ea].to_u32()).to_u64()
+                pc += 1
+            },
+            OP_XOR16 => {
+                let ea = addr + (ins.imm >> 32)
+                st[dst] = (st[x].to_u32() ^ std.bytes.load_u16_le(state.memory.view_of(), ea).to_u32()).to_u64()
+                pc += 1
+            },
+            OP_XOR32 => {
+                let ea = addr + (ins.imm >> 32)
+                st[dst] = (st[x].to_u32() ^ std.bytes.load_u32_le(state.memory.view_of(), ea)).to_u64()
+                pc += 1
+            },
+            OP_DOT32 | OP_DIFF32 => {
+                let a = std.f32.from_bits(st[bp + ((ins.imm >> 0) & 0xffff)].to_u32())
+                let b = std.f32.from_bits(st[bp + ((ins.imm >> 32) & 0xffff)].to_u32())
+                let c = std.f32.from_bits(st[bp + ((ins.imm >> 16) & 0xffff)].to_u32())
+                let d = std.f32.from_bits(st[bp + ((ins.imm >> 48) & 0xffff)].to_u32())
+                let p = a * b
+                let q = c * d
+                let result = if op == OP_DOT32 { p + q } else { p - q }
+                st[dst] = result.to_bits().to_u64()
+                pc += 1
+            },
+            OP_DOT64 | OP_DIFF64 => {
+                let a = std.f64.from_bits(st[bp + ((ins.imm >> 0) & 0xffff)])
+                let b = std.f64.from_bits(st[bp + ((ins.imm >> 32) & 0xffff)])
+                let c = std.f64.from_bits(st[bp + ((ins.imm >> 16) & 0xffff)])
+                let d = std.f64.from_bits(st[bp + ((ins.imm >> 48) & 0xffff)])
+                let p = a * b
+                let q = c * d
+                let result = if op == OP_DOT64 { p + q } else { p - q }
+                st[dst] = result.to_bits()
+                pc += 1
+            },
+            OP_MOVE => { st[dst] = st[x]; pc += 1 },
             OP_SELECT => {
-                let cond = st[sp - 1].to_u32()
-                let v2 = st[sp - 2]
-                sp -= 2
-                if cond == 0 {
-                    st[sp - 1] = v2
-                }
+                let cond = st[bp + (ins.imm >> 42)].to_u32()
+                let reg = if cond == 0 { ins.imm >> 21 } else { ins.imm }
+                st[dst] = st[bp + (reg & 0x1f_ffff)]
                 pc += 1
             },
-            OP_REF_NULL => {
-                st[sp] = REF_NULL
-                sp += 1
-                pc += 1
-            },
-            OP_REF_IS_NULL => {
-                let v = st[sp - 1]
-                st[sp - 1] = if v == REF_NULL { 1 } else { 0 }
-                pc += 1
-            },
-            OP_REF_FUNC => {
-                st[sp] = ref_func(state.instance, ins.imm.to_u32())
-                sp += 1
-                pc += 1
-            },
-
-            // --- Variables ---
-            OP_LOCAL_GET => {
-                st[sp] = st[bp + ins.aux.to_u64()]
-                sp += 1
-                pc += 1
-            },
-            OP_LOCAL_SET => {
-                sp -= 1
-                st[bp + ins.aux.to_u64()] = st[sp]
-                pc += 1
-            },
-            OP_LOCAL_TEE => {
-                st[bp + ins.aux.to_u64()] = st[sp - 1]
-                pc += 1
-            },
-            OP_GLOBAL_GET => {
-                st[sp] = state.globals[ins.aux.to_u64()]
-                sp += 1
-                pc += 1
-            },
-            OP_GLOBAL_SET => {
-                sp -= 1
-                state.globals[ins.aux.to_u64()] = st[sp]
-                pc += 1
-            },
+            OP_REF_NULL => { st[dst] = REF_NULL; pc += 1 },
+            OP_REF_IS_NULL => { st[dst] = if st[x] == REF_NULL { 1 } else { 0 }; pc += 1 },
+            OP_REF_FUNC => { st[dst] = ref_func(state.instance, ins.imm.to_u32()); pc += 1 },
+            OP_GLOBAL_GET => { st[dst] = state.globals[ins.imm]; pc += 1 },
+            OP_GLOBAL_SET => { state.globals[ins.aux.to_u64()] = st[x]; pc += 1 },
 
             // --- Tables ---
             OP_TABLE_GET => {
+                let sp = y
                 let idx = st[sp - 1]
                 match tbl_get(state, ins.aux, idx) {
                     .Ok(v) => { st[sp - 1] = v; pc += 1 },
@@ -898,20 +827,21 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 }
             },
             OP_TABLE_SET => {
+                let sp = y
                 let val = st[sp - 1]
                 let idx = st[sp - 2]
-                sp -= 2
                 match tbl_set(mut state, ins.aux, idx, val) {
                     .Ok(()) => { pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
             OP_TABLE_SIZE => {
+                let sp = y
                 st[sp] = state.tables[ins.aux.to_u64()].entries.len()
-                sp += 1
                 pc += 1
             },
             OP_TABLE_GROW => {
+                let sp = y
                 let delta = st[sp - 1]
                 let init_val = st[sp - 2]
                 if tbl_grow_allowed(state, ins.aux, delta) {
@@ -928,6 +858,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 pc += 1
             },
             OP_TABLE_FILL => {
+                let sp = y
                 let n = st[sp - 1]
                 let val = st[sp - 2]
                 let dst = st[sp - 3]
@@ -936,7 +867,6 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                         if !charge_fuel(mut fuel, 1 + len / 8) {
                             run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel)
                         }
-                        sp -= 3
                         tbl_fill_apply(mut state, ins.aux, d, val, len)
                         pc += 1
                     },
@@ -944,6 +874,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 }
             },
             OP_TABLE_COPY => {
+                let sp = y
                 let n = st[sp - 1]
                 let src = st[sp - 2]
                 let dst = st[sp - 3]
@@ -952,7 +883,6 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                         if !charge_fuel(mut fuel, 1 + len / 8) {
                             run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel)
                         }
-                        sp -= 3
                         tbl_copy_apply(mut state, ins.aux, ins.imm.to_u32(), d, s, len)
                         pc += 1
                     },
@@ -960,6 +890,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 }
             },
             OP_TABLE_INIT => {
+                let sp = y
                 let n = st[sp - 1]
                 let src = st[sp - 2]
                 let dst = st[sp - 3]
@@ -968,7 +899,6 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                         if !charge_fuel(mut fuel, 1 + len / 8) {
                             run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel)
                         }
-                        sp -= 3
                         tbl_init_apply(m, mut state, ins.aux, ins.imm.to_u32(), d, s, len)
                         pc += 1
                     },
@@ -980,180 +910,42 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 pc += 1
             },
 
-            // --- Memory loads ---
-            OP_I32_LOAD => {
-                match mem_addr(state.memory.len(), st[sp - 1], ins.aux, 4) {
-                    .Ok(ea) => { st[sp - 1] = std.bytes.load_u32_le(state.memory.view_of(), ea).to_u64(); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
+            // The address and the largest offset are both u32. Even with
+            // the field width their sum fits in u64.
+            OP_SPAN => {
+                addr = st[dst] & 0xffff_ffff
+                if addr + ins.imm > mem_len {
+                    run.done = true
+                    return .Done(.Trap(MEM_OOB))
                 }
-            },
-            OP_I64_LOAD => {
-                match mem_addr(state.memory.len(), st[sp - 1], ins.aux, 8) {
-                    .Ok(ea) => { st[sp - 1] = std.bytes.load_u64_le(state.memory.view_of(), ea); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_F32_LOAD => {
-                match mem_addr(state.memory.len(), st[sp - 1], ins.aux, 4) {
-                    .Ok(ea) => { st[sp - 1] = std.bytes.load_u32_le(state.memory.view_of(), ea).to_u64(); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_F64_LOAD => {
-                match mem_addr(state.memory.len(), st[sp - 1], ins.aux, 8) {
-                    .Ok(ea) => { st[sp - 1] = std.bytes.load_u64_le(state.memory.view_of(), ea); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I32_LOAD8_S => {
-                match mem_addr(state.memory.len(), st[sp - 1], ins.aux, 1) {
-                    .Ok(ea) => { st[sp - 1] = state.memory[ea].to_i8().to_i32().to_u32().to_u64(); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I32_LOAD8_U => {
-                match mem_addr(state.memory.len(), st[sp - 1], ins.aux, 1) {
-                    .Ok(ea) => { st[sp - 1] = state.memory[ea].to_u64(); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I32_LOAD16_S => {
-                match mem_addr(state.memory.len(), st[sp - 1], ins.aux, 2) {
-                    .Ok(ea) => { st[sp - 1] = std.bytes.load_u16_le(state.memory.view_of(), ea).to_i16().to_i32().to_u32().to_u64(); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I32_LOAD16_U => {
-                match mem_addr(state.memory.len(), st[sp - 1], ins.aux, 2) {
-                    .Ok(ea) => { st[sp - 1] = std.bytes.load_u16_le(state.memory.view_of(), ea).to_u64(); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I64_LOAD8_S => {
-                match mem_addr(state.memory.len(), st[sp - 1], ins.aux, 1) {
-                    .Ok(ea) => { st[sp - 1] = state.memory[ea].to_i8().to_i64().to_u64(); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I64_LOAD8_U => {
-                match mem_addr(state.memory.len(), st[sp - 1], ins.aux, 1) {
-                    .Ok(ea) => { st[sp - 1] = state.memory[ea].to_u64(); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I64_LOAD16_S => {
-                match mem_addr(state.memory.len(), st[sp - 1], ins.aux, 2) {
-                    .Ok(ea) => { st[sp - 1] = std.bytes.load_u16_le(state.memory.view_of(), ea).to_i16().to_i64().to_u64(); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I64_LOAD16_U => {
-                match mem_addr(state.memory.len(), st[sp - 1], ins.aux, 2) {
-                    .Ok(ea) => { st[sp - 1] = std.bytes.load_u16_le(state.memory.view_of(), ea).to_u64(); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I64_LOAD32_S => {
-                match mem_addr(state.memory.len(), st[sp - 1], ins.aux, 4) {
-                    .Ok(ea) => { st[sp - 1] = std.bytes.load_u32_le(state.memory.view_of(), ea).to_i32().to_i64().to_u64(); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I64_LOAD32_U => {
-                match mem_addr(state.memory.len(), st[sp - 1], ins.aux, 4) {
-                    .Ok(ea) => { st[sp - 1] = std.bytes.load_u32_le(state.memory.view_of(), ea).to_u64(); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-
-            // --- Memory stores ---
-            OP_I32_STORE => {
-                let v = st[sp - 1].to_u32()
-                let a = st[sp - 2]
-                sp -= 2
-                match mem_addr(state.memory.len(), a, ins.aux, 4) {
-                    .Ok(ea) => { std.bytes.store_u32_le(mut state.memory.items, ea, v); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I64_STORE => {
-                let v = st[sp - 1]
-                let a = st[sp - 2]
-                sp -= 2
-                match mem_addr(state.memory.len(), a, ins.aux, 8) {
-                    .Ok(ea) => { std.bytes.store_u64_le(mut state.memory.items, ea, v); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_F32_STORE => {
-                let v = st[sp - 1].to_u32()
-                let a = st[sp - 2]
-                sp -= 2
-                match mem_addr(state.memory.len(), a, ins.aux, 4) {
-                    .Ok(ea) => { std.bytes.store_u32_le(mut state.memory.items, ea, v); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_F64_STORE => {
-                let v = st[sp - 1]
-                let a = st[sp - 2]
-                sp -= 2
-                match mem_addr(state.memory.len(), a, ins.aux, 8) {
-                    .Ok(ea) => { std.bytes.store_u64_le(mut state.memory.items, ea, v); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I32_STORE8 => {
-                let v = (st[sp - 1] & 0xff).to_u8()
-                let a = st[sp - 2]
-                sp -= 2
-                match mem_addr(state.memory.len(), a, ins.aux, 1) {
-                    .Ok(ea) => { state.memory[ea] = v; pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I32_STORE16 => {
-                let v = (st[sp - 1] & 0xffff).to_u16()
-                let a = st[sp - 2]
-                sp -= 2
-                match mem_addr(state.memory.len(), a, ins.aux, 2) {
-                    .Ok(ea) => { std.bytes.store_u16_le(mut state.memory.items, ea, v); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I64_STORE8 => {
-                let v = (st[sp - 1] & 0xff).to_u8()
-                let a = st[sp - 2]
-                sp -= 2
-                match mem_addr(state.memory.len(), a, ins.aux, 1) {
-                    .Ok(ea) => { state.memory[ea] = v; pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I64_STORE16 => {
-                let v = (st[sp - 1] & 0xffff).to_u16()
-                let a = st[sp - 2]
-                sp -= 2
-                match mem_addr(state.memory.len(), a, ins.aux, 2) {
-                    .Ok(ea) => { std.bytes.store_u16_le(mut state.memory.items, ea, v); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_I64_STORE32 => {
-                let v = st[sp - 1].to_u32()
-                let a = st[sp - 2]
-                sp -= 2
-                match mem_addr(state.memory.len(), a, ins.aux, 4) {
-                    .Ok(ea) => { std.bytes.store_u32_le(mut state.memory.items, ea, v); pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_MEMORY_SIZE => {
-                st[sp] = state.memory.len() / PAGE_SIZE
-                sp += 1
                 pc += 1
             },
+            OP_I32_LOAD => { st[dst] = std.bytes.load_u32_le(state.memory.view_of(), addr + ins.imm).to_u64(); pc += 1 },
+            OP_I64_LOAD => { st[dst] = std.bytes.load_u64_le(state.memory.view_of(), addr + ins.imm); pc += 1 },
+            OP_F32_LOAD => { st[dst] = std.bytes.load_u32_le(state.memory.view_of(), addr + ins.imm).to_u64(); pc += 1 },
+            OP_F64_LOAD => { st[dst] = std.bytes.load_u64_le(state.memory.view_of(), addr + ins.imm); pc += 1 },
+            OP_I32_LOAD8_S => { st[dst] = state.memory[addr + ins.imm].to_i8().to_i32().to_u32().to_u64(); pc += 1 },
+            OP_I32_LOAD8_U => { st[dst] = state.memory[addr + ins.imm].to_u64(); pc += 1 },
+            OP_I32_LOAD16_S => { st[dst] = std.bytes.load_u16_le(state.memory.view_of(), addr + ins.imm).to_i16().to_i32().to_u32().to_u64(); pc += 1 },
+            OP_I32_LOAD16_U => { st[dst] = std.bytes.load_u16_le(state.memory.view_of(), addr + ins.imm).to_u64(); pc += 1 },
+            OP_I64_LOAD8_S => { st[dst] = state.memory[addr + ins.imm].to_i8().to_i64().to_u64(); pc += 1 },
+            OP_I64_LOAD8_U => { st[dst] = state.memory[addr + ins.imm].to_u64(); pc += 1 },
+            OP_I64_LOAD16_S => { st[dst] = std.bytes.load_u16_le(state.memory.view_of(), addr + ins.imm).to_i16().to_i64().to_u64(); pc += 1 },
+            OP_I64_LOAD16_U => { st[dst] = std.bytes.load_u16_le(state.memory.view_of(), addr + ins.imm).to_u64(); pc += 1 },
+            OP_I64_LOAD32_S => { st[dst] = std.bytes.load_u32_le(state.memory.view_of(), addr + ins.imm).to_i32().to_i64().to_u64(); pc += 1 },
+            OP_I64_LOAD32_U => { st[dst] = std.bytes.load_u32_le(state.memory.view_of(), addr + ins.imm).to_u64(); pc += 1 },
+            OP_I32_STORE => { std.bytes.store_u32_le(mut state.memory.items, addr + ins.imm, st[dst].to_u32()); pc += 1 },
+            OP_I64_STORE => { std.bytes.store_u64_le(mut state.memory.items, addr + ins.imm, st[dst]); pc += 1 },
+            OP_F32_STORE => { std.bytes.store_u32_le(mut state.memory.items, addr + ins.imm, st[dst].to_u32()); pc += 1 },
+            OP_F64_STORE => { std.bytes.store_u64_le(mut state.memory.items, addr + ins.imm, st[dst]); pc += 1 },
+            OP_I32_STORE8 => { state.memory[addr + ins.imm] = (st[dst] & 0xff).to_u8(); pc += 1 },
+            OP_I32_STORE16 => { std.bytes.store_u16_le(mut state.memory.items, addr + ins.imm, (st[dst] & 0xffff).to_u16()); pc += 1 },
+            OP_I64_STORE8 => { state.memory[addr + ins.imm] = (st[dst] & 0xff).to_u8(); pc += 1 },
+            OP_I64_STORE16 => { std.bytes.store_u16_le(mut state.memory.items, addr + ins.imm, (st[dst] & 0xffff).to_u16()); pc += 1 },
+            OP_I64_STORE32 => { std.bytes.store_u32_le(mut state.memory.items, addr + ins.imm, st[dst].to_u32()); pc += 1 },
+            OP_MEMORY_SIZE => { st[dst] = mem_len / PAGE_SIZE; pc += 1 },
             OP_MEMORY_GROW => {
+                let sp = y
                 let delta = st[sp - 1].to_u32()
                 if mem_grow_target(state, delta) is .Some(new_pages) {
                     let cost = 1 + delta.to_u64() * 1024
@@ -1161,12 +953,14 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                         run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel)
                     }
                     st[sp - 1] = mem_grow_apply(mut state, new_pages)
+                    mem_len = state.memory.len()
                 } else {
                     st[sp - 1] = 0xffff_ffff
                 }
                 pc += 1
             },
             OP_MEMORY_COPY => {
+                let sp = y
                 let n = st[sp - 1]
                 let src = st[sp - 2]
                 let dst = st[sp - 3]
@@ -1175,7 +969,6 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                         if !charge_fuel(mut fuel, 1 + len / 64) {
                             run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel)
                         }
-                        sp -= 3
                         mem_copy_apply(mut state, d, s, len)
                         pc += 1
                     },
@@ -1183,6 +976,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 }
             },
             OP_MEMORY_FILL => {
+                let sp = y
                 let n = st[sp - 1]
                 let val = st[sp - 2]
                 let dst = st[sp - 3]
@@ -1191,7 +985,6 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                         if !charge_fuel(mut fuel, 1 + len / 64) {
                             run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel)
                         }
-                        sp -= 3
                         mem_fill_apply(mut state, d, (val & 0xff).to_u8(), len)
                         pc += 1
                     },
@@ -1199,6 +992,7 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 }
             },
             OP_MEMORY_INIT => {
+                let sp = y
                 let n = st[sp - 1]
                 let src = st[sp - 2]
                 let dst = st[sp - 3]
@@ -1207,7 +1001,6 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                         if !charge_fuel(mut fuel, 1 + len / 64) {
                             run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel)
                         }
-                        sp -= 3
                         mem_init_apply(m, mut state, ins.aux, d, s, len)
                         pc += 1
                     },
@@ -1219,418 +1012,291 @@ priv fn run_slice(mut run: Run, m: Module, mut state: State, mut st: [u64], mut 
                 pc += 1
             },
 
-            // --- Constants ---
-            OP_I32_CONST => { st[sp] = ins.imm; sp += 1; pc += 1 },
-            OP_I64_CONST => { st[sp] = ins.imm; sp += 1; pc += 1 },
-            OP_F32_CONST => { st[sp] = ins.imm; sp += 1; pc += 1 },
-            OP_F64_CONST => { st[sp] = ins.imm; sp += 1; pc += 1 },
+            OP_I32_CONST | OP_I64_CONST | OP_F32_CONST | OP_F64_CONST => { st[dst] = ins.imm; pc += 1 },
 
             // --- i32 comparisons ---
-            OP_I32_EQZ => { st[sp - 1] = if st[sp - 1].to_u32() == 0 { 1 } else { 0 }; pc += 1 },
-            OP_I32_EQ => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = if st[sp - 1].to_u32() == b { 1 } else { 0 }; pc += 1 },
-            OP_I32_NE => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = if st[sp - 1].to_u32() != b { 1 } else { 0 }; pc += 1 },
-            OP_I32_LT_S => { let b = st[sp - 1].to_u32().to_i32(); sp -= 1; st[sp - 1] = if st[sp - 1].to_u32().to_i32() < b { 1 } else { 0 }; pc += 1 },
-            OP_I32_LT_U => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = if st[sp - 1].to_u32() < b { 1 } else { 0 }; pc += 1 },
-            OP_I32_GT_S => { let b = st[sp - 1].to_u32().to_i32(); sp -= 1; st[sp - 1] = if st[sp - 1].to_u32().to_i32() > b { 1 } else { 0 }; pc += 1 },
-            OP_I32_GT_U => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = if st[sp - 1].to_u32() > b { 1 } else { 0 }; pc += 1 },
-            OP_I32_LE_S => { let b = st[sp - 1].to_u32().to_i32(); sp -= 1; st[sp - 1] = if st[sp - 1].to_u32().to_i32() <= b { 1 } else { 0 }; pc += 1 },
-            OP_I32_LE_U => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = if st[sp - 1].to_u32() <= b { 1 } else { 0 }; pc += 1 },
-            OP_I32_GE_S => { let b = st[sp - 1].to_u32().to_i32(); sp -= 1; st[sp - 1] = if st[sp - 1].to_u32().to_i32() >= b { 1 } else { 0 }; pc += 1 },
-            OP_I32_GE_U => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = if st[sp - 1].to_u32() >= b { 1 } else { 0 }; pc += 1 },
+            OP_I32_EQZ => { st[dst] = if st[x].to_u32() == 0 { 1 } else { 0 }; pc += 1 },
+            OP_I32_EQ => { let b = st[y].to_u32(); st[dst] = if st[x].to_u32() == b { 1 } else { 0 }; pc += 1 },
+            OP_I32_NE => { let b = st[y].to_u32(); st[dst] = if st[x].to_u32() != b { 1 } else { 0 }; pc += 1 },
+            OP_I32_LT_S => { let b = st[y].to_u32().to_i32(); st[dst] = if st[x].to_u32().to_i32() < b { 1 } else { 0 }; pc += 1 },
+            OP_I32_LT_U => { let b = st[y].to_u32(); st[dst] = if st[x].to_u32() < b { 1 } else { 0 }; pc += 1 },
+            OP_I32_GT_S => { let b = st[y].to_u32().to_i32(); st[dst] = if st[x].to_u32().to_i32() > b { 1 } else { 0 }; pc += 1 },
+            OP_I32_GT_U => { let b = st[y].to_u32(); st[dst] = if st[x].to_u32() > b { 1 } else { 0 }; pc += 1 },
+            OP_I32_LE_S => { let b = st[y].to_u32().to_i32(); st[dst] = if st[x].to_u32().to_i32() <= b { 1 } else { 0 }; pc += 1 },
+            OP_I32_LE_U => { let b = st[y].to_u32(); st[dst] = if st[x].to_u32() <= b { 1 } else { 0 }; pc += 1 },
+            OP_I32_GE_S => { let b = st[y].to_u32().to_i32(); st[dst] = if st[x].to_u32().to_i32() >= b { 1 } else { 0 }; pc += 1 },
+            OP_I32_GE_U => { let b = st[y].to_u32(); st[dst] = if st[x].to_u32() >= b { 1 } else { 0 }; pc += 1 },
 
             // --- i64 comparisons ---
-            OP_I64_EQZ => { st[sp - 1] = if st[sp - 1] == 0 { 1 } else { 0 }; pc += 1 },
-            OP_I64_EQ => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = if st[sp - 1] == b { 1 } else { 0 }; pc += 1 },
-            OP_I64_NE => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = if st[sp - 1] != b { 1 } else { 0 }; pc += 1 },
-            OP_I64_LT_S => { let b = st[sp - 1].to_i64(); sp -= 1; st[sp - 1] = if st[sp - 1].to_i64() < b { 1 } else { 0 }; pc += 1 },
-            OP_I64_LT_U => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = if st[sp - 1] < b { 1 } else { 0 }; pc += 1 },
-            OP_I64_GT_S => { let b = st[sp - 1].to_i64(); sp -= 1; st[sp - 1] = if st[sp - 1].to_i64() > b { 1 } else { 0 }; pc += 1 },
-            OP_I64_GT_U => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = if st[sp - 1] > b { 1 } else { 0 }; pc += 1 },
-            OP_I64_LE_S => { let b = st[sp - 1].to_i64(); sp -= 1; st[sp - 1] = if st[sp - 1].to_i64() <= b { 1 } else { 0 }; pc += 1 },
-            OP_I64_LE_U => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = if st[sp - 1] <= b { 1 } else { 0 }; pc += 1 },
-            OP_I64_GE_S => { let b = st[sp - 1].to_i64(); sp -= 1; st[sp - 1] = if st[sp - 1].to_i64() >= b { 1 } else { 0 }; pc += 1 },
-            OP_I64_GE_U => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = if st[sp - 1] >= b { 1 } else { 0 }; pc += 1 },
+            OP_I64_EQZ => { st[dst] = if st[x] == 0 { 1 } else { 0 }; pc += 1 },
+            OP_I64_EQ => { let b = st[y]; st[dst] = if st[x] == b { 1 } else { 0 }; pc += 1 },
+            OP_I64_NE => { let b = st[y]; st[dst] = if st[x] != b { 1 } else { 0 }; pc += 1 },
+            OP_I64_LT_S => { let b = st[y].to_i64(); st[dst] = if st[x].to_i64() < b { 1 } else { 0 }; pc += 1 },
+            OP_I64_LT_U => { let b = st[y]; st[dst] = if st[x] < b { 1 } else { 0 }; pc += 1 },
+            OP_I64_GT_S => { let b = st[y].to_i64(); st[dst] = if st[x].to_i64() > b { 1 } else { 0 }; pc += 1 },
+            OP_I64_GT_U => { let b = st[y]; st[dst] = if st[x] > b { 1 } else { 0 }; pc += 1 },
+            OP_I64_LE_S => { let b = st[y].to_i64(); st[dst] = if st[x].to_i64() <= b { 1 } else { 0 }; pc += 1 },
+            OP_I64_LE_U => { let b = st[y]; st[dst] = if st[x] <= b { 1 } else { 0 }; pc += 1 },
+            OP_I64_GE_S => { let b = st[y].to_i64(); st[dst] = if st[x].to_i64() >= b { 1 } else { 0 }; pc += 1 },
+            OP_I64_GE_U => { let b = st[y]; st[dst] = if st[x] >= b { 1 } else { 0 }; pc += 1 },
 
             // --- f32 comparisons ---
-            OP_F32_EQ => { let b = std.f32.from_bits(st[sp - 1].to_u32()); sp -= 1; st[sp - 1] = if std.f32.from_bits(st[sp - 1].to_u32()) == b { 1 } else { 0 }; pc += 1 },
-            OP_F32_NE => { let b = std.f32.from_bits(st[sp - 1].to_u32()); sp -= 1; st[sp - 1] = if std.f32.from_bits(st[sp - 1].to_u32()) != b { 1 } else { 0 }; pc += 1 },
-            OP_F32_LT => { let b = std.f32.from_bits(st[sp - 1].to_u32()); sp -= 1; st[sp - 1] = if std.f32.from_bits(st[sp - 1].to_u32()) < b { 1 } else { 0 }; pc += 1 },
-            OP_F32_GT => { let b = std.f32.from_bits(st[sp - 1].to_u32()); sp -= 1; st[sp - 1] = if std.f32.from_bits(st[sp - 1].to_u32()) > b { 1 } else { 0 }; pc += 1 },
-            OP_F32_LE => { let b = std.f32.from_bits(st[sp - 1].to_u32()); sp -= 1; st[sp - 1] = if std.f32.from_bits(st[sp - 1].to_u32()) <= b { 1 } else { 0 }; pc += 1 },
-            OP_F32_GE => { let b = std.f32.from_bits(st[sp - 1].to_u32()); sp -= 1; st[sp - 1] = if std.f32.from_bits(st[sp - 1].to_u32()) >= b { 1 } else { 0 }; pc += 1 },
+            OP_F32_EQ => { let b = std.f32.from_bits(st[y].to_u32()); st[dst] = if std.f32.from_bits(st[x].to_u32()) == b { 1 } else { 0 }; pc += 1 },
+            OP_F32_NE => { let b = std.f32.from_bits(st[y].to_u32()); st[dst] = if std.f32.from_bits(st[x].to_u32()) != b { 1 } else { 0 }; pc += 1 },
+            OP_F32_LT => { let b = std.f32.from_bits(st[y].to_u32()); st[dst] = if std.f32.from_bits(st[x].to_u32()) < b { 1 } else { 0 }; pc += 1 },
+            OP_F32_GT => { let b = std.f32.from_bits(st[y].to_u32()); st[dst] = if std.f32.from_bits(st[x].to_u32()) > b { 1 } else { 0 }; pc += 1 },
+            OP_F32_LE => { let b = std.f32.from_bits(st[y].to_u32()); st[dst] = if std.f32.from_bits(st[x].to_u32()) <= b { 1 } else { 0 }; pc += 1 },
+            OP_F32_GE => { let b = std.f32.from_bits(st[y].to_u32()); st[dst] = if std.f32.from_bits(st[x].to_u32()) >= b { 1 } else { 0 }; pc += 1 },
 
             // --- f64 comparisons ---
-            OP_F64_EQ => { let b = std.f64.from_bits(st[sp - 1]); sp -= 1; st[sp - 1] = if std.f64.from_bits(st[sp - 1]) == b { 1 } else { 0 }; pc += 1 },
-            OP_F64_NE => { let b = std.f64.from_bits(st[sp - 1]); sp -= 1; st[sp - 1] = if std.f64.from_bits(st[sp - 1]) != b { 1 } else { 0 }; pc += 1 },
-            OP_F64_LT => { let b = std.f64.from_bits(st[sp - 1]); sp -= 1; st[sp - 1] = if std.f64.from_bits(st[sp - 1]) < b { 1 } else { 0 }; pc += 1 },
-            OP_F64_GT => { let b = std.f64.from_bits(st[sp - 1]); sp -= 1; st[sp - 1] = if std.f64.from_bits(st[sp - 1]) > b { 1 } else { 0 }; pc += 1 },
-            OP_F64_LE => { let b = std.f64.from_bits(st[sp - 1]); sp -= 1; st[sp - 1] = if std.f64.from_bits(st[sp - 1]) <= b { 1 } else { 0 }; pc += 1 },
-            OP_F64_GE => { let b = std.f64.from_bits(st[sp - 1]); sp -= 1; st[sp - 1] = if std.f64.from_bits(st[sp - 1]) >= b { 1 } else { 0 }; pc += 1 },
+            OP_F64_EQ => { let b = std.f64.from_bits(st[y]); st[dst] = if std.f64.from_bits(st[x]) == b { 1 } else { 0 }; pc += 1 },
+            OP_F64_NE => { let b = std.f64.from_bits(st[y]); st[dst] = if std.f64.from_bits(st[x]) != b { 1 } else { 0 }; pc += 1 },
+            OP_F64_LT => { let b = std.f64.from_bits(st[y]); st[dst] = if std.f64.from_bits(st[x]) < b { 1 } else { 0 }; pc += 1 },
+            OP_F64_GT => { let b = std.f64.from_bits(st[y]); st[dst] = if std.f64.from_bits(st[x]) > b { 1 } else { 0 }; pc += 1 },
+            OP_F64_LE => { let b = std.f64.from_bits(st[y]); st[dst] = if std.f64.from_bits(st[x]) <= b { 1 } else { 0 }; pc += 1 },
+            OP_F64_GE => { let b = std.f64.from_bits(st[y]); st[dst] = if std.f64.from_bits(st[x]) >= b { 1 } else { 0 }; pc += 1 },
 
             // --- i32 numeric ---
-            OP_I32_CLZ => { st[sp - 1] = st[sp - 1].to_u32().leading_zeros().to_u64(); pc += 1 },
-            OP_I32_CTZ => { st[sp - 1] = st[sp - 1].to_u32().trailing_zeros().to_u64(); pc += 1 },
-            OP_I32_POPCNT => { st[sp - 1] = st[sp - 1].to_u32().popcount().to_u64(); pc += 1 },
-            OP_I32_ADD => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = (st[sp - 1].to_u32() + b).to_u64(); pc += 1 },
-            OP_I32_SUB => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = (st[sp - 1].to_u32() - b).to_u64(); pc += 1 },
-            OP_I32_MUL => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = (st[sp - 1].to_u32() * b).to_u64(); pc += 1 },
+            OP_I32_CLZ => { st[dst] = st[x].to_u32().leading_zeros().to_u64(); pc += 1 },
+            OP_I32_CTZ => { st[dst] = st[x].to_u32().trailing_zeros().to_u64(); pc += 1 },
+            OP_I32_POPCNT => { st[dst] = st[x].to_u32().popcount().to_u64(); pc += 1 },
+            OP_I32_ADD => { let b = st[y].to_u32(); st[dst] = (st[x].to_u32() + b).to_u64(); pc += 1 },
+            OP_I32_SUB => { let b = st[y].to_u32(); st[dst] = (st[x].to_u32() - b).to_u64(); pc += 1 },
+            OP_I32_MUL => { let b = st[y].to_u32(); st[dst] = (st[x].to_u32() * b).to_u64(); pc += 1 },
             OP_I32_DIV_S => {
-                let b = st[sp - 1].to_u32().to_i32()
-                let a = st[sp - 2].to_u32().to_i32()
-                sp -= 1
+                let b = st[y].to_u32().to_i32()
+                let a = st[x].to_u32().to_i32()
                 match wasm_i32_div_s(a, b) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
             OP_I32_DIV_U => {
-                let b = st[sp - 1].to_u32()
-                let a = st[sp - 2].to_u32()
-                sp -= 1
+                let b = st[y].to_u32()
+                let a = st[x].to_u32()
                 match wasm_i32_div_u(a, b) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
             OP_I32_REM_S => {
-                let b = st[sp - 1].to_u32().to_i32()
-                let a = st[sp - 2].to_u32().to_i32()
-                sp -= 1
+                let b = st[y].to_u32().to_i32()
+                let a = st[x].to_u32().to_i32()
                 match wasm_i32_rem_s(a, b) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
             OP_I32_REM_U => {
-                let b = st[sp - 1].to_u32()
-                let a = st[sp - 2].to_u32()
-                sp -= 1
+                let b = st[y].to_u32()
+                let a = st[x].to_u32()
                 match wasm_i32_rem_u(a, b) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
-            OP_I32_AND => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = (st[sp - 1].to_u32() & b).to_u64(); pc += 1 },
-            OP_I32_OR => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = (st[sp - 1].to_u32() | b).to_u64(); pc += 1 },
-            OP_I32_XOR => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = (st[sp - 1].to_u32() ^ b).to_u64(); pc += 1 },
-            OP_I32_SHL => { let b = st[sp - 1].to_u32() & 31; sp -= 1; st[sp - 1] = (st[sp - 1].to_u32() << b).to_u64(); pc += 1 },
-            OP_I32_SHR_S => { let b = st[sp - 1].to_u32() & 31; sp -= 1; st[sp - 1] = (st[sp - 1].to_u32().to_i32() >> b.to_i32()).to_u32().to_u64(); pc += 1 },
-            OP_I32_SHR_U => { let b = st[sp - 1].to_u32() & 31; sp -= 1; st[sp - 1] = (st[sp - 1].to_u32() >> b).to_u64(); pc += 1 },
-            OP_I32_ROTL => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = st[sp - 1].to_u32().rotate_left(b).to_u64(); pc += 1 },
-            OP_I32_ROTR => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = st[sp - 1].to_u32().rotate_right(b).to_u64(); pc += 1 },
+            OP_I32_AND => { let b = st[y].to_u32(); st[dst] = (st[x].to_u32() & b).to_u64(); pc += 1 },
+            OP_I32_OR => { let b = st[y].to_u32(); st[dst] = (st[x].to_u32() | b).to_u64(); pc += 1 },
+            OP_I32_XOR => { let b = st[y].to_u32(); st[dst] = (st[x].to_u32() ^ b).to_u64(); pc += 1 },
+            OP_I32_SHL => { let b = st[y].to_u32() & 31; st[dst] = (st[x].to_u32() << b).to_u64(); pc += 1 },
+            OP_I32_SHR_S => { let b = st[y].to_u32() & 31; st[dst] = (st[x].to_u32().to_i32() >> b.to_i32()).to_u32().to_u64(); pc += 1 },
+            OP_I32_SHR_U => { let b = st[y].to_u32() & 31; st[dst] = (st[x].to_u32() >> b).to_u64(); pc += 1 },
+            OP_I32_ROTL => { let b = st[y].to_u32(); st[dst] = st[x].to_u32().rotate_left(b).to_u64(); pc += 1 },
+            OP_I32_ROTR => { let b = st[y].to_u32(); st[dst] = st[x].to_u32().rotate_right(b).to_u64(); pc += 1 },
 
             // --- i64 numeric ---
-            OP_I64_CLZ => { st[sp - 1] = st[sp - 1].leading_zeros(); pc += 1 },
-            OP_I64_CTZ => { st[sp - 1] = st[sp - 1].trailing_zeros(); pc += 1 },
-            OP_I64_POPCNT => { st[sp - 1] = st[sp - 1].popcount(); pc += 1 },
-            OP_I64_ADD => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = st[sp - 1] + b; pc += 1 },
-            OP_I64_SUB => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = st[sp - 1] - b; pc += 1 },
-            OP_I64_MUL => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = st[sp - 1] * b; pc += 1 },
+            OP_I64_CLZ => { st[dst] = st[x].leading_zeros(); pc += 1 },
+            OP_I64_CTZ => { st[dst] = st[x].trailing_zeros(); pc += 1 },
+            OP_I64_POPCNT => { st[dst] = st[x].popcount(); pc += 1 },
+            OP_I64_ADD => { let b = st[y]; st[dst] = st[x] + b; pc += 1 },
+            OP_I64_SUB => { let b = st[y]; st[dst] = st[x] - b; pc += 1 },
+            OP_I64_MUL => { let b = st[y]; st[dst] = st[x] * b; pc += 1 },
             OP_I64_DIV_S => {
-                let b = st[sp - 1].to_i64()
-                let a = st[sp - 2].to_i64()
-                sp -= 1
+                let b = st[y].to_i64()
+                let a = st[x].to_i64()
                 match wasm_i64_div_s(a, b) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
             OP_I64_DIV_U => {
-                let b = st[sp - 1]
-                let a = st[sp - 2]
-                sp -= 1
+                let b = st[y]
+                let a = st[x]
                 match wasm_i64_div_u(a, b) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
             OP_I64_REM_S => {
-                let b = st[sp - 1].to_i64()
-                let a = st[sp - 2].to_i64()
-                sp -= 1
+                let b = st[y].to_i64()
+                let a = st[x].to_i64()
                 match wasm_i64_rem_s(a, b) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
             OP_I64_REM_U => {
-                let b = st[sp - 1]
-                let a = st[sp - 2]
-                sp -= 1
+                let b = st[y]
+                let a = st[x]
                 match wasm_i64_rem_u(a, b) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
-            OP_I64_AND => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = st[sp - 1] & b; pc += 1 },
-            OP_I64_OR => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = st[sp - 1] | b; pc += 1 },
-            OP_I64_XOR => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = st[sp - 1] ^ b; pc += 1 },
-            OP_I64_SHL => { let b = st[sp - 1] & 63; sp -= 1; st[sp - 1] = st[sp - 1] << b; pc += 1 },
-            OP_I64_SHR_S => { let b = st[sp - 1] & 63; sp -= 1; st[sp - 1] = (st[sp - 1].to_i64() >> b.to_i64()).to_u64(); pc += 1 },
-            OP_I64_SHR_U => { let b = st[sp - 1] & 63; sp -= 1; st[sp - 1] = st[sp - 1] >> b; pc += 1 },
-            OP_I64_ROTL => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = st[sp - 1].rotate_left(b); pc += 1 },
-            OP_I64_ROTR => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = st[sp - 1].rotate_right(b); pc += 1 },
+            OP_I64_AND => { let b = st[y]; st[dst] = st[x] & b; pc += 1 },
+            OP_I64_OR => { let b = st[y]; st[dst] = st[x] | b; pc += 1 },
+            OP_I64_XOR => { let b = st[y]; st[dst] = st[x] ^ b; pc += 1 },
+            OP_I64_SHL => { let b = st[y] & 63; st[dst] = st[x] << b; pc += 1 },
+            OP_I64_SHR_S => { let b = st[y] & 63; st[dst] = (st[x].to_i64() >> b.to_i64()).to_u64(); pc += 1 },
+            OP_I64_SHR_U => { let b = st[y] & 63; st[dst] = st[x] >> b; pc += 1 },
+            OP_I64_ROTL => { let b = st[y]; st[dst] = st[x].rotate_left(b); pc += 1 },
+            OP_I64_ROTR => { let b = st[y]; st[dst] = st[x].rotate_right(b); pc += 1 },
 
             // --- f32 numeric ---
-            OP_F32_ABS => { st[sp - 1] = (st[sp - 1].to_u32() & 0x7fff_ffff).to_u64(); pc += 1 },
-            OP_F32_NEG => { st[sp - 1] = (st[sp - 1].to_u32() ^ 0x8000_0000).to_u64(); pc += 1 },
-            OP_F32_CEIL => { st[sp - 1] = wasm_f32_ceil(st[sp - 1].to_u32()).to_u64(); pc += 1 },
-            OP_F32_FLOOR => { st[sp - 1] = wasm_f32_floor(st[sp - 1].to_u32()).to_u64(); pc += 1 },
-            OP_F32_TRUNC => { st[sp - 1] = wasm_f32_trunc(st[sp - 1].to_u32()).to_u64(); pc += 1 },
-            OP_F32_NEAREST => { st[sp - 1] = wasm_f32_nearest(st[sp - 1].to_u32()).to_u64(); pc += 1 },
-            OP_F32_SQRT => { st[sp - 1] = wasm_f32_sqrt(st[sp - 1].to_u32()).to_u64(); pc += 1 },
-            OP_F32_ADD => { let b = std.f32.from_bits(st[sp - 1].to_u32()); sp -= 1; st[sp - 1] = (std.f32.from_bits(st[sp - 1].to_u32()) + b).to_bits().to_u64(); pc += 1 },
-            OP_F32_SUB => { let b = std.f32.from_bits(st[sp - 1].to_u32()); sp -= 1; st[sp - 1] = (std.f32.from_bits(st[sp - 1].to_u32()) - b).to_bits().to_u64(); pc += 1 },
-            OP_F32_MUL => { let b = std.f32.from_bits(st[sp - 1].to_u32()); sp -= 1; st[sp - 1] = (std.f32.from_bits(st[sp - 1].to_u32()) * b).to_bits().to_u64(); pc += 1 },
-            OP_F32_DIV => { let b = std.f32.from_bits(st[sp - 1].to_u32()); sp -= 1; st[sp - 1] = (std.f32.from_bits(st[sp - 1].to_u32()) / b).to_bits().to_u64(); pc += 1 },
-            OP_F32_MIN => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = wasm_f32_min(st[sp - 1].to_u32(), b).to_u64(); pc += 1 },
-            OP_F32_MAX => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = wasm_f32_max(st[sp - 1].to_u32(), b).to_u64(); pc += 1 },
-            OP_F32_COPYSIGN => { let b = st[sp - 1].to_u32(); sp -= 1; st[sp - 1] = wasm_f32_copysign(st[sp - 1].to_u32(), b).to_u64(); pc += 1 },
+            OP_F32_ABS => { st[dst] = (st[x].to_u32() & 0x7fff_ffff).to_u64(); pc += 1 },
+            OP_F32_NEG => { st[dst] = (st[x].to_u32() ^ 0x8000_0000).to_u64(); pc += 1 },
+            OP_F32_CEIL => { st[dst] = wasm_f32_ceil(st[x].to_u32()).to_u64(); pc += 1 },
+            OP_F32_FLOOR => { st[dst] = wasm_f32_floor(st[x].to_u32()).to_u64(); pc += 1 },
+            OP_F32_TRUNC => { st[dst] = wasm_f32_trunc(st[x].to_u32()).to_u64(); pc += 1 },
+            OP_F32_NEAREST => { st[dst] = wasm_f32_nearest(st[x].to_u32()).to_u64(); pc += 1 },
+            OP_F32_SQRT => { st[dst] = wasm_f32_sqrt(st[x].to_u32()).to_u64(); pc += 1 },
+            OP_F32_ADD => { let b = std.f32.from_bits(st[y].to_u32()); st[dst] = (std.f32.from_bits(st[x].to_u32()) + b).to_bits().to_u64(); pc += 1 },
+            OP_F32_SUB => { let b = std.f32.from_bits(st[y].to_u32()); st[dst] = (std.f32.from_bits(st[x].to_u32()) - b).to_bits().to_u64(); pc += 1 },
+            OP_F32_MUL => { let b = std.f32.from_bits(st[y].to_u32()); st[dst] = (std.f32.from_bits(st[x].to_u32()) * b).to_bits().to_u64(); pc += 1 },
+            OP_F32_DIV => { let b = std.f32.from_bits(st[y].to_u32()); st[dst] = (std.f32.from_bits(st[x].to_u32()) / b).to_bits().to_u64(); pc += 1 },
+            OP_F32_MIN => { let b = st[y].to_u32(); st[dst] = wasm_f32_min(st[x].to_u32(), b).to_u64(); pc += 1 },
+            OP_F32_MAX => { let b = st[y].to_u32(); st[dst] = wasm_f32_max(st[x].to_u32(), b).to_u64(); pc += 1 },
+            OP_F32_COPYSIGN => { let b = st[y].to_u32(); st[dst] = wasm_f32_copysign(st[x].to_u32(), b).to_u64(); pc += 1 },
 
             // --- f64 numeric ---
-            OP_F64_ABS => { st[sp - 1] = st[sp - 1] & 0x7fff_ffff_ffff_ffff; pc += 1 },
-            OP_F64_NEG => { st[sp - 1] = st[sp - 1] ^ 0x8000_0000_0000_0000; pc += 1 },
-            OP_F64_CEIL => { st[sp - 1] = wasm_f64_ceil(st[sp - 1]); pc += 1 },
-            OP_F64_FLOOR => { st[sp - 1] = wasm_f64_floor(st[sp - 1]); pc += 1 },
-            OP_F64_TRUNC => { st[sp - 1] = wasm_f64_trunc(st[sp - 1]); pc += 1 },
-            OP_F64_NEAREST => { st[sp - 1] = wasm_f64_nearest(st[sp - 1]); pc += 1 },
-            OP_F64_SQRT => { st[sp - 1] = wasm_f64_sqrt(st[sp - 1]); pc += 1 },
-            OP_F64_ADD => { let b = std.f64.from_bits(st[sp - 1]); sp -= 1; st[sp - 1] = (std.f64.from_bits(st[sp - 1]) + b).to_bits(); pc += 1 },
-            OP_F64_SUB => { let b = std.f64.from_bits(st[sp - 1]); sp -= 1; st[sp - 1] = (std.f64.from_bits(st[sp - 1]) - b).to_bits(); pc += 1 },
-            OP_F64_MUL => { let b = std.f64.from_bits(st[sp - 1]); sp -= 1; st[sp - 1] = (std.f64.from_bits(st[sp - 1]) * b).to_bits(); pc += 1 },
-            OP_F64_DIV => { let b = std.f64.from_bits(st[sp - 1]); sp -= 1; st[sp - 1] = (std.f64.from_bits(st[sp - 1]) / b).to_bits(); pc += 1 },
-            OP_F64_MIN => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = wasm_f64_min(st[sp - 1], b); pc += 1 },
-            OP_F64_MAX => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = wasm_f64_max(st[sp - 1], b); pc += 1 },
-            OP_F64_COPYSIGN => { let b = st[sp - 1]; sp -= 1; st[sp - 1] = wasm_f64_copysign(st[sp - 1], b); pc += 1 },
+            OP_F64_ABS => { st[dst] = st[x] & 0x7fff_ffff_ffff_ffff; pc += 1 },
+            OP_F64_NEG => { st[dst] = st[x] ^ 0x8000_0000_0000_0000; pc += 1 },
+            OP_F64_CEIL => { st[dst] = wasm_f64_ceil(st[x]); pc += 1 },
+            OP_F64_FLOOR => { st[dst] = wasm_f64_floor(st[x]); pc += 1 },
+            OP_F64_TRUNC => { st[dst] = wasm_f64_trunc(st[x]); pc += 1 },
+            OP_F64_NEAREST => { st[dst] = wasm_f64_nearest(st[x]); pc += 1 },
+            OP_F64_SQRT => { st[dst] = wasm_f64_sqrt(st[x]); pc += 1 },
+            OP_F64_ADD => { let b = std.f64.from_bits(st[y]); st[dst] = (std.f64.from_bits(st[x]) + b).to_bits(); pc += 1 },
+            OP_F64_SUB => { let b = std.f64.from_bits(st[y]); st[dst] = (std.f64.from_bits(st[x]) - b).to_bits(); pc += 1 },
+            OP_F64_MUL => { let b = std.f64.from_bits(st[y]); st[dst] = (std.f64.from_bits(st[x]) * b).to_bits(); pc += 1 },
+            OP_F64_DIV => { let b = std.f64.from_bits(st[y]); st[dst] = (std.f64.from_bits(st[x]) / b).to_bits(); pc += 1 },
+            OP_F64_MIN => { let b = st[y]; st[dst] = wasm_f64_min(st[x], b); pc += 1 },
+            OP_F64_MAX => { let b = st[y]; st[dst] = wasm_f64_max(st[x], b); pc += 1 },
+            OP_F64_COPYSIGN => { let b = st[y]; st[dst] = wasm_f64_copysign(st[x], b); pc += 1 },
 
             // --- Conversions ---
-            OP_I32_WRAP_I64 => { st[sp - 1] = st[sp - 1] & 0xffff_ffff; pc += 1 },
+            OP_I32_WRAP_I64 => { st[dst] = st[x] & 0xffff_ffff; pc += 1 },
             OP_I32_TRUNC_F32_S => {
-                match wasm_i32_trunc_f32_s(st[sp - 1].to_u32()) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                match wasm_i32_trunc_f32_s(st[x].to_u32()) {
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
             OP_I32_TRUNC_F32_U => {
-                match wasm_i32_trunc_f32_u(st[sp - 1].to_u32()) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                match wasm_i32_trunc_f32_u(st[x].to_u32()) {
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
             OP_I32_TRUNC_F64_S => {
-                match wasm_i32_trunc_f64_s(st[sp - 1]) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                match wasm_i32_trunc_f64_s(st[x]) {
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
             OP_I32_TRUNC_F64_U => {
-                match wasm_i32_trunc_f64_u(st[sp - 1]) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                match wasm_i32_trunc_f64_u(st[x]) {
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
-            OP_I64_EXTEND_I32_S => { st[sp - 1] = st[sp - 1].to_u32().to_i32().to_i64().to_u64(); pc += 1 },
-            OP_I64_EXTEND_I32_U => { st[sp - 1] = st[sp - 1] & 0xffff_ffff; pc += 1 },
+            OP_I64_EXTEND_I32_S => { st[dst] = st[x].to_u32().to_i32().to_i64().to_u64(); pc += 1 },
+            OP_I64_EXTEND_I32_U => { st[dst] = st[x] & 0xffff_ffff; pc += 1 },
             OP_I64_TRUNC_F32_S => {
-                match wasm_i64_trunc_f32_s(st[sp - 1].to_u32()) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                match wasm_i64_trunc_f32_s(st[x].to_u32()) {
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
             OP_I64_TRUNC_F32_U => {
-                match wasm_i64_trunc_f32_u(st[sp - 1].to_u32()) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                match wasm_i64_trunc_f32_u(st[x].to_u32()) {
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
             OP_I64_TRUNC_F64_S => {
-                match wasm_i64_trunc_f64_s(st[sp - 1]) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                match wasm_i64_trunc_f64_s(st[x]) {
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
             OP_I64_TRUNC_F64_U => {
-                match wasm_i64_trunc_f64_u(st[sp - 1]) {
-                    .Ok(v) => { st[sp - 1] = v; pc += 1 },
+                match wasm_i64_trunc_f64_u(st[x]) {
+                    .Ok(v) => { st[dst] = v; pc += 1 },
                     .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
                 }
             },
-            OP_F32_CONVERT_I32_S => { st[sp - 1] = st[sp - 1].to_u32().to_i32().to_f32().to_bits().to_u64(); pc += 1 },
-            OP_F32_CONVERT_I32_U => { st[sp - 1] = st[sp - 1].to_u32().to_f32().to_bits().to_u64(); pc += 1 },
-            OP_F32_CONVERT_I64_S => { st[sp - 1] = wasm_f32_convert_i64_s(st[sp - 1].to_i64()).to_u64(); pc += 1 },
-            OP_F32_CONVERT_I64_U => { st[sp - 1] = wasm_f32_convert_i64_u(st[sp - 1]).to_u64(); pc += 1 },
-            OP_F32_DEMOTE_F64 => { st[sp - 1] = std.f64.from_bits(st[sp - 1]).to_f32().to_bits().to_u64(); pc += 1 },
-            OP_F64_CONVERT_I32_S => { st[sp - 1] = st[sp - 1].to_u32().to_i32().to_f64().to_bits(); pc += 1 },
-            OP_F64_CONVERT_I32_U => { st[sp - 1] = st[sp - 1].to_u32().to_f64().to_bits(); pc += 1 },
-            OP_F64_CONVERT_I64_S => { st[sp - 1] = st[sp - 1].to_i64().to_f64().to_bits(); pc += 1 },
-            OP_F64_CONVERT_I64_U => { st[sp - 1] = st[sp - 1].to_f64().to_bits(); pc += 1 },
-            OP_F64_PROMOTE_F32 => { st[sp - 1] = std.f32.from_bits(st[sp - 1].to_u32()).to_f64().to_bits(); pc += 1 },
-            OP_I32_REINTERPRET_F32 => { st[sp - 1] = st[sp - 1] & 0xffff_ffff; pc += 1 },
-            OP_I64_REINTERPRET_F64 => { pc += 1 },
-            OP_F32_REINTERPRET_I32 => { st[sp - 1] = st[sp - 1] & 0xffff_ffff; pc += 1 },
-            OP_F64_REINTERPRET_I64 => { pc += 1 },
+            OP_F32_CONVERT_I32_S => { st[dst] = st[x].to_u32().to_i32().to_f32().to_bits().to_u64(); pc += 1 },
+            OP_F32_CONVERT_I32_U => { st[dst] = st[x].to_u32().to_f32().to_bits().to_u64(); pc += 1 },
+            OP_F32_CONVERT_I64_S => { st[dst] = wasm_f32_convert_i64_s(st[x].to_i64()).to_u64(); pc += 1 },
+            OP_F32_CONVERT_I64_U => { st[dst] = wasm_f32_convert_i64_u(st[x]).to_u64(); pc += 1 },
+            OP_F32_DEMOTE_F64 => { st[dst] = std.f64.from_bits(st[x]).to_f32().to_bits().to_u64(); pc += 1 },
+            OP_F64_CONVERT_I32_S => { st[dst] = st[x].to_u32().to_i32().to_f64().to_bits(); pc += 1 },
+            OP_F64_CONVERT_I32_U => { st[dst] = st[x].to_u32().to_f64().to_bits(); pc += 1 },
+            OP_F64_CONVERT_I64_S => { st[dst] = st[x].to_i64().to_f64().to_bits(); pc += 1 },
+            OP_F64_CONVERT_I64_U => { st[dst] = st[x].to_f64().to_bits(); pc += 1 },
+            OP_F64_PROMOTE_F32 => { st[dst] = std.f32.from_bits(st[x].to_u32()).to_f64().to_bits(); pc += 1 },
+            OP_I32_REINTERPRET_F32 => { st[dst] = st[x] & 0xffff_ffff; pc += 1 },
+            OP_I64_REINTERPRET_F64 => { st[dst] = st[x]; pc += 1 },
+            OP_F32_REINTERPRET_I32 => { st[dst] = st[x] & 0xffff_ffff; pc += 1 },
+            OP_F64_REINTERPRET_I64 => { st[dst] = st[x]; pc += 1 },
 
             // --- Sign extension ---
-            OP_I32_EXTEND8_S => { st[sp - 1] = (st[sp - 1] & 0xff).to_u8().to_i8().to_i32().to_u32().to_u64(); pc += 1 },
-            OP_I32_EXTEND16_S => { st[sp - 1] = (st[sp - 1] & 0xffff).to_u16().to_i16().to_i32().to_u32().to_u64(); pc += 1 },
-            OP_I64_EXTEND8_S => { st[sp - 1] = (st[sp - 1] & 0xff).to_u8().to_i8().to_i64().to_u64(); pc += 1 },
-            OP_I64_EXTEND16_S => { st[sp - 1] = (st[sp - 1] & 0xffff).to_u16().to_i16().to_i64().to_u64(); pc += 1 },
-            OP_I64_EXTEND32_S => { st[sp - 1] = st[sp - 1].to_u32().to_i32().to_i64().to_u64(); pc += 1 },
+            OP_I32_EXTEND8_S => { st[dst] = (st[x] & 0xff).to_u8().to_i8().to_i32().to_u32().to_u64(); pc += 1 },
+            OP_I32_EXTEND16_S => { st[dst] = (st[x] & 0xffff).to_u16().to_i16().to_i32().to_u32().to_u64(); pc += 1 },
+            OP_I64_EXTEND8_S => { st[dst] = (st[x] & 0xff).to_u8().to_i8().to_i64().to_u64(); pc += 1 },
+            OP_I64_EXTEND16_S => { st[dst] = (st[x] & 0xffff).to_u16().to_i16().to_i64().to_u64(); pc += 1 },
+            OP_I64_EXTEND32_S => { st[dst] = st[x].to_u32().to_i32().to_i64().to_u64(); pc += 1 },
 
             // --- Saturating float-to-int ---
-            OP_I32_TRUNC_SAT_F32_S => { st[sp - 1] = wasm_i32_trunc_sat_f32_s(st[sp - 1].to_u32()); pc += 1 },
-            OP_I32_TRUNC_SAT_F32_U => { st[sp - 1] = wasm_i32_trunc_sat_f32_u(st[sp - 1].to_u32()); pc += 1 },
-            OP_I32_TRUNC_SAT_F64_S => { st[sp - 1] = wasm_i32_trunc_sat_f64_s(st[sp - 1]); pc += 1 },
-            OP_I32_TRUNC_SAT_F64_U => { st[sp - 1] = wasm_i32_trunc_sat_f64_u(st[sp - 1]); pc += 1 },
-            OP_I64_TRUNC_SAT_F32_S => { st[sp - 1] = wasm_i64_trunc_sat_f32_s(st[sp - 1].to_u32()); pc += 1 },
-            OP_I64_TRUNC_SAT_F32_U => { st[sp - 1] = wasm_i64_trunc_sat_f32_u(st[sp - 1].to_u32()); pc += 1 },
-            OP_I64_TRUNC_SAT_F64_S => { st[sp - 1] = wasm_i64_trunc_sat_f64_s(st[sp - 1]); pc += 1 },
-            OP_I64_TRUNC_SAT_F64_U => { st[sp - 1] = wasm_i64_trunc_sat_f64_u(st[sp - 1]); pc += 1 },
+            OP_I32_TRUNC_SAT_F32_S => { st[dst] = wasm_i32_trunc_sat_f32_s(st[x].to_u32()); pc += 1 },
+            OP_I32_TRUNC_SAT_F32_U => { st[dst] = wasm_i32_trunc_sat_f32_u(st[x].to_u32()); pc += 1 },
+            OP_I32_TRUNC_SAT_F64_S => { st[dst] = wasm_i32_trunc_sat_f64_s(st[x]); pc += 1 },
+            OP_I32_TRUNC_SAT_F64_U => { st[dst] = wasm_i32_trunc_sat_f64_u(st[x]); pc += 1 },
+            OP_I64_TRUNC_SAT_F32_S => { st[dst] = wasm_i64_trunc_sat_f32_s(st[x].to_u32()); pc += 1 },
+            OP_I64_TRUNC_SAT_F32_U => { st[dst] = wasm_i64_trunc_sat_f32_u(st[x].to_u32()); pc += 1 },
+            OP_I64_TRUNC_SAT_F64_S => { st[dst] = wasm_i64_trunc_sat_f64_s(st[x]); pc += 1 },
+            OP_I64_TRUNC_SAT_F64_U => { st[dst] = wasm_i64_trunc_sat_f64_u(st[x]); pc += 1 },
 
-            // --- Superinstructions ---
-            OP_LOCAL_GET_GET_I32_ADD => { st[sp] = (st[bp + ins.aux.to_u64()].to_u32() + st[bp + ins.imm].to_u32()).to_u64(); sp += 1; pc += 1 },
-            OP_LOCAL_GET_GET_I32_SUB => { st[sp] = (st[bp + ins.aux.to_u64()].to_u32() - st[bp + ins.imm].to_u32()).to_u64(); sp += 1; pc += 1 },
-            OP_LOCAL_GET_GET_I32_MUL => { st[sp] = (st[bp + ins.aux.to_u64()].to_u32() * st[bp + ins.imm].to_u32()).to_u64(); sp += 1; pc += 1 },
-            OP_LOCAL_GET_GET_I32_LT_S => { st[sp] = if st[bp + ins.aux.to_u64()].to_u32().to_i32() < st[bp + ins.imm].to_u32().to_i32() { 1 } else { 0 }; sp += 1; pc += 1 },
-            OP_LOCAL_GET_GET_I32_LE_S => { st[sp] = if st[bp + ins.aux.to_u64()].to_u32().to_i32() <= st[bp + ins.imm].to_u32().to_i32() { 1 } else { 0 }; sp += 1; pc += 1 },
-            OP_LOCAL_GET_GET_I32_LT_U => { st[sp] = if st[bp + ins.aux.to_u64()].to_u32() < st[bp + ins.imm].to_u32() { 1 } else { 0 }; sp += 1; pc += 1 },
-            OP_LOCAL_GET_GET_I32_GE_S => { st[sp] = if st[bp + ins.aux.to_u64()].to_u32().to_i32() >= st[bp + ins.imm].to_u32().to_i32() { 1 } else { 0 }; sp += 1; pc += 1 },
-            OP_LOCAL_GET_GET_I32_EQ => { st[sp] = if st[bp + ins.aux.to_u64()].to_u32() == st[bp + ins.imm].to_u32() { 1 } else { 0 }; sp += 1; pc += 1 },
-            OP_LOCAL_GET_GET_I32_NE => { st[sp] = if st[bp + ins.aux.to_u64()].to_u32() != st[bp + ins.imm].to_u32() { 1 } else { 0 }; sp += 1; pc += 1 },
-            OP_LOCAL_GET_CONST_I32_ADD => { st[sp] = (st[bp + ins.aux.to_u64()].to_u32() + ins.imm.to_u32()).to_u64(); sp += 1; pc += 1 },
-            OP_LOCAL_GET_CONST_I32_SUB => { st[sp] = (st[bp + ins.aux.to_u64()].to_u32() - ins.imm.to_u32()).to_u64(); sp += 1; pc += 1 },
-            OP_LOCAL_GET_CONST_I32_LT_S => { st[sp] = if st[bp + ins.aux.to_u64()].to_u32().to_i32() < ins.imm.to_u32().to_i32() { 1 } else { 0 }; sp += 1; pc += 1 },
-            OP_LOCAL_GET_CONST_I32_LE_S => { st[sp] = if st[bp + ins.aux.to_u64()].to_u32().to_i32() <= ins.imm.to_u32().to_i32() { 1 } else { 0 }; sp += 1; pc += 1 },
-            OP_LOCAL_GET_CONST_I32_LT_U => { st[sp] = if st[bp + ins.aux.to_u64()].to_u32() < ins.imm.to_u32() { 1 } else { 0 }; sp += 1; pc += 1 },
-            OP_LOCAL_GET_CONST_I32_AND => { st[sp] = (st[bp + ins.aux.to_u64()].to_u32() & ins.imm.to_u32()).to_u64(); sp += 1; pc += 1 },
-            OP_LOCAL_GET_CONST_I32_SHL => { st[sp] = (st[bp + ins.aux.to_u64()].to_u32() << (ins.imm.to_u32() & 31)).to_u64(); sp += 1; pc += 1 },
-            OP_LOCAL_GET_CONST_I32_SHR_U => { st[sp] = (st[bp + ins.aux.to_u64()].to_u32() >> (ins.imm.to_u32() & 31)).to_u64(); sp += 1; pc += 1 },
-            OP_LOCAL_GET_CONST_I32_ADD_SET => {
-                let src = (ins.aux & 0xffff).to_u64()
-                let dst = (ins.aux >> 16).to_u64()
-                st[bp + dst] = (st[bp + src].to_u32() + ins.imm.to_u32()).to_u64()
-                pc += 1
-            },
-            OP_I32_CONST_ADD => { st[sp - 1] = (st[sp - 1].to_u32() + ins.imm.to_u32()).to_u64(); pc += 1 },
-            OP_I32_CONST_SUB => { st[sp - 1] = (st[sp - 1].to_u32() - ins.imm.to_u32()).to_u64(); pc += 1 },
-            OP_I32_CONST_MUL => { st[sp - 1] = (st[sp - 1].to_u32() * ins.imm.to_u32()).to_u64(); pc += 1 },
-            OP_I32_CONST_AND => { st[sp - 1] = (st[sp - 1].to_u32() & ins.imm.to_u32()).to_u64(); pc += 1 },
-            OP_I32_CONST_OR => { st[sp - 1] = (st[sp - 1].to_u32() | ins.imm.to_u32()).to_u64(); pc += 1 },
-            OP_I32_CONST_XOR => { st[sp - 1] = (st[sp - 1].to_u32() ^ ins.imm.to_u32()).to_u64(); pc += 1 },
-            OP_I32_CONST_SHL => { st[sp - 1] = (st[sp - 1].to_u32() << (ins.imm.to_u32() & 31)).to_u64(); pc += 1 },
-            OP_I32_CONST_SHR_U => { st[sp - 1] = (st[sp - 1].to_u32() >> (ins.imm.to_u32() & 31)).to_u64(); pc += 1 },
-            OP_I32_CONST_ROTL => { st[sp - 1] = st[sp - 1].to_u32().rotate_left(ins.imm.to_u32()).to_u64(); pc += 1 },
-            OP_LOCAL_GET_LOCAL_SET => { st[bp + ins.imm] = st[bp + ins.aux.to_u64()]; pc += 1 },
-            OP_LOCAL_GET_LOCAL_TEE => {
-                let v = st[bp + ins.aux.to_u64()]
-                st[bp + ins.imm] = v
-                st[sp] = v
-                sp += 1
-                pc += 1
-            },
-            OP_I32_CONST_LOCAL_SET => { st[bp + ins.aux.to_u64()] = ins.imm; pc += 1 },
-            OP_I32_EQ_BR_IF_KEEP0 => {
-                if st[sp - 2].to_u32() == st[sp - 1].to_u32() {
-                    let target = ins.imm
-                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
-                    sp = sp - 2 - ins.aux.to_u64(); pc = target
-                } else { sp -= 2; pc += 1 }
-            },
-            OP_I32_NE_BR_IF_KEEP0 => {
-                if st[sp - 2].to_u32() != st[sp - 1].to_u32() {
-                    let target = ins.imm
-                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
-                    sp = sp - 2 - ins.aux.to_u64(); pc = target
-                } else { sp -= 2; pc += 1 }
-            },
-            OP_I32_LT_S_BR_IF_KEEP0 => {
-                if st[sp - 2].to_u32().to_i32() < st[sp - 1].to_u32().to_i32() {
-                    let target = ins.imm
-                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
-                    sp = sp - 2 - ins.aux.to_u64(); pc = target
-                } else { sp -= 2; pc += 1 }
-            },
-            OP_I32_LE_S_BR_IF_KEEP0 => {
-                if st[sp - 2].to_u32().to_i32() <= st[sp - 1].to_u32().to_i32() {
-                    let target = ins.imm
-                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
-                    sp = sp - 2 - ins.aux.to_u64(); pc = target
-                } else { sp -= 2; pc += 1 }
-            },
-            OP_I32_GT_S_BR_IF_KEEP0 => {
-                if st[sp - 2].to_u32().to_i32() > st[sp - 1].to_u32().to_i32() {
-                    let target = ins.imm
-                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
-                    sp = sp - 2 - ins.aux.to_u64(); pc = target
-                } else { sp -= 2; pc += 1 }
-            },
-            OP_I32_GE_S_BR_IF_KEEP0 => {
-                if st[sp - 2].to_u32().to_i32() >= st[sp - 1].to_u32().to_i32() {
-                    let target = ins.imm
-                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
-                    sp = sp - 2 - ins.aux.to_u64(); pc = target
-                } else { sp -= 2; pc += 1 }
-            },
-            OP_I32_LT_U_BR_IF_KEEP0 => {
-                if st[sp - 2].to_u32() < st[sp - 1].to_u32() {
-                    let target = ins.imm
-                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
-                    sp = sp - 2 - ins.aux.to_u64(); pc = target
-                } else { sp -= 2; pc += 1 }
-            },
-            OP_I32_GT_U_BR_IF_KEEP0 => {
-                if st[sp - 2].to_u32() > st[sp - 1].to_u32() {
-                    let target = ins.imm
-                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
-                    sp = sp - 2 - ins.aux.to_u64(); pc = target
-                } else { sp -= 2; pc += 1 }
-            },
-            OP_I32_LE_U_BR_IF_KEEP0 => {
-                if st[sp - 2].to_u32() <= st[sp - 1].to_u32() {
-                    let target = ins.imm
-                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
-                    sp = sp - 2 - ins.aux.to_u64(); pc = target
-                } else { sp -= 2; pc += 1 }
-            },
-            OP_I32_GE_U_BR_IF_KEEP0 => {
-                if st[sp - 2].to_u32() >= st[sp - 1].to_u32() {
-                    let target = ins.imm
-                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
-                    sp = sp - 2 - ins.aux.to_u64(); pc = target
-                } else { sp -= 2; pc += 1 }
-            },
-            OP_I32_EQZ_BR_IF_KEEP0 => {
-                if st[sp - 1].to_u32() == 0 {
-                    let target = ins.imm
-                    if target <= pc { if !charge_fuel(mut fuel, jump_cost(pc, target)) { run.sp = sp; run.bp = bp; run.pc = pc; return .Done(.OutOfFuel) } }
-                    sp = sp - 1 - ins.aux.to_u64(); pc = target
-                } else { sp -= 1; pc += 1 }
-            },
-            OP_LOCAL_GET_I32_LOAD => {
-                match mem_addr(state.memory.len(), st[bp + ins.imm], ins.aux, 4) {
-                    .Ok(ea) => { st[sp] = std.bytes.load_u32_le(state.memory.view_of(), ea).to_u64(); sp += 1; pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_LOCAL_GET_I32_LOAD8_U => {
-                match mem_addr(state.memory.len(), st[bp + ins.imm], ins.aux, 1) {
-                    .Ok(ea) => { st[sp] = state.memory[ea].to_u64(); sp += 1; pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_LOCAL_GET_I64_LOAD => {
-                match mem_addr(state.memory.len(), st[bp + ins.imm], ins.aux, 8) {
-                    .Ok(ea) => { st[sp] = std.bytes.load_u64_le(state.memory.view_of(), ea); sp += 1; pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_LOCAL_GET_F64_LOAD => {
-                match mem_addr(state.memory.len(), st[bp + ins.imm], ins.aux, 8) {
-                    .Ok(ea) => { st[sp] = std.bytes.load_u64_le(state.memory.view_of(), ea); sp += 1; pc += 1 },
-                    .Err(msg) => { run.done = true; return .Done(.Trap(msg)) },
-                }
-            },
-            OP_SIMD => return .Simd(sp, bp, pc),
+            OP_I32_ADD_IMM => { let b = (ins.imm >> 32).to_u32(); st[dst] = (st[x].to_u32() + b).to_u64(); pc += 1 },
+            OP_I32_SUB_IMM => { let b = (ins.imm >> 32).to_u32(); st[dst] = (st[x].to_u32() - b).to_u64(); pc += 1 },
+            OP_I32_MUL_IMM => { let b = (ins.imm >> 32).to_u32(); st[dst] = (st[x].to_u32() * b).to_u64(); pc += 1 },
+            OP_I32_AND_IMM => { let b = (ins.imm >> 32).to_u32(); st[dst] = (st[x].to_u32() & b).to_u64(); pc += 1 },
+            OP_I32_OR_IMM => { let b = (ins.imm >> 32).to_u32(); st[dst] = (st[x].to_u32() | b).to_u64(); pc += 1 },
+            OP_I32_XOR_IMM => { let b = (ins.imm >> 32).to_u32(); st[dst] = (st[x].to_u32() ^ b).to_u64(); pc += 1 },
+            OP_I32_SHL_IMM => { let b = (ins.imm >> 32).to_u32() & 31; st[dst] = (st[x].to_u32() << b).to_u64(); pc += 1 },
+            OP_I32_SHR_S_IMM => { let b = (ins.imm >> 32).to_u32() & 31; st[dst] = (st[x].to_u32().to_i32() >> b.to_i32()).to_u32().to_u64(); pc += 1 },
+            OP_I32_SHR_U_IMM => { let b = (ins.imm >> 32).to_u32() & 31; st[dst] = (st[x].to_u32() >> b).to_u64(); pc += 1 },
+            OP_I32_ROTL_IMM => { let b = (ins.imm >> 32).to_u32(); st[dst] = st[x].to_u32().rotate_left(b).to_u64(); pc += 1 },
+            OP_I32_ROTR_IMM => { let b = (ins.imm >> 32).to_u32(); st[dst] = st[x].to_u32().rotate_right(b).to_u64(); pc += 1 },
+            OP_I32_EQ_IMM => { let b = (ins.imm >> 32).to_u32(); st[dst] = if st[x].to_u32() == b { 1 } else { 0 }; pc += 1 },
+            OP_I32_NE_IMM => { let b = (ins.imm >> 32).to_u32(); st[dst] = if st[x].to_u32() != b { 1 } else { 0 }; pc += 1 },
+            OP_I32_LT_U_IMM => { let b = (ins.imm >> 32).to_u32(); st[dst] = if st[x].to_u32() < b { 1 } else { 0 }; pc += 1 },
+            OP_I32_LT_S_IMM => { let b = (ins.imm >> 32).to_u32().to_i32(); st[dst] = if st[x].to_u32().to_i32() < b { 1 } else { 0 }; pc += 1 },
+            OP_I32_GE_U_IMM => { let b = (ins.imm >> 32).to_u32(); st[dst] = if st[x].to_u32() >= b { 1 } else { 0 }; pc += 1 },
+            OP_I32_GE_S_IMM => { let b = (ins.imm >> 32).to_u32().to_i32(); st[dst] = if st[x].to_u32().to_i32() >= b { 1 } else { 0 }; pc += 1 },
+            OP_I64_ADD_IMM => { let b = (ins.imm >> 32); st[dst] = st[x] + b; pc += 1 },
+            OP_I64_SUB_IMM => { let b = (ins.imm >> 32); st[dst] = st[x] - b; pc += 1 },
+            OP_I64_MUL_IMM => { let b = (ins.imm >> 32); st[dst] = st[x] * b; pc += 1 },
+            OP_I64_AND_IMM => { let b = (ins.imm >> 32); st[dst] = st[x] & b; pc += 1 },
+            OP_I64_OR_IMM => { let b = (ins.imm >> 32); st[dst] = st[x] | b; pc += 1 },
+            OP_I64_XOR_IMM => { let b = (ins.imm >> 32); st[dst] = st[x] ^ b; pc += 1 },
+            OP_I64_SHL_IMM => { let b = (ins.imm >> 32) & 63; st[dst] = st[x] << b; pc += 1 },
+            OP_I64_SHR_S_IMM => { let b = (ins.imm >> 32) & 63; st[dst] = (st[x].to_i64() >> b.to_i64()).to_u64(); pc += 1 },
+            OP_I64_SHR_U_IMM => { let b = (ins.imm >> 32) & 63; st[dst] = st[x] >> b; pc += 1 },
+            OP_I64_ROTL_IMM => { let b = (ins.imm >> 32); st[dst] = st[x].rotate_left(b); pc += 1 },
+            OP_I64_ROTR_IMM => { let b = (ins.imm >> 32); st[dst] = st[x].rotate_right(b); pc += 1 },
+            OP_SIMD => return .Simd(y, bp, pc),
 
             _ => {
                 run.done = true
