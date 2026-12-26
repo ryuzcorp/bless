@@ -8,11 +8,11 @@ import { finished } from "node:stream";
 import { finished as finishedAsync } from "node:stream/promises";
 import util, { MIMEParams } from "node:util";
 
-// 1a: Buffer.alloc honors encoding
+// Buffer.alloc honors encoding
 console.log("alloc-hex", Buffer.alloc(13, "64656e6f", "hex").toString());
 console.log("alloc-b64", Buffer.alloc(11, "aGVsbG8gd29ybGQ=", "base64").toString());
 
-// 1c: structuredClone SAB transfer + MessageEvent.ports frozen + postMessage(undefined) -> null
+// structuredClone SAB transfer + MessageEvent.ports frozen + postMessage(undefined) -> null
 const sab = new SharedArrayBuffer(16);
 try { structuredClone(sab, { transfer: [sab] }); console.log("sab", "OK"); } catch (e) { console.log("sab", e.name); }
 const me = new MessageEvent("message");
@@ -23,7 +23,7 @@ const msg2 = await new Promise(r => { mc.port2.onmessage = r; mc.port1.postMessa
 console.log("mc-msg", msg1.data, msg1.ports.length, Object.isFrozen(msg1.ports), msg2.data);
 mc.port1.close(); mc.port2.close();
 
-// 1d: util.getSystemErrorName / getSystemErrorMessage
+// util.getSystemErrorName / getSystemErrorMessage
 console.log("sys-name", util.getSystemErrorName(-98), util.getSystemErrorName(-424242));
 console.log("sys-msg", util.getSystemErrorMessage(-98), util.getSystemErrorMessage(-424242));
 for (const bad of [0, 2, -1.5, NaN, "x"]) {
@@ -31,7 +31,7 @@ for (const bad of [0, 2, -1.5, NaN, "x"]) {
   try { util.getSystemErrorMessage(bad); console.log("bad-msg", "OK"); } catch (e) { console.log("bad-msg", e.name, e.code); }
 }
 
-// 1f: finished() with web streams
+// finished() with web streams
 const rs1 = new ReadableStream({ start(c) { c.enqueue("a"); c.close(); } });
 const p1 = finishedAsync(rs1);
 for await (const _ of rs1) {}
@@ -72,7 +72,7 @@ try { crypto.getRandomValues(new DataView(new ArrayBuffer(4))); console.log("grv
 try { crypto.timingSafeEqual(Buffer.from("a"), Buffer.from("ab")); console.log("tse", "OK"); } catch (e) { console.log("tse", e.code); }
 console.log("crypto-hash", typeof crypto.hash("sha256", "abc"), crypto.hash("sha256", "abc").slice(0, 8));
 
-// 3a: Array.prototype[Symbol.iterator] on internal arrays
+// Array.prototype[Symbol.iterator] on internal arrays
 {
   const saved = Array.prototype[Symbol.iterator];
   Array.prototype[Symbol.iterator] = () => { throw new Error("iter!"); };
@@ -82,7 +82,7 @@ console.log("crypto-hash", typeof crypto.hash("sha256", "abc"), crypto.hash("sha
   Array.prototype[Symbol.iterator] = saved;
 }
 
-// 2: Prototype pollution immunity where Node holds
+// Prototype pollution immunity where Node holds
 {
   const og = WeakMap.prototype.get, os = WeakMap.prototype.set;
   WeakMap.prototype.get = () => { throw new Error("wm.get!"); };
