@@ -447,97 +447,99 @@ priv fn assert_compare_key(mut vm: Vm, this_val: Slot, actual: Slot, expected: S
     false
 }
 
+priv fn assert_expected_non_obj(mut vm: Vm, actual: Slot, expected: Slot, message: Slot, diff: Slot, fn_name: str, fn_slot: Slot) needs { Js } {
+    let opts_id = js_object(mut vm)
+    obj_define_prop(mut vm.heap, opts_id, js_key(mut vm, "actual"), false, actual, PROP_DEFAULT)
+    obj_define_prop(mut vm.heap, opts_id, js_key(mut vm, "expected"), false, expected, PROP_DEFAULT)
+    obj_define_prop(mut vm.heap, opts_id, js_key(mut vm, "message"), false, message, PROP_DEFAULT)
+    obj_define_prop(mut vm.heap, opts_id, js_key(mut vm, "operator"), false, js_text(mut vm, "deepStrictEqual"), PROP_DEFAULT)
+    obj_define_prop(mut vm.heap, opts_id, js_key(mut vm, "stackStartFn"), false, fn_slot, PROP_DEFAULT)
+    if !val_is_undef(diff) { obj_define_prop(mut vm.heap, opts_id, js_key(mut vm, "diff"), false, diff, PROP_DEFAULT) }
+    let err = assert_err_new(mut vm, [val_obj(opts_id)], true)
+    if vm.has_exception || vm.has_fatal { return }
+    obj_define_prop(mut vm.heap, val_as_id(err), js_key(mut vm, "operator"), false, js_text(mut vm, fn_name), PROP_DEFAULT)
+    vm_throw(mut vm, err)
+}
+
+priv fn assert_expected_obj(mut vm: Vm, this_val: Slot, actual: Slot, expected: Slot, message: Slot, fn_slot: Slot) needs { Js } {
+    let keys = ops_own_keys_full(mut vm, val_as_id(expected), false, false) ?? return
+    let err_ctor = eq_proto_ctor(vm, vm.protos.error_proto)
+    if val_is_obj(err_ctor) && (ops_instanceof(mut vm, expected, err_ctor) ?? false) {
+        keys.push(PropKey { key: ATOM_NAME, is_sym: false })
+        keys.push(PropKey { key: ATOM_MESSAGE, is_sym: false })
+    } else if keys.is_empty() {
+        let _ = lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [js_text(mut vm, "error"), expected, js_text(mut vm, "may not be an empty object")])
+        return
+    }
+    for pk in keys {
+        let av = js_get_key(mut vm, actual, pk.key, pk.is_sym) ?? return
+        let ev = js_get_key(mut vm, expected, pk.key, pk.is_sym) ?? return
+        if val_is_str(av) && assert_is_regexp(vm, ev) && (assert_regexp_test(mut vm, ev, av) ?? return) { continue }
+        if !assert_compare_key(mut vm, this_val, actual, expected, pk, message, keys, fn_slot) { return }
+    }
+}
+
+priv fn assert_expected_err_sub(mut vm: Vm, actual: Slot, expected: Slot, raw_msg: Slot) -> Option<(Slot, bool)> needs { Js } {
+    if ops_truthy(vm, raw_msg) { return .Some((raw_msg, false)) }
+    let ename = lib_text(vm, js_get(mut vm, expected, "name") ?? SLOT_UNDEF)
+    let text = "The error is expected to be an instance of \"${ename}\". Received "
+    if eq_is_error_val(mut vm, actual) ?? false {
+        let ctor = js_get(mut vm, actual, "constructor") ?? SLOT_UNDEF
+        let cname = if val_is_obj(ctor) { lib_text(vm, js_get(mut vm, ctor, "name") ?? SLOT_UNDEF) } else { "" }
+        let aname = if cname != "" { cname } else { lib_text(vm, js_get(mut vm, actual, "name") ?? SLOT_UNDEF) }
+        if ename == aname { text.push("an error with identical name but a different prototype.") } else { text.push("\"${aname}\"") }
+        let amsg = js_get(mut vm, actual, "message") ?? SLOT_UNDEF
+        if ops_truthy(vm, amsg) { text.push("\n\nError message:\n\n${js_to_text(mut vm, amsg) ?? ""}") }
+    } else {
+        text.push("\"${diff_inspect_depth(mut vm, actual, -1)?}\"")
+    }
+    .Some((js_text(mut vm, text), true))
+}
+
+priv fn assert_expected_fn(mut vm: Vm, actual: Slot, expected: Slot, raw_msg: Slot) -> Option<(Slot, bool, bool)> needs { Js } {
+    let ep = js_get(mut vm, expected, "prototype")?
+    if !val_is_undef(ep) && (ops_instanceof(mut vm, actual, expected)?) { return .Some((raw_msg, false, false)) }
+    let err_ctor = eq_proto_ctor(vm, vm.protos.error_proto)
+    let is_err_sub = val_is_obj(err_ctor) && (js_call_method(mut vm, err_ctor, "isPrototypeOf", [expected]) ?? SLOT_FALSE) == SLOT_TRUE
+    if is_err_sub {
+        let (msg, gen) = assert_expected_err_sub(mut vm, actual, expected, raw_msg)?
+        return .Some((msg, gen, true))
+    }
+    let res = js_call(mut vm, expected, val_obj(js_object(mut vm)), [actual])?
+    if res == SLOT_TRUE { return .Some((raw_msg, false, false)) }
+    if ops_truthy(vm, raw_msg) { return .Some((raw_msg, false, true)) }
+    let ename = lib_text(vm, js_get(mut vm, expected, "name") ?? SLOT_UNDEF)
+    let label = if ename != "" { "\"${ename}\" " } else { "" }
+    let text = "The ${label}validation function is expected to return \"true\". Received ${diff_inspect_plain(mut vm, res)?}"
+    if eq_is_error_val(mut vm, actual) ?? false { text.push("\n\nCaught error:\n\n${js_to_text(mut vm, actual) ?? ""}") }
+    .Some((js_text(mut vm, text), true, true))
+}
+
 priv fn assert_expected_err(mut vm: Vm, this_val: Slot, actual: Slot, expected: Slot, raw_msg: Slot, fn_slot: Slot) needs { Js } {
-    let message = raw_msg
-    let gen = false
-    let throw_err = false
     let fn_name = lib_text(vm, js_get(mut vm, fn_slot, "name") ?? SLOT_UNDEF)
     let diff = assert_diff_of(mut vm, this_val) ?? return
-    if !js_is_function(vm, expected) {
-        if assert_is_regexp(vm, expected) {
-            let s = js_string_of(mut vm, actual) ?? return
-            let ok = assert_regexp_test(mut vm, expected, s) ?? return
-            if ok { return }
-            if !ops_truthy(vm, message) {
-                gen = true
-                let ie = diff_inspect_plain(mut vm, expected) ?? return
-                let ia = diff_inspect_plain(mut vm, s) ?? return
-                message = js_text(mut vm, "The input did not match the regular expression ${ie}. Input:\n\n${ia}\n")
-            }
-            throw_err = true
-        } else if !val_is_obj(actual) {
-            let opts_id = js_object(mut vm)
-            obj_define_prop(mut vm.heap, opts_id, js_key(mut vm, "actual"), false, actual, PROP_DEFAULT)
-            obj_define_prop(mut vm.heap, opts_id, js_key(mut vm, "expected"), false, expected, PROP_DEFAULT)
-            obj_define_prop(mut vm.heap, opts_id, js_key(mut vm, "message"), false, message, PROP_DEFAULT)
-            obj_define_prop(mut vm.heap, opts_id, js_key(mut vm, "operator"), false, js_text(mut vm, "deepStrictEqual"), PROP_DEFAULT)
-            obj_define_prop(mut vm.heap, opts_id, js_key(mut vm, "stackStartFn"), false, fn_slot, PROP_DEFAULT)
-            if !val_is_undef(diff) { obj_define_prop(mut vm.heap, opts_id, js_key(mut vm, "diff"), false, diff, PROP_DEFAULT) }
-            let err = assert_err_new(mut vm, [val_obj(opts_id)], true)
-            if vm.has_exception || vm.has_fatal { return }
-            obj_define_prop(mut vm.heap, val_as_id(err), js_key(mut vm, "operator"), false, js_text(mut vm, fn_name), PROP_DEFAULT)
-            vm_throw(mut vm, err)
-            return
-        } else {
-            let keys = ops_own_keys_full(mut vm, val_as_id(expected), false, false) ?? return
-            let err_ctor = eq_proto_ctor(vm, vm.protos.error_proto)
-            if val_is_obj(err_ctor) && (ops_instanceof(mut vm, expected, err_ctor) ?? false) {
-                keys.push(PropKey { key: ATOM_NAME, is_sym: false })
-                keys.push(PropKey { key: ATOM_MESSAGE, is_sym: false })
-            } else if keys.is_empty() {
-                let _ = lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [js_text(mut vm, "error"), expected, js_text(mut vm, "may not be an empty object")])
-                return
-            }
-            for pk in keys {
-                let av = js_get_key(mut vm, actual, pk.key, pk.is_sym) ?? return
-                let ev = js_get_key(mut vm, expected, pk.key, pk.is_sym) ?? return
-                if val_is_str(av) && assert_is_regexp(vm, ev) && (assert_regexp_test(mut vm, ev, av) ?? return) { continue }
-                if !assert_compare_key(mut vm, this_val, actual, expected, pk, message, keys, fn_slot) { return }
-            }
-            return
-        }
-    } else {
-        let ep = js_get(mut vm, expected, "prototype") ?? return
-        if !val_is_undef(ep) && (ops_instanceof(mut vm, actual, expected) ?? return) { return }
-        let err_ctor = eq_proto_ctor(vm, vm.protos.error_proto)
-        let is_err_sub = val_is_obj(err_ctor) && (js_call_method(mut vm, err_ctor, "isPrototypeOf", [expected]) ?? SLOT_FALSE) == SLOT_TRUE
-        if is_err_sub {
-            if !ops_truthy(vm, message) {
-                gen = true
-                let ename = lib_text(vm, js_get(mut vm, expected, "name") ?? SLOT_UNDEF)
-                let text = "The error is expected to be an instance of \"${ename}\". Received "
-                if eq_is_error_val(mut vm, actual) ?? false {
-                    let ctor = js_get(mut vm, actual, "constructor") ?? SLOT_UNDEF
-                    let cname = if val_is_obj(ctor) { lib_text(vm, js_get(mut vm, ctor, "name") ?? SLOT_UNDEF) } else { "" }
-                    let aname = if cname != "" { cname } else { lib_text(vm, js_get(mut vm, actual, "name") ?? SLOT_UNDEF) }
-                    if ename == aname { text.push("an error with identical name but a different prototype.") } else { text.push("\"${aname}\"") }
-                    let amsg = js_get(mut vm, actual, "message") ?? SLOT_UNDEF
-                    if ops_truthy(vm, amsg) { text.push("\n\nError message:\n\n${js_to_text(mut vm, amsg) ?? ""}") }
-                } else {
-                    let ia = diff_inspect_depth(mut vm, actual, -1) ?? return
-                    text.push("\"${ia}\"")
-                }
-                message = js_text(mut vm, text)
-            }
-            throw_err = true
-        } else {
-            let empty = val_obj(js_object(mut vm))
-            let res = js_call(mut vm, expected, empty, [actual]) ?? return
-            if res == SLOT_TRUE { return }
-            if !ops_truthy(vm, message) {
-                gen = true
-                let ename = lib_text(vm, js_get(mut vm, expected, "name") ?? SLOT_UNDEF)
-                let label = if ename != "" { "\"${ename}\" " } else { "" }
-                let ir = diff_inspect_plain(mut vm, res) ?? return
-                let text = "The ${label}validation function is expected to return \"true\". Received ${ir}"
-                if eq_is_error_val(mut vm, actual) ?? false { text.push("\n\nCaught error:\n\n${js_to_text(mut vm, actual) ?? ""}") }
-                message = js_text(mut vm, text)
-            }
-            throw_err = true
-        }
+    if js_is_function(vm, expected) {
+        let (message, gen, throw_err) = assert_expected_fn(mut vm, actual, expected, raw_msg) ?? return
+        if throw_err { let _ = assert_throw_error(mut vm, actual, expected, message, fn_name, fn_slot, diff, .Some(gen)) }
+        return
     }
-    if throw_err {
+    if assert_is_regexp(vm, expected) {
+        let s = js_string_of(mut vm, actual) ?? return
+        if (assert_regexp_test(mut vm, expected, s) ?? return) { return }
+        let (message, gen) = if ops_truthy(vm, raw_msg) {
+            (raw_msg, false)
+        } else {
+            let ie = diff_inspect_plain(mut vm, expected) ?? return
+            let ia = diff_inspect_plain(mut vm, s) ?? return
+            (js_text(mut vm, "The input did not match the regular expression ${ie}. Input:\n\n${ia}\n"), true)
+        }
         let _ = assert_throw_error(mut vm, actual, expected, message, fn_name, fn_slot, diff, .Some(gen))
+        return
+    }
+    if !val_is_obj(actual) {
+        assert_expected_non_obj(mut vm, actual, expected, raw_msg, diff, fn_name, fn_slot)
+    } else {
+        assert_expected_obj(mut vm, this_val, actual, expected, raw_msg, fn_slot)
     }
 }
 

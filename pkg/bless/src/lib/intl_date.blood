@@ -360,108 +360,102 @@ priv fn intl_make_date_class(mut vm: Vm) -> Slot {
 priv fn intl_is_known_calendar(c: str) -> bool { c == "gregory" || c == "buddhist" || c == "iso8601" }
 priv fn intl_is_cycle(c: str) -> bool { c == "h11" || c == "h12" || c == "h23" || c == "h24" }
 
-// Asked array indices: 0=weekday 1=era 2=year 3=month 4=day 5=dayPeriod 6=hour 7=minute 8=second 9=fraction 10=zone
-priv fn intl_date_make(mut vm: Vm, locales: Slot, options: Slot, mode: i64, is_new: bool) -> Option<Slot> needs { Js } {
-    let own = intl_as_options(mut vm, options) ?? return .None
-    let res = intl_resolve_locale(mut vm, locales, ["ca", "hc", "nu"]) ?? return .None
-    let _ = intl_option_req(mut vm, own, "localeMatcher", ["lookup", "best fit"], "best fit") ?? return .None
-    let opt_ca = intl_type_option(mut vm, own, "calendar") ?? return .None
+priv fn intl_date_check_styled(mut vm: Vm, mode: i64, date_style: str, time_style: str, pairs: [(str, bool); 11]) -> Option<()> {
+    for (pname, present) in pairs {
+        if present {
+            let which = if !date_style.is_empty() { "dateStyle" } else { "timeStyle" }
+            vm_throw_type(mut vm, "Can't set option ${pname} when ${which} is used")
+            return .None
+        }
+    }
+    if mode == 1 && !time_style.is_empty() { vm_throw_type(mut vm, "Invalid option : timeStyle"); return .None }
+    if mode == 2 && !date_style.is_empty() { vm_throw_type(mut vm, "Invalid option : dateStyle"); return .None }
+    .Some(())
+}
+
+priv fn intl_date_cycle(mut vm: Vm, data: Slot, has_hour: bool, hour12: Option<bool>, opt_hc: Option<str>, kw_hc: Option<str>) -> (str, str) {
+    let data_cycle = intl_prop_str(mut vm, data, "cycle", "h23")
+    let own12 = if data_cycle == "h23" || data_cycle == "h24" { "h12" } else { data_cycle.clone() }
+    let key_hc = match kw_hc { .Some(k) => if intl_is_cycle(k) { k.clone() } else { "" }, .None => "" }
+    let cycle = if !has_hour { "" }
+        else if hour12 is .Some(true) { own12 }
+        else if hour12 is .Some(false) { "h23" }
+        else if opt_hc is .Some(c) { c.clone() }
+        else if !key_hc.is_empty() { key_hc.clone() }
+        else { data_cycle }
+    let used_hc = if hour12 is .None && !key_hc.is_empty() && has_hour && (opt_hc is .None || opt_hc == .Some(key_hc.clone())) { key_hc } else { "" }
+    (cycle, used_hc)
+}
+
+priv fn intl_date_zone(mut vm: Vm, own: Slot) -> Option<(str, Slot)> needs { Js } {
+    let tz_raw = js_get(mut vm, own, "timeZone")?
+    if val_is_undef(tz_raw) { return .Some(("UTC", SLOT_UNDEF)) }
+    intl_find_zone(mut vm, js_to_text(mut vm, tz_raw)?)
+}
+
+priv fn intl_date_calendar(mut vm: Vm, own: Slot, res: IntlResolved) -> Option<(str, str, str, Slot)> needs { Js } {
+    let opt_ca = intl_type_option(mut vm, own, "calendar")?
     let kw_ca = intl_resolved_kw(res, "ca")
     let used_ca = ""
     let calendar = if opt_ca is .Some(c) && intl_is_known_calendar(c) { c }
         else if kw_ca is .Some(c) && intl_is_known_calendar(c) { used_ca = c.clone(); c }
         else { "" }
-    let base_data = intl_kept(mut vm, res.name, "date") ?? return .None
+    let base_data = intl_kept(mut vm, res.name, "date")?
     if calendar.is_empty() { calendar = intl_prop_str(mut vm, base_data, "calendar", "gregory") }
     let name = if calendar == "buddhist" && (res.name == "th" || res.name.starts_with("th-")) { "=th-buddhist" } else { res.name.clone() }
-    let data = if name == res.name { base_data } else { intl_kept(mut vm, name, "date") ?? return .None }
-    let num_data = intl_kept(mut vm, res.name, "number") ?? return .None
-    let opt_nu = intl_type_option(mut vm, own, "numberingSystem") ?? return .None
-    let kw_nu = intl_resolved_kw(res, "nu")
+    let data = if name == res.name { base_data } else { intl_kept(mut vm, name, "date")? }
+    .Some((calendar, used_ca, name, data))
+}
+
+// Asked array indices: 0=weekday 1=era 2=year 3=month 4=day 5=dayPeriod 6=hour 7=minute 8=second 9=fraction 10=zone
+priv fn intl_date_make(mut vm: Vm, locales: Slot, options: Slot, mode: i64, is_new: bool) -> Option<Slot> needs { Js } {
+    let own = intl_as_options(mut vm, options)?
+    let res = intl_resolve_locale(mut vm, locales, ["ca", "hc", "nu"])?
+    let _ = intl_option_req(mut vm, own, "localeMatcher", ["lookup", "best fit"], "best fit")?
+    let (calendar, used_ca, name, data) = intl_date_calendar(mut vm, own, res.clone())?
+    let num_data = intl_kept(mut vm, res.name, "number")?
+    let (opt_nu, kw_nu) = (intl_type_option(mut vm, own, "numberingSystem")?, intl_resolved_kw(res, "nu"))
     let used_nu = ""
     let numbering = if opt_nu is .Some(n) && intl_is_numbering(n) { n }
         else if kw_nu is .Some(n) && intl_is_numbering(n) { used_nu = n.clone(); n }
         else { intl_prop_str(mut vm, num_data, "numbering", "latn") }
-    let hour12 = intl_bool_option(mut vm, own, "hour12") ?? return .None
-    let opt_hc = intl_option_opt(mut vm, own, "hourCycle", INTL_HOUR_CYCLES) ?? return .None
-    let kw_hc = intl_resolved_kw(res, "hc")
-    let tz_raw = js_get(mut vm, own, "timeZone") ?? return .None
-    let zone_name = "UTC"
-    let zone_fixed = SLOT_UNDEF
-    if !val_is_undef(tz_raw) {
-        let tzs = js_to_text(mut vm, tz_raw) ?? return .None
-        let (zn, zf) = intl_find_zone(mut vm, tzs) ?? return .None
-        zone_name = zn; zone_fixed = zf
-    }
-    let weekday = (intl_option_opt(mut vm, own, "weekday", INTL_DF_WIDTHS) ?? return .None) ?? ""
-    let era = (intl_option_opt(mut vm, own, "era", INTL_DF_WIDTHS) ?? return .None) ?? ""
-    let year = (intl_option_opt(mut vm, own, "year", INTL_DF_TWO) ?? return .None) ?? ""
-    let month = (intl_option_opt(mut vm, own, "month", INTL_DF_MONTHS) ?? return .None) ?? ""
-    let day = (intl_option_opt(mut vm, own, "day", INTL_DF_TWO) ?? return .None) ?? ""
-    let day_period = (intl_option_opt(mut vm, own, "dayPeriod", INTL_DF_WIDTHS) ?? return .None) ?? ""
-    let hour = (intl_option_opt(mut vm, own, "hour", INTL_DF_TWO) ?? return .None) ?? ""
-    let minute = (intl_option_opt(mut vm, own, "minute", INTL_DF_TWO) ?? return .None) ?? ""
-    let second = (intl_option_opt(mut vm, own, "second", INTL_DF_TWO) ?? return .None) ?? ""
-    let frac_raw = js_get(mut vm, own, "fractionalSecondDigits") ?? return .None
-    let frac_opt = intl_number_option(mut vm, frac_raw, "fractionalSecondDigits", 1.0, 3.0) ?? return .None
-    let zone_disp = (intl_option_opt(mut vm, own, "timeZoneName", INTL_DF_ZONES) ?? return .None) ?? ""
-    let _ = intl_option_req(mut vm, own, "formatMatcher", ["basic", "best fit"], "best fit") ?? return .None
-    let date_style = (intl_option_opt(mut vm, own, "dateStyle", INTL_DF_STYLES) ?? return .None) ?? ""
-    let time_style = (intl_option_opt(mut vm, own, "timeStyle", INTL_DF_STYLES) ?? return .None) ?? ""
+    let (hour12, opt_hc) = (intl_bool_option(mut vm, own, "hour12")?, intl_option_opt(mut vm, own, "hourCycle", INTL_HOUR_CYCLES)?)
+    let (zone_name, zone_fixed) = intl_date_zone(mut vm, own)?
+    let (weekday, era) = ((intl_option_opt(mut vm, own, "weekday", INTL_DF_WIDTHS)?) ?? "", (intl_option_opt(mut vm, own, "era", INTL_DF_WIDTHS)?) ?? "")
+    let (year, month, day) = ((intl_option_opt(mut vm, own, "year", INTL_DF_TWO)?) ?? "", (intl_option_opt(mut vm, own, "month", INTL_DF_MONTHS)?) ?? "", (intl_option_opt(mut vm, own, "day", INTL_DF_TWO)?) ?? "")
+    let (day_period, hour) = ((intl_option_opt(mut vm, own, "dayPeriod", INTL_DF_WIDTHS)?) ?? "", (intl_option_opt(mut vm, own, "hour", INTL_DF_TWO)?) ?? "")
+    let (minute, second) = ((intl_option_opt(mut vm, own, "minute", INTL_DF_TWO)?) ?? "", (intl_option_opt(mut vm, own, "second", INTL_DF_TWO)?) ?? "")
+    let frac_opt = intl_number_option(mut vm, js_get(mut vm, own, "fractionalSecondDigits")?, "fractionalSecondDigits", 1.0, 3.0)?
+    let zone_disp = (intl_option_opt(mut vm, own, "timeZoneName", INTL_DF_ZONES)?) ?? ""
+    let _ = intl_option_req(mut vm, own, "formatMatcher", ["basic", "best fit"], "best fit")?
+    let (date_style, time_style) = ((intl_option_opt(mut vm, own, "dateStyle", INTL_DF_STYLES)?) ?? "", (intl_option_opt(mut vm, own, "timeStyle", INTL_DF_STYLES)?) ?? "")
     let styled = !date_style.is_empty() || !time_style.is_empty()
     if styled {
-        let pairs: [(str, bool); 11] = [
+        intl_date_check_styled(mut vm, mode, date_style, time_style, [
             ("weekday", !weekday.is_empty()), ("era", !era.is_empty()), ("year", !year.is_empty()),
             ("month", !month.is_empty()), ("day", !day.is_empty()), ("dayPeriod", !day_period.is_empty()),
             ("hour", !hour.is_empty()), ("minute", !minute.is_empty()), ("second", !second.is_empty()),
             ("fractionalSecondDigits", frac_opt is .Some(_)), ("timeZoneName", !zone_disp.is_empty()),
-        ]
-        for (pname, present) in pairs {
-            if present {
-                let which = if !date_style.is_empty() { "dateStyle" } else { "timeStyle" }
-                vm_throw_type(mut vm, "Can't set option ${pname} when ${which} is used")
-                return .None
-            }
-        }
-        if mode == 1 && !time_style.is_empty() { vm_throw_type(mut vm, "Invalid option : timeStyle"); return .None }
-        if mode == 2 && !date_style.is_empty() { vm_throw_type(mut vm, "Invalid option : dateStyle"); return .None }
+        ])?
     } else {
         let has_date = !weekday.is_empty() || !year.is_empty() || !month.is_empty() || !day.is_empty()
         let has_time = !day_period.is_empty() || !hour.is_empty() || !minute.is_empty() || !second.is_empty() || frac_opt is .Some(_)
         if frac_opt is .Some(_) && !minute.is_empty() && second.is_empty() { second = "numeric" }
-        let req_ok = (mode != 2 && has_date) || (mode != 1 && has_time)
-        if !req_ok {
+        if !((mode != 2 && has_date) || (mode != 1 && has_time)) {
             if mode != 2 { year = "numeric"; month = "numeric"; day = "numeric" }
             if mode == 0 || mode == 2 { hour = "numeric"; minute = "numeric"; second = "numeric" }
         }
     }
-    let has_hour = !hour.is_empty() || !time_style.is_empty()
-    let data_cycle = intl_prop_str(mut vm, data, "cycle", "h23")
-    let own12 = if data_cycle == "h23" || data_cycle == "h24" { "h12" } else { data_cycle.clone() }
-    let key_hc = match kw_hc { .Some(k) => if intl_is_cycle(k) { k } else { "" }, .None => "" }
-    let cycle = if !has_hour { "" }
-        else if hour12 is .Some(true) { own12 }
-        else if hour12 is .Some(false) { "h23" }
-        else if opt_hc is .Some(c) { c }
-        else if !key_hc.is_empty() { key_hc.clone() }
-        else { data_cycle }
-    let used_hc = if hour12 is .None && !key_hc.is_empty() && has_hour && (opt_hc is .None || opt_hc == .Some(key_hc.clone())) { key_hc } else { "" }
+    let (cycle, used_hc) = intl_date_cycle(mut vm, data, !hour.is_empty() || !time_style.is_empty(), hour12, opt_hc, intl_resolved_kw(res, "hc"))
     let locale = intl_with_keywords(res.name, ["ca", "nu", "hc"], [used_ca, used_nu, used_hc])
-    let asked_vec: Vec<Slot> = [
-        js_text(mut vm, weekday), js_text(mut vm, era), js_text(mut vm, year), js_text(mut vm, month), js_text(mut vm, day),
-        js_text(mut vm, day_period), js_text(mut vm, hour), js_text(mut vm, minute), js_text(mut vm, second),
-        match frac_opt { .Some(n) => val_int(n.to_i32()), .None => SLOT_UNDEF }, js_text(mut vm, zone_disp),
-    ]
-    let asked_slot = js_array(mut vm, asked_vec)
-    let half = cycle == "h12" || cycle == "h11"
-    let (shape, eff_zdisp) = if styled {
-        intl_df_styled_shape(mut vm, name, data, date_style, time_style, half, zone_disp) ?? return .None
-    } else {
-        (intl_df_from_fields(mut vm, name, data, asked_slot, half) ?? return .None, zone_disp)
-    }
-    let whole = intl_df_whole(intl_slot_str(vm, intl_arr_at(vm, shape, 0)), intl_slot_str(vm, intl_arr_at(vm, shape, 1)), intl_slot_str(vm, intl_arr_at(vm, shape, 2)))
-    let pattern = intl_df_tokenize(mut vm, whole)
     let frac_slot = match frac_opt { .Some(n) => val_int(n.to_i32()), .None => SLOT_UNDEF }
+    let asked_slot = js_array(mut vm, [
+        js_text(mut vm, weekday), js_text(mut vm, era), js_text(mut vm, year), js_text(mut vm, month), js_text(mut vm, day),
+        js_text(mut vm, day_period), js_text(mut vm, hour), js_text(mut vm, minute), js_text(mut vm, second), frac_slot, js_text(mut vm, zone_disp),
+    ])
+    let half = cycle == "h12" || cycle == "h11"
+    let (shape, eff_zdisp) = if styled { intl_df_styled_shape(mut vm, name, data, date_style, time_style, half, zone_disp)? } else { (intl_df_from_fields(mut vm, name, data, asked_slot, half)?, zone_disp) }
+    let pattern = intl_df_tokenize(mut vm, intl_df_whole(intl_slot_str(vm, intl_arr_at(vm, shape, 0)), intl_slot_str(vm, intl_arr_at(vm, shape, 1)), intl_slot_str(vm, intl_arr_at(vm, shape, 2))))
     js_new(mut vm, CLASS_INTL_DATE_TIME_FORMAT, is_new, [
         js_text(mut vm, locale), js_text(mut vm, name), data, js_text(mut vm, calendar), js_text(mut vm, numbering),
         js_text(mut vm, zone_name), zone_fixed, js_text(mut vm, cycle), js_text(mut vm, date_style), js_text(mut vm, time_style),

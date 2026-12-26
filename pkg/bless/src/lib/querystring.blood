@@ -470,6 +470,33 @@ priv fn qs_append_slice(mut vm: Vm, cur: Slot, src: u32, from: u64, to: u64) -> 
     val_str(str_concat(mut vm.strs, val_as_id(cur), piece))
 }
 
+priv fn qs_parse_opts(mut vm: Vm, sep_slot: Slot, eq_slot: Slot, options: Slot) -> Option<(Vec<u16>, Vec<u16>, i64, Slot, bool)> needs { Js } {
+    let sep_units: Vec<u16> = if ops_truthy(vm, sep_slot) { path_units(mut vm, val_as_id(js_string_of(mut vm, sep_slot)?)) } else { [38] }
+    let eq_units: Vec<u16> = if ops_truthy(vm, eq_slot) { path_units(mut vm, val_as_id(js_string_of(mut vm, eq_slot)?)) } else { [61] }
+    let pairs = 1000i64
+    if ops_truthy(vm, options) {
+        let mk = js_get(mut vm, options, "maxKeys")?
+        if val_is_num(mk) { let n = val_as_num(mk); pairs = if n > 0.0 && !n.is_infinite() { n.to_i64() } else { -1 } }
+    }
+    let module = js_kept(mut vm, "qs module")
+    let orig_unesc = js_kept(mut vm, "qs orig unescape")
+    let decode = if val_is_obj(module) { js_get(mut vm, module, "unescape")? } else { orig_unesc }
+    if ops_truthy(vm, options) {
+        let opt_dec = js_get(mut vm, options, "decodeURIComponent")?
+        if js_is_function(vm, opt_dec) { decode = opt_dec }
+    }
+    .Some((sep_units, eq_units, pairs, decode, val_is_obj(decode) && decode != orig_unesc))
+}
+
+priv fn qs_hex_step(code: u16, mut enc_check: u8) -> (bool, bool) {
+    if code == 37 { enc_check = 1; return (true, false) }
+    if enc_check > 0 {
+        if qs_is_hex(code) { enc_check += 1; return (true, enc_check == 3) }
+        enc_check = 0
+    }
+    (false, false)
+}
+
 priv fn qs_parse(mut vm: Vm, qs_slot: Slot, sep_slot: Slot, eq_slot: Slot, options: Slot) -> Slot needs { Js } {
     let obj = bi_core_new_object(mut vm, -1i32)
     vm_hold(mut vm, val_obj(obj))
@@ -478,46 +505,13 @@ priv fn qs_parse(mut vm: Vm, qs_slot: Slot, sep_slot: Slot, eq_slot: Slot, optio
     let qs_units = path_units(mut vm, qs_id)
     let len = qs_units.len()
     if len == 0 { return val_obj(obj) }
-
-    let sep_units: Vec<u16> = if ops_truthy(vm, sep_slot) {
-        let s = js_string_of(mut vm, sep_slot) ?? return SLOT_UNDEF
-        path_units(mut vm, val_as_id(s))
-    } else { [38] }
-    let eq_units: Vec<u16> = if ops_truthy(vm, eq_slot) {
-        let e = js_string_of(mut vm, eq_slot) ?? return SLOT_UNDEF
-        path_units(mut vm, val_as_id(e))
-    } else { [61] }
-    let sep_len = sep_units.len()
-    let eq_len = eq_units.len()
-
-    let pairs = 1000i64
-    if ops_truthy(vm, options) {
-        let mk = js_get(mut vm, options, "maxKeys") ?? return SLOT_UNDEF
-        if val_is_num(mk) {
-            let n = val_as_num(mk)
-            pairs = if n > 0.0 && !n.is_infinite() { n.to_i64() } else if n.is_infinite() && n > 0.0 { -1 } else { -1 }
-        }
-    }
-    let module = js_kept(mut vm, "qs module")
-    let orig_unesc = js_kept(mut vm, "qs orig unescape")
-    let decode = if val_is_obj(module) { js_get(mut vm, module, "unescape") ?? return SLOT_UNDEF } else { orig_unesc }
-    if ops_truthy(vm, options) {
-        let opt_dec = js_get(mut vm, options, "decodeURIComponent") ?? return SLOT_UNDEF
-        if js_is_function(vm, opt_dec) { decode = opt_dec }
-    }
-    let custom_decode = val_is_obj(decode) && decode != orig_unesc
-    let plus = if custom_decode { lib_string(mut vm, "%20") } else { lib_string(mut vm, " ") }
+    let (sep_units, eq_units, pairs, decode, custom_decode) = qs_parse_opts(mut vm, sep_slot, eq_slot, options) ?? return SLOT_UNDEF
+    let (sep_len, eq_len) = (sep_units.len(), eq_units.len())
+    let plus = lib_string(mut vm, if custom_decode { "%20" } else { " " })
     vm_hold(mut vm, plus)
-
-    let last_pos = 0u64
-    let sep_idx = 0u64
-    let eq_idx = 0u64
-    let key = val_str(ATOM_EMPTY)
-    let value = val_str(ATOM_EMPTY)
-    let key_enc = custom_decode
-    let val_enc = custom_decode
-    let encode_check = 0u8
-    let i = 0u64
+    let (last_pos, sep_idx, eq_idx, i): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let (key, value) = (val_str(ATOM_EMPTY), val_str(ATOM_EMPTY))
+    let (key_enc, val_enc, encode_check) = (custom_decode, custom_decode, 0u8)
     while i < len {
         let code = qs_units[i]
         if sep_len > 0 && code == sep_units[sep_idx] {
@@ -525,34 +519,19 @@ priv fn qs_parse(mut vm: Vm, qs_slot: Slot, sep_slot: Slot, eq_slot: Slot, optio
             if sep_idx == sep_len {
                 let end = i + 1 - sep_idx
                 if eq_idx < eq_len {
-                    if last_pos < end {
-                        key = qs_append_slice(mut vm, key, qs_id, last_pos, end)
-                    } else if str_len_utf16(vm.strs, val_as_id(key)) == 0 {
-                        pairs -= 1
-                        if pairs == 0 { return val_obj(obj) }
-                        last_pos = i + 1
-                        sep_idx = 0
-                        eq_idx = 0
-                        i += 1
-                        continue
+                    if last_pos < end { key = qs_append_slice(mut vm, key, qs_id, last_pos, end) }
+                    else if str_len_utf16(vm.strs, val_as_id(key)) == 0 {
+                        pairs -= 1; if pairs == 0 { return val_obj(obj) }
+                        last_pos = i + 1; sep_idx = 0; eq_idx = 0; i += 1; continue
                     }
-                } else if last_pos < end {
-                    value = qs_append_slice(mut vm, value, qs_id, last_pos, end)
-                }
+                } else if last_pos < end { value = qs_append_slice(mut vm, value, qs_id, last_pos, end) }
                 if !qs_add_kv(mut vm, obj, key, value, key_enc, val_enc, decode) { return SLOT_UNDEF }
-                pairs -= 1
-                if pairs == 0 { return val_obj(obj) }
-                key_enc = custom_decode
-                val_enc = custom_decode
-                key = val_str(ATOM_EMPTY)
-                value = val_str(ATOM_EMPTY)
-                encode_check = 0
-                last_pos = i + 1
-                sep_idx = 0
-                eq_idx = 0
+                pairs -= 1; if pairs == 0 { return val_obj(obj) }
+                key_enc = custom_decode; val_enc = custom_decode
+                key = val_str(ATOM_EMPTY); value = val_str(ATOM_EMPTY)
+                encode_check = 0; last_pos = i + 1; sep_idx = 0; eq_idx = 0
             }
-            i += 1
-            continue
+            i += 1; continue
         }
         sep_idx = 0
         if eq_idx < eq_len {
@@ -561,64 +540,25 @@ priv fn qs_parse(mut vm: Vm, qs_slot: Slot, sep_slot: Slot, eq_slot: Slot, optio
                 if eq_idx == eq_len {
                     let end = i + 1 - eq_idx
                     if last_pos < end { key = qs_append_slice(mut vm, key, qs_id, last_pos, end) }
-                    encode_check = 0
-                    last_pos = i + 1
+                    encode_check = 0; last_pos = i + 1
                 }
-                i += 1
-                continue
+                i += 1; continue
             }
             eq_idx = 0
             if !key_enc {
-                if code == 37 {
-                    encode_check = 1
-                    i += 1
-                    continue
-                } else if encode_check > 0 {
-                    if qs_is_hex(code) {
-                        encode_check += 1
-                        if encode_check == 3 { key_enc = true }
-                        i += 1
-                        continue
-                    } else {
-                        encode_check = 0
-                    }
-                }
+                let (skip, done) = qs_hex_step(code, mut encode_check)
+                if done { key_enc = true }; if skip { i += 1; continue }
             }
-            if code == 43 {
-                key = qs_append_slice(mut vm, key, qs_id, last_pos, i)
-                key = val_str(str_concat(mut vm.strs, val_as_id(key), val_as_id(plus)))
-                last_pos = i + 1
-                i += 1
-                continue
-            }
+            if code == 43 { key = val_str(str_concat(mut vm.strs, val_as_id(qs_append_slice(mut vm, key, qs_id, last_pos, i)), val_as_id(plus))); last_pos = i + 1; i += 1; continue }
         }
-        if code == 43 {
-            value = qs_append_slice(mut vm, value, qs_id, last_pos, i)
-            value = val_str(str_concat(mut vm.strs, val_as_id(value), val_as_id(plus)))
-            last_pos = i + 1
-        } else if !val_enc {
-            if code == 37 {
-                encode_check = 1
-            } else if encode_check > 0 {
-                if qs_is_hex(code) {
-                    encode_check += 1
-                    if encode_check == 3 { val_enc = true }
-                } else {
-                    encode_check = 0
-                }
-            }
-        }
+        if code == 43 { value = val_str(str_concat(mut vm.strs, val_as_id(qs_append_slice(mut vm, value, qs_id, last_pos, i)), val_as_id(plus))); last_pos = i + 1 }
+        else if !val_enc { let (_, done) = qs_hex_step(code, mut encode_check); if done { val_enc = true } }
         i += 1
     }
     if last_pos < len {
-        if eq_idx < eq_len {
-            key = qs_append_slice(mut vm, key, qs_id, last_pos, len)
-        } else if sep_idx < sep_len {
-            value = qs_append_slice(mut vm, value, qs_id, last_pos, len)
-        }
-    } else if eq_idx == 0 && str_len_utf16(vm.strs, val_as_id(key)) == 0 {
-        return val_obj(obj)
-    }
+        if eq_idx < eq_len { key = qs_append_slice(mut vm, key, qs_id, last_pos, len) }
+        else if sep_idx < sep_len { value = qs_append_slice(mut vm, value, qs_id, last_pos, len) }
+    } else if eq_idx == 0 && str_len_utf16(vm.strs, val_as_id(key)) == 0 { return val_obj(obj) }
     if !qs_add_kv(mut vm, obj, key, value, key_enc, val_enc, decode) { return SLOT_UNDEF }
     val_obj(obj)
 }

@@ -1032,86 +1032,75 @@ priv fn st_btee_error(mut vm: Vm, ts: Slot, _e: Slot) {
     js_set_field(mut vm, tat, TEE_READING, SLOT_FALSE)
 }
 
-priv fn st_byte_cb(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot needs { Js } {
-    if op == ST_CB_BCTRL_START_OK {
-        let ctrl = bi_core_arg(args, 0)
-        if js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) is .Some(cat) {
-            js_set_field(mut vm, cat, BCTRL_STARTED, SLOT_TRUE)
-            st_bctrl_call_pull_if_needed(mut vm, ctrl)
-        }
-        return SLOT_UNDEF
-    }
-    if op == ST_CB_BCTRL_START_ERR {
-        st_bctrl_error(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1))
-        return SLOT_UNDEF
-    }
-    if op == ST_CB_BCTRL_PULL_OK {
-        let ctrl = bi_core_arg(args, 0)
-        if js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) is .Some(cat) {
-            js_set_field(mut vm, cat, BCTRL_PULLING, SLOT_FALSE)
-            if js_field(mut vm, cat, BCTRL_PULL_AGAIN) == SLOT_TRUE {
-                js_set_field(mut vm, cat, BCTRL_PULL_AGAIN, SLOT_FALSE)
-                st_bctrl_call_pull_if_needed(mut vm, ctrl)
+priv fn st_btee_cancel_1_op(mut vm: Vm, ts: Slot, chunk: Slot, is_byob: bool, is_b1: bool) -> Slot needs { Js } {
+    let tat = js_record(vm, ts, CLASS_STREAM_TEE_STATE) ?? return SLOT_UNDEF
+    js_set_field(mut vm, tat, TEE_READ_AGAIN, val_int(0))
+    let (c1, c2) = (js_field(mut vm, tat, TEE_CANCELED1) == SLOT_TRUE, js_field(mut vm, tat, TEE_CANCELED2) == SLOT_TRUE)
+    if is_byob {
+        let (active, other) = (js_field(mut vm, tat, if is_b1 { TEE_BRANCH1 } else { TEE_BRANCH2 }), js_field(mut vm, tat, if is_b1 { TEE_BRANCH2 } else { TEE_BRANCH1 }))
+        let (act_c, oth_c) = (if is_b1 { c1 } else { c2 }, if is_b1 { c2 } else { c1 })
+        let cloned = SLOT_UNDEF
+        if !oth_c {
+            if bi_typed_view_of(vm, val_as_id(chunk)) is .Some(cv) {
+                if st_clone_u8(mut vm, st_ab_of_view(mut vm, chunk, cv), cv.byte_offset, cv.byte_len) is .Some(cl) { cloned = cl }
             }
         }
-        return SLOT_UNDEF
-    }
-    if op == ST_CB_BCTRL_PULL_ERR {
-        st_bctrl_error(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1))
-        return SLOT_UNDEF
-    }
-    if op == ST_CB_BTEE_CANCEL_1 {
-        let ts = bi_core_arg(args, 0)
-        let chunk = bi_core_arg(args, 1)
-        let is_byob = bi_core_arg(args, 2) == SLOT_TRUE
-        let is_b1 = bi_core_arg(args, 3) == SLOT_TRUE
-        let tat = js_record(vm, ts, CLASS_STREAM_TEE_STATE) ?? return SLOT_UNDEF
-        js_set_field(mut vm, tat, TEE_READ_AGAIN, val_int(0))
-        let c1 = js_field(mut vm, tat, TEE_CANCELED1) == SLOT_TRUE
-        let c2 = js_field(mut vm, tat, TEE_CANCELED2) == SLOT_TRUE
-        if is_byob {
-            let active = js_field(mut vm, tat, if is_b1 { TEE_BRANCH1 } else { TEE_BRANCH2 })
-            let other = js_field(mut vm, tat, if is_b1 { TEE_BRANCH2 } else { TEE_BRANCH1 })
-            let act_c = if is_b1 { c1 } else { c2 }
-            let oth_c = if is_b1 { c2 } else { c1 }
-            let cloned = SLOT_UNDEF
-            if !oth_c {
-                if bi_typed_view_of(vm, val_as_id(chunk)) is .Some(cv) {
-                    let ab = st_ab_of_view(mut vm, chunk, cv)
-                    if st_clone_u8(mut vm, ab, cv.byte_offset, cv.byte_len) is .Some(cl) { cloned = cl }
-                }
+        if !act_c { let _ = st_bctrl_respond_with_view(mut vm, active, chunk) }
+        if !oth_c && !val_is_undef(cloned) { let _ = st_bctrl_enqueue(mut vm, other, cloned) }
+    } else {
+        let chunk2 = chunk
+        if !c1 && !c2 {
+            if bi_typed_view_of(vm, val_as_id(chunk)) is .Some(cv) {
+                if st_clone_u8(mut vm, st_ab_of_view(mut vm, chunk, cv), cv.byte_offset, cv.byte_len) is .Some(cl) { chunk2 = cl }
             }
-            if !act_c { let _ = st_bctrl_respond_with_view(mut vm, active, chunk) }
-            if !oth_c && !val_is_undef(cloned) { let _ = st_bctrl_enqueue(mut vm, other, cloned) }
-        } else {
-            let chunk2 = chunk
-            if !c1 && !c2 {
-                if bi_typed_view_of(vm, val_as_id(chunk)) is .Some(cv) {
-                    let ab = st_ab_of_view(mut vm, chunk, cv)
-                    if st_clone_u8(mut vm, ab, cv.byte_offset, cv.byte_len) is .Some(cl) { chunk2 = cl }
-                }
-            }
-            if !c1 { let _ = st_bctrl_enqueue(mut vm, js_field(mut vm, tat, TEE_BRANCH1), chunk) }
-            if !c2 { let _ = st_bctrl_enqueue(mut vm, js_field(mut vm, tat, TEE_BRANCH2), chunk2) }
         }
-        js_set_field(mut vm, tat, TEE_READING, SLOT_FALSE)
-        // Who asked while the branches took this.
-        let asked = val_as_num(js_field(mut vm, tat, TEE_READ_AGAIN)).to_i32()
-        if asked != 0 { let _ = st_btee_pull_branch(mut vm, ts, asked & 1 != 0) }
-        return SLOT_UNDEF
+        if !c1 { let _ = st_bctrl_enqueue(mut vm, js_field(mut vm, tat, TEE_BRANCH1), chunk) }
+        if !c2 { let _ = st_bctrl_enqueue(mut vm, js_field(mut vm, tat, TEE_BRANCH2), chunk2) }
     }
-    if op == ST_CB_BTEE_CLOSED {
-        let ts = bi_core_arg(args, 0)
-        let reader = bi_core_arg(args, 1)
-        let reason = bi_core_arg(args, 2)
-        let tat = js_record(vm, ts, CLASS_STREAM_TEE_STATE) ?? return SLOT_UNDEF
-        if js_field(mut vm, tat, TEE_READER) != reader { return SLOT_UNDEF }
-        if js_field(mut vm, tat, TEE_CANCELED1) != SLOT_TRUE { st_bctrl_error(mut vm, js_field(mut vm, tat, TEE_BRANCH1), reason) }
-        if js_field(mut vm, tat, TEE_CANCELED2) != SLOT_TRUE { st_bctrl_error(mut vm, js_field(mut vm, tat, TEE_BRANCH2), reason) }
-        if js_field(mut vm, tat, TEE_CANCELED1) != SLOT_TRUE || js_field(mut vm, tat, TEE_CANCELED2) != SLOT_TRUE {
-            st_prom_resolve(mut vm, js_field(mut vm, tat, TEE_CANCEL_PROM), SLOT_UNDEF)
-        }
-        return SLOT_UNDEF
+    js_set_field(mut vm, tat, TEE_READING, SLOT_FALSE)
+    let asked = val_as_num(js_field(mut vm, tat, TEE_READ_AGAIN)).to_i32()
+    if asked != 0 { let _ = st_btee_pull_branch(mut vm, ts, asked & 1 != 0) }
+    SLOT_UNDEF
+}
+
+priv fn st_btee_closed_op(mut vm: Vm, ts: Slot, reader: Slot, reason: Slot) -> Slot needs { Js } {
+    let tat = js_record(vm, ts, CLASS_STREAM_TEE_STATE) ?? return SLOT_UNDEF
+    if js_field(mut vm, tat, TEE_READER) != reader { return SLOT_UNDEF }
+    if js_field(mut vm, tat, TEE_CANCELED1) != SLOT_TRUE { st_bctrl_error(mut vm, js_field(mut vm, tat, TEE_BRANCH1), reason) }
+    if js_field(mut vm, tat, TEE_CANCELED2) != SLOT_TRUE { st_bctrl_error(mut vm, js_field(mut vm, tat, TEE_BRANCH2), reason) }
+    if js_field(mut vm, tat, TEE_CANCELED1) != SLOT_TRUE || js_field(mut vm, tat, TEE_CANCELED2) != SLOT_TRUE {
+        st_prom_resolve(mut vm, js_field(mut vm, tat, TEE_CANCEL_PROM), SLOT_UNDEF)
     }
     SLOT_UNDEF
+}
+
+priv fn st_bctrl_start_ok_op(mut vm: Vm, ctrl: Slot) -> Slot needs { Js } {
+    if js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) is .Some(cat) {
+        js_set_field(mut vm, cat, BCTRL_STARTED, SLOT_TRUE)
+        st_bctrl_call_pull_if_needed(mut vm, ctrl)
+    }
+    SLOT_UNDEF
+}
+
+priv fn st_bctrl_pull_ok_op(mut vm: Vm, ctrl: Slot) -> Slot needs { Js } {
+    if js_record(vm, ctrl, CLASS_RS_BYTE_CTRL) is .Some(cat) {
+        js_set_field(mut vm, cat, BCTRL_PULLING, SLOT_FALSE)
+        if js_field(mut vm, cat, BCTRL_PULL_AGAIN) == SLOT_TRUE {
+            js_set_field(mut vm, cat, BCTRL_PULL_AGAIN, SLOT_FALSE)
+            st_bctrl_call_pull_if_needed(mut vm, ctrl)
+        }
+    }
+    SLOT_UNDEF
+}
+
+priv fn st_byte_cb(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let (a0, a1) = (bi_core_arg(args, 0), bi_core_arg(args, 1))
+    match op {
+        ST_CB_BCTRL_START_OK => st_bctrl_start_ok_op(mut vm, a0)
+        ST_CB_BCTRL_START_ERR | ST_CB_BCTRL_PULL_ERR => { st_bctrl_error(mut vm, a0, a1); SLOT_UNDEF }
+        ST_CB_BCTRL_PULL_OK => st_bctrl_pull_ok_op(mut vm, a0)
+        ST_CB_BTEE_CANCEL_1 => st_btee_cancel_1_op(mut vm, a0, a1, bi_core_arg(args, 2) == SLOT_TRUE, bi_core_arg(args, 3) == SLOT_TRUE)
+        ST_CB_BTEE_CLOSED => st_btee_closed_op(mut vm, a0, a1, bi_core_arg(args, 2))
+        _ => SLOT_UNDEF
+    }
 }

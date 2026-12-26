@@ -126,188 +126,166 @@ priv fn wk_is_eval_flag(flag: str) -> bool {
     flag == "-e" || flag == "-p" || flag == "-pe" || flag == "--eval" || flag == "--print"
 }
 
-priv fn wk_new(mut vm: Vm, filename: Slot, options_in: Slot, is_new: bool) -> Slot needs { Js } {
-    if !js_is_new(mut vm, is_new, "Worker") { return SLOT_UNDEF }
-    let opts = if val_is_undef(options_in) { val_obj(js_object(mut vm)) } else { options_in }
+priv fn wk_validate_options(mut vm: Vm, opts: Slot) -> Option<(Slot, Slot, Slot, Slot)> needs { Js } {
     let _ = error_check(mut vm, "validateObject", [opts, js_text(mut vm, "options")])
-    if vm.has_exception { return SLOT_UNDEF }
-    let is_eval = js_get(mut vm, opts, "eval") ?? return SLOT_UNDEF
-    let file = wk_file_of(mut vm, filename, is_eval == SLOT_TRUE) ?? return SLOT_UNDEF
-
-    let argv_opt = js_get(mut vm, opts, "argv") ?? return SLOT_UNDEF
+    if vm.has_exception { return .None }
+    let argv_opt = js_get(mut vm, opts, "argv")?
     if ops_truthy(vm, argv_opt) {
         let _ = error_check(mut vm, "validateArray", [argv_opt, js_text(mut vm, "options.argv")])
-        if vm.has_exception { return SLOT_UNDEF }
+        if vm.has_exception { return .None }
     }
-    let exec_argv_opt = js_get(mut vm, opts, "execArgv") ?? return SLOT_UNDEF
+    let exec_argv_opt = js_get(mut vm, opts, "execArgv")?
     if ops_truthy(vm, exec_argv_opt) {
         let _ = error_check(mut vm, "validateArray", [exec_argv_opt, js_text(mut vm, "options.execArgv")])
-        if vm.has_exception { return SLOT_UNDEF }
+        if vm.has_exception { return .None }
     }
-    let name_opt = js_get(mut vm, opts, "name") ?? return SLOT_UNDEF
+    let name_opt = js_get(mut vm, opts, "name")?
     if !val_is_undef(name_opt) {
         let _ = error_check(mut vm, "validateString", [name_opt, js_text(mut vm, "options.name")])
-        if vm.has_exception { return SLOT_UNDEF }
+        if vm.has_exception { return .None }
     }
-    let env_opt = js_get(mut vm, opts, "env") ?? return SLOT_UNDEF
-    let share_env = wk_share_env(mut vm)
-    if !val_is_nullish(env_opt) && !ops_strict_eq(vm, env_opt, share_env) && !val_is_obj(env_opt) {
+    let env_opt = js_get(mut vm, opts, "env")?
+    if !val_is_nullish(env_opt) && !ops_strict_eq(vm, env_opt, wk_share_env(mut vm)) && !val_is_obj(env_opt) {
         let kinds = js_array(mut vm, [js_text(mut vm, "object"), js_text(mut vm, "undefined"), js_text(mut vm, "null"), js_text(mut vm, "worker_threads.SHARE_ENV")])
-        return lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [js_text(mut vm, "options.env"), kinds, env_opt])
+        let _ = lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [js_text(mut vm, "options.env"), kinds, env_opt])
+        return .None
     }
+    .Some((argv_opt, exec_argv_opt, name_opt, env_opt))
+}
 
-    let worker_data = js_get(mut vm, opts, "workerData") ?? return SLOT_UNDEF
-    let transfer_raw = js_get(mut vm, opts, "transferList") ?? return SLOT_UNDEF
-    let transfer = if val_is_nullish(transfer_raw) { [] } else { js_list(mut vm, transfer_raw) ?? return SLOT_UNDEF }
-    let (data_clone, ports) = clone_for(mut vm, js_array(mut vm, [worker_data]), transfer, SLOT_UNDEF) ?? return SLOT_UNDEF
-    let data = array_item(mut vm, data_clone, 0)
-    let ports_arr = js_array(mut vm, ports)
+priv fn wk_pipe_handle(mut vm: Vm) -> u32 {
+    let h = js_object(mut vm)
+    lib_put(mut vm, h, "fd", val_int(-1))
+    h
+}
 
-    let proc = vm_global_prop(mut vm, js_key(mut vm, "process")) ?? SLOT_UNDEF
-    let exec_path = js_get(mut vm, proc, "execPath") ?? return SLOT_UNDEF
+priv fn wk_pipe_stdio(mut vm: Vm, h: u32, is_ipc: bool) -> u32 {
+    let s = js_object(mut vm)
+    lib_put(mut vm, s, "type", js_text(mut vm, "pipe"))
+    lib_put(mut vm, s, "handle", val_obj(h))
+    if is_ipc { lib_put(mut vm, s, "ipc", SLOT_TRUE) }
+    s
+}
+
+priv fn wk_build_spawn_opts(mut vm: Vm, proc: Slot, file: Slot, exec_argv_opt: Slot, env_opt: Slot, want_stdin: bool) -> Option<(Slot, u32, u32, u32, u32)> needs { Js } {
+    let exec_path = js_get(mut vm, proc, "execPath")?
     let spawn_args: Vec<Slot> = [exec_path]
     let use_exec_argv = if ops_truthy(vm, exec_argv_opt) {
-        js_list(mut vm, exec_argv_opt) ?? return SLOT_UNDEF
+        js_list(mut vm, exec_argv_opt)?
     } else {
-        let raw = js_list(mut vm, js_get(mut vm, proc, "execArgv") ?? return SLOT_UNDEF) ?? return SLOT_UNDEF
         let kept: Vec<Slot> = []
-        for a in raw { if !wk_is_eval_flag(lib_text(vm, a)) { kept.push(a) } }
+        for a in js_list(mut vm, js_get(mut vm, proc, "execArgv")?)? { if !wk_is_eval_flag(lib_text(vm, a)) { kept.push(a) } }
         kept
     }
     for a in use_exec_argv { spawn_args.push(a) }
     spawn_args.push(file)
-
-    let env_src = if !val_is_nullish(env_opt) && val_is_obj(env_opt) { env_opt } else { js_get(mut vm, proc, "env") ?? return SLOT_UNDEF }
+    let env_src = if !val_is_nullish(env_opt) && val_is_obj(env_opt) { env_opt } else { js_get(mut vm, proc, "env")? }
     let env_pairs: Vec<Slot> = []
-    for k in ops_own_keys_full(mut vm, val_as_id(env_src), false, false) ?? return SLOT_UNDEF {
+    for k in ops_own_keys_full(mut vm, val_as_id(env_src), false, false)? {
         if k.is_sym { continue }
         let ks = lib_text(vm, val_str(k.key))
-        let v = js_get_key(mut vm, env_src, k.key, false) ?? return SLOT_UNDEF
-        let vs = js_to_text(mut vm, v) ?? return SLOT_UNDEF
+        let vs = js_to_text(mut vm, js_get_key(mut vm, env_src, k.key, false)?)?
         env_pairs.push(js_text(mut vm, "${ks}=${vs}"))
     }
     env_pairs.push(js_text(mut vm, "BLESS_WORKER=3"))
-
-    let want_stdin = (js_get(mut vm, opts, "stdin") ?? SLOT_FALSE) == SLOT_TRUE
-    let h_in = js_object(mut vm); lib_put(mut vm, h_in, "fd", val_int(-1))
-    let h_out = js_object(mut vm); lib_put(mut vm, h_out, "fd", val_int(-1))
-    let h_err = js_object(mut vm); lib_put(mut vm, h_err, "fd", val_int(-1))
-    let h_ch = js_object(mut vm); lib_put(mut vm, h_ch, "fd", val_int(-1))
-    let stdio_in = js_object(mut vm)
-    if want_stdin {
-        lib_put(mut vm, stdio_in, "type", js_text(mut vm, "pipe"))
-        lib_put(mut vm, stdio_in, "handle", val_obj(h_in))
-    } else {
-        lib_put(mut vm, stdio_in, "type", js_text(mut vm, "ignore"))
-    }
-    let stdio_out = js_object(mut vm); lib_put(mut vm, stdio_out, "type", js_text(mut vm, "pipe")); lib_put(mut vm, stdio_out, "handle", val_obj(h_out))
-    let stdio_err = js_object(mut vm); lib_put(mut vm, stdio_err, "type", js_text(mut vm, "pipe")); lib_put(mut vm, stdio_err, "handle", val_obj(h_err))
-    let stdio_ch = js_object(mut vm); lib_put(mut vm, stdio_ch, "type", js_text(mut vm, "pipe")); lib_put(mut vm, stdio_ch, "handle", val_obj(h_ch)); lib_put(mut vm, stdio_ch, "ipc", SLOT_TRUE)
-
+    let (h_in, h_out, h_err, h_ch) = (wk_pipe_handle(mut vm), wk_pipe_handle(mut vm), wk_pipe_handle(mut vm), wk_pipe_handle(mut vm))
+    let stdio_in = if want_stdin { wk_pipe_stdio(mut vm, h_in, false) } else { let s = js_object(mut vm); lib_put(mut vm, s, "type", js_text(mut vm, "ignore")); s }
     let spawn_opts = js_object(mut vm)
     lib_put(mut vm, spawn_opts, "file", exec_path)
     lib_put(mut vm, spawn_opts, "args", js_array(mut vm, spawn_args))
     lib_put(mut vm, spawn_opts, "envPairs", js_array(mut vm, env_pairs))
-    lib_put(mut vm, spawn_opts, "stdio", js_array(mut vm, [val_obj(stdio_in), val_obj(stdio_out), val_obj(stdio_err), val_obj(stdio_ch)]))
+    lib_put(mut vm, spawn_opts, "stdio", js_array(mut vm, [val_obj(stdio_in), val_obj(wk_pipe_stdio(mut vm, h_out, false)), val_obj(wk_pipe_stdio(mut vm, h_err, false)), val_obj(wk_pipe_stdio(mut vm, h_ch, true))]))
+    .Some((val_obj(spawn_opts), h_in, h_out, h_err, h_ch))
+}
 
-    let proc_handle = js_new(mut vm, CLASS_PROCESS, false, [SLOT_UNDEF, SLOT_NULL, SLOT_TRUE]) ?? return SLOT_UNDEF
-    lib_put(mut vm, val_as_id(proc_handle), "pid", SLOT_UNDEF)
-    lib_put(mut vm, val_as_id(proc_handle), "onexit", SLOT_NULL)
-    let failed = proc_spawn(mut vm, proc_handle, listener_at(vm, proc_handle), val_obj(spawn_opts))
-    if vm.has_exception { return SLOT_UNDEF }
-    if val_as_num(failed) != 0.0 {
-        return lib_fail(mut vm, "ERR_WORKER_INIT_FAILED", [js_text(mut vm, "the system answered with ${val_f64_to_str(val_as_num(failed))}")])
-    }
-
-    let link = lk_new(mut vm, js_own(mut vm, val_obj(h_ch), "fd") ?? val_int(-1), false)
-    let port = lk_port(mut vm, link, 1.0)
-    let ended_prom = prom_new(mut vm)
-    let worker = js_new(mut vm, CLASS_WORKER, true, [proc_handle, port, val_obj(ended_prom)]) ?? return SLOT_UNDEF
-    vm_hold(mut vm, worker)
-    let ee = js_own(mut vm, js_kept(mut vm, "worker host"), "EventEmitter") ?? SLOT_UNDEF
-    let _ = js_call(mut vm, ee, worker, []) ?? return SLOT_UNDEF
-
-    let tid = wk_next_id(mut vm)
-    let tname = if !val_is_nullish(name_opt) { name_opt } else { js_text(mut vm, "WorkerThread") }
-    let wid = val_as_id(worker)
-    lib_put(mut vm, wid, "threadId", val_int(tid))
-    lib_put(mut vm, wid, "threadName", tname)
-    lib_put(mut vm, wid, "resourceLimits", val_obj(js_object(mut vm)))
-    let perf = js_object(mut vm)
-    lib_put_function(mut vm, perf, "eventLoopUtilization", thr_data(WK_ELU, 0), 0u8)
-    lib_put(mut vm, wid, "performance", val_obj(perf))
-    lib_put(mut vm, wid, "stdin", if want_stdin { proc_make_socket(mut vm, js_own(mut vm, val_obj(h_in), "fd") ?? val_int(-1), false, true, false) } else { SLOT_NULL })
-
-    let wait_state = js_object(mut vm)
-    lib_put(mut vm, wait_state, "left", val_int(1))
-    lib_put(mut vm, wait_state, "done", SLOT_FALSE)
-    lib_put(mut vm, wait_state, "status", val_int(0))
-
-    let stdout_sock = proc_make_socket(mut vm, js_own(mut vm, val_obj(h_out), "fd") ?? val_int(-1), true, false, true)
-    let _ = js_call_method(mut vm, stdout_sock, "unref", [])
-    if !ops_truthy(vm, js_get(mut vm, opts, "stdout") ?? SLOT_FALSE) {
-        let p_out = js_get(mut vm, proc, "stdout") ?? SLOT_UNDEF
-        let on_d = js_closure(mut vm, "", thr_data(WK_ON_STDIO_DATA, 0), [p_out], 1u8)
-        let _ = js_call_method(mut vm, stdout_sock, "on", [js_text(mut vm, "data"), on_d])
+priv fn wk_wire_output(mut vm: Vm, h_fd: u32, forward_to: Slot, pipe_opt: bool, wait_state: u32, worker: Slot, link: Slot, ended_prom: u32) -> Slot needs { Js } {
+    let sock = proc_make_socket(mut vm, js_own(mut vm, val_obj(h_fd), "fd") ?? val_int(-1), true, false, true)
+    let _ = js_call_method(mut vm, sock, "unref", [])
+    if !pipe_opt {
+        let on_d = js_closure(mut vm, "", thr_data(WK_ON_STDIO_DATA, 0), [forward_to], 1u8)
+        let _ = js_call_method(mut vm, sock, "on", [js_text(mut vm, "data"), on_d])
         lib_put(mut vm, wait_state, "left", val_int(val_as_num(js_own(mut vm, val_obj(wait_state), "left") ?? val_int(0)).to_i32() + 1))
         let on_c = js_closure(mut vm, "", thr_data(WK_PROM_RESOLVE_ON, 0), [val_obj(wait_state), worker, link, val_obj(ended_prom)], 0u8)
-        let _ = js_call_method(mut vm, stdout_sock, "on", [js_text(mut vm, "close"), on_c])
+        let _ = js_call_method(mut vm, sock, "on", [js_text(mut vm, "close"), on_c])
     }
-    let stderr_sock = proc_make_socket(mut vm, js_own(mut vm, val_obj(h_err), "fd") ?? val_int(-1), true, false, true)
-    let _ = js_call_method(mut vm, stderr_sock, "unref", [])
-    if !ops_truthy(vm, js_get(mut vm, opts, "stderr") ?? SLOT_FALSE) {
-        let p_err = js_get(mut vm, proc, "stderr") ?? SLOT_UNDEF
-        let on_d = js_closure(mut vm, "", thr_data(WK_ON_STDIO_DATA, 0), [p_err], 1u8)
-        let _ = js_call_method(mut vm, stderr_sock, "on", [js_text(mut vm, "data"), on_d])
-        lib_put(mut vm, wait_state, "left", val_int(val_as_num(js_own(mut vm, val_obj(wait_state), "left") ?? val_int(0)).to_i32() + 1))
-        let on_c = js_closure(mut vm, "", thr_data(WK_PROM_RESOLVE_ON, 0), [val_obj(wait_state), worker, link, val_obj(ended_prom)], 0u8)
-        let _ = js_call_method(mut vm, stderr_sock, "on", [js_text(mut vm, "close"), on_c])
-    }
-    lib_put(mut vm, wid, "stdout", stdout_sock)
-    lib_put(mut vm, wid, "stderr", stderr_sock)
+    sock
+}
 
-    let on_msg = js_closure(mut vm, "", thr_data(WK_ON_MSG, 0), [worker], 1u8)
-    let _ = thr_listen(mut vm, port, "message", on_msg, false)
-    thr_count(mut vm, port, 0, 0)
-
-    let on_said = js_closure(mut vm, "", thr_data(WK_ON_SAID, 0), [worker, link], 1u8)
-    let _ = js_set(mut vm, link, "onsaid", on_said)
-    let on_end = js_closure(mut vm, "", thr_data(WK_PROM_RESOLVE_ON, 0), [val_obj(wait_state), worker, link, val_obj(ended_prom)], 0u8)
-    let _ = js_set(mut vm, link, "onend", on_end)
-
-    let around = js_kept(mut vm, "thr around")
-    omap_set(mut vm.heap.maps[vm.heap.objs[val_as_id(around)].payload.to_u64()], vm.strs, vm.heap, link, SLOT_TRUE)
-    js_set_field(mut vm, listener_at(vm, link), LK_READS, SLOT_TRUE)
-    lk_update(mut vm, link)
-
+priv fn wk_send_start(mut vm: Vm, link: Slot, proc: Slot, file: Slot, filename: Slot, is_eval: bool, argv_opt: Slot, data: Slot, ports_arr: Slot, tid: i32, tname: Slot) -> Option<()> needs { Js } {
     let argv_strs: Vec<Slot> = []
     if ops_truthy(vm, argv_opt) {
-        for a in js_list(mut vm, argv_opt) ?? return SLOT_UNDEF {
-            let s = if val_is_sym(a) { js_text(mut vm, vm_sym_text(vm, val_as_id(a))) } else { js_string_of(mut vm, a) ?? return SLOT_UNDEF }
-            argv_strs.push(s)
+        for a in js_list(mut vm, argv_opt)? {
+            argv_strs.push(if val_is_sym(a) { js_text(mut vm, vm_sym_text(vm, val_as_id(a))) } else { js_string_of(mut vm, a)? })
         }
     }
-    let here = js_kept(mut vm, "thr here")
     let start_said = js_object(mut vm)
     lib_put(mut vm, start_said, "type", js_text(mut vm, "start"))
     lib_put(mut vm, start_said, "file", file)
-    lib_put(mut vm, start_said, "code", if is_eval == SLOT_TRUE { filename } else { SLOT_UNDEF })
+    lib_put(mut vm, start_said, "code", if is_eval { filename } else { SLOT_UNDEF })
     lib_put(mut vm, start_said, "argv", js_array(mut vm, argv_strs))
     lib_put(mut vm, start_said, "workerData", data)
     lib_put(mut vm, start_said, "id", val_int(tid))
     lib_put(mut vm, start_said, "name", tname)
     lib_put(mut vm, start_said, "pid", js_get(mut vm, proc, "pid") ?? val_int(0))
-    let clock = vm_global_prop(mut vm, js_key(mut vm, "performance")) ?? return SLOT_UNDEF
-    let origin = js_get(mut vm, clock, "timeOrigin") ?? return SLOT_UNDEF
+    let clock = vm_global_prop(mut vm, js_key(mut vm, "performance"))?
+    let origin = js_get(mut vm, clock, "timeOrigin")?
     lib_put(mut vm, start_said, "began", if val_is_num(origin) { val_num(val_as_num(origin) * 1000000.0) } else { val_int(0) })
-    lib_put(mut vm, start_said, "shared", js_own(mut vm, here, "shared") ?? SLOT_UNDEF)
+    lib_put(mut vm, start_said, "shared", js_own(mut vm, js_kept(mut vm, "thr here"), "shared") ?? SLOT_UNDEF)
     let start_msg = js_object(mut vm)
     lib_put(mut vm, start_msg, "data", val_obj(start_said))
     lib_put(mut vm, start_msg, "ports", ports_arr)
     let _ = lk_send(mut vm, link, 0.0, val_obj(start_msg))
+    .Some(())
+}
 
-    let on_exit = js_closure(mut vm, "", thr_data(WK_ON_EXIT, 0), [val_obj(wait_state), worker, link, val_obj(ended_prom)], 2u8)
-    lib_put(mut vm, val_as_id(proc_handle), "onexit", on_exit)
+priv fn wk_new(mut vm: Vm, filename: Slot, options_in: Slot, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "Worker") { return SLOT_UNDEF }
+    let opts = if val_is_undef(options_in) { val_obj(js_object(mut vm)) } else { options_in }
+    let (argv_opt, exec_argv_opt, name_opt, env_opt) = wk_validate_options(mut vm, opts) ?? return SLOT_UNDEF
+    let is_eval = (js_get(mut vm, opts, "eval") ?? return SLOT_UNDEF) == SLOT_TRUE
+    let file = wk_file_of(mut vm, filename, is_eval) ?? return SLOT_UNDEF
+    let worker_data = js_get(mut vm, opts, "workerData") ?? return SLOT_UNDEF
+    let transfer_raw = js_get(mut vm, opts, "transferList") ?? return SLOT_UNDEF
+    let transfer = if val_is_nullish(transfer_raw) { [] } else { js_list(mut vm, transfer_raw) ?? return SLOT_UNDEF }
+    let (data_clone, ports) = clone_for(mut vm, js_array(mut vm, [worker_data]), transfer, SLOT_UNDEF) ?? return SLOT_UNDEF
+    let proc = vm_global_prop(mut vm, js_key(mut vm, "process")) ?? SLOT_UNDEF
+    let want_stdin = (js_get(mut vm, opts, "stdin") ?? SLOT_FALSE) == SLOT_TRUE
+    let (spawn_opts, h_in, h_out, h_err, h_ch) = wk_build_spawn_opts(mut vm, proc, file, exec_argv_opt, env_opt, want_stdin) ?? return SLOT_UNDEF
+    let proc_handle = js_new(mut vm, CLASS_PROCESS, false, [SLOT_UNDEF, SLOT_NULL, SLOT_TRUE]) ?? return SLOT_UNDEF
+    lib_put(mut vm, val_as_id(proc_handle), "pid", SLOT_UNDEF)
+    lib_put(mut vm, val_as_id(proc_handle), "onexit", SLOT_NULL)
+    let failed = proc_spawn(mut vm, proc_handle, listener_at(vm, proc_handle), spawn_opts)
+    if vm.has_exception { return SLOT_UNDEF }
+    if val_as_num(failed) != 0.0 {
+        return lib_fail(mut vm, "ERR_WORKER_INIT_FAILED", [js_text(mut vm, "the system answered with ${val_f64_to_str(val_as_num(failed))}")])
+    }
+    let link = lk_new(mut vm, js_own(mut vm, val_obj(h_ch), "fd") ?? val_int(-1), false)
+    let port = lk_port(mut vm, link, 1.0)
+    let ended_prom = prom_new(mut vm)
+    let worker = js_new(mut vm, CLASS_WORKER, true, [proc_handle, port, val_obj(ended_prom)]) ?? return SLOT_UNDEF
+    vm_hold(mut vm, worker)
+    let _ = js_call(mut vm, js_own(mut vm, js_kept(mut vm, "worker host"), "EventEmitter") ?? SLOT_UNDEF, worker, []) ?? return SLOT_UNDEF
+    let (tid, tname, wid) = (wk_next_id(mut vm), if !val_is_nullish(name_opt) { name_opt } else { js_text(mut vm, "WorkerThread") }, val_as_id(worker))
+    lib_put(mut vm, wid, "threadId", val_int(tid)); lib_put(mut vm, wid, "threadName", tname)
+    lib_put(mut vm, wid, "resourceLimits", val_obj(js_object(mut vm)))
+    let perf = js_object(mut vm); lib_put_function(mut vm, perf, "eventLoopUtilization", thr_data(WK_ELU, 0), 0u8)
+    lib_put(mut vm, wid, "performance", val_obj(perf))
+    lib_put(mut vm, wid, "stdin", if want_stdin { proc_make_socket(mut vm, js_own(mut vm, val_obj(h_in), "fd") ?? val_int(-1), false, true, false) } else { SLOT_NULL })
+    let wait_state = js_object(mut vm)
+    lib_put(mut vm, wait_state, "left", val_int(1)); lib_put(mut vm, wait_state, "done", SLOT_FALSE); lib_put(mut vm, wait_state, "status", val_int(0))
+    let p_out = js_get(mut vm, proc, "stdout") ?? SLOT_UNDEF
+    let p_err = js_get(mut vm, proc, "stderr") ?? SLOT_UNDEF
+    lib_put(mut vm, wid, "stdout", wk_wire_output(mut vm, h_out, p_out, ops_truthy(vm, js_get(mut vm, opts, "stdout") ?? SLOT_FALSE), wait_state, worker, link, ended_prom))
+    lib_put(mut vm, wid, "stderr", wk_wire_output(mut vm, h_err, p_err, ops_truthy(vm, js_get(mut vm, opts, "stderr") ?? SLOT_FALSE), wait_state, worker, link, ended_prom))
+    let _ = thr_listen(mut vm, port, "message", js_closure(mut vm, "", thr_data(WK_ON_MSG, 0), [worker], 1u8), false)
+    thr_count(mut vm, port, 0, 0)
+    let _ = js_set(mut vm, link, "onsaid", js_closure(mut vm, "", thr_data(WK_ON_SAID, 0), [worker, link], 1u8))
+    let _ = js_set(mut vm, link, "onend", js_closure(mut vm, "", thr_data(WK_PROM_RESOLVE_ON, 0), [val_obj(wait_state), worker, link, val_obj(ended_prom)], 0u8))
+    omap_set(mut vm.heap.maps[vm.heap.objs[val_as_id(js_kept(mut vm, "thr around"))].payload.to_u64()], vm.strs, vm.heap, link, SLOT_TRUE)
+    js_set_field(mut vm, listener_at(vm, link), LK_READS, SLOT_TRUE)
+    lk_update(mut vm, link)
+    wk_send_start(mut vm, link, proc, file, filename, is_eval, argv_opt, array_item(mut vm, data_clone, 0), js_array(mut vm, ports), tid, tname) ?? return SLOT_UNDEF
+    lib_put(mut vm, val_as_id(proc_handle), "onexit", js_closure(mut vm, "", thr_data(WK_ON_EXIT, 0), [val_obj(wait_state), worker, link, val_obj(ended_prom)], 2u8))
     let _ = js_emit(mut vm, proc, "worker", [worker])
     worker
 }
@@ -334,119 +312,125 @@ priv fn wk_check_all_done(mut vm: Vm, wait_state: Slot, worker: Slot, link: Slot
     }
 }
 
+priv fn wk_terminate_op(mut vm: Vm, this_val: Slot) -> Slot needs { Js } {
+    let at = js_this(mut vm, this_val, CLASS_WORKER) ?? return SLOT_UNDEF
+    let proc_h = js_field(mut vm, at, WK_PROC)
+    if val_is_undef(js_get(mut vm, proc_h, "pid") ?? SLOT_UNDEF) { return js_resolved(mut vm, SLOT_UNDEF) }
+    let _ = proc_kill(mut vm, listener_at(vm, proc_h), val_int(9))
+    let _ = proc_set_awaited(mut vm, listener_at(vm, proc_h), true)
+    let wrap = prom_new(mut vm)
+    prom_resolve(mut vm, wrap, js_field(mut vm, at, WK_ENDED))
+    val_obj(wrap)
+}
+
+priv fn wk_dispose_op(mut vm: Vm, this_val: Slot) -> Slot needs { Js } {
+    let p = js_call_method(mut vm, this_val, "terminate", []) ?? return js_rejected(mut vm)
+    let noop = bi_core_new_native(mut vm, "", BI_LIB, thr_data(THR_NOOP, 0), 0u8, false)
+    js_then(mut vm, p, noop, noop)
+}
+
+priv fn wk_elu_op(mut vm: Vm) -> Slot {
+    let out = js_object(mut vm)
+    for k in ["idle", "active", "utilization"] { lib_put(mut vm, out, k, val_int(0)) }
+    val_obj(out)
+}
+
+priv fn wk_recv_op(mut vm: Vm, first: Slot) -> Slot needs { Js } {
+    if js_record(vm, first, CLASS_PORT) is .None {
+        let id = error_make(mut vm, vm.protos.type_error_proto, "The \"port\" argument must be a MessagePort instance", "TypeError")
+        lib_put(mut vm, id, "code", js_text(mut vm, "ERR_INVALID_ARG_TYPE"))
+        vm_throw(mut vm, val_obj(id))
+        return SLOT_UNDEF
+    }
+    lib_threads(mut vm, THR_TAKE_MSG, 0, SLOT_UNDEF, [first], false)
+}
+
+priv fn wk_set_env_op(mut vm: Vm, first: Slot, val: Slot) -> Slot needs { Js } {
+    let shared = js_own(mut vm, js_kept(mut vm, "thr here"), "shared") ?? return SLOT_UNDEF
+    let sat = vm.heap.objs[val_as_id(shared)].payload.to_u64()
+    if val_is_undef(val) { let _ = omap_delete(mut vm.heap.maps[sat], vm.strs, vm.heap, first) }
+    else { omap_set(mut vm.heap.maps[sat], vm.strs, vm.heap, first, val) }
+    SLOT_UNDEF
+}
+
+priv fn wk_on_said_op(mut vm: Vm, worker: Slot, link: Slot, said: Slot) -> Slot needs { Js } {
+    let t = lib_text(vm, js_get(mut vm, said, "type") ?? SLOT_UNDEF)
+    if t == "online" { let _ = js_emit(mut vm, worker, "online", []) }
+    else if t == "cast" { thr_cast(mut vm, js_get(mut vm, said, "name") ?? SLOT_UNDEF, js_get(mut vm, said, "data") ?? SLOT_UNDEF, link) }
+    else if t == "error" {
+        let err = js_get(mut vm, said, "error") ?? SLOT_UNDEF
+        let stack = js_get(mut vm, said, "stack") ?? SLOT_UNDEF
+        if val_is_obj(err) && clone_is_error(vm, err) {
+            obj_define_prop(mut vm.heap, val_as_id(err), js_key(mut vm, "stack"), false, stack, PROP_HIDDEN)
+        }
+        let _ = js_host_call(mut vm, "later", [js_closure(mut vm, "", thr_data(WK_EMIT_ERR, 0), [worker, err], 0u8)])
+    }
+    SLOT_UNDEF
+}
+
+priv fn wk_prom_resolve_on_op(mut vm: Vm, wait_state: Slot, worker: Slot, link: Slot, ended_prom: Slot) -> Slot needs { Js } {
+    let left = val_as_num(js_own(mut vm, wait_state, "left") ?? val_int(1)).to_i32() - 1
+    let _ = js_set(mut vm, wait_state, "left", val_int(left))
+    wk_check_all_done(mut vm, wait_state, worker, link, ended_prom)
+    SLOT_UNDEF
+}
+
+priv fn wk_on_exit_op(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let (wait_state, worker, link, ended_prom) = (bi_core_arg(args, 0), bi_core_arg(args, 1), bi_core_arg(args, 2), bi_core_arg(args, 3))
+    let (code, signal) = (bi_core_arg(args, 4), bi_core_arg(args, 5))
+    let _ = js_set(mut vm, wait_state, "status", if val_is_undef(signal) { code } else { val_int(1) })
+    let _ = js_set(mut vm, wait_state, "done", SLOT_TRUE)
+    wk_check_all_done(mut vm, wait_state, worker, link, ended_prom)
+    if val_is_undef(signal) { lk_drain(mut vm, link) }
+    else if val_as_num(js_field(mut vm, listener_at(vm, link), LK_FD)).to_i32() >= 0 { let _ = lk_end(mut vm, link) }
+    SLOT_UNDEF
+}
+
+priv fn wk_post_op(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let at = js_this(mut vm, this_val, CLASS_WORKER) ?? return SLOT_UNDEF
+    let _ = port_do(mut vm, js_field(mut vm, at, WK_PORT), PORT_POST, args)
+    SLOT_UNDEF
+}
+
+priv fn wk_set_awaited_op(mut vm: Vm, this_val: Slot, awaited: bool) -> Slot needs { Js } {
+    let at = js_this(mut vm, this_val, CLASS_WORKER) ?? return SLOT_UNDEF
+    let _ = proc_set_awaited(mut vm, listener_at(vm, js_field(mut vm, at, WK_PROC)), awaited)
+    SLOT_UNDEF
+}
+
+priv fn wk_mark_op(mut vm: Vm, first: Slot) -> Slot {
+    if val_is_obj(first) { omap_set(mut vm.heap.maps[thr_wm(mut vm, "wk marked")], vm.strs, vm.heap, first, SLOT_TRUE) }
+    SLOT_UNDEF
+}
+
+priv fn wk_get_env_op(mut vm: Vm, first: Slot) -> Slot needs { Js } {
+    let shared = js_own(mut vm, js_kept(mut vm, "thr here"), "shared") ?? return SLOT_UNDEF
+    omap_get(vm.heap.maps[vm.heap.objs[val_as_id(shared)].payload.to_u64()], vm.strs, vm.heap, first) ?? SLOT_UNDEF
+}
+
 priv fn lib_worker(mut vm: Vm, op: i64, _detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
     let first = bi_core_arg(args, 0)
     match op {
         WK_NEW => wk_new(mut vm, first, bi_core_arg(args, 1), is_new)
-        WK_POST => {
-            let at = js_this(mut vm, this_val, CLASS_WORKER) ?? return SLOT_UNDEF
-            let port = js_field(mut vm, at, WK_PORT)
-            let _ = port_do(mut vm, port, PORT_POST, args)
-            SLOT_UNDEF
-        }
-        WK_TERMINATE => {
-            let at = js_this(mut vm, this_val, CLASS_WORKER) ?? return SLOT_UNDEF
-            let proc_h = js_field(mut vm, at, WK_PROC)
-            let pid = js_get(mut vm, proc_h, "pid") ?? SLOT_UNDEF
-            if val_is_undef(pid) { return js_resolved(mut vm, SLOT_UNDEF) }
-            let _ = proc_kill(mut vm, listener_at(vm, proc_h), val_int(9))
-            let _ = proc_set_awaited(mut vm, listener_at(vm, proc_h), true)
-            let wrap = prom_new(mut vm)
-            prom_resolve(mut vm, wrap, js_field(mut vm, at, WK_ENDED))
-            val_obj(wrap)
-        }
-        WK_REF => {
-            let at = js_this(mut vm, this_val, CLASS_WORKER) ?? return SLOT_UNDEF
-            let _ = proc_set_awaited(mut vm, listener_at(vm, js_field(mut vm, at, WK_PROC)), true)
-            SLOT_UNDEF
-        }
-        WK_UNREF => {
-            let at = js_this(mut vm, this_val, CLASS_WORKER) ?? return SLOT_UNDEF
-            let _ = proc_set_awaited(mut vm, listener_at(vm, js_field(mut vm, at, WK_PROC)), false)
-            SLOT_UNDEF
-        }
+        WK_POST => wk_post_op(mut vm, this_val, args)
+        WK_TERMINATE => wk_terminate_op(mut vm, this_val)
+        WK_REF => wk_set_awaited_op(mut vm, this_val, true)
+        WK_UNREF => wk_set_awaited_op(mut vm, this_val, false)
         WK_REFUSE => { let _ = wk_refuse(mut vm, "worker_threads operation"); js_rejected(mut vm) }
-        WK_DISPOSE => {
-            let p = js_call_method(mut vm, this_val, "terminate", []) ?? return js_rejected(mut vm)
-            let noop = bi_core_new_native(mut vm, "", BI_LIB, thr_data(THR_NOOP, 0), 0u8, false)
-            js_then(mut vm, p, noop, noop)
-        }
-        WK_ELU => {
-            let out = js_object(mut vm)
-            for k in ["idle", "active", "utilization"] { lib_put(mut vm, out, k, val_int(0)) }
-            val_obj(out)
-        }
-        WK_MARK => {
-            if val_is_obj(first) {
-                let s = thr_wm(mut vm, "wk marked")
-                omap_set(mut vm.heap.maps[s], vm.strs, vm.heap, first, SLOT_TRUE)
-            }
-            SLOT_UNDEF
-        }
+        WK_DISPOSE => wk_dispose_op(mut vm, this_val)
+        WK_ELU => wk_elu_op(mut vm)
+        WK_MARK => wk_mark_op(mut vm, first)
         WK_IS_MARKED => val_bool(val_is_obj(first) && thr_wm_get(mut vm, "wk marked", first) == SLOT_TRUE)
         WK_UNCLONE => SLOT_UNDEF
-        WK_RECV => {
-            if js_record(vm, first, CLASS_PORT) is .None {
-                let id = error_make(mut vm, vm.protos.type_error_proto, "The \"port\" argument must be a MessagePort instance", "TypeError")
-                lib_put(mut vm, id, "code", js_text(mut vm, "ERR_INVALID_ARG_TYPE"))
-                vm_throw(mut vm, val_obj(id))
-                return SLOT_UNDEF
-            }
-            lib_threads(mut vm, THR_TAKE_MSG, 0, SLOT_UNDEF, [first], false)
-        }
-        WK_GET_ENV => {
-            let shared = js_own(mut vm, js_kept(mut vm, "thr here"), "shared") ?? return SLOT_UNDEF
-            omap_get(vm.heap.maps[vm.heap.objs[val_as_id(shared)].payload.to_u64()], vm.strs, vm.heap, first) ?? SLOT_UNDEF
-        }
-        WK_SET_ENV => {
-            let shared = js_own(mut vm, js_kept(mut vm, "thr here"), "shared") ?? return SLOT_UNDEF
-            let sat = vm.heap.objs[val_as_id(shared)].payload.to_u64()
-            let val = bi_core_arg(args, 1)
-            if val_is_undef(val) { let _ = omap_delete(mut vm.heap.maps[sat], vm.strs, vm.heap, first) }
-            else { omap_set(mut vm.heap.maps[sat], vm.strs, vm.heap, first, val) }
-            SLOT_UNDEF
-        }
+        WK_RECV => wk_recv_op(mut vm, first)
+        WK_GET_ENV => wk_get_env_op(mut vm, first)
+        WK_SET_ENV => wk_set_env_op(mut vm, first, bi_core_arg(args, 1))
         WK_ON_MSG => { let _ = js_emit(mut vm, first, "message", [bi_core_arg(args, 1)]); SLOT_UNDEF }
-        WK_ON_SAID => {
-            let worker = first
-            let link = bi_core_arg(args, 1)
-            let said = bi_core_arg(args, 2)
-            let t = lib_text(vm, js_get(mut vm, said, "type") ?? SLOT_UNDEF)
-            if t == "online" { let _ = js_emit(mut vm, worker, "online", []) }
-            else if t == "cast" { thr_cast(mut vm, js_get(mut vm, said, "name") ?? SLOT_UNDEF, js_get(mut vm, said, "data") ?? SLOT_UNDEF, link) }
-            else if t == "error" {
-                let err = js_get(mut vm, said, "error") ?? SLOT_UNDEF
-                let stack = js_get(mut vm, said, "stack") ?? SLOT_UNDEF
-                if val_is_obj(err) && clone_is_error(vm, err) {
-                    obj_define_prop(mut vm.heap, val_as_id(err), js_key(mut vm, "stack"), false, stack, PROP_HIDDEN)
-                }
-                let emit = js_closure(mut vm, "", thr_data(WK_EMIT_ERR, 0), [worker, err], 0u8)
-                let _ = js_host_call(mut vm, "later", [emit])
-            }
-            SLOT_UNDEF
-        }
+        WK_ON_SAID => wk_on_said_op(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2))
         WK_EMIT_ERR => { let _ = js_emit(mut vm, first, "error", [bi_core_arg(args, 1)]); SLOT_UNDEF }
         WK_ON_STDIO_DATA => { let _ = js_call_method(mut vm, first, "write", [bi_core_arg(args, 1)]); SLOT_UNDEF }
-        WK_PROM_RESOLVE_ON => {
-            let left = val_as_num(js_own(mut vm, first, "left") ?? val_int(1)).to_i32() - 1
-            let _ = js_set(mut vm, first, "left", val_int(left))
-            wk_check_all_done(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2), bi_core_arg(args, 3))
-            SLOT_UNDEF
-        }
-        WK_ON_EXIT => {
-            let wait_state = first
-            let worker = bi_core_arg(args, 1)
-            let link = bi_core_arg(args, 2)
-            let ended_prom = bi_core_arg(args, 3)
-            let code = bi_core_arg(args, 4)
-            let signal = bi_core_arg(args, 5)
-            let status = if val_is_undef(signal) { code } else { val_int(1) }
-            let _ = js_set(mut vm, wait_state, "status", status)
-            let _ = js_set(mut vm, wait_state, "done", SLOT_TRUE)
-            wk_check_all_done(mut vm, wait_state, worker, link, ended_prom)
-            if val_is_undef(signal) { lk_drain(mut vm, link) } else if val_as_num(js_field(mut vm, listener_at(vm, link), LK_FD)).to_i32() >= 0 { let _ = lk_end(mut vm, link) }
-            SLOT_UNDEF
-        }
+        WK_PROM_RESOLVE_ON => wk_prom_resolve_on_op(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2), bi_core_arg(args, 3))
+        WK_ON_EXIT => wk_on_exit_op(mut vm, args)
         WK_FINISH => wk_finish(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2), bi_core_arg(args, 3))
         _ => SLOT_UNDEF
     }

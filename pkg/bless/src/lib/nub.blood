@@ -1,0 +1,239 @@
+/// `node:internal/nub`: tsconfig loading, TypeScript resolution, module syntax detection, transforms, and JSONC.
+namespace ps
+
+priv const NUB_LOAD_TSCONFIG: i64 = 180
+priv const NUB_RESOLVE_TS: i64 = 181
+priv const NUB_DETECT_INFO: i64 = 182
+priv const NUB_TRANSFORM_CACHED: i64 = 183
+priv const NUB_JSONC_TO_JS: i64 = 184
+priv const NUB_ABSENT: i64 = 185
+priv const NUB_FALSE: i64 = 186
+
+priv const NUB_FMT_JSON5: i64 = 0
+priv const NUB_FMT_YAML: i64 = 1
+priv const NUB_FMT_TOML: i64 = 2
+
+priv fn nub_ask_raw(mut vm: Vm, op: str, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let f = vm.globals.lookup(js_key(mut vm, "__bless_module")) ?? return .None
+    let all: Vec<Slot> = [js_text(mut vm, op)]
+    for a in args { all.push(a) }
+    js_call(mut vm, f, SLOT_UNDEF, all)
+}
+
+priv fn nub_refusal_msg(mut vm: Vm, answer: Slot) -> Option<str> needs { Js } {
+    if !ldr_is_refusal(mut vm, answer) { return .None }
+    let m = js_get(mut vm, answer, "message") ?? SLOT_UNDEF
+    if val_is_str(m) { return .Some(str_get_utf8(vm.strs, val_as_id(m))) }
+    let c = js_get(mut vm, answer, "code") ?? SLOT_UNDEF
+    .Some(lib_text(vm, c))
+}
+
+priv fn nub_transform_config(mut vm: Vm, options: Slot) -> Option<Slot> needs { Js } {
+    let lang = "ts"
+    let verbatim = false
+    let exp_dec = false
+    let emit_meta = false
+    let jsx_mode = "react-jsx"
+    let jsx_imp = SLOT_UNDEF
+    let jsx_fac = SLOT_UNDEF
+    let jsx_frag = SLOT_UNDEF
+    if val_is_obj(options) {
+        let l = js_get(mut vm, options, "lang")?
+        if val_is_str(l) { lang = str_get_utf8(vm.strs, val_as_id(l)) }
+        let ts = js_get(mut vm, options, "typescript")?
+        if val_is_obj(ts) { verbatim = ops_truthy(vm, js_get(mut vm, ts, "onlyRemoveTypeImports")?) }
+        let dec = js_get(mut vm, options, "decorator")?
+        if val_is_obj(dec) {
+            exp_dec = ops_truthy(vm, js_get(mut vm, dec, "legacy")?)
+            emit_meta = ops_truthy(vm, js_get(mut vm, dec, "emitDecoratorMetadata")?)
+        }
+        let jsx = js_get(mut vm, options, "jsx")?
+        if val_is_obj(jsx) {
+            let rt = js_get(mut vm, jsx, "runtime")?
+            if val_is_str(rt) && str_get_utf8(vm.strs, val_as_id(rt)) == "classic" { jsx_mode = "react" }
+            jsx_imp = js_get(mut vm, jsx, "importSource")?
+            jsx_fac = js_get(mut vm, jsx, "pragma")?
+            jsx_frag = js_get(mut vm, jsx, "pragmaFrag")?
+        }
+    }
+    let cfg = js_object(mut vm)
+    lib_put(mut vm, cfg, "lang", js_text(mut vm, lang))
+    lib_put(mut vm, cfg, "verbatimModuleSyntax", val_bool(verbatim))
+    lib_put(mut vm, cfg, "experimentalDecorators", val_bool(exp_dec))
+    lib_put(mut vm, cfg, "emitDecoratorMetadata", val_bool(emit_meta))
+    lib_put(mut vm, cfg, "jsx", js_text(mut vm, jsx_mode))
+    if ops_truthy(vm, jsx_imp) { lib_put(mut vm, cfg, "jsxImportSource", jsx_imp) }
+    if ops_truthy(vm, jsx_fac) { lib_put(mut vm, cfg, "jsxFactory", jsx_fac) }
+    if ops_truthy(vm, jsx_frag) { lib_put(mut vm, cfg, "jsxFragmentFactory", jsx_frag) }
+    .Some(val_obj(cfg))
+}
+
+priv fn nub_transform(mut vm: Vm, source: Slot, file: Slot, format: str, options: Slot) -> Option<Slot> needs { Js } {
+    let cfg = nub_transform_config(mut vm, options)?
+    nub_ask_raw(mut vm, "transform", [source, file, js_text(mut vm, format), cfg])
+}
+
+priv fn nub_has_decorators(src: str) -> bool {
+    let n = src.len()
+    let line_start = true
+    let i = 0u64
+    while i < n {
+        let b = src.byte(i)
+        if b == 10u8 || b == 13u8 { line_start = true; i += 1; continue }
+        if line_start {
+            while i < n && (src.byte(i) == 32u8 || src.byte(i) == 9u8 || src.byte(i) == 11u8 || src.byte(i) == 12u8) { i += 1 }
+            if i >= n { break }
+            line_start = false
+            if src.byte(i) == 64u8 && i + 1 < n && cjs_is_ident_cont(src.byte(i + 1)) { return true }
+            if src.byte(i) == 10u8 || src.byte(i) == 13u8 { line_start = true; i += 1; continue }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn nub_blocks_commonjs(code: str) -> bool {
+    let n = code.len()
+    let i = 0u64
+    let line_start = true
+    while i < n {
+        let b = code.byte(i)
+        if b == 105u8 && ldr_bytes_eq(code, i, "import.meta") {
+            let prev_ok = i == 0 || !cjs_is_ident_cont(code.byte(i - 1))
+            let next_ok = i + 11 == n || !cjs_is_ident_cont(code.byte(i + 11))
+            if prev_ok && next_ok { return true }
+        }
+        if b == 10u8 || b == 13u8 { line_start = true; i += 1; continue }
+        if b == 97u8 && ldr_starts_with_word(code, i, "await") {
+            if line_start || i == 0 { return true }
+            let prev = code.byte(i - 1)
+            if prev == 61u8 || cjs_is_ws(prev) || prev == 40u8 { return true }
+        }
+        line_start = false
+        i += 1
+    }
+    false
+}
+
+priv fn nub_load_tsconfig(mut vm: Vm, dir: Slot, explicit: Slot) -> Slot needs { Js } {
+    let exp_s = if val_is_str(explicit) { explicit } else { js_text(mut vm, "") }
+    let found = nub_ask_raw(mut vm, "tsconfig", [dir, exp_s]) ?? return SLOT_UNDEF
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "reportedByParent", SLOT_FALSE)
+    if nub_refusal_msg(mut vm, found) is .Some(msg) {
+        lib_put(mut vm, out, "path", if val_is_undef(explicit) { SLOT_NULL } else { explicit })
+        lib_put(mut vm, out, "compilerOptions", SLOT_NULL)
+        lib_put(mut vm, out, "tsconfigHash", js_text(mut vm, ""))
+        lib_put(mut vm, out, "customConditions", js_array(mut vm, []))
+        lib_put(mut vm, out, "diagnostics", js_array(mut vm, [js_text(mut vm, msg)]))
+        return val_obj(out)
+    }
+    let path = lib_text(vm, js_get(mut vm, found, "path") ?? SLOT_UNDEF)
+    let text = js_get(mut vm, found, "text") ?? SLOT_UNDEF
+    let opts = js_get(mut vm, found, "options") ?? SLOT_UNDEF
+    let cc = if val_is_obj(opts) { js_get(mut vm, opts, "customConditions") ?? SLOT_UNDEF } else { SLOT_UNDEF }
+    lib_put(mut vm, out, "path", if path == "" { SLOT_NULL } else { js_text(mut vm, path) })
+    lib_put(mut vm, out, "compilerOptions", if path == "" { SLOT_NULL } else { opts })
+    lib_put(mut vm, out, "tsconfigHash", text)
+    lib_put(mut vm, out, "customConditions", if val_is_undef(cc) { js_array(mut vm, []) } else { cc })
+    lib_put(mut vm, out, "diagnostics", js_array(mut vm, []))
+    val_obj(out)
+}
+
+priv fn nub_resolve_ts(mut vm: Vm, spec: Slot, parent_s: Slot, explicit: Slot) -> Slot needs { Js } {
+    let parent = lib_text(vm, parent_s)
+    if parent.contains("/node_modules/") { return SLOT_NULL }
+    let dir = if parent == "" { prg_cwd(mut vm) } else { ldr_dirname(parent) }
+    let exp_s = if val_is_str(explicit) { explicit } else { js_text(mut vm, "") }
+    let found = nub_ask_raw(mut vm, "find", [spec, js_text(mut vm, dir), exp_s]) ?? return SLOT_UNDEF
+    if val_is_str(found) && lib_text(vm, found) != "" { found } else { SLOT_NULL }
+}
+
+priv fn nub_detect_info(mut vm: Vm, file_s: Slot, src_slot: Slot, lang_slot: Slot) -> Slot needs { Js } {
+    let file = lib_text(vm, file_s)
+    let source = lib_text(vm, src_slot)
+    let is_js = val_is_str(lang_slot) && lib_text(vm, lang_slot) == "js"
+    let code_slot = if !is_js {
+        let opts = js_object(mut vm)
+        if val_is_str(lang_slot) { lib_put(mut vm, opts, "lang", lang_slot) }
+        let dec = js_object(mut vm)
+        lib_put(mut vm, dec, "legacy", SLOT_TRUE)
+        lib_put(mut vm, opts, "decorator", val_obj(dec))
+        let ts = js_object(mut vm)
+        lib_put(mut vm, ts, "onlyRemoveTypeImports", SLOT_TRUE)
+        lib_put(mut vm, opts, "typescript", val_obj(ts))
+        nub_transform(mut vm, src_slot, file_s, "module", val_obj(opts)) ?? return SLOT_UNDEF
+    } else { src_slot }
+    let is_mod = if val_is_str(code_slot) {
+        ldr_format_of_code(mut vm, str_get_utf8(vm.strs, val_as_id(code_slot)), file) == "module"
+    } else { false }
+    let blocks = is_mod && val_is_str(code_slot) && nub_blocks_commonjs(str_get_utf8(vm.strs, val_as_id(code_slot)))
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "hasValueEsmSyntax", val_bool(is_mod))
+    lib_put(mut vm, out, "hasDecorators", val_bool(nub_has_decorators(source)))
+    lib_put(mut vm, out, "transformableSyntax", SLOT_FALSE)
+    lib_put(mut vm, out, "blocksCommonjs", val_bool(blocks))
+    val_obj(out)
+}
+
+priv fn nub_transform_cached(mut vm: Vm, file: Slot, source: Slot, options: Slot, fmt_s: Slot) -> Slot needs { Js } {
+    let fmt = lib_text(vm, fmt_s)
+    let kind = if fmt == "c" { "commonjs" } else { "module" }
+    let res = nub_transform(mut vm, source, file, kind, options) ?? return SLOT_UNDEF
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "format", js_text(mut vm, kind))
+    if nub_refusal_msg(mut vm, res) is .Some(msg) {
+        let err = js_object(mut vm)
+        lib_put(mut vm, err, "message", js_text(mut vm, msg))
+        lib_put(mut vm, out, "code", js_text(mut vm, ""))
+        lib_put(mut vm, out, "errors", js_array(mut vm, [val_obj(err)]))
+    } else {
+        lib_put(mut vm, out, "code", res)
+        lib_put(mut vm, out, "errors", js_array(mut vm, []))
+    }
+    val_obj(out)
+}
+
+priv fn nub_jsonc_to_js(mut vm: Vm, source: Slot) -> Slot needs { Js } {
+    let ans = nub_ask_raw(mut vm, "json", [source]) ?? return SLOT_UNDEF
+    js_text(mut vm, "export default ${lib_text(vm, ans)};\n")
+}
+
+priv fn nub_absent(mut vm: Vm, detail: i64) -> Slot {
+    let what = match detail {
+        NUB_FMT_JSON5 => "JSON5"
+        NUB_FMT_YAML => "YAML"
+        _ => "TOML"
+    }
+    vm_throw_err(mut vm, "Error", "${what} is not supported by Bless")
+    SLOT_UNDEF
+}
+
+priv fn lib_loader_nub(mut vm: Vm, op: i64, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    match op {
+        NUB_LOAD_TSCONFIG => nub_load_tsconfig(mut vm, first, bi_core_arg(args, 1))
+        NUB_RESOLVE_TS => nub_resolve_ts(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2))
+        NUB_DETECT_INFO => nub_detect_info(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2))
+        NUB_TRANSFORM_CACHED => nub_transform_cached(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2), bi_core_arg(args, 6))
+        NUB_JSONC_TO_JS => nub_jsonc_to_js(mut vm, first)
+        NUB_ABSENT => nub_absent(mut vm, detail)
+        NUB_FALSE => SLOT_FALSE
+        _ => SLOT_UNDEF,
+    }
+}
+
+priv fn lib_nub_open(mut vm: Vm) -> Slot needs { Js } {
+    let out = js_object(mut vm)
+    lib_put_function(mut vm, out, "loadTsconfig", ldr_data(NUB_LOAD_TSCONFIG, 0), 2u8)
+    lib_put_function(mut vm, out, "resolveTs", ldr_data(NUB_RESOLVE_TS, 0), 3u8)
+    lib_put_function(mut vm, out, "detectModuleInfo", ldr_data(NUB_DETECT_INFO, 0), 3u8)
+    lib_put_function(mut vm, out, "transformCached", ldr_data(NUB_TRANSFORM_CACHED, 0), 7u8)
+    lib_put_function(mut vm, out, "jsoncToJs", ldr_data(NUB_JSONC_TO_JS, 0), 1u8)
+    lib_put(mut vm, out, "json5ToJs", bi_core_new_native(mut vm, "json5ToJs", BI_LIB, ldr_data(NUB_ABSENT, NUB_FMT_JSON5), 0u8, false))
+    lib_put(mut vm, out, "yamlToJs", bi_core_new_native(mut vm, "yamlToJs", BI_LIB, ldr_data(NUB_ABSENT, NUB_FMT_YAML), 0u8, false))
+    lib_put(mut vm, out, "tomlToJs", bi_core_new_native(mut vm, "tomlToJs", BI_LIB, ldr_data(NUB_ABSENT, NUB_FMT_TOML), 0u8, false))
+    lib_put_function(mut vm, out, "warmThreadpool", ldr_data(NUB_FALSE, 0), 0u8)
+    lib_put_function(mut vm, out, "onFirstLoopTurn", ldr_data(NUB_FALSE, 0), 0u8)
+    val_obj(out)
+}

@@ -201,12 +201,7 @@ priv fn con_inspect_depth0(mut vm: Vm, val: Slot) -> Option<str> needs { Js } {
     .Some(str_get_utf8(vm.strs, id))
 }
 
-priv fn con_table(mut vm: Vm, con: Slot, args: Vec<Slot>) -> Slot needs { Js } {
-    let data = bi_core_arg(args, 0)
-    if !val_is_obj(data) {
-        let _ = con_print(mut vm, con, 1, [data])
-        return SLOT_UNDEF
-    }
+priv fn con_collect_rows(mut vm: Vm, data: Slot) -> Option<Vec<(Slot, Slot)>> needs { Js } {
     let rows: Vec<(Slot, Slot)> = []
     let kind = vm_obj_kind(vm, val_as_id(data))
     if kind == KIND_MAP {
@@ -215,41 +210,61 @@ priv fn con_table(mut vm: Vm, con: Slot, args: Vec<Slot>) -> Slot needs { Js } {
     } else if kind == KIND_SET {
         let sat = vm.heap.objs[val_as_id(data)].payload.to_u64()
         let idx = 0i32
-        for e in vm.heap.maps[sat].entries {
-            if e.alive { rows.push((val_int(idx), e.key)); idx += 1 }
-        }
+        for e in vm.heap.maps[sat].entries { if e.alive { rows.push((val_int(idx), e.key)); idx += 1 } }
     } else {
-        let keys = con_enum_keys(mut vm, data) ?? return SLOT_UNDEF
-        for k in keys {
-            let v = js_get_key(mut vm, data, k, false) ?? return SLOT_UNDEF
-            rows.push((val_str(k), v))
+        for k in con_enum_keys(mut vm, data)? {
+            rows.push((val_str(k), js_get_key(mut vm, data, k, false)?))
         }
     }
-    if rows.is_empty() {
-        let _ = con_print(mut vm, con, 1, [data])
-        return SLOT_UNDEF
-    }
+    .Some(rows)
+}
+
+priv fn con_table_cols(mut vm: Vm, rows: Vec<(Slot, Slot)>, only: Slot) -> Option<Vec<str>> needs { Js } {
     let cols: Vec<str> = []
-    let only = bi_core_arg(args, 1)
     if !val_is_undef(only) {
-        let list = js_list(mut vm, only) ?? return SLOT_UNDEF
-        for item in list {
-            let s = js_to_text(mut vm, item) ?? return SLOT_UNDEF
+        for item in js_list(mut vm, only)? {
+            let s = js_to_text(mut vm, item)?
             cols.push(move s)
         }
-    } else {
-        for (_, row) in rows {
-            if val_is_obj(row) {
-                let rkeys = con_enum_keys(mut vm, row) ?? return SLOT_UNDEF
-                for k in rkeys {
-                    let ks = str_get_utf8(vm.strs, k)
-                    let seen = false
-                    for c in cols { if c == ks { seen = true } }
-                    if !seen { cols.push(ks) }
-                }
-            }
+        return .Some(cols)
+    }
+    for (_, row) in rows {
+        if !val_is_obj(row) { continue }
+        for k in con_enum_keys(mut vm, row)? {
+            let ks = str_get_utf8(vm.strs, k)
+            let seen = false
+            for c in cols { if c == ks { seen = true } }
+            if !seen { cols.push(ks) }
         }
     }
+    .Some(cols)
+}
+
+priv fn con_table_render(rows: Vec<Vec<str>>) -> str {
+    let ncols = rows[0].len()
+    let widths: Vec<u64> = []
+    for c in 0..ncols {
+        let max_w: u64 = 0
+        for r in rows {
+            let w = con_utf16_len(r[c])
+            if w > max_w { max_w = w }
+        }
+        widths.push(max_w + 2)
+    }
+    let out = con_box_line(widths.clone(), "┌", "┬", "┐")
+    out.push("\n${con_box_row(rows[0].clone(), widths.clone())}")
+    out.push("\n${con_box_line(widths.clone(), "├", "┼", "┤")}")
+    for i in 1..rows.len() { out.push("\n${con_box_row(rows[i].clone(), widths.clone())}") }
+    out.push("\n${con_box_line(widths, "└", "┴", "┘")}")
+    out
+}
+
+priv fn con_table(mut vm: Vm, con: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let data = bi_core_arg(args, 0)
+    if !val_is_obj(data) { let _ = con_print(mut vm, con, 1, [data]); return SLOT_UNDEF }
+    let rows = con_collect_rows(mut vm, data) ?? return SLOT_UNDEF
+    if rows.is_empty() { let _ = con_print(mut vm, con, 1, [data]); return SLOT_UNDEF }
+    let cols = con_table_cols(mut vm, rows.clone(), bi_core_arg(args, 1)) ?? return SLOT_UNDEF
     let has_values = false
     for (_, row) in rows { if !val_is_obj(row) { has_values = true } }
     let header: Vec<str> = ["(index)"]
@@ -264,9 +279,7 @@ priv fn con_table(mut vm: Vm, con: Slot, args: Vec<Slot>) -> Slot needs { Js } {
                 let v = js_get(mut vm, row, c) ?? return SLOT_UNDEF
                 let s = con_inspect_depth0(mut vm, v) ?? return SLOT_UNDEF
                 line.push(move s)
-            } else {
-                line.push("")
-            }
+            } else { line.push("") }
         }
         if has_values {
             let s = if is_obj { "" } else { con_inspect_depth0(mut vm, row) ?? return SLOT_UNDEF }
@@ -274,24 +287,136 @@ priv fn con_table(mut vm: Vm, con: Slot, args: Vec<Slot>) -> Slot needs { Js } {
         }
         table_rows.push(line)
     }
-    let ncols = table_rows[0].len()
-    let widths: Vec<u64> = []
-    for c in 0..ncols {
-        let max_w: u64 = 0
-        for r in table_rows {
-            let w = con_utf16_len(r[c])
-            if w > max_w { max_w = w }
+    let _ = con_print(mut vm, con, 1, [js_text(mut vm, con_table_render(table_rows))])
+    SLOT_UNDEF
+}
+
+priv fn con_dir(mut vm: Vm, con: Slot, rest: Vec<Slot>) -> Slot needs { Js } {
+    let opts = js_object(mut vm)
+    lib_put(mut vm, opts, "customInspect", SLOT_FALSE)
+    let extra = bi_core_arg(rest, 1)
+    if val_is_obj(extra) {
+        for k in con_enum_keys(mut vm, extra) ?? return SLOT_UNDEF {
+            let v = js_get_key(mut vm, extra, k, false) ?? return SLOT_UNDEF
+            let _ = ops_set_prop(mut vm, val_obj(opts), k, false, v)
         }
-        widths.push(max_w + 2)
     }
-    let out = con_box_line(widths.clone(), "┌", "┬", "┐")
-    out.push("\n${con_box_row(table_rows[0].clone(), widths.clone())}")
-    out.push("\n${con_box_line(widths.clone(), "├", "┼", "┤")}")
-    for i in 1..table_rows.len() {
-        out.push("\n${con_box_row(table_rows[i].clone(), widths.clone())}")
+    let id = inspect_value_entry(mut vm, [bi_core_arg(rest, 0), val_obj(opts)]) ?? return SLOT_UNDEF
+    let _ = con_print(mut vm, con, 1, [val_str(id)])
+    SLOT_UNDEF
+}
+
+priv fn con_trace(mut vm: Vm, con: Slot, rest: Vec<Slot>) -> Slot needs { Js } {
+    let err_ctor = error_class(vm, "Error")
+    let stack_text = ""
+    if val_is_obj(err_ctor) {
+        if js_construct(mut vm, err_ctor, []) is .Some(err) {
+            if js_get(mut vm, err, "stack") is .Some(st) && val_is_str(st) {
+                let lines = lib_text(vm, st).split("\n")
+                for i in 2..lines.len() {
+                    if i > 2 { stack_text.push("\n") }
+                    stack_text.push(lines[i])
+                }
+            }
+        }
     }
-    out.push("\n${con_box_line(widths, "└", "┴", "┘")}")
-    let _ = con_print(mut vm, con, 1, [js_text(mut vm, out)])
+    let head = if rest.is_empty() { "Trace" } else {
+        let fmt = inspect_format_args(mut vm, val_obj(js_object(mut vm)), rest) ?? return SLOT_UNDEF
+        "Trace: ${lib_text(vm, fmt)}"
+    }
+    let _ = con_print(mut vm, con, 2, [js_text(mut vm, "${head}\n${stack_text}")])
+    SLOT_UNDEF
+}
+
+priv fn con_assert(mut vm: Vm, con: Slot, rest: Vec<Slot>) -> Slot needs { Js } {
+    if ops_truthy(vm, bi_core_arg(rest, 0)) { return SLOT_UNDEF }
+    let out = js_rest(rest, 1)
+    if !out.is_empty() && val_is_str(out[0]) {
+        out[0] = js_text(mut vm, "Assertion failed: ${lib_text(vm, out[0])}")
+    } else {
+        let prefixed: Vec<Slot> = [js_text(mut vm, "Assertion failed")]
+        for x in out { prefixed.push(x) }
+        out = prefixed
+    }
+    let _ = con_print(mut vm, con, 2, out)
+    SLOT_UNDEF
+}
+
+priv fn con_count(mut vm: Vm, con: Slot, at: u64, rest: Vec<Slot>) -> Slot needs { Js } {
+    let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
+    let key = js_text(mut vm, label)
+    let cat = vm.heap.objs[val_as_id(js_field(mut vm, at, CON_COUNTS))].payload.to_u64()
+    let cur = match omap_get(vm.heap.maps[cat], vm.strs, vm.heap, key) {
+        .Some(v) => val_as_num(v).to_i32() + 1
+        .None => 1
+    }
+    omap_set(mut vm.heap.maps[cat], vm.strs, vm.heap, key, val_int(cur))
+    let _ = con_print(mut vm, con, 1, [js_text(mut vm, "${label}: ${cur}")])
+    SLOT_UNDEF
+}
+
+priv fn con_time_finish(mut vm: Vm, con: Slot, at: u64, rest: Vec<Slot>, is_log: bool) -> Slot needs { Js } {
+    let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
+    let key = js_text(mut vm, label)
+    let sat = vm.heap.objs[val_as_id(js_field(mut vm, at, CON_STARTED))].payload.to_u64()
+    let start = match omap_get(vm.heap.maps[sat], vm.strs, vm.heap, key) {
+        .Some(v) => val_as_num(v)
+        .None => return SLOT_UNDEF
+    }
+    let now = con_perf_now(mut vm) ?? return SLOT_UNDEF
+    let out: Vec<Slot> = [js_text(mut vm, "${label}: ${con_fmt_ms(now - start)}")]
+    if is_log {
+        for x in js_rest(rest, 1) { out.push(x) }
+    } else {
+        let sat2 = vm.heap.objs[val_as_id(js_field(mut vm, at, CON_STARTED))].payload.to_u64()
+        let _ = omap_delete(mut vm.heap.maps[sat2], vm.strs, vm.heap, key)
+    }
+    let _ = con_print(mut vm, con, 1, out)
+    SLOT_UNDEF
+}
+
+priv fn con_group(mut vm: Vm, con: Slot, rest: Vec<Slot>) -> Slot needs { Js } {
+    if !rest.is_empty() { let _ = con_print(mut vm, con, 1, rest) }
+    let at2 = js_record(vm, con, CLASS_CONSOLE) ?? return SLOT_UNDEF
+    let cur = lib_text(vm, js_field(mut vm, at2, CON_INDENT))
+    let step = val_as_num(js_field(mut vm, at2, CON_GROUP_INDENT)).to_i64()
+    let n = if step > 0 { step.to_u64() } else { 0 }
+    js_set_field(mut vm, at2, CON_INDENT, js_text(mut vm, "${cur}${con_repeat(" ", n)}"))
+    SLOT_UNDEF
+}
+
+priv fn con_clear(mut vm: Vm, at: u64) -> Slot needs { Js } {
+    let out = con_output(mut vm, at, 1) ?? return SLOT_UNDEF
+    let is_tty = js_get(mut vm, out, "isTTY") ?? return SLOT_UNDEF
+    if ops_truthy(vm, is_tty) {
+        let term = con_env_var(mut vm, "TERM") ?? return SLOT_UNDEF
+        if lib_text(vm, term) != "dumb" {
+            let _ = js_call_method(mut vm, out, "write", [js_text(mut vm, "\x1b[1;1H\x1b[0J")])
+        }
+    }
+    SLOT_UNDEF
+}
+
+priv fn con_count_reset(mut vm: Vm, at: u64, rest: Vec<Slot>) -> Slot needs { Js } {
+    let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
+    let cat = vm.heap.objs[val_as_id(js_field(mut vm, at, CON_COUNTS))].payload.to_u64()
+    let _ = omap_delete(mut vm.heap.maps[cat], vm.strs, vm.heap, js_text(mut vm, label))
+    SLOT_UNDEF
+}
+
+priv fn con_time(mut vm: Vm, at: u64, rest: Vec<Slot>) -> Slot needs { Js } {
+    let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
+    let now = con_perf_now(mut vm) ?? return SLOT_UNDEF
+    let sat = vm.heap.objs[val_as_id(js_field(mut vm, at, CON_STARTED))].payload.to_u64()
+    omap_set(mut vm.heap.maps[sat], vm.strs, vm.heap, js_text(mut vm, label), val_num(now))
+    SLOT_UNDEF
+}
+
+priv fn con_group_end(mut vm: Vm, at: u64) -> Slot {
+    let cur = lib_text(vm, js_field(mut vm, at, CON_INDENT))
+    let step = val_as_num(js_field(mut vm, at, CON_GROUP_INDENT)).to_i64()
+    let n = if step > 0 { step.to_u64() } else { 0 }
+    js_set_field(mut vm, at, CON_INDENT, js_text(mut vm, if cur.len() > n { cur[n..cur.len()] } else { "" }))
     SLOT_UNDEF
 }
 
@@ -302,138 +427,17 @@ priv fn con_method(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { Js 
     match detail {
         CON_M_LOG => { let _ = con_print(mut vm, con, 1, rest); SLOT_UNDEF }
         CON_M_ERR => { let _ = con_print(mut vm, con, 2, rest); SLOT_UNDEF }
-        CON_M_DIR => {
-            let opts = js_object(mut vm)
-            lib_put(mut vm, opts, "customInspect", SLOT_FALSE)
-            let extra = bi_core_arg(rest, 1)
-            if val_is_obj(extra) {
-                let keys = con_enum_keys(mut vm, extra) ?? return SLOT_UNDEF
-                for k in keys {
-                    let v = js_get_key(mut vm, extra, k, false) ?? return SLOT_UNDEF
-                    let _ = ops_set_prop(mut vm, val_obj(opts), k, false, v)
-                }
-            }
-            let id = inspect_value_entry(mut vm, [bi_core_arg(rest, 0), val_obj(opts)]) ?? return SLOT_UNDEF
-            let _ = con_print(mut vm, con, 1, [val_str(id)])
-            SLOT_UNDEF
-        }
-        CON_M_TRACE => {
-            let err_ctor = error_class(vm, "Error")
-            let stack_text = ""
-            if val_is_obj(err_ctor) {
-                if js_construct(mut vm, err_ctor, []) is .Some(err) {
-                    if js_get(mut vm, err, "stack") is .Some(st) {
-                        if val_is_str(st) {
-                            let full = lib_text(vm, st)
-                            let lines = full.split("\n")
-                            for i in 2..lines.len() {
-                                if i > 2 { stack_text.push("\n") }
-                                stack_text.push(lines[i])
-                            }
-                        }
-                    }
-                }
-            }
-            let head = if rest.is_empty() {
-                "Trace"
-            } else {
-                let opts = js_object(mut vm)
-                let fmt = inspect_format_args(mut vm, val_obj(opts), rest) ?? return SLOT_UNDEF
-                "Trace: ${lib_text(vm, fmt)}"
-            }
-            let _ = con_print(mut vm, con, 2, [js_text(mut vm, "${head}\n${stack_text}")])
-            SLOT_UNDEF
-        }
-        CON_M_ASSERT => {
-            if ops_truthy(vm, bi_core_arg(rest, 0)) { return SLOT_UNDEF }
-            let out = js_rest(rest, 1)
-            if !out.is_empty() && val_is_str(out[0]) {
-                out[0] = js_text(mut vm, "Assertion failed: ${lib_text(vm, out[0])}")
-            } else {
-                let prefixed: Vec<Slot> = [js_text(mut vm, "Assertion failed")]
-                for x in out { prefixed.push(x) }
-                out = prefixed
-            }
-            let _ = con_print(mut vm, con, 2, out)
-            SLOT_UNDEF
-        }
-        CON_M_COUNT => {
-            let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
-            let key = js_text(mut vm, label)
-            let counts = js_field(mut vm, at, CON_COUNTS)
-            let cat = vm.heap.objs[val_as_id(counts)].payload.to_u64()
-            let cur = match omap_get(vm.heap.maps[cat], vm.strs, vm.heap, key) {
-                .Some(v) => val_as_num(v).to_i32() + 1
-                .None => 1
-            }
-            omap_set(mut vm.heap.maps[cat], vm.strs, vm.heap, key, val_int(cur))
-            let _ = con_print(mut vm, con, 1, [js_text(mut vm, "${label}: ${cur}")])
-            SLOT_UNDEF
-        }
-        CON_M_COUNT_RESET => {
-            let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
-            let counts = js_field(mut vm, at, CON_COUNTS)
-            let cat = vm.heap.objs[val_as_id(counts)].payload.to_u64()
-            let _ = omap_delete(mut vm.heap.maps[cat], vm.strs, vm.heap, js_text(mut vm, label))
-            SLOT_UNDEF
-        }
-        CON_M_TIME => {
-            let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
-            let now = con_perf_now(mut vm) ?? return SLOT_UNDEF
-            let started = js_field(mut vm, at, CON_STARTED)
-            let sat = vm.heap.objs[val_as_id(started)].payload.to_u64()
-            omap_set(mut vm.heap.maps[sat], vm.strs, vm.heap, js_text(mut vm, label), val_num(now))
-            SLOT_UNDEF
-        }
-        CON_M_TIME_LOG | CON_M_TIME_END => {
-            let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
-            let key = js_text(mut vm, label)
-            let started = js_field(mut vm, at, CON_STARTED)
-            let sat = vm.heap.objs[val_as_id(started)].payload.to_u64()
-            let start = match omap_get(vm.heap.maps[sat], vm.strs, vm.heap, key) {
-                .Some(v) => val_as_num(v)
-                .None => return SLOT_UNDEF
-            }
-            let now = con_perf_now(mut vm) ?? return SLOT_UNDEF
-            let out: Vec<Slot> = [js_text(mut vm, "${label}: ${con_fmt_ms(now - start)}")]
-            if detail == CON_M_TIME_LOG {
-                for x in js_rest(rest, 1) { out.push(x) }
-            } else {
-                let sat2 = vm.heap.objs[val_as_id(js_field(mut vm, at, CON_STARTED))].payload.to_u64()
-                let _ = omap_delete(mut vm.heap.maps[sat2], vm.strs, vm.heap, key)
-            }
-            let _ = con_print(mut vm, con, 1, out)
-            SLOT_UNDEF
-        }
-        CON_M_GROUP => {
-            if !rest.is_empty() { let _ = con_print(mut vm, con, 1, rest) }
-            let at2 = js_record(vm, con, CLASS_CONSOLE) ?? return SLOT_UNDEF
-            let cur = lib_text(vm, js_field(mut vm, at2, CON_INDENT))
-            let step = val_as_num(js_field(mut vm, at2, CON_GROUP_INDENT)).to_i64()
-            let n = if step > 0 { step.to_u64() } else { 0 }
-            js_set_field(mut vm, at2, CON_INDENT, js_text(mut vm, "${cur}${con_repeat(" ", n)}"))
-            SLOT_UNDEF
-        }
-        CON_M_GROUP_END => {
-            let cur = lib_text(vm, js_field(mut vm, at, CON_INDENT))
-            let step = val_as_num(js_field(mut vm, at, CON_GROUP_INDENT)).to_i64()
-            let n = if step > 0 { step.to_u64() } else { 0 }
-            let next = if cur.len() > n { cur[n..cur.len()] } else { "" }
-            js_set_field(mut vm, at, CON_INDENT, js_text(mut vm, next))
-            SLOT_UNDEF
-        }
+        CON_M_DIR => con_dir(mut vm, con, rest)
+        CON_M_TRACE => con_trace(mut vm, con, rest)
+        CON_M_ASSERT => con_assert(mut vm, con, rest)
+        CON_M_COUNT => con_count(mut vm, con, at, rest)
+        CON_M_COUNT_RESET => con_count_reset(mut vm, at, rest)
+        CON_M_TIME => con_time(mut vm, at, rest)
+        CON_M_TIME_LOG | CON_M_TIME_END => con_time_finish(mut vm, con, at, rest, detail == CON_M_TIME_LOG)
+        CON_M_GROUP => con_group(mut vm, con, rest)
+        CON_M_GROUP_END => con_group_end(mut vm, at)
         CON_M_TABLE => con_table(mut vm, con, rest)
-        CON_M_CLEAR => {
-            let out = con_output(mut vm, at, 1) ?? return SLOT_UNDEF
-            let is_tty = js_get(mut vm, out, "isTTY") ?? return SLOT_UNDEF
-            if ops_truthy(vm, is_tty) {
-                let term = con_env_var(mut vm, "TERM") ?? return SLOT_UNDEF
-                if lib_text(vm, term) != "dumb" {
-                    let _ = js_call_method(mut vm, out, "write", [js_text(mut vm, "\x1b[1;1H\x1b[0J")])
-                }
-            }
-            SLOT_UNDEF
-        }
+        CON_M_CLEAR => con_clear(mut vm, at)
         _ => SLOT_UNDEF
     }
 }
@@ -516,69 +520,77 @@ priv fn con_base_print(mut vm: Vm, level: str, args: Vec<Slot>) -> bool needs { 
     true
 }
 
+priv fn con_base_count(mut vm: Vm, rest: Vec<Slot>) -> Slot needs { Js } {
+    let counts = js_kept(mut vm, "base con counts")
+    let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
+    let key = js_text(mut vm, label)
+    let cat = vm.heap.objs[val_as_id(counts)].payload.to_u64()
+    let cur = match omap_get(vm.heap.maps[cat], vm.strs, vm.heap, key) {
+        .Some(v) => val_as_num(v).to_i32() + 1
+        .None => 1
+    }
+    omap_set(mut vm.heap.maps[cat], vm.strs, vm.heap, key, val_int(cur))
+    let _ = con_base_print(mut vm, "log", [js_text(mut vm, "${label}: ${cur}")])
+    SLOT_UNDEF
+}
+
+priv fn con_base_time_finish(mut vm: Vm, rest: Vec<Slot>, is_end: bool) -> Slot needs { Js } {
+    let timers = js_kept(mut vm, "base con timers")
+    let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
+    let key = js_text(mut vm, label)
+    let tat = vm.heap.objs[val_as_id(timers)].payload.to_u64()
+    let start = match omap_get(vm.heap.maps[tat], vm.strs, vm.heap, key) {
+        .Some(v) => val_as_num(v)
+        .None => return SLOT_UNDEF
+    }
+    let date_ctor = vm_global_prop(mut vm, js_key(mut vm, "Date")) ?? return SLOT_UNDEF
+    let now = js_call_method(mut vm, date_ctor, "now", []) ?? return SLOT_UNDEF
+    if is_end {
+        let tat2 = vm.heap.objs[val_as_id(timers)].payload.to_u64()
+        let _ = omap_delete(mut vm.heap.maps[tat2], vm.strs, vm.heap, key)
+    }
+    let out: Vec<Slot> = [js_text(mut vm, "${label}: ${val_f64_to_str(val_as_num(now) - start)}ms")]
+    if !is_end { for x in js_rest(rest, 1) { out.push(x) } }
+    let _ = con_base_print(mut vm, "log", out)
+    SLOT_UNDEF
+}
+
+priv fn con_base_assert(mut vm: Vm, rest: Vec<Slot>) -> Slot needs { Js } {
+    if ops_truthy(vm, bi_core_arg(rest, 0)) { return SLOT_UNDEF }
+    let out: Vec<Slot> = [js_text(mut vm, "Assertion failed:")]
+    for x in js_rest(rest, 1) { out.push(x) }
+    let _ = con_base_print(mut vm, "error", out)
+    SLOT_UNDEF
+}
+
+priv fn con_base_time(mut vm: Vm, rest: Vec<Slot>) -> Slot needs { Js } {
+    let timers = js_kept(mut vm, "base con timers")
+    let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
+    let date_ctor = vm_global_prop(mut vm, js_key(mut vm, "Date")) ?? return SLOT_UNDEF
+    let now = js_call_method(mut vm, date_ctor, "now", []) ?? return SLOT_UNDEF
+    let tat = vm.heap.objs[val_as_id(timers)].payload.to_u64()
+    omap_set(mut vm.heap.maps[tat], vm.strs, vm.heap, js_text(mut vm, label), now)
+    SLOT_UNDEF
+}
+
+priv fn con_base_count_reset(mut vm: Vm, rest: Vec<Slot>) -> Slot needs { Js } {
+    let counts = js_kept(mut vm, "base con counts")
+    let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
+    let cat = vm.heap.objs[val_as_id(counts)].payload.to_u64()
+    let _ = omap_delete(mut vm.heap.maps[cat], vm.strs, vm.heap, js_text(mut vm, label))
+    SLOT_UNDEF
+}
+
 priv fn con_base_method(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
-    let level_slot = bi_core_arg(args, 0)
     let rest = js_rest(args, 1)
-    let level = lib_text(vm, level_slot)
+    let level = lib_text(vm, bi_core_arg(args, 0))
     match detail {
         BASE_M_PRINT => { let _ = con_base_print(mut vm, level, rest); SLOT_UNDEF }
-        BASE_M_ASSERT => {
-            if ops_truthy(vm, bi_core_arg(rest, 0)) { return SLOT_UNDEF }
-            let out: Vec<Slot> = [js_text(mut vm, "Assertion failed:")]
-            for x in js_rest(rest, 1) { out.push(x) }
-            let _ = con_base_print(mut vm, "error", out)
-            SLOT_UNDEF
-        }
-        BASE_M_COUNT => {
-            let counts = js_kept(mut vm, "base con counts")
-            let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
-            let key = js_text(mut vm, label)
-            let cat = vm.heap.objs[val_as_id(counts)].payload.to_u64()
-            let cur = match omap_get(vm.heap.maps[cat], vm.strs, vm.heap, key) {
-                .Some(v) => val_as_num(v).to_i32() + 1
-                .None => 1
-            }
-            omap_set(mut vm.heap.maps[cat], vm.strs, vm.heap, key, val_int(cur))
-            let _ = con_base_print(mut vm, "log", [js_text(mut vm, "${label}: ${cur}")])
-            SLOT_UNDEF
-        }
-        BASE_M_COUNT_RESET => {
-            let counts = js_kept(mut vm, "base con counts")
-            let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
-            let cat = vm.heap.objs[val_as_id(counts)].payload.to_u64()
-            let _ = omap_delete(mut vm.heap.maps[cat], vm.strs, vm.heap, js_text(mut vm, label))
-            SLOT_UNDEF
-        }
-        BASE_M_TIME => {
-            let timers = js_kept(mut vm, "base con timers")
-            let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
-            let date_ctor = vm_global_prop(mut vm, js_key(mut vm, "Date")) ?? return SLOT_UNDEF
-            let now = js_call_method(mut vm, date_ctor, "now", []) ?? return SLOT_UNDEF
-            let tat = vm.heap.objs[val_as_id(timers)].payload.to_u64()
-            omap_set(mut vm.heap.maps[tat], vm.strs, vm.heap, js_text(mut vm, label), now)
-            SLOT_UNDEF
-        }
-        BASE_M_TIME_END | BASE_M_TIME_LOG => {
-            let timers = js_kept(mut vm, "base con timers")
-            let label = con_label(mut vm, rest) ?? return SLOT_UNDEF
-            let key = js_text(mut vm, label)
-            let tat = vm.heap.objs[val_as_id(timers)].payload.to_u64()
-            let start = match omap_get(vm.heap.maps[tat], vm.strs, vm.heap, key) {
-                .Some(v) => val_as_num(v)
-                .None => return SLOT_UNDEF
-            }
-            let date_ctor = vm_global_prop(mut vm, js_key(mut vm, "Date")) ?? return SLOT_UNDEF
-            let now = js_call_method(mut vm, date_ctor, "now", []) ?? return SLOT_UNDEF
-            if detail == BASE_M_TIME_END {
-                let tat2 = vm.heap.objs[val_as_id(timers)].payload.to_u64()
-                let _ = omap_delete(mut vm.heap.maps[tat2], vm.strs, vm.heap, key)
-            }
-            let diff = val_as_num(now) - start
-            let out: Vec<Slot> = [js_text(mut vm, "${label}: ${val_f64_to_str(diff)}ms")]
-            if detail == BASE_M_TIME_LOG { for x in js_rest(rest, 1) { out.push(x) } }
-            let _ = con_base_print(mut vm, "log", out)
-            SLOT_UNDEF
-        }
+        BASE_M_ASSERT => con_base_assert(mut vm, rest)
+        BASE_M_COUNT => con_base_count(mut vm, rest)
+        BASE_M_COUNT_RESET => con_base_count_reset(mut vm, rest)
+        BASE_M_TIME => con_base_time(mut vm, rest)
+        BASE_M_TIME_END | BASE_M_TIME_LOG => con_base_time_finish(mut vm, rest, detail == BASE_M_TIME_END)
         _ => SLOT_UNDEF
     }
 }
@@ -617,6 +629,8 @@ priv fn lib_base_console_open(mut vm: Vm, write: Slot) -> Slot {
     val_obj(out)
 }
 
+priv const CON_STDOUT: i64 = 0
+
 priv fn lib_console(mut vm: Vm, op: i64, detail: i64, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
     match op {
         CON_NEW => con_new(mut vm, args, is_new)
@@ -624,7 +638,7 @@ priv fn lib_console(mut vm: Vm, op: i64, detail: i64, args: Vec<Slot>, is_new: b
         CON_STDIO => {
             let proc = vm_global_prop(mut vm, js_key(mut vm, "process")) ?? return SLOT_UNDEF
             if !val_is_obj(proc) { return SLOT_UNDEF }
-            js_get(mut vm, proc, if detail == 0 { "stdout" } else { "stderr" }) ?? SLOT_UNDEF
+            js_get(mut vm, proc, if detail == CON_STDOUT { "stdout" } else { "stderr" }) ?? SLOT_UNDEF
         }
         _ => con_base_method(mut vm, detail, args)
     }

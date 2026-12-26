@@ -16,18 +16,9 @@ interface NodeModule {
   findSourceMap: () => undefined;
 }
 const _mod = __ps_lib("node/module") as NodeModule;
-export const Module = _mod.Module;
-export const builtinModules = _mod.builtinModules;
-export const isBuiltin = _mod.isBuiltin;
-export const createRequire = _mod.createRequire;
-export const findPackageJSON = _mod.findPackageJSON;
-export const stripTypeScriptTypes = _mod.stripTypeScriptTypes;
-export const wrap = _mod.wrap;
-export const syncBuiltinESMExports = _mod.syncBuiltinESMExports;
-export const registerHooks = _mod.registerHooks;
-export const register = _mod.register;
-export const enableCompileCache = _mod.enableCompileCache;
-export const getCompileCacheDir = _mod.getCompileCacheDir;
-export const flushCompileCache = _mod.flushCompileCache;
-export const findSourceMap = _mod.findSourceMap;
+export const {
+  Module, builtinModules, isBuiltin, createRequire, findPackageJSON,
+  stripTypeScriptTypes, wrap, syncBuiltinESMExports, registerHooks,
+  register, enableCompileCache, getCompileCacheDir, flushCompileCache, findSourceMap,
+} = _mod;
 export default Module;

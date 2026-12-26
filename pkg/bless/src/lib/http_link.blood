@@ -135,6 +135,62 @@ priv fn link_head_limit(mut vm: Vm, link: Slot) -> f64 needs { Js } {
     if val_is_num(limit) && val_as_num(limit) > 0.0 { val_as_num(limit) } else { HEAD_AT_MOST }
 }
 
+priv fn link_feed_head(mut vm: Vm, link: Slot, data: Slot, range: Bytes, at: u64, length: u64) -> Option<(u64, bool)> needs { Js } {
+    if buf_view(vm, range)[at] == 13u8 && at + 1 == length { return .Some((at, link_keep(mut vm, link, data, at))) }
+    if buf_view(vm, range)[at] == 13u8 && buf_view(vm, range)[at + 1] == 10u8 { return .Some((at + 2, true)) }
+    if val_is_undef(link_get(mut vm, link, LINK_BEGAN)) { link_begin(mut vm, link) }
+    let limit = link_head_limit(mut vm, link)
+    let found = http_head_end(buf_view(vm, range)[at..length], 0)
+    if (found ?? (length - at)).to_f64() > limit { return .Some((at, link_fault(mut vm, link, http_fault("HPE_HEADER_OVERFLOW", "Header overflow"), data))) }
+    let .Some(end) = found else {
+        let is_client = val_is_undef(link_get(mut vm, link, LINK_SERVER))
+        if link_is_hopeless(buf_view(vm, range)[at..length], is_client) is .Some(fault) { return .Some((at, link_fault(mut vm, link, fault, data))) }
+        return .Some((at, link_keep(mut vm, link, data, at)))
+    }
+    let bytes = buf_view(vm, range)[at..at + end].to_vec()
+    if !link_head(mut vm, link, bytes, data, at + end) { return .None }
+    .Some((at + end, link_phase(mut vm, link) != LINK_BROKEN))
+}
+
+priv fn link_feed_body(mut vm: Vm, link: Slot, data: Slot, phase: i32, at: u64, length: u64) -> Option<(u64, bool)> needs { Js } {
+    let left = if phase == LINK_UNTIL_CLOSE { length - at } else { val_as_num(link_get(mut vm, link, LINK_LEFT)).to_u64() }
+    let taken = if left < length - at { left } else { length - at }
+    let piece = if at == 0 && taken == length { data } else { js_call_method(mut vm, data, "subarray", [val_num(at.to_f64()), val_num((at + taken).to_f64())])? }
+    if phase != LINK_UNTIL_CLOSE {
+        link_set(mut vm, link, LINK_LEFT, val_num((left - taken).to_f64()))
+        if left == taken && phase == LINK_CHUNK { link_set(mut vm, link, LINK_PHASE, val_int(LINK_CHUNK_END)) }
+    }
+    if !link_push(mut vm, link, piece) { return .None }
+    if phase == LINK_LENGTH && left == taken && !link_message_over(mut vm, link) { return .None }
+    .Some((at + taken, true))
+}
+
+priv fn link_feed_size(mut vm: Vm, link: Slot, data: Slot, range: Bytes, at: u64, length: u64) -> (u64, bool, bool) needs { Js } {
+    let .Some(end) = http_line_end(buf_view(vm, range)[0..length], at) else {
+        if length - at > CHUNK_LINE_AT_MOST { return (at, link_fault(mut vm, link, http_fault("HPE_CHUNK_EXTENSIONS_OVERFLOW", "Chunk extensions overflow"), data), true) }
+        for i in at..length { if buf_view(vm, range)[i] == 10u8 { return (at, link_fault(mut vm, link, http_fault("HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size"), data), true) } }
+        return (at, link_keep(mut vm, link, data, at), true)
+    }
+    let extra = val_as_num(link_get(mut vm, link, LINK_EXTRA)) + (end - at).to_f64()
+    link_set(mut vm, link, LINK_EXTRA, val_num(extra))
+    if extra > CHUNK_LINE_AT_MOST.to_f64() && http_has_extension(buf_view(vm, range)[at..end]) { return (at, link_fault(mut vm, link, http_fault("HPE_CHUNK_EXTENSIONS_OVERFLOW", "Chunk extensions overflow"), data), true) }
+    let size = try { http_chunk_size(buf_view(vm, range)[0..length], at, end)? } catch { fault => return (at, link_fault(mut vm, link, fault, data), true) }
+    link_set(mut vm, link, LINK_LEFT, val_num(size))
+    link_set(mut vm, link, LINK_PHASE, val_int(if size == 0.0 { LINK_TRAILERS } else { LINK_CHUNK }))
+    (end + 2, true, false)
+}
+
+priv fn link_feed_trailers(mut vm: Vm, link: Slot, data: Slot, range: Bytes, at: u64, length: u64) -> (u64, bool, bool) needs { Js } {
+    let bytes = buf_view(vm, range)[at..length].to_vec()
+    if bytes.len() < 2 { return (at, link_keep(mut vm, link, data, at), true) }
+    if bytes[0] == 13u8 && bytes[1] == 10u8 { return (at + 2, link_message_over(mut vm, link), false) }
+    if bytes.len().to_f64() > link_head_limit(mut vm, link) { return (at, link_fault(mut vm, link, http_fault("HPE_HEADER_OVERFLOW", "Header overflow"), data), true) }
+    let .Some(end) = http_head_end(bytes, 0) else { return (at, link_keep(mut vm, link, data, at), true) }
+    let head = try { http_trailers(bytes[0..end])? } catch { fault => return (at, link_fault(mut vm, link, fault, data), true) }
+    put(mut vm, link_get(mut vm, link, LINK_MESSAGE), "rawTrailers", http_raw_fields(mut vm, head, bytes))
+    (at + end, link_message_over(mut vm, link), false)
+}
+
 /// Takes what has come. False if something threw.
 priv fn link_feed(mut vm: Vm, link: Slot, given: Slot) -> bool needs { Js } {
     let data = given
@@ -148,92 +204,37 @@ priv fn link_feed(mut vm: Vm, link: Slot, given: Slot) -> bool needs { Js } {
         link_set(mut vm, link, LINK_REST, SLOT_UNDEF)
     }
     let range = buf_range(mut vm, data) ?? return false
-    let at = 0u64
-    let length = range.to - range.from
+    let (at, length) = (0u64, range.to - range.from)
     while true {
         let phase = link_phase(mut vm, link)
-        if phase == LINK_GIVEN { return true }
-        if at >= length { return true }
+        if phase == LINK_GIVEN || at >= length { return true }
         if phase == LINK_BROKEN {
             let said = lib_text(vm, link_get(mut vm, link, LINK_FAULT))
             let code = said.split(" ")[0].clone()
             return link_fault(mut vm, link, http_fault(code, said[code.len() + 1..said.len()].clone()), data)
         }
         if phase == LINK_HEAD {
-            // An empty line before a request says nothing.
-            if buf_view(vm, range)[at] == 13u8 && at + 1 == length { return link_keep(mut vm, link, data, at) }
-            if buf_view(vm, range)[at] == 13u8 && buf_view(vm, range)[at + 1] == 10u8 { at += 2; continue }
-            if val_is_undef(link_get(mut vm, link, LINK_BEGAN)) { link_begin(mut vm, link) }
-            let limit = link_head_limit(mut vm, link)
-            let found = http_head_end(buf_view(vm, range)[at..length], 0)
-            let size = (found ?? (length - at)).to_f64()
-            if size > limit { return link_fault(mut vm, link, http_fault("HPE_HEADER_OVERFLOW", "Header overflow"), data) }
-            let .Some(end) = found else {
-                // What is no HTTP from the start need not come to an end.
-                let is_client = val_is_undef(link_get(mut vm, link, LINK_SERVER))
-                if link_is_hopeless(buf_view(vm, range)[at..length], is_client) is .Some(fault) { return link_fault(mut vm, link, fault, data) }
-                return link_keep(mut vm, link, data, at)
-            }
-            let bytes = buf_view(vm, range)[at..at + end].to_vec()
-            at += end
-            if !link_head(mut vm, link, bytes, data, at) { return false }
-            if link_phase(mut vm, link) == LINK_BROKEN { return true }
-            continue
+            let (next, cont) = link_feed_head(mut vm, link, data, range, at, length) ?? return false
+            if next == at { return cont }
+            at = next; if !cont { return true }; continue
         }
         if phase == LINK_LENGTH || phase == LINK_CHUNK || phase == LINK_UNTIL_CLOSE {
-            let left = if phase == LINK_UNTIL_CLOSE { length - at } else { val_as_num(link_get(mut vm, link, LINK_LEFT)).to_u64() }
-            let taken = if left < length - at { left } else { length - at }
-            let whole = at == 0 && taken == length
-            let piece = if whole { data } else { js_call_method(mut vm, data, "subarray", [val_num(at.to_f64()), val_num((at + taken).to_f64())]) ?? return false }
-            at += taken
-            if phase != LINK_UNTIL_CLOSE {
-                link_set(mut vm, link, LINK_LEFT, val_num((left - taken).to_f64()))
-                if left == taken && phase == LINK_CHUNK { link_set(mut vm, link, LINK_PHASE, val_int(LINK_CHUNK_END)) }
-            }
-            if !link_push(mut vm, link, piece) { return false }
-            if phase == LINK_LENGTH && left == taken && !link_message_over(mut vm, link) { return false }
-            continue
+            let (next, _) = link_feed_body(mut vm, link, data, phase, at, length) ?? return false
+            at = next; continue
         }
         if phase == LINK_CHUNK_END {
             if length - at < 2 { return link_keep(mut vm, link, data, at) }
             if buf_view(vm, range)[at] != 13u8 || buf_view(vm, range)[at + 1] != 10u8 { return link_fault(mut vm, link, http_fault("HPE_STRICT", "Expected LF after chunk data"), data) }
-            at += 2
-            link_set(mut vm, link, LINK_PHASE, val_int(LINK_SIZE))
-            continue
+            at += 2; link_set(mut vm, link, LINK_PHASE, val_int(LINK_SIZE)); continue
         }
         if phase == LINK_SIZE {
-            let .Some(end) = http_line_end(buf_view(vm, range)[0..length], at) else {
-                if length - at > CHUNK_LINE_AT_MOST { return link_fault(mut vm, link, http_fault("HPE_CHUNK_EXTENSIONS_OVERFLOW", "Chunk extensions overflow"), data) }
-                for i in at..length { if buf_view(vm, range)[i] == 10u8 { return link_fault(mut vm, link, http_fault("HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size"), data) } }
-                return link_keep(mut vm, link, data, at)
-            }
-            let extra = val_as_num(link_get(mut vm, link, LINK_EXTRA)) + (end - at).to_f64()
-            link_set(mut vm, link, LINK_EXTRA, val_num(extra))
-            if extra > CHUNK_LINE_AT_MOST.to_f64() && http_has_extension(buf_view(vm, range)[at..end]) { return link_fault(mut vm, link, http_fault("HPE_CHUNK_EXTENSIONS_OVERFLOW", "Chunk extensions overflow"), data) }
-            let size = try { http_chunk_size(buf_view(vm, range)[0..length], at, end)? } catch { fault => return link_fault(mut vm, link, fault, data) }
-            at = end + 2
-            link_set(mut vm, link, LINK_LEFT, val_num(size))
-            link_set(mut vm, link, LINK_PHASE, val_int(if size == 0.0 { LINK_TRAILERS } else { LINK_CHUNK }))
-            continue
+            let (next, ok, done) = link_feed_size(mut vm, link, data, range, at, length)
+            if done { return ok }; at = next; continue
         }
         if phase == LINK_TRAILERS {
-            let bytes = buf_view(vm, range)[at..length].to_vec()
-            if bytes.len() < 2 { return link_keep(mut vm, link, data, at) }
-            if bytes[0] == 13u8 && bytes[1] == 10u8 {
-                at += 2
-                if !link_message_over(mut vm, link) { return false }
-                continue
-            }
-            if bytes.len().to_f64() > link_head_limit(mut vm, link) { return link_fault(mut vm, link, http_fault("HPE_HEADER_OVERFLOW", "Header overflow"), data) }
-            let end = http_head_end(bytes, 0) ?? return link_keep(mut vm, link, data, at)
-            let head = try { http_trailers(bytes[0..end])? } catch { fault => return link_fault(mut vm, link, fault, data) }
-            let raw = http_raw_fields(mut vm, head, bytes)
-            put(mut vm, link_get(mut vm, link, LINK_MESSAGE), "rawTrailers", raw)
-            at += end
-            if !link_message_over(mut vm, link) { return false }
-            continue
+            let (next, ok, done) = link_feed_trailers(mut vm, link, data, range, at, length)
+            if done || !ok { return ok }; at = next; continue
         }
-        // More than the answer: the connection is of no use any more.
         return link_fault(mut vm, link, http_fault("HPE_INVALID_CONSTANT", "Expected HTTP/"), data)
     }
     true

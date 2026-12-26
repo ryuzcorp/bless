@@ -235,6 +235,20 @@ priv fn cjs_skip_obj_value(src: str, start: u64) -> u64 {
     pos
 }
 
+priv fn cjs_scan_obj_key(src: str, p: u64) -> Option<(str, u64)> {
+    let n = src.len()
+    if src.byte(p) == 34u8 || src.byte(p) == 39u8 { return cjs_read_string(src, p) }
+    if src.byte(p) == 42u8 { return cjs_read_ident(src, cjs_skip_ws_comments(src, p + 1)) }
+    let .Some((w, next)) = cjs_read_ident(src, p) else { return .None }
+    let q = cjs_skip_ws_comments(src, next)
+    if (w == "get" || w == "set" || w == "async") && q < n && src.byte(q) != 58u8 && src.byte(q) != 44u8 && src.byte(q) != 125u8 && src.byte(q) != 40u8 {
+        if src.byte(q) == 42u8 { q = cjs_skip_ws_comments(src, q + 1) }
+        if src.byte(q) == 34u8 || src.byte(q) == 39u8 { return cjs_read_string(src, q) }
+        return cjs_read_ident(src, q)
+    }
+    .Some((w, next))
+}
+
 /// Scans `module.exports = { ... }` starting at `{`.
 priv fn cjs_scan_obj_literal(src: str, pos: u64, mut out: CjsScan) -> u64 {
     let n = src.len()
@@ -243,7 +257,6 @@ priv fn cjs_scan_obj_literal(src: str, pos: u64, mut out: CjsScan) -> u64 {
         p = cjs_skip_ws_comments(src, p)
         if p >= n || src.byte(p) == 125u8 { return if p < n { p + 1 } else { n } }
         if src.byte(p) == 44u8 { p += 1; continue }
-        // Spread: `...require("x")` or `...expr`.
         if p + 2 < n && src.byte(p) == 46u8 && src.byte(p + 1) == 46u8 && src.byte(p + 2) == 46u8 {
             p = cjs_skip_ws_comments(src, p + 3)
             if cjs_try_require(src, p) is .Some((spec, after)) {
@@ -253,37 +266,8 @@ priv fn cjs_scan_obj_literal(src: str, pos: u64, mut out: CjsScan) -> u64 {
             p = cjs_skip_obj_value(src, p)
             continue
         }
-        let name = ""
-        let after_key = p
-        if src.byte(p) == 34u8 || src.byte(p) == 39u8 {
-            let .Some((s, next)) = cjs_read_string(src, p) else { return cjs_skip_obj_value(src, p) }
-            name = s
-            after_key = next
-        } else if src.byte(p) == 42u8 {
-            p = cjs_skip_ws_comments(src, p + 1)
-            let .Some((s, next)) = cjs_read_ident(src, p) else { return cjs_skip_obj_value(src, p) }
-            name = s
-            after_key = next
-        } else if src.byte(p) == 91u8 {
-            p = cjs_skip_obj_value(src, p)
-            continue
-        } else {
-            let .Some((w, next)) = cjs_read_ident(src, p) else { return cjs_skip_obj_value(src, p) }
-            let q = cjs_skip_ws_comments(src, next)
-            if (w == "get" || w == "set" || w == "async") && q < n && src.byte(q) != 58u8 && src.byte(q) != 44u8 && src.byte(q) != 125u8 && src.byte(q) != 40u8 {
-                if src.byte(q) == 42u8 { q = cjs_skip_ws_comments(src, q + 1) }
-                if src.byte(q) == 34u8 || src.byte(q) == 39u8 {
-                    let .Some((s, after)) = cjs_read_string(src, q) else { return cjs_skip_obj_value(src, q) }
-                    name = s; after_key = after
-                } else if cjs_read_ident(src, q) is .Some((s, after)) {
-                    name = s; after_key = after
-                } else {
-                    p = cjs_skip_obj_value(src, q); continue
-                }
-            } else {
-                name = w; after_key = next
-            }
-        }
+        if src.byte(p) == 91u8 { p = cjs_skip_obj_value(src, p); continue }
+        let .Some((name, after_key)) = cjs_scan_obj_key(src, p) else { return cjs_skip_obj_value(src, p) }
         let sep = cjs_skip_ws_comments(src, after_key)
         if sep < n && (src.byte(sep) == 58u8 || src.byte(sep) == 40u8 || src.byte(sep) == 44u8 || src.byte(sep) == 125u8) {
             cjs_push_unique(mut out.exports, name)
@@ -451,16 +435,57 @@ priv fn cjs_scan_assign(src: str, pos: u64, mut out: CjsScan) -> u64 {
     pos
 }
 
+priv fn cjs_scan_module_word(src: str, next: u64, mut out: CjsScan) -> (u64, bool) {
+    let n = src.len()
+    let p = cjs_skip_ws_comments(src, next)
+    if p >= n || src.byte(p) != 46u8 { return (next, false) }
+    p = cjs_skip_ws_comments(src, p + 1)
+    if !cjs_match_kw(src, p, "exports") { return (next, false) }
+    let q = cjs_skip_ws_comments(src, p + 7)
+    if cjs_is_assign(src, q) {
+        let rhs = cjs_skip_ws_comments(src, q + 1)
+        if rhs < n && src.byte(rhs) == 123u8 { return (cjs_scan_obj_literal(src, rhs, mut out), false) }
+        if cjs_try_require(src, rhs) is .Some((spec, after)) {
+            cjs_push_reexport(mut out.reexports, spec)
+            return (after, false)
+        }
+        return (rhs, true)
+    }
+    (cjs_scan_exports_member(src, q, mut out), true)
+}
+
+priv fn cjs_scan_ident(src: str, pos: u64, was_dot: bool, mut out: CjsScan) -> (u64, bool) {
+    let .Some((word, next)) = cjs_read_ident(src, pos) else { return (pos + 1, false) }
+    if !was_dot && word == "exports" { return (cjs_scan_exports_member(src, next, mut out), true) }
+    if !was_dot && word == "module" { return cjs_scan_module_word(src, next, mut out) }
+    if word == "defineProperty" { return (cjs_scan_define_property(src, next, mut out), false) }
+    if word == "assign" && was_dot { return (cjs_scan_assign(src, next, mut out), false) }
+    if !was_dot && (word == "__export" || word == "__exportStar") {
+        return (cjs_scan_reexport_call(src, next, mut out), false)
+    }
+    (next, cjs_is_regex_kw(word))
+}
+
+priv fn cjs_is_regex_prev(b: u8) -> bool {
+    b == 40u8 || b == 91u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 61u8 || b == 43u8 || b == 45u8 ||
+    b == 42u8 || b == 37u8 || b == 38u8 || b == 124u8 || b == 94u8 || b == 33u8 || b == 126u8 || b == 63u8 ||
+    b == 60u8 || b == 62u8
+}
+
+priv fn cjs_skip_preamble(src: str) -> u64 {
+    let n = src.len()
+    let pos = if n >= 3 && src.byte(0) == 239u8 && src.byte(1) == 187u8 && src.byte(2) == 191u8 { 3u64 } else { 0u64 }
+    if pos + 1 < n && src.byte(pos) == 35u8 && src.byte(pos + 1) == 33u8 {
+        while pos < n && src.byte(pos) != 10u8 && src.byte(pos) != 13u8 { pos += 1 }
+    }
+    pos
+}
+
 /// Scans a CommonJS source file for named exports and re-exported module specifiers.
 priv fn cjs_scan_exports(src: str) -> CjsScan {
     let out = CjsScan { exports: [], reexports: [] }
     let n = src.len()
-    let pos = 0u64
-    // Skip optional UTF-8 BOM and shebang line.
-    if n >= 3 && src.byte(0) == 239u8 && src.byte(1) == 187u8 && src.byte(2) == 191u8 { pos = 3 }
-    if pos + 1 < n && src.byte(pos) == 35u8 && src.byte(pos + 1) == 33u8 {
-        while pos < n && src.byte(pos) != 10u8 && src.byte(pos) != 13u8 { pos += 1 }
-    }
+    let pos = cjs_skip_preamble(src)
     let can_regex = true
     let prev_dot = false
     let brace_depth = 0u32
@@ -490,14 +515,12 @@ priv fn cjs_scan_exports(src: str) -> CjsScan {
                 let (next, enter) = cjs_skip_template_part(src, pos + 1)
                 pos = next
                 if enter { tpl_stack.push(brace_depth); brace_depth += 1; can_regex = true } else { can_regex = false }
-                prev_dot = false; continue
-            }
-            pos += 1; can_regex = false; prev_dot = false; continue
+            } else { pos += 1; can_regex = false }
+            prev_dot = false; continue
         }
         if b == 46u8 {
             if pos + 2 < n && src.byte(pos + 1) == 46u8 && src.byte(pos + 2) == 46u8 {
-                let p = cjs_skip_ws_comments(src, pos + 3)
-                if cjs_try_require(src, p) is .Some((spec, after)) {
+                if cjs_try_require(src, cjs_skip_ws_comments(src, pos + 3)) is .Some((spec, after)) {
                     cjs_push_reexport(mut out.reexports, spec)
                     pos = after; can_regex = false; prev_dot = false; continue
                 }
@@ -505,53 +528,11 @@ priv fn cjs_scan_exports(src: str) -> CjsScan {
             prev_dot = true; can_regex = false; pos += 1; continue
         }
         if cjs_is_ident_start(b) {
-            let .Some((word, next)) = cjs_read_ident(src, pos) else { pos += 1; continue }
-            let was_dot = prev_dot
-            prev_dot = false
-            if !was_dot && word == "exports" {
-                pos = cjs_scan_exports_member(src, next, mut out)
-                can_regex = true; continue
-            }
-            if !was_dot && word == "module" {
-                let p = cjs_skip_ws_comments(src, next)
-                if p < n && src.byte(p) == 46u8 {
-                    p = cjs_skip_ws_comments(src, p + 1)
-                    if cjs_match_kw(src, p, "exports") {
-                        let q = cjs_skip_ws_comments(src, p + 7)
-                        if cjs_is_assign(src, q) {
-                            let rhs = cjs_skip_ws_comments(src, q + 1)
-                            if rhs < n && src.byte(rhs) == 123u8 {
-                                pos = cjs_scan_obj_literal(src, rhs, mut out)
-                                can_regex = false; continue
-                            }
-                            if cjs_try_require(src, rhs) is .Some((spec, after)) {
-                                cjs_push_reexport(mut out.reexports, spec)
-                                pos = after; can_regex = false; continue
-                            }
-                            pos = rhs; can_regex = true; continue
-                        }
-                        pos = cjs_scan_exports_member(src, q, mut out)
-                        can_regex = true; continue
-                    }
-                }
-            }
-            if word == "defineProperty" {
-                pos = cjs_scan_define_property(src, next, mut out)
-                can_regex = false; continue
-            }
-            if word == "assign" && was_dot {
-                pos = cjs_scan_assign(src, next, mut out)
-                can_regex = false; continue
-            }
-            if !was_dot && (word == "__export" || word == "__exportStar") {
-                pos = cjs_scan_reexport_call(src, next, mut out)
-                can_regex = false; continue
-            }
-            can_regex = cjs_is_regex_kw(word)
-            pos = next; continue
+            let (next, regex_after) = cjs_scan_ident(src, pos, prev_dot, mut out)
+            pos = next; can_regex = regex_after; prev_dot = false; continue
         }
         prev_dot = false
-        can_regex = b == 40u8 || b == 91u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 61u8 || b == 43u8 || b == 45u8 || b == 42u8 || b == 37u8 || b == 38u8 || b == 124u8 || b == 94u8 || b == 33u8 || b == 126u8 || b == 63u8 || b == 60u8 || b == 62u8
+        can_regex = cjs_is_regex_prev(b)
         pos += 1
     }
     out

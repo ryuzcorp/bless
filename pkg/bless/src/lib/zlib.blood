@@ -714,185 +714,169 @@ priv fn zl_async(mut vm: Vm, mode: i64, args: Vec<Slot>) -> Slot needs { Js } {
     SLOT_UNDEF
 }
 
-priv fn lib_zlib(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
-    if op == ZL_CTOR {
-        if !is_new {
-            let ctor = zl_ctor_at(mut vm, detail)
-            if (ops_instanceof(mut vm, this_val, ctor) ?? false) {
-                let _ = zl_init(mut vm, this_val, bi_core_arg(args, 0), detail.to_i32())
-                return SLOT_UNDEF
-            }
-            return zl_new_stream(mut vm, detail, bi_core_arg(args, 0))
-        }
-        let nt = ops_take_new_target(mut vm)
-        let ctor_v = if val_is_obj(nt) { nt } else { zl_ctor_at(mut vm, detail) }
-        let p_slot = js_get(mut vm, ctor_v, "prototype") ?? return SLOT_UNDEF
-        let obj = val_obj(bi_core_new_object(mut vm, val_as_id(p_slot).to_i32()))
-        vm_hold(mut vm, obj)
-        if !zl_init(mut vm, obj, bi_core_arg(args, 0), detail.to_i32()) { return SLOT_UNDEF }
-        return obj
+priv fn zl_ctor_op(mut vm: Vm, detail: i64, this_val: Slot, opts: Slot, is_new: bool) -> Slot needs { Js } {
+    if !is_new {
+        if (ops_instanceof(mut vm, this_val, zl_ctor_at(mut vm, detail)) ?? false) { let _ = zl_init(mut vm, this_val, opts, detail.to_i32()); return SLOT_UNDEF }
+        return zl_new_stream(mut vm, detail, opts)
     }
-    if op == ZL_CREATE { return zl_new_stream(mut vm, detail, bi_core_arg(args, 0)) }
-    if op == ZL_SYNC {
-        let input = zl_bytes(mut vm, bi_core_arg(args, 0), "buffer") ?? return SLOT_UNDEF
-        let engine = zl_new_stream(mut vm, detail, bi_core_arg(args, 1))
-        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
-        let _ = js_set(mut vm, engine, "bytesWritten", val_num((input.to - input.from).to_f64()))
-        let codec = js_get(mut vm, engine, "_codec") ?? return SLOT_UNDEF
-        let flag = val_as_num(js_get(mut vm, engine, "_finishFlushFlag") ?? return SLOT_UNDEF).to_i32()
-        let limit = val_as_num(js_get(mut vm, engine, "_maxOutputLength") ?? return SLOT_UNDEF)
-        let buf = zl_collect(mut vm, codec, input, flag, limit)
-        zl_codec_close(mut vm, codec)
-        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
-        if (js_get(mut vm, engine, "_info") ?? SLOT_FALSE) == SLOT_TRUE {
-            let res = js_object(mut vm)
-            lib_put(mut vm, res, "buffer", buf)
-            lib_put(mut vm, res, "engine", engine)
-            return val_obj(res)
-        }
-        return buf
+    let nt = ops_take_new_target(mut vm)
+    let p_slot = js_get(mut vm, if val_is_obj(nt) { nt } else { zl_ctor_at(mut vm, detail) }, "prototype") ?? return SLOT_UNDEF
+    let obj = val_obj(bi_core_new_object(mut vm, val_as_id(p_slot).to_i32()))
+    vm_hold(mut vm, obj)
+    if !zl_init(mut vm, obj, opts, detail.to_i32()) { return SLOT_UNDEF }
+    obj
+}
+
+priv fn zl_sync_op(mut vm: Vm, detail: i64, input_s: Slot, opts: Slot) -> Slot needs { Js } {
+    let input = zl_bytes(mut vm, input_s, "buffer") ?? return SLOT_UNDEF
+    let engine = zl_new_stream(mut vm, detail, opts)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let _ = js_set(mut vm, engine, "bytesWritten", val_num((input.to - input.from).to_f64()))
+    let codec = js_get(mut vm, engine, "_codec") ?? return SLOT_UNDEF
+    let flag = val_as_num(js_get(mut vm, engine, "_finishFlushFlag") ?? return SLOT_UNDEF).to_i32()
+    let buf = zl_collect(mut vm, codec, input, flag, val_as_num(js_get(mut vm, engine, "_maxOutputLength") ?? return SLOT_UNDEF))
+    zl_codec_close(mut vm, codec)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if (js_get(mut vm, engine, "_info") ?? SLOT_FALSE) == SLOT_TRUE {
+        let res = js_object(mut vm); lib_put(mut vm, res, "buffer", buf); lib_put(mut vm, res, "engine", engine); return val_obj(res)
     }
-    if op == ZL_ASYNC { return zl_async(mut vm, detail, args) }
-    if op == ZL_CRC32 { return zl_crc32(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1)) }
-    if op == ZL_STUB { return zl_unsupported(mut vm, "node:zlib.${ZLIB_STUBS[detail.to_u64()]}") }
-    if op == ZL_FINAL { let _ = js_call(mut vm, bi_core_arg(args, 0), SLOT_UNDEF, []); return SLOT_UNDEF }
-    if op == ZL_TRANSFORM {
-        let chunk = bi_core_arg(args, 0)
-        let cb = bi_core_arg(args, 2)
-        let marked = js_get_key(mut vm, chunk, zl_flush_sym(mut vm), true) ?? return SLOT_UNDEF
-        let r = buf_range(mut vm, chunk) ?? return SLOT_UNDEF
-        let blen = r.to - r.from
-        let is_last = (js_get(mut vm, this_val, "writableEnded") ?? SLOT_FALSE) == SLOT_TRUE && val_as_num(js_get(mut vm, this_val, "writableLength") ?? val_int(0)) == blen.to_f64()
-        let flag = if !val_is_undef(marked) { val_as_num(marked).to_i32() } else if is_last { val_as_num(js_get(mut vm, this_val, "_finishFlushFlag") ?? val_int(4)).to_i32() } else { val_as_num(js_get(mut vm, this_val, "_flushFlag") ?? val_int(0)).to_i32() }
-        let bw = val_as_num(js_get(mut vm, this_val, "bytesWritten") ?? val_int(0)) + blen.to_f64()
-        let _ = js_set(mut vm, this_val, "bytesWritten", val_num(bw))
-        let tick = js_get(mut vm, zl_deps(mut vm), "nextTick") ?? return SLOT_UNDEF
-        let run = js_closure(mut vm, "", zl_data(ZL_TICK_FINISH, 0), [this_val, chunk, val_int(flag), SLOT_FALSE, cb], 0u8)
-        let _ = js_call(mut vm, tick, SLOT_UNDEF, [run])
-        return SLOT_UNDEF
-    }
-    if op == ZL_FLUSH_STREAM {
-        let cb = bi_core_arg(args, 0)
-        let flag = val_as_num(js_get(mut vm, this_val, "_finishFlushFlag") ?? val_int(4)).to_i32()
-        let tick = js_get(mut vm, zl_deps(mut vm), "nextTick") ?? return SLOT_UNDEF
-        let run = js_closure(mut vm, "", zl_data(ZL_TICK_FINISH, 0), [this_val, bn_empty(mut vm), val_int(flag), SLOT_TRUE, cb], 0u8)
-        let _ = js_call(mut vm, tick, SLOT_UNDEF, [run])
-        return SLOT_UNDEF
-    }
-    if op == ZL_TICK_FINISH {
-        let r = buf_range(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF
-        return zl_tick_finish(mut vm, bi_core_arg(args, 0), r, val_as_num(bi_core_arg(args, 2)).to_i32(), bi_core_arg(args, 3) == SLOT_TRUE, bi_core_arg(args, 4))
-    }
-    if op == ZL_READ_RESUME {
-        let self_val = bi_core_arg(args, 0)
-        let _ = js_set(mut vm, self_val, "_read", bi_core_arg(args, 1))
-        let _ = zl_finish_chunks(mut vm, self_val, bi_core_arg(args, 2), val_as_num(bi_core_arg(args, 3)).to_u64(), bi_core_arg(args, 4) == SLOT_TRUE, bi_core_arg(args, 5))
-        return js_call(mut vm, bi_core_arg(args, 1), self_val, [bi_core_arg(args, 6)]) ?? SLOT_UNDEF
-    }
-    if op == ZL_FINISH { return zl_finish_chunks(mut vm, this_val, bi_core_arg(args, 0), 0, bi_core_arg(args, 1) == SLOT_TRUE, bi_core_arg(args, 2)) }
-    if op == ZL_DESTROY {
-        let codec = js_get(mut vm, this_val, "_codec") ?? SLOT_UNDEF
-        if val_is_obj(codec) { zl_codec_close(mut vm, codec) }
-        let _ = js_set(mut vm, this_val, "_handle", SLOT_NULL)
-        let _ = js_call(mut vm, bi_core_arg(args, 1), SLOT_UNDEF, [bi_core_arg(args, 0)])
-        return SLOT_UNDEF
-    }
-    if op == ZL_PROCESS_CHUNK {
-        let chunk = bi_core_arg(args, 0)
-        let flag = val_as_num(bi_core_arg(args, 1)).to_i32()
-        let cb = bi_core_arg(args, 2)
-        let r = buf_range(mut vm, chunk) ?? return SLOT_UNDEF
-        let codec = js_get(mut vm, this_val, "_codec") ?? return SLOT_UNDEF
-        if js_is_function(vm, cb) { return zl_tick_finish(mut vm, this_val, r, flag, false, cb) }
-        let bw = val_as_num(js_get(mut vm, this_val, "bytesWritten") ?? val_int(0)) + (r.to - r.from).to_f64()
-        let _ = js_set(mut vm, this_val, "bytesWritten", val_num(bw))
-        let limit = val_as_num(js_get(mut vm, this_val, "_maxOutputLength") ?? val_num(Z_MAX_LEN))
-        let out = zl_collect(mut vm, codec, r, flag, limit)
-        let err = js_catch(mut vm)
-        if js_get(mut vm, this_val, "_handle") is .Some(h) { if val_is_obj(h) { let _ = js_call_method(mut vm, h, "close", []) } }
-        if err is .Some(e) { let _ = js_call_method(mut vm, this_val, "destroy", [e]); vm_throw(mut vm, e); return SLOT_UNDEF }
-        return out
-    }
-    if op == ZL_FLUSH {
-        let given = bi_core_arg(args, 0)
-        let kind = if val_is_num(given) { given } else { val_int(Z_FULL_FLUSH) }
-        let cb = if js_is_function(vm, given) { given } else { bi_core_arg(args, 1) }
-        if (js_get(mut vm, this_val, "writableFinished") ?? SLOT_FALSE) == SLOT_TRUE {
-            if js_is_function(vm, cb) { let _ = js_call(mut vm, js_get(mut vm, zl_deps(mut vm), "nextTick") ?? return SLOT_UNDEF, SLOT_UNDEF, [cb]) }
-        } else if (js_get(mut vm, this_val, "writableEnded") ?? SLOT_FALSE) == SLOT_TRUE {
-            if js_is_function(vm, cb) { let _ = js_call_method(mut vm, this_val, "once", [js_text(mut vm, "end"), cb]) }
-        } else {
-            let marker = bn_empty(mut vm)
-            obj_define_prop(mut vm.heap, val_as_id(marker), zl_flush_sym(mut vm), true, kind, PROP_DEFAULT)
-            let _ = js_call_method(mut vm, this_val, "write", [marker, js_text(mut vm, ""), cb])
-        }
-        return SLOT_UNDEF
-    }
-    if op == ZL_RESET {
-        if (js_get(mut vm, this_val, "destroyed") ?? SLOT_FALSE) == SLOT_TRUE {
-            return lib_fail(mut vm, "ERR_INTERNAL_ASSERTION", [js_text(mut vm, "zlib binding closed")])
-        }
-        let codec = js_get(mut vm, this_val, "_codec") ?? return SLOT_UNDEF
-        let mode = val_as_num(js_get(mut vm, this_val, "_mode") ?? val_int(1)).to_i32()
-        zl_codec_reset(mut vm, codec, mode)
-        return SLOT_UNDEF
-    }
-    if op == ZL_PARAMS {
-        let level = zl_setting(mut vm, bi_core_arg(args, 0), "level", -1.0, 9.0, -1.0) ?? return SLOT_UNDEF
-        let strat = zl_setting(mut vm, bi_core_arg(args, 1), "strategy", 0.0, 4.0, 0.0) ?? return SLOT_UNDEF
-        let cb = bi_core_arg(args, 2)
-        let changed = val_as_num(js_get(mut vm, this_val, "_level") ?? val_int(-1)) != level || val_as_num(js_get(mut vm, this_val, "_strategy") ?? val_int(0)) != strat
-        let _ = js_set(mut vm, this_val, "_level", val_num(level))
-        let _ = js_set(mut vm, this_val, "_strategy", val_num(strat))
-        if changed { let _ = js_call_method(mut vm, this_val, "flush", [val_int(Z_SYNC_FLUSH), cb]) }
-        else if js_is_function(vm, cb) { let _ = js_call(mut vm, js_get(mut vm, zl_deps(mut vm), "nextTick") ?? return SLOT_UNDEF, SLOT_UNDEF, [cb]) }
-        return SLOT_UNDEF
-    }
-    if op == ZL_CLOSE {
-        let cb = bi_core_arg(args, 0)
-        if js_is_function(vm, cb) { let fin = js_get(mut vm, zl_deps(mut vm), "finished") ?? return SLOT_UNDEF; let _ = js_call(mut vm, fin, SLOT_UNDEF, [this_val, cb]) }
-        let _ = js_call_method(mut vm, this_val, "destroy", [])
-        return SLOT_UNDEF
-    }
-    if op == ZL_BYTES_READ_GET { return js_get(mut vm, this_val, "bytesWritten") ?? SLOT_UNDEF }
-    if op == ZL_BYTES_READ_SET { let _ = js_set(mut vm, this_val, "bytesWritten", bi_core_arg(args, 0)); return SLOT_UNDEF }
-    if op == ZL_OUT_BUFFER_GET { return bn_alloc_unsafe(mut vm, js_get(mut vm, this_val, "_chunkSize") ?? val_num(Z_DEFAULT_CHUNK.to_f64()), true) }
-    if op == ZL_CLOSED_GET { return val_bool(val_is_null(js_get(mut vm, this_val, "_handle") ?? SLOT_NULL)) }
-    if op == ZL_HANDLE_CLOSE { let c = js_get(mut vm, bi_core_arg(args, 0), "_codec") ?? SLOT_UNDEF; if val_is_obj(c) { zl_codec_close(mut vm, c) }; return SLOT_UNDEF }
-    if op == ZL_HANDLE_WRITE { return zl_handle_write(mut vm, args) }
-    if op == ZL_ASYNC_ERR { let _ = js_call(mut vm, bi_core_arg(args, 0), SLOT_UNDEF, [bi_core_arg(args, 1)]); return SLOT_UNDEF }
-    if op == ZL_ASYNC_DATA {
-        let engine = bi_core_arg(args, 0)
-        let pieces = bi_core_arg(args, 1)
-        let total = bi_core_arg(args, 2)
-        let chunk = bi_core_arg(args, 3)
-        let r = buf_range(mut vm, chunk) ?? return SLOT_UNDEF
-        let t_at = vm.heap.objs[val_as_id(total).to_u64()].payload.to_u64()
-        let next = val_as_num(vm.heap.arrays[t_at][0]) + (r.to - r.from).to_f64()
-        vm.heap.arrays[t_at][0] = val_num(next)
-        let limit = val_as_num(js_get(mut vm, engine, "_maxOutputLength") ?? val_num(Z_MAX_LEN))
-        if next > limit { let _ = js_call_method(mut vm, engine, "destroy", [zl_too_large(mut vm, limit)]) }
-        else { vm.heap.arrays[vm.heap.objs[val_as_id(pieces).to_u64()].payload.to_u64()].push(chunk) }
-        return SLOT_UNDEF
-    }
-    if op == ZL_ASYNC_END {
-        let engine = bi_core_arg(args, 0)
-        let pieces = bi_core_arg(args, 1)
-        let total = bi_core_arg(args, 2)
-        let cb = bi_core_arg(args, 3)
-        let p_at = vm.heap.objs[val_as_id(pieces).to_u64()].payload.to_u64()
-        let t_len = vm.heap.arrays[vm.heap.objs[val_as_id(total).to_u64()].payload.to_u64()][0]
-        vm_hold(mut vm, t_len)
-        let buf = if vm.heap.arrays[p_at].len() == 1 { vm.heap.arrays[p_at][0] } else if vm.heap.arrays[p_at].is_empty() { bn_empty(mut vm) } else { bn_concat(mut vm, pieces, t_len) }
-        let _ = js_call_method(mut vm, engine, "destroy", [])
-        let res = if (js_get(mut vm, engine, "_info") ?? SLOT_FALSE) == SLOT_TRUE {
-            let o = js_object(mut vm)
-            lib_put(mut vm, o, "buffer", buf)
-            lib_put(mut vm, o, "engine", engine)
-            val_obj(o)
-        } else { buf }
-        let _ = js_call(mut vm, cb, SLOT_UNDEF, [SLOT_NULL, res])
-        return SLOT_UNDEF
+    buf
+}
+
+priv fn zl_transform_op(mut vm: Vm, this_val: Slot, chunk: Slot, cb: Slot) -> Slot needs { Js } {
+    let marked = js_get_key(mut vm, chunk, zl_flush_sym(mut vm), true) ?? return SLOT_UNDEF
+    let r = buf_range(mut vm, chunk) ?? return SLOT_UNDEF
+    let blen = r.to - r.from
+    let is_last = (js_get(mut vm, this_val, "writableEnded") ?? SLOT_FALSE) == SLOT_TRUE && val_as_num(js_get(mut vm, this_val, "writableLength") ?? val_int(0)) == blen.to_f64()
+    let flag = if !val_is_undef(marked) { val_as_num(marked).to_i32() } else if is_last { val_as_num(js_get(mut vm, this_val, "_finishFlushFlag") ?? val_int(4)).to_i32() } else { val_as_num(js_get(mut vm, this_val, "_flushFlag") ?? val_int(0)).to_i32() }
+    let _ = js_set(mut vm, this_val, "bytesWritten", val_num(val_as_num(js_get(mut vm, this_val, "bytesWritten") ?? val_int(0)) + blen.to_f64()))
+    let tick = js_get(mut vm, zl_deps(mut vm), "nextTick") ?? return SLOT_UNDEF
+    let _ = js_call(mut vm, tick, SLOT_UNDEF, [js_closure(mut vm, "", zl_data(ZL_TICK_FINISH, 0), [this_val, chunk, val_int(flag), SLOT_FALSE, cb], 0u8)])
+    SLOT_UNDEF
+}
+
+priv fn zl_process_chunk_op(mut vm: Vm, this_val: Slot, chunk: Slot, flag_s: Slot, cb: Slot) -> Slot needs { Js } {
+    let (flag, r, codec) = (val_as_num(flag_s).to_i32(), buf_range(mut vm, chunk) ?? return SLOT_UNDEF, js_get(mut vm, this_val, "_codec") ?? return SLOT_UNDEF)
+    if js_is_function(vm, cb) { return zl_tick_finish(mut vm, this_val, r, flag, false, cb) }
+    let _ = js_set(mut vm, this_val, "bytesWritten", val_num(val_as_num(js_get(mut vm, this_val, "bytesWritten") ?? val_int(0)) + (r.to - r.from).to_f64()))
+    let out = zl_collect(mut vm, codec, r, flag, val_as_num(js_get(mut vm, this_val, "_maxOutputLength") ?? val_num(Z_MAX_LEN)))
+    let err = js_catch(mut vm)
+    if js_get(mut vm, this_val, "_handle") is .Some(h) && val_is_obj(h) { let _ = js_call_method(mut vm, h, "close", []) }
+    if err is .Some(e) { let _ = js_call_method(mut vm, this_val, "destroy", [e]); vm_throw(mut vm, e); return SLOT_UNDEF }
+    out
+}
+
+priv fn zl_flush_op(mut vm: Vm, this_val: Slot, given: Slot, cb_in: Slot) -> Slot needs { Js } {
+    let (kind, cb) = (if val_is_num(given) { given } else { val_int(Z_FULL_FLUSH) }, if js_is_function(vm, given) { given } else { cb_in })
+    if (js_get(mut vm, this_val, "writableFinished") ?? SLOT_FALSE) == SLOT_TRUE {
+        if js_is_function(vm, cb) { let _ = js_call(mut vm, js_get(mut vm, zl_deps(mut vm), "nextTick") ?? return SLOT_UNDEF, SLOT_UNDEF, [cb]) }
+    } else if (js_get(mut vm, this_val, "writableEnded") ?? SLOT_FALSE) == SLOT_TRUE {
+        if js_is_function(vm, cb) { let _ = js_call_method(mut vm, this_val, "once", [js_text(mut vm, "end"), cb]) }
+    } else {
+        let marker = bn_empty(mut vm)
+        obj_define_prop(mut vm.heap, val_as_id(marker), zl_flush_sym(mut vm), true, kind, PROP_DEFAULT)
+        let _ = js_call_method(mut vm, this_val, "write", [marker, js_text(mut vm, ""), cb])
     }
     SLOT_UNDEF
+}
+
+priv fn zl_params_op(mut vm: Vm, this_val: Slot, lvl_s: Slot, st_s: Slot, cb: Slot) -> Slot needs { Js } {
+    let level = zl_setting(mut vm, lvl_s, "level", -1.0, 9.0, -1.0) ?? return SLOT_UNDEF
+    let strat = zl_setting(mut vm, st_s, "strategy", 0.0, 4.0, 0.0) ?? return SLOT_UNDEF
+    let changed = val_as_num(js_get(mut vm, this_val, "_level") ?? val_int(-1)) != level || val_as_num(js_get(mut vm, this_val, "_strategy") ?? val_int(0)) != strat
+    let _ = js_set(mut vm, this_val, "_level", val_num(level)); let _ = js_set(mut vm, this_val, "_strategy", val_num(strat))
+    if changed { let _ = js_call_method(mut vm, this_val, "flush", [val_int(Z_SYNC_FLUSH), cb]) }
+    else if js_is_function(vm, cb) { let _ = js_call(mut vm, js_get(mut vm, zl_deps(mut vm), "nextTick") ?? return SLOT_UNDEF, SLOT_UNDEF, [cb]) }
+    SLOT_UNDEF
+}
+
+priv fn zl_async_data_op(mut vm: Vm, engine: Slot, pieces: Slot, total: Slot, chunk: Slot) -> Slot needs { Js } {
+    let r = buf_range(mut vm, chunk) ?? return SLOT_UNDEF
+    let t_at = vm.heap.objs[val_as_id(total).to_u64()].payload.to_u64()
+    let next = val_as_num(vm.heap.arrays[t_at][0]) + (r.to - r.from).to_f64()
+    vm.heap.arrays[t_at][0] = val_num(next)
+    let limit = val_as_num(js_get(mut vm, engine, "_maxOutputLength") ?? val_num(Z_MAX_LEN))
+    if next > limit { let _ = js_call_method(mut vm, engine, "destroy", [zl_too_large(mut vm, limit)]) }
+    else { array_push(mut vm, pieces, chunk) }
+    SLOT_UNDEF
+}
+
+priv fn zl_async_end_op(mut vm: Vm, engine: Slot, pieces: Slot, total: Slot, cb: Slot) -> Slot needs { Js } {
+    let t_len = array_item(mut vm, total, 0)
+    let p_len = array_len(vm, pieces)
+    let buf = if p_len == 1 { array_item(mut vm, pieces, 0) } else if p_len == 0 { bn_empty(mut vm) } else { bn_concat(mut vm, pieces, t_len) }
+    let _ = js_call_method(mut vm, engine, "destroy", [])
+    let res = if (js_get(mut vm, engine, "_info") ?? SLOT_FALSE) == SLOT_TRUE {
+        let o = js_object(mut vm); lib_put(mut vm, o, "buffer", buf); lib_put(mut vm, o, "engine", engine); val_obj(o)
+    } else { buf }
+    let _ = js_call(mut vm, cb, SLOT_UNDEF, [SLOT_NULL, res])
+    SLOT_UNDEF
+}
+
+priv fn zl_flush_stream_op(mut vm: Vm, this_val: Slot, cb: Slot) -> Slot needs { Js } {
+    let flag = val_as_num(js_get(mut vm, this_val, "_finishFlushFlag") ?? val_int(4)).to_i32()
+    let tick = js_get(mut vm, zl_deps(mut vm), "nextTick") ?? return SLOT_UNDEF
+    let _ = js_call(mut vm, tick, SLOT_UNDEF, [js_closure(mut vm, "", zl_data(ZL_TICK_FINISH, 0), [this_val, bn_empty(mut vm), val_int(flag), SLOT_TRUE, cb], 0u8)])
+    SLOT_UNDEF
+}
+
+priv fn zl_read_resume_op(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let self_val = bi_core_arg(args, 0)
+    let _ = js_set(mut vm, self_val, "_read", bi_core_arg(args, 1))
+    let _ = zl_finish_chunks(mut vm, self_val, bi_core_arg(args, 2), val_as_num(bi_core_arg(args, 3)).to_u64(), bi_core_arg(args, 4) == SLOT_TRUE, bi_core_arg(args, 5))
+    js_call(mut vm, bi_core_arg(args, 1), self_val, [bi_core_arg(args, 6)]) ?? SLOT_UNDEF
+}
+
+priv fn zl_destroy_op(mut vm: Vm, this_val: Slot, err: Slot, cb: Slot) -> Slot needs { Js } {
+    let codec = js_get(mut vm, this_val, "_codec") ?? SLOT_UNDEF
+    if val_is_obj(codec) { zl_codec_close(mut vm, codec) }
+    let _ = js_set(mut vm, this_val, "_handle", SLOT_NULL)
+    let _ = js_call(mut vm, cb, SLOT_UNDEF, [err])
+    SLOT_UNDEF
+}
+
+priv fn zl_reset_op(mut vm: Vm, this_val: Slot) -> Slot needs { Js } {
+    if (js_get(mut vm, this_val, "destroyed") ?? SLOT_FALSE) == SLOT_TRUE { return lib_fail(mut vm, "ERR_INTERNAL_ASSERTION", [js_text(mut vm, "zlib binding closed")]) }
+    zl_codec_reset(mut vm, js_get(mut vm, this_val, "_codec") ?? return SLOT_UNDEF, val_as_num(js_get(mut vm, this_val, "_mode") ?? val_int(1)).to_i32())
+    SLOT_UNDEF
+}
+
+priv fn zl_close_op(mut vm: Vm, this_val: Slot, cb: Slot) -> Slot needs { Js } {
+    if js_is_function(vm, cb) { let _ = js_call(mut vm, js_get(mut vm, zl_deps(mut vm), "finished") ?? return SLOT_UNDEF, SLOT_UNDEF, [this_val, cb]) }
+    let _ = js_call_method(mut vm, this_val, "destroy", [])
+    SLOT_UNDEF
+}
+
+priv fn lib_zlib(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    let (a0, a1, a2) = (bi_core_arg(args, 0), bi_core_arg(args, 1), bi_core_arg(args, 2))
+    match op {
+        ZL_CTOR => zl_ctor_op(mut vm, detail, this_val, a0, is_new)
+        ZL_CREATE => zl_new_stream(mut vm, detail, a0)
+        ZL_SYNC => zl_sync_op(mut vm, detail, a0, a1)
+        ZL_ASYNC => zl_async(mut vm, detail, args)
+        ZL_CRC32 => zl_crc32(mut vm, a0, a1)
+        ZL_STUB => zl_unsupported(mut vm, "node:zlib.${ZLIB_STUBS[detail.to_u64()]}")
+        ZL_FINAL => { let _ = js_call(mut vm, a0, SLOT_UNDEF, []); SLOT_UNDEF }
+        ZL_TRANSFORM => zl_transform_op(mut vm, this_val, a0, a2)
+        ZL_FLUSH_STREAM => zl_flush_stream_op(mut vm, this_val, a0)
+        ZL_TICK_FINISH => zl_tick_finish(mut vm, a0, buf_range(mut vm, a1) ?? return SLOT_UNDEF, val_as_num(a2).to_i32(), bi_core_arg(args, 3) == SLOT_TRUE, bi_core_arg(args, 4))
+        ZL_READ_RESUME => zl_read_resume_op(mut vm, args)
+        ZL_FINISH => zl_finish_chunks(mut vm, this_val, a0, 0, a1 == SLOT_TRUE, a2)
+        ZL_DESTROY => zl_destroy_op(mut vm, this_val, a0, a1)
+        ZL_PROCESS_CHUNK => zl_process_chunk_op(mut vm, this_val, a0, a1, a2)
+        ZL_FLUSH => zl_flush_op(mut vm, this_val, a0, a1)
+        ZL_RESET => zl_reset_op(mut vm, this_val)
+        ZL_PARAMS => zl_params_op(mut vm, this_val, a0, a1, a2)
+        ZL_CLOSE => zl_close_op(mut vm, this_val, a0)
+        ZL_BYTES_READ_GET => js_get(mut vm, this_val, "bytesWritten") ?? SLOT_UNDEF
+        ZL_BYTES_READ_SET => { let _ = js_set(mut vm, this_val, "bytesWritten", a0); SLOT_UNDEF }
+        ZL_OUT_BUFFER_GET => bn_alloc_unsafe(mut vm, js_get(mut vm, this_val, "_chunkSize") ?? val_num(Z_DEFAULT_CHUNK.to_f64()), true)
+        ZL_CLOSED_GET => val_bool(val_is_null(js_get(mut vm, this_val, "_handle") ?? SLOT_NULL))
+        ZL_HANDLE_CLOSE => { let c = js_get(mut vm, a0, "_codec") ?? SLOT_UNDEF; if val_is_obj(c) { zl_codec_close(mut vm, c) }; SLOT_UNDEF }
+        ZL_HANDLE_WRITE => zl_handle_write(mut vm, args)
+        ZL_ASYNC_ERR => { let _ = js_call(mut vm, a0, SLOT_UNDEF, [a1]); SLOT_UNDEF }
+        ZL_ASYNC_DATA => zl_async_data_op(mut vm, a0, a1, a2, bi_core_arg(args, 3))
+        ZL_ASYNC_END => zl_async_end_op(mut vm, a0, a1, a2, bi_core_arg(args, 3))
+        _ => SLOT_UNDEF
+    }
 }

@@ -326,181 +326,119 @@ priv fn sd_utf8_lossy_vec(bytes: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn sd_utf8_text(mut vm: Vm, state: Bytes, buf: Bytes) -> Slot {
+priv fn sd_utf8_fill(mut vm: Vm, state: Bytes, buf: Bytes, blen: u64, need: u64, total: u64) -> Option<(Vec<u8>, u64)> {
+    let filled = total - need
+    let take = std.num.min(need, blen)
+    let bad = false
+    let j = 0u64
+    while j < take {
+        let b = vm.heap.storages[buf.store].data[buf.from + j]
+        if !sd_is_cont(b) { bad = true; break }
+        vm.heap.storages[state.store].data[state.from + filled + j] = b
+        j += 1
+    }
+    if !bad && j < need {
+        vm.heap.storages[state.store].data[state.from + SD_NEED] = (need - j).to_u8()
+        return .None
+    }
+    let count = if bad { filled + j } else { total }
     let prefix: Vec<u8> = []
-    let start = 0u64
+    for k in 0..count { prefix.push(vm.heap.storages[state.store].data[state.from + k]) }
+    vm.heap.storages[state.store].data[state.from + SD_NEED] = 0
+    vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 0
+    .Some((prefix, j))
+}
+
+priv fn sd_utf8_hold_tail(mut vm: Vm, state: Bytes, buf: Bytes, blen: u64, rem: u64) -> u64 {
+    let last = blen - 1
+    let tail_start = blen
+    let b_last = vm.heap.storages[buf.store].data[buf.from + last]
+    if !sd_is_cont(b_last) {
+        let lead = sd_utf8_lead_len(b_last)
+        if lead > 0 { tail_start = last; vm.heap.storages[state.store].data[state.from + SD_TOTAL] = lead.to_u8(); vm.heap.storages[state.store].data[state.from + SD_NEED] = (lead - 1).to_u8() }
+    } else if rem >= 2 {
+        let b_prev = vm.heap.storages[buf.store].data[buf.from + last - 1]
+        if !sd_is_cont(b_prev) {
+            let lead = sd_utf8_lead_len(b_prev)
+            if lead >= 3 { tail_start = last - 1; vm.heap.storages[state.store].data[state.from + SD_TOTAL] = lead.to_u8(); vm.heap.storages[state.store].data[state.from + SD_NEED] = (lead - 2).to_u8() }
+        } else if rem >= 3 {
+            let b_prev2 = vm.heap.storages[buf.store].data[buf.from + last - 2]
+            if !sd_is_cont(b_prev2) && sd_utf8_lead_len(b_prev2) == 4 {
+                tail_start = last - 2; vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 4; vm.heap.storages[state.store].data[state.from + SD_NEED] = 1
+            }
+        }
+    }
+    if tail_start < blen {
+        for k in 0..(blen - tail_start) { vm.heap.storages[state.store].data[state.from + k] = vm.heap.storages[buf.store].data[buf.from + tail_start + k] }
+    }
+    tail_start
+}
+
+priv fn sd_utf8_text(mut vm: Vm, state: Bytes, buf: Bytes) -> Slot {
     let blen = buf.to - buf.from
     let need = vm.heap.storages[state.store].data[state.from + SD_NEED].to_u64()
     let total = vm.heap.storages[state.store].data[state.from + SD_TOTAL].to_u64()
-    if need > 0 {
-        let filled = total - need
-        let take = std.num.min(need, blen)
-        let bad = false
-        let j = 0u64
-        while j < take {
-            let b = vm.heap.storages[buf.store].data[buf.from + j]
-            if !sd_is_cont(b) {
-                bad = true
-                break
-            }
-            vm.heap.storages[state.store].data[state.from + filled + j] = b
-            j += 1
-        }
-        if bad {
-            for k in 0..(filled + j) { prefix.push(vm.heap.storages[state.store].data[state.from + k]) }
-            vm.heap.storages[state.store].data[state.from + SD_NEED] = 0
-            vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 0
-            start = j
-        } else if j < need {
-            vm.heap.storages[state.store].data[state.from + SD_NEED] = (need - j).to_u8()
-            return val_str(ATOM_EMPTY)
-        } else {
-            for k in 0..total { prefix.push(vm.heap.storages[state.store].data[state.from + k]) }
-            vm.heap.storages[state.store].data[state.from + SD_NEED] = 0
-            vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 0
-            start = j
-        }
-    }
-    let rem = blen - start
-    let cut = blen
-    if rem > 0 {
-        let last = blen - 1
-        let tail_start = blen
-        let b_last = vm.heap.storages[buf.store].data[buf.from + last]
-        if !sd_is_cont(b_last) {
-            let lead = sd_utf8_lead_len(b_last)
-            if lead > 0 {
-                tail_start = last
-                vm.heap.storages[state.store].data[state.from + SD_TOTAL] = lead.to_u8()
-                vm.heap.storages[state.store].data[state.from + SD_NEED] = (lead - 1).to_u8()
-            }
-        } else if rem >= 2 {
-            let b_prev = vm.heap.storages[buf.store].data[buf.from + last - 1]
-            if !sd_is_cont(b_prev) {
-                let lead = sd_utf8_lead_len(b_prev)
-                if lead >= 3 {
-                    tail_start = last - 1
-                    vm.heap.storages[state.store].data[state.from + SD_TOTAL] = lead.to_u8()
-                    vm.heap.storages[state.store].data[state.from + SD_NEED] = (lead - 2).to_u8()
-                }
-            } else if rem >= 3 {
-                let b_prev2 = vm.heap.storages[buf.store].data[buf.from + last - 2]
-                if !sd_is_cont(b_prev2) && sd_utf8_lead_len(b_prev2) == 4 {
-                    tail_start = last - 2
-                    vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 4
-                    vm.heap.storages[state.store].data[state.from + SD_NEED] = 1
-                }
-            }
-        }
-        if tail_start < blen {
-            let hold = blen - tail_start
-            for k in 0..hold {
-                let b = vm.heap.storages[buf.store].data[buf.from + tail_start + k]
-                vm.heap.storages[state.store].data[state.from + k] = b
-            }
-            cut = tail_start
-        }
-    }
+    let (prefix, start): (Vec<u8>, u64) = if need > 0 {
+        sd_utf8_fill(mut vm, state, buf, blen, need, total) ?? return val_str(ATOM_EMPTY)
+    } else { ([], 0u64) }
+    let cut = if blen > start { sd_utf8_hold_tail(mut vm, state, buf, blen, blen - start) } else { blen }
     let body = vm.heap.storages[buf.store].data.view_range(buf.from + start, buf.from + cut)
     if prefix.is_empty() {
         if body.len() == 0 { return val_str(ATOM_EMPTY) }
         if std.bytes.is_ascii(body) { return val_str(str_alloc_ascii_copy(mut vm.strs, body)) }
-        let out = sd_utf8_lossy_vec(body)
-        return lib_string(mut vm, std.text.from_utf8_lossy(out))
+        return lib_string(mut vm, std.text.from_utf8_lossy(sd_utf8_lossy_vec(body)))
     }
     let p_out = sd_utf8_lossy_vec(prefix)
-    if body.len() > 0 {
-        let b_out = sd_utf8_lossy_vec(body)
-        for b in b_out { p_out.push(b) }
-    }
+    if body.len() > 0 { for b in sd_utf8_lossy_vec(body) { p_out.push(b) } }
     lib_string(mut vm, std.text.from_utf8_lossy(p_out))
 }
 
-// ---------------------------------------------------------------------------
-// UTF-16LE (matches Node's src/string_decoder.cc)
-// ---------------------------------------------------------------------------
-
-priv fn sd_utf16_text(mut vm: Vm, state: Bytes, buf: Bytes) -> Slot {
-    let units: Vec<u16> = []
-    let start = 0u64
-    let blen = buf.to - buf.from
-    let need = vm.heap.storages[state.store].data[state.from + SD_NEED].to_u64()
-    let total = vm.heap.storages[state.store].data[state.from + SD_TOTAL].to_u64()
-    if need > 0 {
-        let filled = total - need
-        let take = std.num.min(need, blen)
-        for k in 0..take {
-            let b = vm.heap.storages[buf.store].data[buf.from + k]
-            vm.heap.storages[state.store].data[state.from + filled + k] = b
-        }
-        if take < need {
-            vm.heap.storages[state.store].data[state.from + SD_NEED] = (need - take).to_u8()
-            return val_str(ATOM_EMPTY)
-        }
-        let j = 0u64
-        while j + 2 <= total {
-            let b0 = vm.heap.storages[state.store].data[state.from + j]
-            let b1 = vm.heap.storages[state.store].data[state.from + j + 1]
-            units.push(b0.to_u16() | b1.to_u16() << 8)
-            j += 2
-        }
-        vm.heap.storages[state.store].data[state.from + SD_NEED] = 0
-        vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 0
-        start = take
-        let rem = blen - start
-        if rem == 0 { return val_str(str_alloc_utf16(mut vm.strs, move units)) }
-        let even = rem - (rem % 2)
-        for k in 0..even {
-            if k % 2 == 0 {
-                let b0 = vm.heap.storages[buf.store].data[buf.from + start + k]
-                let b1 = vm.heap.storages[buf.store].data[buf.from + start + k + 1]
-                units.push(b0.to_u16() | b1.to_u16() << 8)
-            }
-        }
-        if rem % 2 == 1 {
-            let b = vm.heap.storages[buf.store].data[buf.from + blen - 1]
-            vm.heap.storages[state.store].data[state.from] = b
-            vm.heap.storages[state.store].data[state.from + SD_NEED] = 1
-            vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 2
-        }
-        return val_str(str_alloc_utf16(mut vm.strs, move units))
-    }
-    let len = blen
-    if len % 2 == 1 {
-        let even = len - 1
-        let k = 0u64
-        while k < even {
-            let b0 = vm.heap.storages[buf.store].data[buf.from + k]
-            let b1 = vm.heap.storages[buf.store].data[buf.from + k + 1]
-            units.push(b0.to_u16() | b1.to_u16() << 8)
-            k += 2
-        }
-        let b = vm.heap.storages[buf.store].data[buf.from + even]
-        vm.heap.storages[state.store].data[state.from] = b
-        vm.heap.storages[state.store].data[state.from + SD_NEED] = 1
-        vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 2
-        return if units.is_empty() { val_str(ATOM_EMPTY) } else { val_str(str_alloc_utf16(mut vm.strs, move units)) }
-    }
-    let end = len
-    if len >= 2 {
-        let lo = vm.heap.storages[buf.store].data[buf.from + len - 2]
-        let hi = vm.heap.storages[buf.store].data[buf.from + len - 1]
-        let last_unit = lo.to_u16() | hi.to_u16() << 8
-        if last_unit >= 0xD800 && last_unit <= 0xDBFF {
-            end = len - 2
-            vm.heap.storages[state.store].data[state.from] = lo
-            vm.heap.storages[state.store].data[state.from + 1] = hi
-            vm.heap.storages[state.store].data[state.from + SD_NEED] = 2
-            vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 4
-        }
-    }
-    let k = 0u64
-    while k < end {
+priv fn sd_utf16_push_pairs(vm: Vm, buf: Bytes, start: u64, end: u64, mut units: Vec<u16>) {
+    let k = start
+    while k + 2 <= end {
         let b0 = vm.heap.storages[buf.store].data[buf.from + k]
         let b1 = vm.heap.storages[buf.store].data[buf.from + k + 1]
         units.push(b0.to_u16() | b1.to_u16() << 8)
         k += 2
     }
+}
+
+priv fn sd_utf16_save(mut vm: Vm, state: Bytes, buf: Bytes, at: u64, count: u64, total: u8) {
+    for k in 0..count { vm.heap.storages[state.store].data[state.from + k] = vm.heap.storages[buf.store].data[buf.from + at + k] }
+    vm.heap.storages[state.store].data[state.from + SD_NEED] = (total.to_u64() - count).to_u8()
+    vm.heap.storages[state.store].data[state.from + SD_TOTAL] = total
+}
+
+priv fn sd_utf16_text(mut vm: Vm, state: Bytes, buf: Bytes) -> Slot {
+    let units: Vec<u16> = []
+    let blen = buf.to - buf.from
+    let need = vm.heap.storages[state.store].data[state.from + SD_NEED].to_u64()
+    let total = vm.heap.storages[state.store].data[state.from + SD_TOTAL].to_u64()
+    if need > 0 {
+        let (filled, take) = (total - need, std.num.min(need, blen))
+        for k in 0..take { vm.heap.storages[state.store].data[state.from + filled + k] = vm.heap.storages[buf.store].data[buf.from + k] }
+        if take < need { vm.heap.storages[state.store].data[state.from + SD_NEED] = (need - take).to_u8(); return val_str(ATOM_EMPTY) }
+        sd_utf16_push_pairs(vm, state, 0, total, mut units)
+        vm.heap.storages[state.store].data[state.from + SD_NEED] = 0
+        vm.heap.storages[state.store].data[state.from + SD_TOTAL] = 0
+        let rem = blen - take
+        sd_utf16_push_pairs(vm, buf, take, take + rem - (rem % 2), mut units)
+        if rem % 2 == 1 { sd_utf16_save(mut vm, state, buf, blen - 1, 1, 2) }
+        return val_str(str_alloc_utf16(mut vm.strs, move units))
+    }
+    if blen % 2 == 1 {
+        sd_utf16_push_pairs(vm, buf, 0, blen - 1, mut units)
+        sd_utf16_save(mut vm, state, buf, blen - 1, 1, 2)
+        return if units.is_empty() { val_str(ATOM_EMPTY) } else { val_str(str_alloc_utf16(mut vm.strs, move units)) }
+    }
+    let end = blen
+    if blen >= 2 {
+        let lo = vm.heap.storages[buf.store].data[buf.from + blen - 2]
+        let hi = vm.heap.storages[buf.store].data[buf.from + blen - 1]
+        let last_unit = lo.to_u16() | hi.to_u16() << 8
+        if last_unit >= 0xD800 && last_unit <= 0xDBFF { end = blen - 2; sd_utf16_save(mut vm, state, buf, end, 2, 4) }
+    }
+    sd_utf16_push_pairs(vm, buf, 0, end, mut units)
     if units.is_empty() { val_str(ATOM_EMPTY) } else { val_str(str_alloc_utf16(mut vm.strs, move units)) }
 }
 

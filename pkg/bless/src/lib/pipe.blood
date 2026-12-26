@@ -250,9 +250,81 @@ priv fn proc_fd_ready(ready: Vec<i32>, fd: i32) -> bool {
     false
 }
 
+priv fn proc_sync_stdin(mut vm: Vm, stdio_items: Vec<Slot>) -> Option<(Slot, u64)> needs { Js } {
+    if stdio_items.is_empty() { return .Some((SLOT_UNDEF, 0)) }
+    let input = js_get(mut vm, stdio_items[0], "input")?
+    if val_is_nullish(input) || !val_is_obj(input) { return .Some((SLOT_UNDEF, 0)) }
+    let range = buf_range(mut vm, input)?
+    let len = range.to - range.from
+    let is_u8 = if bi_typed_view_of(vm, val_as_id(input)) is .Some(v) { v.elem_kind == ELEM_U8 } else { false }
+    if is_u8 { return .Some((input, len)) }
+    let copy: Vec<u8> = []
+    copy.push_bytes(buf_view(vm, range))
+    .Some((buf_made(mut vm, move copy), len))
+}
+
+priv fn proc_sync_write_stdin(mut vm: Vm, fd: i32, stdin_buf: Slot, stdin_off: u64, stdin_len: u64) -> (bool, u64) needs { Js } {
+    let slice = if stdin_off == 0 { stdin_buf } else { js_call_method(mut vm, stdin_buf, "subarray", [val_num(stdin_off.to_f64())]) ?? SLOT_UNDEF }
+    let wrote: Option<Slot> = if val_is_obj(slice) { host_ask(mut vm, "process", slice, "write", [val_int(fd)]) } else { .None }
+    if wrote is .Some(ans) {
+        if host_refused(mut vm, ans) is .Some(code) {
+            if code != "EAGAIN" { proc_close_fd(mut vm, fd); return (true, stdin_off) }
+        } else if val_is_num(ans) {
+            let next = stdin_off + val_as_num(ans).to_u64()
+            if next >= stdin_len { proc_close_fd(mut vm, fd); return (true, next) }
+            return (false, next)
+        }
+        return (false, stdin_off)
+    }
+    let _ = js_catch(mut vm)
+    proc_close_fd(mut vm, fd)
+    (true, stdin_off)
+}
+
+priv fn proc_sync_wait(mut vm: Vm, fds: Vec<i32>, pid: i32, ended: bool, mut is_killed: bool, has_timeout: bool, until_ms: f64, kill_sig: i32, mut error_code: Option<i32>) -> Option<(Vec<i32>, bool, Option<i32>)> needs { Js } {
+    let open: Vec<Slot> = []
+    for i in 0..fds.len() { if fds[i] >= 0 { open.push(js_array(mut vm, [val_int(fds[i]), val_bool(i == 0)])) } }
+    let wait_arg = SLOT_UNDEF
+    if ended { wait_arg = val_int(0) }
+    else if !is_killed && has_timeout {
+        let rem = (until_ms - vm_now_ms().to_f64()).ceil()
+        let clamped = if rem <= 0.0 { 0.0 } else { rem }
+        if clamped == 0.0 {
+            if error_code is .None { error_code = .Some(proc_errno("ETIMEDOUT")) }
+            let _ = proc_sys_call(mut vm, "kill", [val_int(pid), val_int(kill_sig)])
+            is_killed = true
+        }
+        wait_arg = val_num(clamped)
+    }
+    let ready_slot = host_ask(mut vm, "process", SLOT_NULL, "waitFor", [js_array(mut vm, open), if ended { val_int(0) } else { val_int(pid) }, wait_arg])?
+    let ready: Vec<i32> = []
+    if val_is_obj(ready_slot) && vm_obj_kind(vm, val_as_id(ready_slot)) == KIND_ARRAY {
+        for i in 0..array_len(vm, ready_slot) { ready.push(val_as_num(array_item(mut vm, ready_slot, i)).to_i32()) }
+    }
+    .Some((ready, is_killed, error_code))
+}
+
+priv fn proc_sync_read_pipe(mut vm: Vm, fd: i32, pid: i32, kill_sig: i32, has_max: bool, max_buf: f64, mut part: Vec<u8>, mut error_code: Option<i32>, mut is_killed: bool) -> Option<(bool, bool, Option<i32>)> needs { Js } {
+    let ans = host_ask(mut vm, "process", SLOT_NULL, "read", [val_int(fd), val_int(READ_AT_ONCE)])?
+    if host_refused(mut vm, ans) is .Some(code) {
+        if code == "EAGAIN" { return .Some((false, is_killed, error_code)) }
+        proc_close_fd(mut vm, fd)
+        return .Some((true, is_killed, error_code))
+    }
+    let range = buf_range(mut vm, ans)?
+    if range.to == range.from { proc_close_fd(mut vm, fd); return .Some((true, is_killed, error_code)) }
+    part.push_bytes(buf_view(vm, range))
+    if has_max && part.len().to_f64() > max_buf {
+        if error_code is .None { error_code = .Some(proc_errno("ENOBUFS")) }
+        if !is_killed { let _ = proc_sys_call(mut vm, "kill", [val_int(pid), val_int(kill_sig)]); is_killed = true }
+        proc_close_fd(mut vm, fd)
+        return .Some((true, is_killed, error_code))
+    }
+    .Some((false, is_killed, error_code))
+}
+
 priv fn proc_spawn_sync(mut vm: Vm, options: Slot) -> Slot needs { Js } {
-    let made = proc_start(mut vm, options)
-    let (pid, ours) = match made {
+    let (pid, ours) = match proc_start(mut vm, options) {
         .Ok { pid, ours } => (pid, ours),
         .Refused { code } => return proc_sync_failed(mut vm, proc_errno(code)),
         .Threw => return SLOT_UNDEF,
@@ -265,145 +337,40 @@ priv fn proc_spawn_sync(mut vm: Vm, options: Slot) -> Slot needs { Js } {
     let until_ms = if has_timeout { vm_now_ms().to_f64() + val_as_num(timeout_v) } else { 0.0 }
     let kill_sig_v = js_get(mut vm, options, "killSignal") ?? return SLOT_UNDEF
     let kill_sig = if val_is_num(kill_sig_v) && val_as_num(kill_sig_v) != 0.0 { val_as_num(kill_sig_v).to_i32() } else { 15i32 }
-
-    let stdio_slot = js_get(mut vm, options, "stdio") ?? return SLOT_UNDEF
-    let stdio_items = js_list(mut vm, stdio_slot) ?? return SLOT_UNDEF
-    let stdin_buf = SLOT_UNDEF
-    let stdin_off = 0u64
-    let stdin_len = 0u64
-    if stdio_items.len() > 0 {
-        let input = js_get(mut vm, stdio_items[0], "input") ?? return SLOT_UNDEF
-        if !val_is_nullish(input) && val_is_obj(input) {
-            let range = buf_range(mut vm, input) ?? return SLOT_UNDEF
-            stdin_len = range.to - range.from
-            let is_u8 = if bi_typed_view_of(vm, val_as_id(input)) is .Some(v) { v.elem_kind == ELEM_U8 } else { false }
-            if is_u8 {
-                stdin_buf = input
-            } else {
-                let copy: Vec<u8> = []
-                copy.push_bytes(buf_view(vm, range))
-                stdin_buf = buf_made(mut vm, move copy)
-            }
-        }
-    }
+    let stdio_items = js_list(mut vm, js_get(mut vm, options, "stdio") ?? return SLOT_UNDEF) ?? return SLOT_UNDEF
+    let (stdin_buf, stdin_len) = proc_sync_stdin(mut vm, stdio_items.clone()) ?? return SLOT_UNDEF
     let is_pipe: Vec<bool> = []
-    for entry in stdio_items {
-        is_pipe.push(lib_text(vm, js_get(mut vm, entry, "type") ?? return SLOT_UNDEF) == "pipe")
-    }
-
-    let fds = ours.clone()
-    let parts: Vec<Vec<u8>> = []
+    for entry in stdio_items { is_pipe.push(lib_text(vm, js_get(mut vm, entry, "type") ?? return SLOT_UNDEF) == "pipe") }
+    let (fds, parts): (Vec<i32>, Vec<Vec<u8>>) = (ours.clone(), [])
     for _ in 0..fds.len() { parts.push([]) }
-    if fds.len() > 0 && stdin_len == 0 && fds[0] >= 0 {
-        proc_close_fd(mut vm, fds[0])
-        fds[0] = -1
-    }
-
-    let error_code: Option<i32> = .None
-    let is_killed = false
-    let ended = false
-    let exit_code = 0i32
-    let exit_sig = 0i32
-
+    if fds.len() > 0 && stdin_len == 0 && fds[0] >= 0 { proc_close_fd(mut vm, fds[0]); fds[0] = -1 }
+    let (error_code, is_killed, ended, exit_code, exit_sig, stdin_off): (Option<i32>, bool, bool, i32, i32, u64) = (.None, false, false, 0, 0, 0)
     while true {
-        let open: Vec<Slot> = []
-        for i in 0..fds.len() {
-            if fds[i] >= 0 { open.push(js_array(mut vm, [val_int(fds[i]), val_bool(i == 0)])) }
-        }
-        let wait_arg = SLOT_UNDEF
-        if ended {
-            wait_arg = val_int(0)
-        } else if is_killed {
-            wait_arg = SLOT_UNDEF
-        } else if has_timeout {
-            let rem = (until_ms - vm_now_ms().to_f64()).ceil()
-            let clamped = if rem <= 0.0 { 0.0 } else { rem }
-            if clamped == 0.0 {
-                if error_code is .None { error_code = .Some(proc_errno("ETIMEDOUT")) }
-                if !is_killed {
-                    let _ = proc_sys_call(mut vm, "kill", [val_int(pid), val_int(kill_sig)])
-                    is_killed = true
-                }
-            }
-            wait_arg = val_num(clamped)
-        }
-        let target_pid = if ended { val_int(0) } else { val_int(pid) }
-        let ready_slot = host_ask(mut vm, "process", SLOT_NULL, "waitFor", [js_array(mut vm, open), target_pid, wait_arg]) ?? return SLOT_UNDEF
-        let ready: Vec<i32> = []
-        if val_is_obj(ready_slot) && vm_obj_kind(vm, val_as_id(ready_slot)) == KIND_ARRAY {
-            let arr_at = vm.heap.objs[val_as_id(ready_slot)].payload.to_u64()
-            for item in vm.heap.arrays[arr_at] { ready.push(val_as_num(item).to_i32()) }
-        }
-
+        let (ready, k2, e2) = proc_sync_wait(mut vm, fds.clone(), pid, ended, mut is_killed, has_timeout, until_ms, kill_sig, mut error_code) ?? return SLOT_UNDEF
+        is_killed = k2; error_code = e2
         let is_quiet = true
         for i in 0..fds.len() {
-            if fds[i] < 0 || !proc_fd_ready(ready, fds[i]) { continue }
+            if fds[i] < 0 || !proc_fd_ready(ready.clone(), fds[i]) { continue }
             if i == 0 {
-                let slice = if stdin_off == 0 { stdin_buf } else {
-                    js_call_method(mut vm, stdin_buf, "subarray", [val_num(stdin_off.to_f64())]) ?? SLOT_UNDEF
-                }
-                let wrote: Option<Slot> = if val_is_obj(slice) { host_ask(mut vm, "process", slice, "write", [val_int(fds[0])]) } else { .None }
-                if wrote is .Some(ans) {
-                    if host_refused(mut vm, ans) is .Some(code) {
-                        if code != "EAGAIN" { proc_close_fd(mut vm, fds[0]); fds[0] = -1 }
-                    } else if val_is_num(ans) {
-                        stdin_off += val_as_num(ans).to_u64()
-                        if stdin_off >= stdin_len { proc_close_fd(mut vm, fds[0]); fds[0] = -1 }
-                    }
-                } else {
-                    let _ = js_catch(mut vm)
-                    proc_close_fd(mut vm, fds[0])
-                    fds[0] = -1
-                }
+                let (closed, next_off) = proc_sync_write_stdin(mut vm, fds[0], stdin_buf, stdin_off, stdin_len)
+                stdin_off = next_off; if closed { fds[0] = -1 }
                 continue
             }
             is_quiet = false
-            let ans = host_ask(mut vm, "process", SLOT_NULL, "read", [val_int(fds[i]), val_int(READ_AT_ONCE)]) ?? return SLOT_UNDEF
-            if host_refused(mut vm, ans) is .Some(code) {
-                if code == "EAGAIN" { continue }
-                proc_close_fd(mut vm, fds[i])
-                fds[i] = -1
-                continue
-            }
-            let range = buf_range(mut vm, ans) ?? return SLOT_UNDEF
-            let got = range.to - range.from
-            if got == 0 {
-                proc_close_fd(mut vm, fds[i])
-                fds[i] = -1
-                continue
-            }
-            parts[i].push_bytes(buf_view(vm, range))
-            if has_max && parts[i].len().to_f64() > max_buf {
-                if error_code is .None { error_code = .Some(proc_errno("ENOBUFS")) }
-                if !is_killed {
-                    let _ = proc_sys_call(mut vm, "kill", [val_int(pid), val_int(kill_sig)])
-                    is_killed = true
-                }
-                proc_close_fd(mut vm, fds[i])
-                fds[i] = -1
-            }
+            let (closed, k3, e3) = proc_sync_read_pipe(mut vm, fds[i], pid, kill_sig, has_max, max_buf, mut parts[i], mut error_code, mut is_killed) ?? return SLOT_UNDEF
+            is_killed = k3; error_code = e3; if closed { fds[i] = -1 }
         }
-        // A child may exit while others hold its pipes open, and its last bytes may have arrived since polling.
         if is_quiet && ended { break }
         if is_quiet {
             let end_slot = host_ask(mut vm, "process", SLOT_NULL, "end", [val_int(pid)]) ?? return SLOT_UNDEF
             if val_is_obj(end_slot) && vm_obj_kind(vm, val_as_id(end_slot)) == KIND_ARRAY {
-                ended = true
-                exit_code = val_as_num(array_item(mut vm, end_slot, 0)).to_i32()
-                exit_sig = val_as_num(array_item(mut vm, end_slot, 1)).to_i32()
+                ended = true; exit_code = val_as_num(array_item(mut vm, end_slot, 0)).to_i32(); exit_sig = val_as_num(array_item(mut vm, end_slot, 1)).to_i32()
             }
         }
     }
     for fd in fds { proc_close_fd(mut vm, fd) }
-
     let outputs: Vec<Slot> = []
-    for i in 0..parts.len() {
-        if i > 0 && i < is_pipe.len() && is_pipe[i] {
-            outputs.push(buf_made(mut vm, std.mem.replace(mut parts[i], [])))
-        } else {
-            outputs.push(SLOT_NULL)
-        }
-    }
+    for i in 0..parts.len() { outputs.push(if i > 0 && i < is_pipe.len() && is_pipe[i] { buf_made(mut vm, std.mem.replace(mut parts[i], [])) } else { SLOT_NULL }) }
     let out = js_object(mut vm)
     lib_put(mut vm, out, "pid", val_int(pid))
     lib_put(mut vm, out, "status", if exit_sig == 0 { val_int(exit_code) } else { SLOT_NULL })

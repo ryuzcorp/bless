@@ -226,105 +226,72 @@ priv fn wc_subtle_op(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot needs { Js } 
     }
 }
 
+priv fn wc_wrap_op(mut vm: Vm, a0: Slot, a1: Slot, a2: Slot, a3: Slot) -> Option<Slot> needs { Js } {
+    let format = js_to_text(mut vm, a0)?
+    let alg = ck_normal(mut vm, a3, "wrapKey")?
+    let key_at = ck_use(mut vm, a2, lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF), "wrapKey")?
+    let exported = ck_export_key(mut vm, format, a1)?
+    let plain: Slot = if format == "jwk" {
+        let json_obj = vm.globals.lookup(js_key(mut vm, "JSON")) ?? SLOT_UNDEF
+        crypto_store(mut vm, std.bytes.of_str(lib_text(vm, js_call_method(mut vm, json_obj, "stringify", [exported])?)))
+    } else { crypto_lend_slot(mut vm, exported)? }
+    .Some(crypto_as_ab(mut vm, wc_seal(mut vm, alg, key_at, plain, false)?))
+}
+
+priv fn wc_unwrap_op(mut vm: Vm, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let (a0, a1, a2, a3, a4) = (bi_core_arg(args, 0), bi_core_arg(args, 1), bi_core_arg(args, 2), bi_core_arg(args, 3), bi_core_arg(args, 4))
+    let format = js_to_text(mut vm, a0)?
+    let (alg, wanted) = (ck_normal(mut vm, a3, "wrapKey")?, ck_normal(mut vm, a4, "importKey")?)
+    let key_at = ck_use(mut vm, a2, lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF), "unwrapKey")?
+    let bytes = wc_seal(mut vm, alg, key_at, crypto_lend_slot(mut vm, a1)?, true)?
+    let key_data: Slot = if format == "jwk" {
+        let json_obj = vm.globals.lookup(js_key(mut vm, "JSON")) ?? SLOT_UNDEF
+        js_call_method(mut vm, json_obj, "parse", [js_text(mut vm, std.text.from_utf8_lossy(bytes))]) ?? {
+            let _ = js_catch(mut vm); let _ = crypto_refuse(mut vm, "DataError", "The key is not JSON"); return .None
+        }
+    } else { crypto_store(mut vm, move bytes) }
+    ck_import_key(mut vm, format, key_data, wanted, ops_truthy(vm, bi_core_arg(args, 5)), ck_read_usages(mut vm, bi_core_arg(args, 6))?)
+}
+
+priv fn wc_derive_bits_op(mut vm: Vm, a0: Slot, a1: Slot, a2: Slot) -> Option<Slot> needs { Js } {
+    let alg = ck_normal(mut vm, a0, "deriveBits")?
+    let key_at = ck_use(mut vm, a1, lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF), "deriveBits")?
+    let has_bits = !val_is_nullish(a2)
+    let bits = if has_bits { ck_to_u32(mut vm, a2, "length")? } else { 0u64 }
+    .Some(crypto_as_ab(mut vm, wc_derive(mut vm, alg, key_at, has_bits, bits)?))
+}
+
+priv fn wc_derive_key_op(mut vm: Vm, a0: Slot, a1: Slot, a2: Slot, a3: Slot, a4: Slot) -> Option<Slot> needs { Js } {
+    let (alg, wanted) = (ck_normal(mut vm, a0, "deriveBits")?, ck_normal(mut vm, a2, "importKey")?)
+    let key_at = ck_use(mut vm, a1, lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF), "deriveKey")?
+    let wanted_name = lib_text(vm, js_own(mut vm, wanted, "name") ?? SLOT_UNDEF)
+    let has_bits = wanted_name != "HKDF" && wanted_name != "PBKDF2"
+    let bytes = wc_derive(mut vm, alg, key_at, has_bits, if has_bits { ck_secret_bits(mut vm, wanted)? } else { 0u64 })?
+    ck_import_key(mut vm, "raw", crypto_store(mut vm, move bytes), wanted, ops_truthy(vm, a3), ck_read_usages(mut vm, a4)?)
+}
+
+priv fn wc_crypt_op(mut vm: Vm, is_open: bool, a0: Slot, a1: Slot, a2: Slot) -> Option<Slot> needs { Js } {
+    let alg = ck_normal(mut vm, a0, "encrypt")?
+    let key_at = ck_use(mut vm, a1, lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF), if is_open { "decrypt" } else { "encrypt" })?
+    .Some(crypto_as_ab(mut vm, wc_seal(mut vm, alg, key_at, crypto_lend_slot(mut vm, a2)?, is_open)?))
+}
+
 priv fn wc_subtle_async(mut vm: Vm, op: i64, args: Vec<Slot>) -> Option<Slot> needs { Js } {
-    let a0 = bi_core_arg(args, 0)
-    let a1 = bi_core_arg(args, 1)
-    let a2 = bi_core_arg(args, 2)
-    let a3 = bi_core_arg(args, 3)
-    let a4 = bi_core_arg(args, 4)
-    if op == SC_DIGEST {
-        let hash = wc_digest_hash(mut vm, a0) ?? return .None
-        let data = crypto_lend_slot(mut vm, a1) ?? return .None
-        return .Some(crypto_as_ab(mut vm, crypto_host_bytes(mut vm, "digest", data, [js_text(mut vm, hash)]) ?? return .None))
+    let (a0, a1, a2, a3, a4) = (bi_core_arg(args, 0), bi_core_arg(args, 1), bi_core_arg(args, 2), bi_core_arg(args, 3), bi_core_arg(args, 4))
+    match op {
+        SC_DIGEST => .Some(crypto_as_ab(mut vm, crypto_host_bytes(mut vm, "digest", crypto_lend_slot(mut vm, a1)?, [js_text(mut vm, wc_digest_hash(mut vm, a0)?)])?))
+        SC_IMPORT => ck_import_key(mut vm, js_to_text(mut vm, a0)?, a1, ck_normal(mut vm, a2, "importKey")?, ops_truthy(vm, a3), ck_read_usages(mut vm, a4)?)
+        SC_EXPORT => ck_export_key(mut vm, js_to_text(mut vm, a0)?, a1)
+        SC_GENERATE => ck_generate_key(mut vm, ck_normal(mut vm, a0, "generateKey")?, ops_truthy(vm, a1), ck_read_usages(mut vm, a2)?)
+        SC_SIGN => { let alg = ck_normal(mut vm, a0, "sign")?; wc_sign(mut vm, alg, lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF), a1, a2) }
+        SC_VERIFY => { let alg = ck_normal(mut vm, a0, "sign")?; wc_verify(mut vm, alg, lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF), a1, a2, a3) }
+        SC_ENCRYPT | SC_DECRYPT => wc_crypt_op(mut vm, op == SC_DECRYPT, a0, a1, a2)
+        SC_WRAP => wc_wrap_op(mut vm, a0, a1, a2, a3)
+        SC_UNWRAP => wc_unwrap_op(mut vm, args)
+        SC_DERIVE_BITS => wc_derive_bits_op(mut vm, a0, a1, a2)
+        SC_DERIVE_KEY => wc_derive_key_op(mut vm, a0, a1, a2, a3, a4)
+        _ => .Some(SLOT_UNDEF)
     }
-    if op == SC_IMPORT {
-        let format = js_to_text(mut vm, a0) ?? return .None
-        let alg = ck_normal(mut vm, a2, "importKey") ?? return .None
-        let usages = ck_read_usages(mut vm, a4) ?? return .None
-        return ck_import_key(mut vm, format, a1, alg, ops_truthy(vm, a3), usages)
-    }
-    if op == SC_EXPORT {
-        let format = js_to_text(mut vm, a0) ?? return .None
-        return ck_export_key(mut vm, format, a1)
-    }
-    if op == SC_GENERATE {
-        let alg = ck_normal(mut vm, a0, "generateKey") ?? return .None
-        let usages = ck_read_usages(mut vm, a2) ?? return .None
-        return ck_generate_key(mut vm, alg, ops_truthy(vm, a1), usages)
-    }
-    if op == SC_SIGN || op == SC_VERIFY {
-        let alg = ck_normal(mut vm, a0, "sign") ?? return .None
-        let name = lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF)
-        if op == SC_SIGN { return wc_sign(mut vm, alg, name, a1, a2) }
-        return wc_verify(mut vm, alg, name, a1, a2, a3)
-    }
-    if op == SC_ENCRYPT || op == SC_DECRYPT {
-        let is_open = op == SC_DECRYPT
-        let alg = ck_normal(mut vm, a0, "encrypt") ?? return .None
-        let name = lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF)
-        let key_at = ck_use(mut vm, a1, name, if is_open { "decrypt" } else { "encrypt" }) ?? return .None
-        let data = crypto_lend_slot(mut vm, a2) ?? return .None
-        return .Some(crypto_as_ab(mut vm, wc_seal(mut vm, alg, key_at, data, is_open) ?? return .None))
-    }
-    if op == SC_WRAP {
-        let format = js_to_text(mut vm, a0) ?? return .None
-        let alg = ck_normal(mut vm, a3, "wrapKey") ?? return .None
-        let name = lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF)
-        let key_at = ck_use(mut vm, a2, name, "wrapKey") ?? return .None
-        let exported = ck_export_key(mut vm, format, a1) ?? return .None
-        let plain: Slot = if format == "jwk" {
-            let json_obj = vm.globals.lookup(js_key(mut vm, "JSON")) ?? SLOT_UNDEF
-            let text = js_call_method(mut vm, json_obj, "stringify", [exported]) ?? return .None
-            crypto_store(mut vm, std.bytes.of_str(lib_text(vm, text)))
-        } else {
-            crypto_lend_slot(mut vm, exported) ?? return .None
-        }
-        return .Some(crypto_as_ab(mut vm, wc_seal(mut vm, alg, key_at, plain, false) ?? return .None))
-    }
-    if op == SC_UNWRAP {
-        let format = js_to_text(mut vm, a0) ?? return .None
-        let alg = ck_normal(mut vm, a3, "wrapKey") ?? return .None
-        let wanted = ck_normal(mut vm, a4, "importKey") ?? return .None
-        let name = lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF)
-        let key_at = ck_use(mut vm, a2, name, "unwrapKey") ?? return .None
-        let sealed = crypto_lend_slot(mut vm, a1) ?? return .None
-        let bytes = wc_seal(mut vm, alg, key_at, sealed, true) ?? return .None
-        let key_data: Slot = if format == "jwk" {
-            let text = js_text(mut vm, std.text.from_utf8_lossy(bytes))
-            let json_obj = vm.globals.lookup(js_key(mut vm, "JSON")) ?? SLOT_UNDEF
-            let parsed = js_call_method(mut vm, json_obj, "parse", [text]) ?? {
-                let _ = js_catch(mut vm)
-                let _ = crypto_refuse(mut vm, "DataError", "The key is not JSON")
-                return .None
-            }
-            parsed
-        } else {
-            crypto_store(mut vm, move bytes)
-        }
-        let usages = ck_read_usages(mut vm, bi_core_arg(args, 6)) ?? return .None
-        return ck_import_key(mut vm, format, key_data, wanted, ops_truthy(vm, bi_core_arg(args, 5)), usages)
-    }
-    if op == SC_DERIVE_BITS {
-        let alg = ck_normal(mut vm, a0, "deriveBits") ?? return .None
-        let name = lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF)
-        let key_at = ck_use(mut vm, a1, name, "deriveBits") ?? return .None
-        let has_bits = !val_is_nullish(a2)
-        let bits = if has_bits { ck_to_u32(mut vm, a2, "length") ?? return .None } else { 0u64 }
-        return .Some(crypto_as_ab(mut vm, wc_derive(mut vm, alg, key_at, has_bits, bits) ?? return .None))
-    }
-    if op == SC_DERIVE_KEY {
-        let alg = ck_normal(mut vm, a0, "deriveBits") ?? return .None
-        let wanted = ck_normal(mut vm, a2, "importKey") ?? return .None
-        let name = lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF)
-        let key_at = ck_use(mut vm, a1, name, "deriveKey") ?? return .None
-        let wanted_name = lib_text(vm, js_own(mut vm, wanted, "name") ?? SLOT_UNDEF)
-        let has_bits = wanted_name != "HKDF" && wanted_name != "PBKDF2"
-        let bits = if has_bits { ck_secret_bits(mut vm, wanted) ?? return .None } else { 0u64 }
-        let bytes = wc_derive(mut vm, alg, key_at, has_bits, bits) ?? return .None
-        let usages = ck_read_usages(mut vm, a4) ?? return .None
-        return ck_import_key(mut vm, "raw", crypto_store(mut vm, move bytes), wanted, ops_truthy(vm, a3), usages)
-    }
-    .Some(SLOT_UNDEF)
 }
 
 priv fn wc_sign(mut vm: Vm, alg: Slot, name: str, key: Slot, data_slot: Slot) -> Option<Slot> needs { Js } {

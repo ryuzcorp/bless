@@ -329,6 +329,158 @@ priv fn lib_node_stream_web_open(mut vm: Vm) -> Slot {
     val_obj(out)
 }
 
+priv fn nsw_closed_err_op(mut vm: Vm, state: Slot, st: Slot, err: Slot) -> Slot needs { Js } {
+    let _ = js_set(mut vm, state, "closed", SLOT_TRUE)
+    let stream = js_get(mut vm, st, "stream") ?? return SLOT_UNDEF
+    ns_destroyer(mut vm, stream, err)
+    SLOT_UNDEF
+}
+
+priv fn nsw_read_src_op(mut vm: Vm, reader: Slot, st: Slot) -> Slot needs { Js } {
+    let p = js_call_method(mut vm, reader, "read", []) ?? return SLOT_UNDEF
+    let ok = js_closure(mut vm, "", nsw_data(NSW_READ_PUSH, 0), [st], 1u8)
+    let bad = js_closure(mut vm, "", nsw_data(NSW_DESTROY_ERR, 0), [st], 1u8)
+    let _ = js_then(mut vm, p, ok, bad)
+    SLOT_UNDEF
+}
+
+priv fn nsw_read_push_op(mut vm: Vm, st: Slot, res: Slot) -> Slot needs { Js } {
+    let stream = js_get(mut vm, st, "stream") ?? return SLOT_UNDEF
+    let done = ops_truthy(vm, js_get(mut vm, res, "done") ?? return SLOT_UNDEF)
+    let val = if done { SLOT_NULL } else { js_get(mut vm, res, "value") ?? return SLOT_UNDEF }
+    let _ = js_call_method(mut vm, stream, "push", [val])
+    SLOT_UNDEF
+}
+
+priv fn nsw_destroy_err_op(mut vm: Vm, st: Slot, err: Slot) -> Slot needs { Js } {
+    ns_destroyer(mut vm, js_get(mut vm, st, "stream") ?? return SLOT_UNDEF, err)
+    SLOT_UNDEF
+}
+
+priv fn nsw_read_end_op(mut vm: Vm, state: Slot, reader: Slot, reason: Slot) -> Slot needs { Js } {
+    if js_get(mut vm, state, "closed") == .Some(SLOT_TRUE) { return nsw_promise_resolve(mut vm) }
+    js_call_method(mut vm, reader, "cancel", [reason]) ?? SLOT_UNDEF
+}
+
+priv fn nsw_write_go_op(mut vm: Vm, writer: Slot, chunk: Slot, cb: Slot) -> Slot needs { Js } {
+    let ready = js_get(mut vm, writer, "ready") ?? return SLOT_UNDEF
+    let work = js_then(mut vm, ready, js_closure(mut vm, "", nsw_data(NSW_WRITE_DO, 0), [writer, chunk], 0u8), SLOT_UNDEF)
+    let _ = nsw_settle(mut vm, work, cb)
+    SLOT_UNDEF
+}
+
+priv fn nsw_writev_go_op(mut vm: Vm, writer: Slot, chunks: Slot, cb: Slot) -> Slot needs { Js } {
+    let ready = js_get(mut vm, writer, "ready") ?? return SLOT_UNDEF
+    let work = js_then(mut vm, ready, js_closure(mut vm, "", nsw_data(NSW_WRITEV_DO, 0), [writer, chunks], 0u8), SLOT_UNDEF)
+    let _ = nsw_settle(mut vm, work, cb)
+    SLOT_UNDEF
+}
+
+priv fn nsw_writev_do_op(mut vm: Vm, writer: Slot, chunks: Slot) -> Slot needs { Js } {
+    let ps: Vec<Slot> = []
+    for entry in js_list(mut vm, chunks) ?? return SLOT_UNDEF {
+        ps.push(js_call_method(mut vm, writer, "write", [js_get(mut vm, entry, "chunk") ?? return SLOT_UNDEF]) ?? return SLOT_UNDEF)
+    }
+    nsw_promise_all(mut vm, ps) ?? SLOT_UNDEF
+}
+
+priv fn nsw_write_final_op(mut vm: Vm, state: Slot, writer: Slot, cb: Slot) -> Slot needs { Js } {
+    let work = if js_get(mut vm, state, "closed") == .Some(SLOT_TRUE) { nsw_promise_resolve(mut vm) } else { js_call_method(mut vm, writer, "close", []) ?? return SLOT_UNDEF }
+    let _ = nsw_settle(mut vm, work, cb)
+    SLOT_UNDEF
+}
+
+priv fn nsw_write_end_op(mut vm: Vm, state: Slot, writer: Slot, reason: Slot) -> Slot needs { Js } {
+    if js_get(mut vm, state, "closed") == .Some(SLOT_TRUE) { return nsw_promise_resolve(mut vm) }
+    if !val_is_null(reason) { js_call_method(mut vm, writer, "abort", [reason]) ?? SLOT_UNDEF }
+    else { js_call_method(mut vm, writer, "close", []) ?? SLOT_UNDEF }
+}
+
+priv fn nsw_destroy_both_op(mut vm: Vm, a0: Slot, a1: Slot, a2: Slot, a3: Slot) -> Slot needs { Js } {
+    let w1 = js_call(mut vm, a0, SLOT_UNDEF, [a2]) ?? return SLOT_UNDEF
+    let w2 = js_call(mut vm, a1, SLOT_UNDEF, [a2]) ?? return SLOT_UNDEF
+    nsw_on_end(mut vm, nsw_promise_all(mut vm, [w1, w2]) ?? return SLOT_UNDEF, a2, a3)
+    SLOT_UNDEF
+}
+
+priv fn nsw_r2w_data_op(mut vm: Vm, st: Slot, stream: Slot, om_s: Slot, chunk: Slot) -> Slot needs { Js } {
+    let ctrl = js_get(mut vm, st, "controller") ?? return SLOT_UNDEF
+    let buf_ctor = js_kept(mut vm, "ns:Buffer")
+    let is_buf = om_s != SLOT_TRUE && val_is_obj(chunk) && val_is_obj(buf_ctor) && (ops_instanceof(mut vm, chunk, buf_ctor) ?? false)
+    let out = if is_buf {
+        js_construct(mut vm, vm_global_prop(mut vm, js_key(mut vm, "Uint8Array")) ?? return SLOT_UNDEF, [chunk]) ?? return SLOT_UNDEF
+    } else { chunk }
+    let _ = js_call_method(mut vm, ctrl, "enqueue", [out]) ?? return SLOT_UNDEF
+    let desired = js_get(mut vm, ctrl, "desiredSize") ?? return SLOT_UNDEF
+    if val_is_num(desired) && val_as_num(desired) <= 0.0 { let _ = js_call_method(mut vm, stream, "pause", []) }
+    SLOT_UNDEF
+}
+
+priv fn nsw_r2w_finish_op(mut vm: Vm, st: Slot, stream: Slot, err: Slot) -> Slot needs { Js } {
+    let _ = js_call(mut vm, js_get(mut vm, st, "cleanup") ?? return SLOT_UNDEF, SLOT_UNDEF, [])
+    let _ = js_call_method(mut vm, stream, "on", [js_text(mut vm, "error"), js_kept(mut vm, "ns:nop")])
+    let ctrl = js_get(mut vm, st, "controller") ?? return SLOT_UNDEF
+    let _ = js_set(mut vm, st, "controller", SLOT_NULL)
+    if ops_truthy(vm, err) { let _ = js_call_method(mut vm, ctrl, "error", [nsw_cause_abort(mut vm, err)]) }
+    else { let _ = js_call_method(mut vm, ctrl, "close", []) }
+    SLOT_UNDEF
+}
+
+priv fn nsw_w2w_finish_op(mut vm: Vm, st: Slot, stream: Slot, err: Slot) -> Slot needs { Js } {
+    let _ = js_call(mut vm, js_get(mut vm, st, "cleanup") ?? return SLOT_UNDEF, SLOT_UNDEF, [])
+    let _ = js_call_method(mut vm, stream, "on", [js_text(mut vm, "error"), js_kept(mut vm, "ns:nop")])
+    let ctrl = js_get(mut vm, st, "controller") ?? return SLOT_UNDEF
+    let room = js_get(mut vm, st, "room") ?? return SLOT_UNDEF
+    let ended = js_get(mut vm, st, "ended") ?? return SLOT_UNDEF
+    if ops_truthy(vm, err) {
+        let why = nsw_cause_abort(mut vm, err)
+        if val_is_obj(room) { let _ = js_call_method(mut vm, room, "reject", [why]) }
+        if !val_is_null(ended) {
+            let _ = js_call_method(mut vm, ended, "reject", [why])
+            let _ = js_set(mut vm, st, "ended", SLOT_NULL)
+        }
+        let _ = js_call_method(mut vm, ctrl, "error", [why])
+    } else if !val_is_null(ended) {
+        let _ = js_call_method(mut vm, ended, "resolve", [])
+        let _ = js_set(mut vm, st, "ended", SLOT_NULL)
+    } else {
+        let _ = js_call_method(mut vm, ctrl, "error", [ns_new_abort_error(mut vm, SLOT_UNDEF)])
+    }
+    let _ = js_set(mut vm, st, "controller", SLOT_NULL)
+    SLOT_UNDEF
+}
+
+priv fn nsw_w2w_write_op(mut vm: Vm, st: Slot, stream: Slot, raw: Slot) -> Slot needs { Js } {
+    let ab_ctor = vm_global_prop(mut vm, js_key(mut vm, "ArrayBuffer")) ?? return SLOT_UNDEF
+    let is_ab = val_is_obj(raw) && val_is_obj(ab_ctor) && (ops_instanceof(mut vm, raw, ab_ctor) ?? false)
+    let chunk = if is_ab {
+        js_construct(mut vm, vm_global_prop(mut vm, js_key(mut vm, "Uint8Array")) ?? return SLOT_UNDEF, [raw]) ?? return SLOT_UNDEF
+    } else { raw }
+    let need = ops_truthy(vm, js_get(mut vm, stream, "writableNeedDrain") ?? return SLOT_UNDEF)
+    let ok = if need { false } else { ops_truthy(vm, js_call_method(mut vm, stream, "write", [chunk]) ?? return SLOT_UNDEF) }
+    if !ok {
+        let (obj, p, _, _) = nsw_with_resolvers(mut vm) ?? return SLOT_UNDEF
+        let _ = js_set(mut vm, st, "room", obj)
+        return js_call_method(mut vm, p, "finally", [js_closure(mut vm, "", nsw_data(NSW_W2W_CLEAR_ROOM, 0), [st], 0u8)]) ?? SLOT_UNDEF
+    }
+    SLOT_UNDEF
+}
+
+priv fn nsw_w2w_close_op(mut vm: Vm, st: Slot, stream: Slot) -> Slot needs { Js } {
+    let ended = js_get(mut vm, st, "ended") ?? return SLOT_UNDEF
+    if val_is_null(ended) && ns_is_writable(mut vm, stream) != SLOT_TRUE { return nsw_promise_resolve(mut vm) }
+    let (obj, p, _, _) = nsw_with_resolvers(mut vm) ?? return SLOT_UNDEF
+    let _ = js_set(mut vm, st, "ended", obj)
+    let _ = js_call_method(mut vm, stream, "end", [])
+    p
+}
+
+priv fn nsw_w2w_drain_op(mut vm: Vm, st: Slot) -> Slot needs { Js } {
+    let room = js_get(mut vm, st, "room") ?? return SLOT_UNDEF
+    if val_is_obj(room) { let _ = js_call_method(mut vm, room, "resolve", []) }
+    SLOT_UNDEF
+}
+
 priv fn lib_node_stream_web(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot needs { Js } {
     let a0 = bi_core_arg(args, 0)
     let a1 = bi_core_arg(args, 1)
@@ -341,180 +493,34 @@ priv fn lib_node_stream_web(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot needs 
         NSW_WRITABLE_TO_WEB => nsw_writable_to_web(mut vm, a0)
         NSW_DUPLEX_TO_WEB => nsw_duplex_to_web(mut vm, a0)
         NSW_CLOSED_OK => { let _ = js_set(mut vm, a0, "closed", SLOT_TRUE); SLOT_UNDEF }
-        NSW_CLOSED_ERR => {
-            let _ = js_set(mut vm, a0, "closed", SLOT_TRUE)
-            let stream = js_get(mut vm, a1, "stream") ?? return SLOT_UNDEF
-            ns_destroyer(mut vm, stream, a2)
-            SLOT_UNDEF
-        }
-        NSW_READ_SRC => {
-            let p = js_call_method(mut vm, a0, "read", []) ?? return SLOT_UNDEF
-            let ok = js_closure(mut vm, "", nsw_data(NSW_READ_PUSH, 0), [a1], 1u8)
-            let bad = js_closure(mut vm, "", nsw_data(NSW_DESTROY_ERR, 0), [a1], 1u8)
-            let _ = js_then(mut vm, p, ok, bad)
-            SLOT_UNDEF
-        }
-        NSW_READ_PUSH => {
-            let stream = js_get(mut vm, a0, "stream") ?? return SLOT_UNDEF
-            let done = ops_truthy(vm, js_get(mut vm, a1, "done") ?? return SLOT_UNDEF)
-            let val = if done { SLOT_NULL } else { js_get(mut vm, a1, "value") ?? return SLOT_UNDEF }
-            let _ = js_call_method(mut vm, stream, "push", [val])
-            SLOT_UNDEF
-        }
-        NSW_DESTROY_ERR => {
-            let stream = js_get(mut vm, a0, "stream") ?? return SLOT_UNDEF
-            ns_destroyer(mut vm, stream, a1)
-            SLOT_UNDEF
-        }
-        NSW_READ_END => {
-            if js_get(mut vm, a0, "closed") == .Some(SLOT_TRUE) { return nsw_promise_resolve(mut vm) }
-            js_call_method(mut vm, a1, "cancel", [a2]) ?? SLOT_UNDEF
-        }
-        NSW_WRITE_GO => {
-            let ready = js_get(mut vm, a0, "ready") ?? return SLOT_UNDEF
-            let go = js_closure(mut vm, "", nsw_data(NSW_WRITE_DO, 0), [a0, a1], 0u8)
-            let work = js_then(mut vm, ready, go, SLOT_UNDEF)
-            let _ = nsw_settle(mut vm, work, bi_core_arg(args, 3))
-            SLOT_UNDEF
-        }
+        NSW_CLOSED_ERR => nsw_closed_err_op(mut vm, a0, a1, a2)
+        NSW_READ_SRC => nsw_read_src_op(mut vm, a0, a1)
+        NSW_READ_PUSH => nsw_read_push_op(mut vm, a0, a1)
+        NSW_DESTROY_ERR => nsw_destroy_err_op(mut vm, a0, a1)
+        NSW_READ_END => nsw_read_end_op(mut vm, a0, a1, a2)
+        NSW_WRITE_GO => nsw_write_go_op(mut vm, a0, a1, bi_core_arg(args, 3))
         NSW_WRITE_DO => js_call_method(mut vm, a0, "write", [a1]) ?? SLOT_UNDEF
-        NSW_WRITEV_GO => {
-            let ready = js_get(mut vm, a0, "ready") ?? return SLOT_UNDEF
-            let go = js_closure(mut vm, "", nsw_data(NSW_WRITEV_DO, 0), [a0, a1], 0u8)
-            let work = js_then(mut vm, ready, go, SLOT_UNDEF)
-            let _ = nsw_settle(mut vm, work, a2)
-            SLOT_UNDEF
-        }
-        NSW_WRITEV_DO => {
-            let items = js_list(mut vm, a1) ?? return SLOT_UNDEF
-            let ps: Vec<Slot> = []
-            for entry in items {
-                let chunk = js_get(mut vm, entry, "chunk") ?? return SLOT_UNDEF
-                ps.push(js_call_method(mut vm, a0, "write", [chunk]) ?? return SLOT_UNDEF)
-            }
-            nsw_promise_all(mut vm, ps) ?? SLOT_UNDEF
-        }
-        NSW_WRITE_FINAL => {
-            let work = if js_get(mut vm, a0, "closed") == .Some(SLOT_TRUE) {
-                nsw_promise_resolve(mut vm)
-            } else {
-                js_call_method(mut vm, a1, "close", []) ?? return SLOT_UNDEF
-            }
-            let _ = nsw_settle(mut vm, work, a2)
-            SLOT_UNDEF
-        }
-        NSW_WRITE_END => {
-            if js_get(mut vm, a0, "closed") == .Some(SLOT_TRUE) { return nsw_promise_resolve(mut vm) }
-            if !val_is_null(a2) { js_call_method(mut vm, a1, "abort", [a2]) ?? SLOT_UNDEF }
-            else { js_call_method(mut vm, a1, "close", []) ?? SLOT_UNDEF }
-        }
+        NSW_WRITEV_GO => nsw_writev_go_op(mut vm, a0, a1, a2)
+        NSW_WRITEV_DO => nsw_writev_do_op(mut vm, a0, a1)
+        NSW_WRITE_FINAL => nsw_write_final_op(mut vm, a0, a1, a2)
+        NSW_WRITE_END => nsw_write_end_op(mut vm, a0, a1, a2)
         NSW_SETTLE_OK => { let _ = ns_next_tick(mut vm, a0, []); SLOT_UNDEF }
         NSW_SETTLE_ERR => { let _ = ns_next_tick(mut vm, a0, [a1]); SLOT_UNDEF }
-        NSW_DESTROY_ONE => {
-            let work = js_call(mut vm, a0, SLOT_UNDEF, [a1]) ?? return SLOT_UNDEF
-            nsw_on_end(mut vm, work, a1, a2)
-            SLOT_UNDEF
-        }
-        NSW_DESTROY_BOTH => {
-            let w1 = js_call(mut vm, a0, SLOT_UNDEF, [a2]) ?? return SLOT_UNDEF
-            let w2 = js_call(mut vm, a1, SLOT_UNDEF, [a2]) ?? return SLOT_UNDEF
-            let all = nsw_promise_all(mut vm, [w1, w2]) ?? return SLOT_UNDEF
-            nsw_on_end(mut vm, all, a2, bi_core_arg(args, 3))
-            SLOT_UNDEF
-        }
+        NSW_DESTROY_ONE => { let work = js_call(mut vm, a0, SLOT_UNDEF, [a1]) ?? return SLOT_UNDEF; nsw_on_end(mut vm, work, a1, a2); SLOT_UNDEF }
+        NSW_DESTROY_BOTH => nsw_destroy_both_op(mut vm, a0, a1, a2, bi_core_arg(args, 3))
         NSW_ON_END_CB => { let _ = ns_next_tick(mut vm, a0, [a1]); SLOT_UNDEF }
-        NSW_R2W_DATA => {
-            let ctrl = js_get(mut vm, a0, "controller") ?? return SLOT_UNDEF
-            let om = a2 == SLOT_TRUE
-            let chunk = bi_core_arg(args, 3)
-            let buf_ctor = js_kept(mut vm, "ns:Buffer")
-            let is_buf = !om && val_is_obj(chunk) && val_is_obj(buf_ctor) && (ops_instanceof(mut vm, chunk, buf_ctor) ?? false)
-            let out = if is_buf {
-                let u8_ctor = vm_global_prop(mut vm, js_key(mut vm, "Uint8Array")) ?? return SLOT_UNDEF
-                js_construct(mut vm, u8_ctor, [chunk]) ?? return SLOT_UNDEF
-            } else { chunk }
-            let _ = js_call_method(mut vm, ctrl, "enqueue", [out]) ?? return SLOT_UNDEF
-            let desired = js_get(mut vm, ctrl, "desiredSize") ?? return SLOT_UNDEF
-            if val_is_num(desired) && val_as_num(desired) <= 0.0 {
-                let _ = js_call_method(mut vm, a1, "pause", [])
-            }
-            SLOT_UNDEF
-        }
-        NSW_R2W_FINISH => {
-            let cleanup = js_get(mut vm, a0, "cleanup") ?? return SLOT_UNDEF
-            let _ = js_call(mut vm, cleanup, SLOT_UNDEF, [])
-            let _ = js_call_method(mut vm, a1, "on", [js_text(mut vm, "error"), js_kept(mut vm, "ns:nop")])
-            let ctrl = js_get(mut vm, a0, "controller") ?? return SLOT_UNDEF
-            let _ = js_set(mut vm, a0, "controller", SLOT_NULL)
-            if ops_truthy(vm, a2) {
-                let why = nsw_cause_abort(mut vm, a2)
-                let _ = js_call_method(mut vm, ctrl, "error", [why])
-            } else {
-                let _ = js_call_method(mut vm, ctrl, "close", [])
-            }
-            SLOT_UNDEF
-        }
+        NSW_R2W_DATA => nsw_r2w_data_op(mut vm, a0, a1, a2, bi_core_arg(args, 3))
+        NSW_R2W_FINISH => nsw_r2w_finish_op(mut vm, a0, a1, a2)
         NSW_R2W_START => { let _ = js_set(mut vm, a0, "controller", a1); SLOT_UNDEF }
         NSW_R2W_PULL => { let _ = js_call_method(mut vm, a0, "resume", []); SLOT_UNDEF }
         NSW_R2W_CANCEL => { ns_destroyer(mut vm, a0, a1); SLOT_UNDEF }
-        NSW_W2W_FINISH => {
-            let cleanup = js_get(mut vm, a0, "cleanup") ?? return SLOT_UNDEF
-            let _ = js_call(mut vm, cleanup, SLOT_UNDEF, [])
-            let _ = js_call_method(mut vm, a1, "on", [js_text(mut vm, "error"), js_kept(mut vm, "ns:nop")])
-            let ctrl = js_get(mut vm, a0, "controller") ?? return SLOT_UNDEF
-            let room = js_get(mut vm, a0, "room") ?? return SLOT_UNDEF
-            let ended = js_get(mut vm, a0, "ended") ?? return SLOT_UNDEF
-            if ops_truthy(vm, a2) {
-                let why = nsw_cause_abort(mut vm, a2)
-                if val_is_obj(room) { let _ = js_call_method(mut vm, room, "reject", [why]) }
-                if !val_is_null(ended) {
-                    let _ = js_call_method(mut vm, ended, "reject", [why])
-                    let _ = js_set(mut vm, a0, "ended", SLOT_NULL)
-                }
-                let _ = js_call_method(mut vm, ctrl, "error", [why])
-            } else if !val_is_null(ended) {
-                let _ = js_call_method(mut vm, ended, "resolve", [])
-                let _ = js_set(mut vm, a0, "ended", SLOT_NULL)
-            } else {
-                let err = ns_new_abort_error(mut vm, SLOT_UNDEF)
-                let _ = js_call_method(mut vm, ctrl, "error", [err])
-            }
-            let _ = js_set(mut vm, a0, "controller", SLOT_NULL)
-            SLOT_UNDEF
-        }
-        NSW_W2W_DRAIN => {
-            let room = js_get(mut vm, a0, "room") ?? return SLOT_UNDEF
-            if val_is_obj(room) { let _ = js_call_method(mut vm, room, "resolve", []) }
-            SLOT_UNDEF
-        }
+        NSW_W2W_FINISH => nsw_w2w_finish_op(mut vm, a0, a1, a2)
+        NSW_W2W_DRAIN => nsw_w2w_drain_op(mut vm, a0)
         NSW_W2W_START => { let _ = js_set(mut vm, a0, "controller", a1); SLOT_UNDEF }
-        NSW_W2W_WRITE => {
-            let ab_ctor = vm_global_prop(mut vm, js_key(mut vm, "ArrayBuffer")) ?? return SLOT_UNDEF
-            let is_ab = val_is_obj(a2) && val_is_obj(ab_ctor) && (ops_instanceof(mut vm, a2, ab_ctor) ?? false)
-            let chunk = if is_ab {
-                let u8_ctor = vm_global_prop(mut vm, js_key(mut vm, "Uint8Array")) ?? return SLOT_UNDEF
-                js_construct(mut vm, u8_ctor, [a2]) ?? return SLOT_UNDEF
-            } else { a2 }
-            let need = ops_truthy(vm, js_get(mut vm, a1, "writableNeedDrain") ?? return SLOT_UNDEF)
-            let ok = if need { false } else { ops_truthy(vm, js_call_method(mut vm, a1, "write", [chunk]) ?? return SLOT_UNDEF) }
-            if !ok {
-                let (obj, p, _, _) = nsw_with_resolvers(mut vm) ?? return SLOT_UNDEF
-                let _ = js_set(mut vm, a0, "room", obj)
-                let clear = js_closure(mut vm, "", nsw_data(NSW_W2W_CLEAR_ROOM, 0), [a0], 0u8)
-                return js_call_method(mut vm, p, "finally", [clear]) ?? SLOT_UNDEF
-            }
-            SLOT_UNDEF
-        }
+        NSW_W2W_WRITE => nsw_w2w_write_op(mut vm, a0, a1, a2)
         NSW_W2W_CLEAR_ROOM => { let _ = js_set(mut vm, a0, "room", SLOT_NULL); SLOT_UNDEF }
         NSW_W2W_ABORT => { ns_destroyer(mut vm, a0, a1); SLOT_UNDEF }
-        NSW_W2W_CLOSE => {
-            let ended = js_get(mut vm, a0, "ended") ?? return SLOT_UNDEF
-            if val_is_null(ended) && ns_is_writable(mut vm, a1) != SLOT_TRUE { return nsw_promise_resolve(mut vm) }
-            let (obj, p, _, _) = nsw_with_resolvers(mut vm) ?? return SLOT_UNDEF
-            let _ = js_set(mut vm, a0, "ended", obj)
-            let _ = js_call_method(mut vm, a1, "end", [])
-            p
-        }
+        NSW_W2W_CLOSE => nsw_w2w_close_op(mut vm, a0, a1)
         _ => SLOT_UNDEF
     }
 }

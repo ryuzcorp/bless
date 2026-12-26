@@ -119,90 +119,67 @@ priv fn intl_make_number_class(mut vm: Vm) -> Slot {
     ctor
 }
 
-priv fn intl_number_make(mut vm: Vm, locales: Slot, options: Slot, is_new: bool) -> Option<Slot> needs { Js } {
-    let own = intl_as_options(mut vm, options) ?? return .None
-    let res = intl_resolve_locale(mut vm, locales, ["nu"]) ?? return .None
-    let _ = intl_option_req(mut vm, own, "localeMatcher", ["lookup", "best fit"], "best fit") ?? return .None
-    let data = intl_kept(mut vm, res.name, "number") ?? return .None
-    let usual = intl_prop_str(mut vm, data, "numbering", "latn")
-    let asked = intl_type_option(mut vm, own, "numberingSystem") ?? return .None
-    let kw_nu = intl_resolved_kw(res, "nu")
-    let picked = ""
-    let used_nu = ""
-    if asked is .Some(a) && intl_is_numbering(a) {
-        picked = a.clone()
-    } else if kw_nu is .Some(k) && intl_is_numbering(k) {
-        picked = k.clone()
-        used_nu = k.clone()
+priv fn intl_num_grouping(mut vm: Vm, own: Slot, notation: str) -> Option<Slot> needs { Js } {
+    let grp_raw = js_get(mut vm, own, "useGrouping")?
+    if val_is_undef(grp_raw) { return .Some(js_text(mut vm, if notation == "compact" { "min2" } else { "auto" })) }
+    if grp_raw == SLOT_TRUE { return .Some(js_text(mut vm, "always")) }
+    if val_is_str(grp_raw) {
+        let gs = intl_slot_str(vm, grp_raw)
+        if gs == "true" || gs == "false" { return .Some(js_text(mut vm, if notation == "compact" { "min2" } else { "auto" })) }
+        return .Some(js_text(mut vm, intl_option_req(mut vm, own, "useGrouping", ["min2", "auto", "always"], "auto")?))
     }
-    let numbering = if picked.is_empty() { usual.clone() } else { picked }
-    let sym_loc = intl_num_symbols_of(res.name, usual, numbering)
-    let symbols = if sym_loc == res.name { data } else { intl_kept(mut vm, sym_loc, "number") ?? return .None }
-    let locale = if used_nu.is_empty() { res.name.clone() } else { intl_with_keywords(res.name, ["nu"], [used_nu]) }
+    if !ops_truthy(vm, grp_raw) { return .Some(SLOT_FALSE) }
+    .Some(js_text(mut vm, intl_option_req(mut vm, own, "useGrouping", ["min2", "auto", "always"], "auto")?))
+}
 
-    let style = intl_option_req(mut vm, own, "style", INTL_NF_STYLES, "decimal") ?? return .None
-    let curr_opt = intl_option_opt(mut vm, own, "currency", []) ?? return .None
-    if curr_opt is .Some(c) {
-        if c.len() != 3 || !intl_is_all_alpha(c) {
-            vm_throw_range(mut vm, "Invalid currency code : ${c}")
-            return .None
-        }
-    }
-    if style == "currency" && curr_opt is .None {
-        vm_throw_type(mut vm, "Currency code is required with currency style.")
+priv fn intl_num_style_opts(mut vm: Vm, own: Slot) -> Option<(str, str, str, bool, str, str)> needs { Js } {
+    let style = intl_option_req(mut vm, own, "style", INTL_NF_STYLES, "decimal")?
+    let curr_opt = intl_option_opt(mut vm, own, "currency", [])?
+    if curr_opt is .Some(c) && (c.len() != 3 || !intl_is_all_alpha(c)) {
+        vm_throw_range(mut vm, "Invalid currency code : ${c}")
         return .None
     }
-    let curr_display = intl_option_req(mut vm, own, "currencyDisplay", ["code", "symbol", "narrowSymbol", "name"], "symbol") ?? return .None
-    let accounting = (intl_option_req(mut vm, own, "currencySign", ["standard", "accounting"], "standard") ?? return .None) == "accounting"
-    let unit_opt = intl_option_opt(mut vm, own, "unit", []) ?? return .None
-    if unit_opt is .Some(u) {
-        let valid = intl_is_valid_unit(mut vm, u) ?? return .None
-        if !valid {
-            vm_throw_range(mut vm, "Invalid unit argument for Intl.NumberFormat() '${u}'")
-            return .None
-        }
-    }
-    if style == "unit" && unit_opt is .None {
-        vm_throw_type(mut vm, "Unit is required with unit style.")
+    if style == "currency" && curr_opt is .None { vm_throw_type(mut vm, "Currency code is required with currency style."); return .None }
+    let curr_display = intl_option_req(mut vm, own, "currencyDisplay", ["code", "symbol", "narrowSymbol", "name"], "symbol")?
+    let accounting = (intl_option_req(mut vm, own, "currencySign", ["standard", "accounting"], "standard")?) == "accounting"
+    let unit_opt = intl_option_opt(mut vm, own, "unit", [])?
+    if unit_opt is .Some(u) && !intl_is_valid_unit(mut vm, u)? {
+        vm_throw_range(mut vm, "Invalid unit argument for Intl.NumberFormat() '${u}'")
         return .None
     }
-    let unit_display = intl_option_req(mut vm, own, "unitDisplay", INTL_NF_WIDTHS, "short") ?? return .None
+    if style == "unit" && unit_opt is .None { vm_throw_type(mut vm, "Unit is required with unit style."); return .None }
+    let unit_display = intl_option_req(mut vm, own, "unitDisplay", INTL_NF_WIDTHS, "short")?
     let currency = if style == "currency" { intl_to_upper(curr_opt ?? "") } else { "" }
     let unit = if style == "unit" { unit_opt ?? "" } else { "" }
+    .Some((style, currency, curr_display, accounting, unit, unit_display))
+}
 
-    let notation = intl_option_req(mut vm, own, "notation", INTL_NF_NOTATIONS, "standard") ?? return .None
-    let least: i64 = 0
-    let most: i64 = if style == "percent" { 0 } else { 3 }
+priv fn intl_number_make(mut vm: Vm, locales: Slot, options: Slot, is_new: bool) -> Option<Slot> needs { Js } {
+    let own = intl_as_options(mut vm, options)?
+    let res = intl_resolve_locale(mut vm, locales, ["nu"])?
+    let _ = intl_option_req(mut vm, own, "localeMatcher", ["lookup", "best fit"], "best fit")?
+    let data = intl_kept(mut vm, res.name, "number")?
+    let usual = intl_prop_str(mut vm, data, "numbering", "latn")
+    let (asked, kw_nu) = (intl_type_option(mut vm, own, "numberingSystem")?, intl_resolved_kw(res, "nu"))
+    let (picked, used_nu) = if asked is .Some(a) && intl_is_numbering(a) { (a, "") }
+        else if kw_nu is .Some(k) && intl_is_numbering(k) { (k.clone(), k) }
+        else { ("", "") }
+    let numbering = if picked.is_empty() { usual.clone() } else { picked }
+    let sym_loc = intl_num_symbols_of(res.name, usual, numbering)
+    let symbols = if sym_loc == res.name { data } else { intl_kept(mut vm, sym_loc, "number")? }
+    let locale = if used_nu.is_empty() { res.name.clone() } else { intl_with_keywords(res.name, ["nu"], [used_nu]) }
+    let (style, currency, curr_display, accounting, unit, unit_display) = intl_num_style_opts(mut vm, own)?
+    let notation = intl_option_req(mut vm, own, "notation", INTL_NF_NOTATIONS, "standard")?
+    let (least, most) = (0i64, if style == "percent" { 0i64 } else { 3i64 })
     if style == "currency" && notation == "standard" {
-        let dmap = intl_kept(mut vm, "=root", "digits") ?? return .None
+        let dmap = intl_kept(mut vm, "=root", "digits")?
         let dv: i64 = if js_own(mut vm, dmap, currency) is .Some(s) { val_as_num_f64(s).to_i64() } else { 2 }
         least = dv; most = dv
     }
-    let digits = intl_digits_parse(mut vm, own, least, most, notation == "compact") ?? return .None
-    let dig_slot = intl_digits_to_record(mut vm, digits) ?? return .None
-    let compact_long = (intl_option_req(mut vm, own, "compactDisplay", ["short", "long"], "short") ?? return .None) == "long"
-
-    let grp_raw = js_get(mut vm, own, "useGrouping") ?? return .None
-    let grouping: Slot = if val_is_undef(grp_raw) {
-        js_text(mut vm, if notation == "compact" { "min2" } else { "auto" })
-    } else if grp_raw == SLOT_TRUE {
-        js_text(mut vm, "always")
-    } else if val_is_str(grp_raw) {
-        let gs = intl_slot_str(vm, grp_raw)
-        if gs == "true" || gs == "false" {
-            js_text(mut vm, if notation == "compact" { "min2" } else { "auto" })
-        } else {
-            let g = intl_option_req(mut vm, own, "useGrouping", ["min2", "auto", "always"], "auto") ?? return .None
-            js_text(mut vm, g)
-        }
-    } else if !ops_truthy(vm, grp_raw) {
-        SLOT_FALSE
-    } else {
-        let g = intl_option_req(mut vm, own, "useGrouping", ["min2", "auto", "always"], "auto") ?? return .None
-        js_text(mut vm, g)
-    }
-    let sign = intl_option_req(mut vm, own, "signDisplay", INTL_NF_SIGNS, "auto") ?? return .None
-
+    let dig_slot = intl_digits_to_record(mut vm, intl_digits_parse(mut vm, own, least, most, notation == "compact")?)?
+    let compact_long = (intl_option_req(mut vm, own, "compactDisplay", ["short", "long"], "short")?) == "long"
+    let grouping = intl_num_grouping(mut vm, own, notation)?
+    let sign = intl_option_req(mut vm, own, "signDisplay", INTL_NF_SIGNS, "auto")?
     js_new(mut vm, CLASS_INTL_NUMBER_FORMAT, is_new, [
         js_text(mut vm, locale), js_text(mut vm, res.name), data, symbols, js_text(mut vm, numbering),
         js_text(mut vm, style), js_text(mut vm, currency), js_text(mut vm, curr_display), val_bool(accounting),
@@ -300,66 +277,7 @@ priv fn intl_num_attempt(vm: Vm, value: IntlDecimal, digits: IntlDigits, notatio
     IntlScaled { value: r, shown: sh, exponent: exp, texts }
 }
 
-priv fn intl_num_emit(mut vm: Vm, at: u64, given: IntlDecimal, about: str, collect: bool) -> Option<NumSink> needs { Js } {
-    let data = js_field(mut vm, at, NF_DATA)
-    let symbols = js_field(mut vm, at, NF_SYMBOLS)
-    let style = intl_slot_str(vm, js_field(mut vm, at, NF_STYLE))
-    let notation = intl_slot_str(vm, js_field(mut vm, at, NF_NOTATION))
-    let numbering = intl_slot_str(vm, js_field(mut vm, at, NF_NUMBERING))
-    let sign_disp = intl_slot_str(vm, js_field(mut vm, at, NF_SIGN))
-    let name = intl_slot_str(vm, js_field(mut vm, at, NF_NAME))
-    let digits = intl_digits_from_slot(mut vm, js_field(mut vm, at, NF_DIGITS))
-    let percent = style == "percent"
-    let value = if percent && !given.digits.is_empty() {
-        IntlDecimal { negative: given.negative, digits: given.digits.clone(), scale: given.scale - 2, special: given.special }
-    } else { given }
-    let scaled = if value.special == DEC_NORMAL {
-        intl_num_scaled(mut vm, at, value, digits) ?? return .None
-    } else {
-        IntlScaled { value: value.clone(), shown: IntlShown { whole: "", decimals: "" }, exponent: 0, texts: SLOT_UNDEF }
-    }
-    let zero = value.special == DEC_NAN || (value.special == DEC_NORMAL && scaled.value.digits.is_empty())
-    let neg = value.negative
-    let hide_sign = sign_disp == "never" || (sign_disp == "auto" && !neg) || (sign_disp == "exceptZero" && zero)
-        || (sign_disp == "negative" && (!neg || zero)) || (value.special == DEC_NAN && sign_disp != "always")
-    let sign = if hide_sign { "" } else { intl_prop_str(mut vm, symbols, if neg { "minus" } else { "plus" }, if neg { "-" } else { "+" }) }
-    let mark = intl_prop_str(mut vm, symbols, "mark", "")
-    let s = intl_sink_new(collect)
-    let cat = if value.special != DEC_NORMAL { "other" } else { intl_cardinal(name, scaled.shown.whole, scaled.shown.decimals, if notation == "compact" { scaled.exponent } else { 0 }) }
-
-    if style == "decimal" {
-        intl_num_emit_signed(mut s, mut vm, at, value, scaled, sign, neg, about, mark, name, numbering, notation, symbols)
-        return .Some(s)
-    }
-    if style == "unit" || (percent && notation == "compact") {
-        let texts = intl_num_unit_texts(mut vm, at) ?? return .None
-        let text = intl_per_plural(mut vm, texts, cat)
-        let hash = intl_find_byte(text, '#')
-        if hash < 0 {
-            intl_num_affix(mut s, mut vm, text, "unit")
-        } else {
-            intl_num_affix(mut s, mut vm, text[0..hash.to_u64()], "unit")
-            intl_num_emit_signed(mut s, mut vm, at, value, scaled, sign, neg, about, mark, name, numbering, notation, symbols)
-            intl_num_affix(mut s, mut vm, text[hash.to_u64() + 1..text.len()], "unit")
-        }
-        return .Some(s)
-    }
-    let pct_sym = intl_prop_str(mut vm, data, "percent", "%")
-    let pair: Slot = SLOT_UNDEF
-    let label = ""
-    if percent {
-        pair = js_own(mut vm, data, "percentage") ?? SLOT_UNDEF
-        label = pct_sym.clone()
-    } else {
-        let (mpair, mlabel) = intl_num_money(mut vm, at, cat, value.special == DEC_NORMAL) ?? return .None
-        pair = mpair
-        label = mlabel
-    }
-    let p0 = intl_slot_str(vm, intl_arr_at(vm, pair, 0))
-    let p1 = intl_slot_str(vm, intl_arr_at(vm, pair, 1))
-    let pattern = if sign.is_empty() && about.is_empty() { p0 }
-        else if neg || intl_find_byte(p1, '-') >= 0 { p1 }
-        else { "${mark}-${p0}" }
+priv fn intl_num_emit_pattern(mut s: NumSink, mut vm: Vm, at: u64, value: IntlDecimal, scaled: IntlScaled, sign: str, neg: bool, about: str, mark: str, name: str, numbering: str, notation: str, symbols: Slot, pattern: str, label: str, percent: bool, pct_sym: str) {
     let lit = std.bytes.Bytes.new()
     let pos: u64 = 0
     while pos < pattern.len() {
@@ -378,12 +296,47 @@ priv fn intl_num_emit(mut vm: Vm, at: u64, given: IntlDecimal, about: str, colle
         } else if percent && ch == pct_sym {
             if lit.len() > 0 { intl_sink_push(mut s, mut vm, "literal", std.text.from_utf8_lossy(lit.view_of())); lit.clear() }
             intl_sink_push(mut s, mut vm, "percentSign", ch)
-        } else {
-            lit.push_str(ch)
-        }
+        } else { lit.push_str(ch) }
         pos = next
     }
     if lit.len() > 0 { intl_sink_push(mut s, mut vm, "literal", std.text.from_utf8_lossy(lit.view_of())) }
+}
+
+priv fn intl_num_emit(mut vm: Vm, at: u64, given: IntlDecimal, about: str, collect: bool) -> Option<NumSink> needs { Js } {
+    let (data, symbols) = (js_field(mut vm, at, NF_DATA), js_field(mut vm, at, NF_SYMBOLS))
+    let (style, notation) = (intl_slot_str(vm, js_field(mut vm, at, NF_STYLE)), intl_slot_str(vm, js_field(mut vm, at, NF_NOTATION)))
+    let (numbering, sign_disp) = (intl_slot_str(vm, js_field(mut vm, at, NF_NUMBERING)), intl_slot_str(vm, js_field(mut vm, at, NF_SIGN)))
+    let name = intl_slot_str(vm, js_field(mut vm, at, NF_NAME))
+    let digits = intl_digits_from_slot(mut vm, js_field(mut vm, at, NF_DIGITS))
+    let percent = style == "percent"
+    let value = if percent && !given.digits.is_empty() { IntlDecimal { negative: given.negative, digits: given.digits.clone(), scale: given.scale - 2, special: given.special } } else { given }
+    let scaled = if value.special == DEC_NORMAL { intl_num_scaled(mut vm, at, value, digits)? } else { IntlScaled { value: value.clone(), shown: IntlShown { whole: "", decimals: "" }, exponent: 0, texts: SLOT_UNDEF } }
+    let zero = value.special == DEC_NAN || (value.special == DEC_NORMAL && scaled.value.digits.is_empty())
+    let neg = value.negative
+    let hide_sign = sign_disp == "never" || (sign_disp == "auto" && !neg) || (sign_disp == "exceptZero" && zero) || (sign_disp == "negative" && (!neg || zero)) || (value.special == DEC_NAN && sign_disp != "always")
+    let sign = if hide_sign { "" } else { intl_prop_str(mut vm, symbols, if neg { "minus" } else { "plus" }, if neg { "-" } else { "+" }) }
+    let mark = intl_prop_str(mut vm, symbols, "mark", "")
+    let s = intl_sink_new(collect)
+    let cat = if value.special != DEC_NORMAL { "other" } else { intl_cardinal(name, scaled.shown.whole, scaled.shown.decimals, if notation == "compact" { scaled.exponent } else { 0 }) }
+    if style == "decimal" {
+        intl_num_emit_signed(mut s, mut vm, at, value, scaled, sign, neg, about, mark, name, numbering, notation, symbols)
+        return .Some(s)
+    }
+    if style == "unit" || (percent && notation == "compact") {
+        let text = intl_per_plural(mut vm, intl_num_unit_texts(mut vm, at)?, cat)
+        let hash = intl_find_byte(text, '#')
+        if hash < 0 { intl_num_affix(mut s, mut vm, text, "unit") } else {
+            intl_num_affix(mut s, mut vm, text[0..hash.to_u64()], "unit")
+            intl_num_emit_signed(mut s, mut vm, at, value, scaled, sign, neg, about, mark, name, numbering, notation, symbols)
+            intl_num_affix(mut s, mut vm, text[hash.to_u64() + 1..text.len()], "unit")
+        }
+        return .Some(s)
+    }
+    let pct_sym = intl_prop_str(mut vm, data, "percent", "%")
+    let (pair, label) = if percent { (js_own(mut vm, data, "percentage") ?? SLOT_UNDEF, pct_sym.clone()) } else { intl_num_money(mut vm, at, cat, value.special == DEC_NORMAL)? }
+    let (p0, p1) = (intl_slot_str(vm, intl_arr_at(vm, pair, 0)), intl_slot_str(vm, intl_arr_at(vm, pair, 1)))
+    let pattern = if sign.is_empty() && about.is_empty() { p0 } else if neg || intl_find_byte(p1, '-') >= 0 { p1 } else { "${mark}-${p0}" }
+    intl_num_emit_pattern(mut s, mut vm, at, value, scaled, sign, neg, about, mark, name, numbering, notation, symbols, pattern, label, percent, pct_sym)
     .Some(s)
 }
 

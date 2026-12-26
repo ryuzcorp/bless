@@ -75,15 +75,9 @@ priv fn cjs_get_url(mut vm: Vm, module: Slot) -> Option<str> {
     }
 }
 
-priv fn cjs_require_conditions(mut vm: Vm) -> Slot {
-    let items: Vec<Slot> = [js_text(mut vm, "node"), js_text(mut vm, "require"), js_text(mut vm, "module-sync"), js_text(mut vm, "node-addons")]
-    let user = js_kept(mut vm, "loader user_conditions")
-    if val_is_obj(user) && vm_obj_kind(vm, val_as_id(user)) == KIND_ARRAY {
-        let at = vm.heap.objs[val_as_id(user)].payload
-        for i in 0..vm.heap.arrays[at].len() { items.push(vm.heap.arrays[at][i]) }
-    }
-    js_array(mut vm, items)
-}
+priv const CJS_RESOLVE_MAIN: i64 = 1
+
+priv fn cjs_require_conditions(mut vm: Vm) -> Slot { ldr_conditions_with(mut vm, "require") }
 
 priv fn cjs_init_module_class(mut vm: Vm) -> Slot needs { Js } {
     let kept = js_kept(mut vm, "loader Module")
@@ -242,6 +236,45 @@ priv fn cjs_find_path(mut vm: Vm, request: str, paths: Slot) -> Option<Slot> nee
     .Some(SLOT_FALSE)
 }
 
+priv fn cjs_resolve_froms(mut vm: Vm, parent: Slot, options: Slot, cwd: str) -> Option<Vec<str>> needs { Js } {
+    let froms: Vec<str> = []
+    if val_is_obj(options) {
+        let p = js_get(mut vm, options, "paths")?
+        if !val_is_nullish(p) {
+            let list = js_list(mut vm, p)?
+            for item in list { froms.push("${js_to_text(mut vm, item)?}/_") }
+            return .Some(froms)
+        }
+    }
+    let f = "${cwd}/_"
+    if !val_is_nullish(parent) {
+        let fname = js_get(mut vm, parent, "filename")?
+        if !val_is_nullish(fname) { f = js_to_text(mut vm, fname)? }
+        else {
+            let id = js_get(mut vm, parent, "id")?
+            if !val_is_nullish(id) { f = js_to_text(mut vm, id)? }
+        }
+    }
+    froms.push(f)
+    .Some(froms)
+}
+
+priv fn cjs_try_global_paths(mut vm: Vm, request: str, conds: Slot, exts: Slot) -> Option<Option<Slot>> needs { Js } {
+    let ctor = cjs_module_ctor(mut vm)
+    let globals = js_get(mut vm, ctor, "globalPaths")?
+    if !val_is_obj(globals) { return .Some(.None) }
+    let list = js_list(mut vm, globals)?
+    for item in list {
+        let dir = js_to_text(mut vm, item)?
+        if ldr_ask_module(mut vm, "resolve", [js_text(mut vm, "${dir}/${request}"), js_text(mut vm, "${dir}/_"), SLOT_FALSE, conds, exts]) is .Some(ans) {
+            return .Some(.Some(ans))
+        }
+        let _ = js_catch(mut vm)
+        if vm.has_fatal { return .None }
+    }
+    .Some(.None)
+}
+
 priv fn cjs_resolve_filename(mut vm: Vm, request: str, parent: Slot, options: Slot) -> Option<Slot> needs { Js } {
     match ldr_builtin_of(mut vm, request) {
         .Some(.Some(_)) => return .Some(js_text(mut vm, request)),
@@ -255,31 +288,7 @@ priv fn cjs_resolve_filename(mut vm: Vm, request: str, parent: Slot, options: Sl
         let c = js_get(mut vm, options, "conditions")?
         if !val_is_nullish(c) { conds = c }
     }
-    let froms: Vec<str> = []
-    let has_opt_paths = false
-    if val_is_obj(options) {
-        let p = js_get(mut vm, options, "paths")?
-        if !val_is_nullish(p) {
-            has_opt_paths = true
-            let list = js_list(mut vm, p)?
-            for item in list {
-                let t = js_to_text(mut vm, item)?
-                froms.push("${t}/_")
-            }
-        }
-    }
-    if !has_opt_paths {
-        let f = "${cwd}/_"
-        if !val_is_nullish(parent) {
-            let fname = js_get(mut vm, parent, "filename")?
-            if !val_is_nullish(fname) { f = js_to_text(mut vm, fname)? }
-            else {
-                let id = js_get(mut vm, parent, "id")?
-                if !val_is_nullish(id) { f = js_to_text(mut vm, id)? }
-            }
-        }
-        froms.push(f)
-    }
+    let froms = cjs_resolve_froms(mut vm, parent, options, cwd)?
     let req_path = ldr_to_path(mut vm, request)?
     let first_err: Option<Slot> = .None
     for from in froms {
@@ -292,24 +301,9 @@ priv fn cjs_resolve_filename(mut vm: Vm, request: str, parent: Slot, options: Sl
         if first_err is .None { first_err = err }
     }
     if cjs_is_bare_spec(request) {
-        let ctor = cjs_module_ctor(mut vm)
-        let globals = js_get(mut vm, ctor, "globalPaths")?
-        if val_is_obj(globals) {
-            let list = js_list(mut vm, globals)?
-            for item in list {
-                let dir = js_to_text(mut vm, item)?
-                if ldr_ask_module(mut vm, "resolve", [js_text(mut vm, "${dir}/${request}"), js_text(mut vm, "${dir}/_"), SLOT_FALSE, conds, exts]) is .Some(ans) {
-                    return .Some(ans)
-                }
-                let _ = js_catch(mut vm)
-                if vm.has_fatal { return .None }
-            }
-        }
+        if cjs_try_global_paths(mut vm, request, conds, exts)? is .Some(ans) { return .Some(ans) }
     }
-    if first_err is .Some(e) {
-        vm.exception = e
-        vm.has_exception = true
-    }
+    if first_err is .Some(e) { vm.exception = e; vm.has_exception = true }
     .None
 }
 
@@ -724,186 +718,171 @@ priv fn cjs_common_late(mut vm: Vm, state: Slot, record: Slot, name_slot: Slot, 
     .Some(pair)
 }
 
+priv fn cjs_preload_op(mut vm: Vm, reqs: Slot) -> Slot needs { Js } {
+    let cwd = ldr_cwd(mut vm) ?? return SLOT_UNDEF
+    let from = cjs_new_instance(mut vm, SLOT_UNDEF, "${cwd}/_", SLOT_NULL, false) ?? return SLOT_UNDEF
+    let _ = js_set(mut vm, from, "filename", js_text(mut vm, "${cwd}/_"))
+    if !val_is_undef(reqs) {
+        let list = js_list(mut vm, reqs) ?? return SLOT_UNDEF
+        for name in list { let _ = js_call_method(mut vm, from, "require", [name]) ?? return SLOT_UNDEF }
+    }
+    SLOT_UNDEF
+}
+
+priv fn cjs_req_resolve_paths_op(mut vm: Vm, first: Slot) -> Slot needs { Js } {
+    let module = js_fn_state(mut vm)
+    let req = js_to_text(mut vm, first) ?? return SLOT_UNDEF
+    let stripped = if req.starts_with("node:") { req[5..req.len()].clone() } else { req.clone() }
+    if ldr_is_builtin_name(stripped) { return SLOT_NULL }
+    if cjs_is_relative_req(req) {
+        let p = js_get(mut vm, module, "path") ?? return SLOT_UNDEF
+        return js_array(mut vm, [p])
+    }
+    js_get(mut vm, module, "paths") ?? SLOT_UNDEF
+}
+
+priv fn cjs_load_file_op(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let file = js_to_text(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
+    let url = bi_core_arg(args, 3)
+    let u: Option<str> = if val_is_str(url) { .Some(str_get_utf8(vm.strs, val_as_id(url))) } else { .None }
+    cjs_load_file(mut vm, file, bi_core_arg(args, 1), ops_truthy(vm, bi_core_arg(args, 2)), u) ?? SLOT_UNDEF
+}
+
+priv fn cjs_load_code_last_op(mut vm: Vm, first: Slot, ctx: Slot) -> Slot needs { Js } {
+    let url = js_to_text(mut vm, first) ?? return SLOT_UNDEF
+    if !url.starts_with("file:") { let _ = ldr_wrong_scheme(mut vm, url); return SLOT_UNDEF }
+    let file = ldr_to_path(mut vm, ldr_strip_query(url)) ?? return SLOT_UNDEF
+    let src = ldr_read_file(mut vm, file) ?? return SLOT_UNDEF
+    let fmt = js_get(mut vm, ctx, "format") ?? return SLOT_UNDEF
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "format", fmt)
+    lib_put(mut vm, out, "source", js_text(mut vm, src))
+    val_obj(out)
+}
+
+priv fn cjs_resolve_last_op(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let parent = bi_core_arg(args, 0)
+    let is_main = detail == CJS_RESOLVE_MAIN
+    let specifier = js_to_text(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF
+    let ctx = bi_core_arg(args, 2)
+    match ldr_builtin_of(mut vm, specifier) {
+        .Some(.Some(name)) => {
+            let out = js_object(mut vm)
+            lib_put(mut vm, out, "url", js_text(mut vm, "node:${name}"))
+            lib_put(mut vm, out, "format", js_text(mut vm, "builtin"))
+            return val_obj(out)
+        }
+        .Some(.None) => (),
+        .None => return SLOT_UNDEF,
+    }
+    let from = parent
+    let parent_url = js_get(mut vm, ctx, "parentURL") ?? return SLOT_UNDEF
+    let conds = js_get(mut vm, ctx, "conditions") ?? return SLOT_UNDEF
+    if val_is_str(parent_url) && !val_is_nullish(parent) {
+        let pfname = js_get(mut vm, parent, "filename") ?? return SLOT_UNDEF
+        if val_is_str(pfname) {
+            let purl = cjs_url_of(mut vm, lib_text(vm, pfname)) ?? return SLOT_UNDEF
+            let given_url = str_get_utf8(vm.strs, val_as_id(parent_url))
+            if given_url != purl {
+                from = cjs_make_module_for(mut vm, ldr_to_path(mut vm, given_url) ?? return SLOT_UNDEF) ?? return SLOT_UNDEF
+            }
+        }
+    }
+    let opts = js_object(mut vm)
+    lib_put(mut vm, opts, "conditions", conds)
+    let ctor = cjs_module_ctor(mut vm)
+    let file_s = js_call_method(mut vm, ctor, "_resolveFilename", [js_text(mut vm, specifier), from, val_bool(is_main), val_obj(opts)]) ?? return SLOT_UNDEF
+    let file = js_to_text(mut vm, file_s) ?? return SLOT_UNDEF
+    let url = cjs_url_of(mut vm, file) ?? return SLOT_UNDEF
+    let fmt = if ldr_scheme(file) != "" { SLOT_UNDEF } else { ldr_named_format(mut vm, file) ?? return SLOT_UNDEF }
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "url", js_text(mut vm, url))
+    lib_put(mut vm, out, "format", fmt)
+    val_obj(out)
+}
+
+priv fn cjs_guess_exports_op(mut vm: Vm, first: Slot, path_s: Slot) -> Slot needs { Js } {
+    let code = js_to_text(mut vm, first) ?? return SLOT_UNDEF
+    let path = js_to_text(mut vm, path_s) ?? return SLOT_UNDEF
+    let slots: Vec<Slot> = []
+    for n in cjs_guess_exports(mut vm, code, path) { slots.push(js_text(mut vm, n)) }
+    js_array(mut vm, slots)
+}
+
+priv fn cjs_common_module_op(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let path = js_to_text(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
+    let code = js_to_text(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF
+    let u_arg = bi_core_arg(args, 2)
+    let u: Option<str> = if val_is_str(u_arg) { .Some(str_get_utf8(vm.strs, val_as_id(u_arg))) } else { .None }
+    cjs_common_module(mut vm, path, code, u) ?? SLOT_UNDEF
+}
+
+priv fn mod_is_builtin_op(vm: Vm, first: Slot) -> Slot {
+    let name = lib_text(vm, first)
+    let stripped = if name.starts_with("node:") { name[5..name.len()].clone() } else { name }
+    val_bool(ldr_is_builtin_name(stripped))
+}
+
+priv fn mod_wrap_op(mut vm: Vm, first: Slot) -> Slot needs { Js } {
+    let code = js_to_text(mut vm, first) ?? return SLOT_UNDEF
+    js_text(mut vm, "(function (exports, require, module, __filename, __dirname) { ${code}\n});")
+}
+
+priv fn mod_enable_cache_op(mut vm: Vm) -> Slot {
+    let obj = js_object(mut vm)
+    lib_put(mut vm, obj, "status", val_int(3))
+    val_obj(obj)
+}
+
+priv fn cjs_new_op(mut vm: Vm, this_val: Slot, first: Slot, parent: Slot, is_new: bool) -> Slot needs { Js } {
+    let id = if val_is_undef(first) { "" } else { js_to_text(mut vm, first) ?? return SLOT_UNDEF }
+    cjs_new_instance(mut vm, this_val, id, parent, is_new) ?? SLOT_UNDEF
+}
+
+priv fn cjs_req_resolve_op(mut vm: Vm, first: Slot, opts: Slot) -> Slot needs { Js } {
+    let module = js_fn_state(mut vm)
+    let ctor = cjs_module_ctor(mut vm)
+    js_call_method(mut vm, ctor, "_resolveFilename", [first, module, SLOT_FALSE, opts]) ?? SLOT_UNDEF
+}
+
 priv fn lib_loader_common(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
     let first = bi_core_arg(args, 0)
     match op {
-        CJS_NEW => {
-            let id = if val_is_undef(first) { "" } else { js_to_text(mut vm, first) ?? return SLOT_UNDEF }
-            cjs_new_instance(mut vm, this_val, id, bi_core_arg(args, 1), is_new) ?? SLOT_UNDEF
-        }
-        CJS_NODE_MODULE_PATHS => {
-            let from = js_to_text(mut vm, first) ?? return SLOT_UNDEF
-            cjs_node_module_paths(mut vm, from)
-        }
+        CJS_NEW => cjs_new_op(mut vm, this_val, first, bi_core_arg(args, 1), is_new)
+        CJS_NODE_MODULE_PATHS => cjs_node_module_paths(mut vm, js_to_text(mut vm, first) ?? return SLOT_UNDEF)
         CJS_INIT_PATHS => SLOT_UNDEF
         CJS_STAT => cjs_stat(mut vm, first)
-        CJS_RESOLVE_LOOKUP_PATHS => {
-            let req = js_to_text(mut vm, first) ?? return SLOT_UNDEF
-            cjs_resolve_lookup_paths(mut vm, req, bi_core_arg(args, 1)) ?? SLOT_UNDEF
-        }
-        CJS_FIND_PATH => {
-            let req = js_to_text(mut vm, first) ?? return SLOT_UNDEF
-            cjs_find_path(mut vm, req, bi_core_arg(args, 1)) ?? SLOT_UNDEF
-        }
-        CJS_PRELOAD => {
-            let reqs = bi_core_arg(args, 0)
-            let cwd = ldr_cwd(mut vm) ?? return SLOT_UNDEF
-            let from = cjs_new_instance(mut vm, SLOT_UNDEF, "${cwd}/_", SLOT_NULL, false) ?? return SLOT_UNDEF
-            let _ = js_set(mut vm, from, "filename", js_text(mut vm, "${cwd}/_"))
-            if !val_is_undef(reqs) {
-                let list = js_list(mut vm, reqs) ?? return SLOT_UNDEF
-                for name in list { let _ = js_call_method(mut vm, from, "require", [name]) ?? return SLOT_UNDEF }
-            }
-            SLOT_UNDEF
-        }
-        CJS_RESOLVE_FILENAME => {
-            let req = js_to_text(mut vm, first) ?? return SLOT_UNDEF
-            cjs_resolve_filename(mut vm, req, bi_core_arg(args, 1), bi_core_arg(args, 3)) ?? SLOT_UNDEF
-        }
-        CJS_LOAD => {
-            let req = js_to_text(mut vm, first) ?? return SLOT_UNDEF
-            cjs_load(mut vm, req, bi_core_arg(args, 1), ops_truthy(vm, bi_core_arg(args, 2))) ?? SLOT_UNDEF
-        }
+        CJS_RESOLVE_LOOKUP_PATHS => cjs_resolve_lookup_paths(mut vm, js_to_text(mut vm, first) ?? return SLOT_UNDEF, bi_core_arg(args, 1)) ?? SLOT_UNDEF
+        CJS_FIND_PATH => cjs_find_path(mut vm, js_to_text(mut vm, first) ?? return SLOT_UNDEF, bi_core_arg(args, 1)) ?? SLOT_UNDEF
+        CJS_PRELOAD => cjs_preload_op(mut vm, first)
+        CJS_RESOLVE_FILENAME => cjs_resolve_filename(mut vm, js_to_text(mut vm, first) ?? return SLOT_UNDEF, bi_core_arg(args, 1), bi_core_arg(args, 3)) ?? SLOT_UNDEF
+        CJS_LOAD => cjs_load(mut vm, js_to_text(mut vm, first) ?? return SLOT_UNDEF, bi_core_arg(args, 1), ops_truthy(vm, bi_core_arg(args, 2))) ?? SLOT_UNDEF
         CJS_REQUIRE_FOR => cjs_require_for(mut vm, first) ?? SLOT_UNDEF
         CJS_PROTO_REQUIRE => cjs_proto_require(mut vm, this_val, args) ?? SLOT_UNDEF
         CJS_PROTO_LOAD => cjs_proto_load(mut vm, this_val, args) ?? SLOT_UNDEF
         CJS_PROTO_COMPILE => cjs_proto_compile(mut vm, this_val, args) ?? SLOT_UNDEF
-        CJS_EXT_JS => {
-            let file = js_to_text(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF
-            cjs_ext_js(mut vm, first, file) ?? SLOT_UNDEF
-        }
-        CJS_EXT_JSON => {
-            let file = js_to_text(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF
-            cjs_ext_json(mut vm, first, file) ?? SLOT_UNDEF
-        }
-        CJS_EXT_NODE => {
-            let file = js_to_text(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF
-            cjs_ext_node(mut vm, first, file) ?? SLOT_UNDEF
-        }
-        CJS_REQ_CALL => {
-            let module = js_fn_state(mut vm)
-            js_call_method(mut vm, module, "require", [first]) ?? SLOT_UNDEF
-        }
-        CJS_REQ_RESOLVE => {
-            let module = js_fn_state(mut vm)
-            let ctor = cjs_module_ctor(mut vm)
-            js_call_method(mut vm, ctor, "_resolveFilename", [first, module, SLOT_FALSE, bi_core_arg(args, 1)]) ?? SLOT_UNDEF
-        }
-        CJS_REQ_RESOLVE_PATHS => {
-            let module = js_fn_state(mut vm)
-            let req = js_to_text(mut vm, first) ?? return SLOT_UNDEF
-            let stripped = if req.starts_with("node:") { req[5..req.len()].clone() } else { req.clone() }
-            if ldr_is_builtin_name(stripped) { return SLOT_NULL }
-            if cjs_is_relative_req(req) {
-                let p = js_get(mut vm, module, "path") ?? return SLOT_UNDEF
-                return js_array(mut vm, [p])
-            }
-            js_get(mut vm, module, "paths") ?? SLOT_UNDEF
-        }
+        CJS_EXT_JS => cjs_ext_js(mut vm, first, js_to_text(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF) ?? SLOT_UNDEF
+        CJS_EXT_JSON => cjs_ext_json(mut vm, first, js_to_text(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF) ?? SLOT_UNDEF
+        CJS_EXT_NODE => cjs_ext_node(mut vm, first, js_to_text(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF) ?? SLOT_UNDEF
+        CJS_REQ_CALL => js_call_method(mut vm, js_fn_state(mut vm), "require", [first]) ?? SLOT_UNDEF
+        CJS_REQ_RESOLVE => cjs_req_resolve_op(mut vm, first, bi_core_arg(args, 1))
+        CJS_REQ_RESOLVE_PATHS => cjs_req_resolve_paths_op(mut vm, first)
         CJS_COMMON_FILL => cjs_common_fill(mut vm, first, bi_core_arg(args, 1)) ?? SLOT_UNDEF
         CJS_COMMON_LATE => cjs_common_late(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2), bi_core_arg(args, 3)) ?? SLOT_UNDEF
-        CJS_LOAD_FILE => {
-            let file = js_to_text(mut vm, first) ?? return SLOT_UNDEF
-            let url = bi_core_arg(args, 3)
-            let u: Option<str> = if val_is_str(url) { .Some(str_get_utf8(vm.strs, val_as_id(url))) } else { .None }
-            cjs_load_file(mut vm, file, bi_core_arg(args, 1), ops_truthy(vm, bi_core_arg(args, 2)), u) ?? SLOT_UNDEF
-        }
-        CJS_LOAD_CODE_LAST => {
-            let url = js_to_text(mut vm, first) ?? return SLOT_UNDEF
-            if !url.starts_with("file:") {
-                let _ = ldr_wrong_scheme(mut vm, url)
-                return SLOT_UNDEF
-            }
-            let file = ldr_to_path(mut vm, ldr_strip_query(url)) ?? return SLOT_UNDEF
-            let src = ldr_read_file(mut vm, file) ?? return SLOT_UNDEF
-            let fmt = js_get(mut vm, bi_core_arg(args, 1), "format") ?? return SLOT_UNDEF
-            let out = js_object(mut vm)
-            lib_put(mut vm, out, "format", fmt)
-            lib_put(mut vm, out, "source", js_text(mut vm, src))
-            val_obj(out)
-        }
-        CJS_RESOLVE_LAST => {
-            let parent = first
-            let is_main = detail == 1
-            let specifier = js_to_text(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF
-            let ctx = bi_core_arg(args, 2)
-            match ldr_builtin_of(mut vm, specifier) {
-                .Some(.Some(name)) => {
-                    let out = js_object(mut vm)
-                    lib_put(mut vm, out, "url", js_text(mut vm, "node:${name}"))
-                    lib_put(mut vm, out, "format", js_text(mut vm, "builtin"))
-                    return val_obj(out)
-                }
-                .Some(.None) => (),
-                .None => return SLOT_UNDEF,
-            }
-            let from = parent
-            let parent_url = js_get(mut vm, ctx, "parentURL") ?? return SLOT_UNDEF
-            let conds = js_get(mut vm, ctx, "conditions") ?? return SLOT_UNDEF
-            if val_is_str(parent_url) && !val_is_nullish(parent) {
-                let pfname = js_get(mut vm, parent, "filename") ?? return SLOT_UNDEF
-                if val_is_str(pfname) {
-                    let purl = cjs_url_of(mut vm, lib_text(vm, pfname)) ?? return SLOT_UNDEF
-                    let given_url = str_get_utf8(vm.strs, val_as_id(parent_url))
-                    if given_url != purl {
-                        let ppath = ldr_to_path(mut vm, given_url) ?? return SLOT_UNDEF
-                        from = cjs_make_module_for(mut vm, ppath) ?? return SLOT_UNDEF
-                    }
-                }
-            }
-            let opts = js_object(mut vm)
-            lib_put(mut vm, opts, "conditions", conds)
-            let ctor = cjs_module_ctor(mut vm)
-            let file_s = js_call_method(mut vm, ctor, "_resolveFilename", [js_text(mut vm, specifier), from, val_bool(is_main), val_obj(opts)]) ?? return SLOT_UNDEF
-            let file = js_to_text(mut vm, file_s) ?? return SLOT_UNDEF
-            let url = cjs_url_of(mut vm, file) ?? return SLOT_UNDEF
-            let fmt = if ldr_scheme(file) != "" { SLOT_UNDEF } else { ldr_named_format(mut vm, file) ?? return SLOT_UNDEF }
-            let out = js_object(mut vm)
-            lib_put(mut vm, out, "url", js_text(mut vm, url))
-            lib_put(mut vm, out, "format", fmt)
-            val_obj(out)
-        }
-        CJS_GUESS_EXPORTS => {
-            let code = js_to_text(mut vm, first) ?? return SLOT_UNDEF
-            let path = js_to_text(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF
-            let names = cjs_guess_exports(mut vm, code, path)
-            let slots: Vec<Slot> = []
-            for n in names { slots.push(js_text(mut vm, n)) }
-            js_array(mut vm, slots)
-        }
-        CJS_COMMON_MODULE => {
-            let path = js_to_text(mut vm, first) ?? return SLOT_UNDEF
-            let code = js_to_text(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF
-            let u_arg = bi_core_arg(args, 2)
-            let u: Option<str> = if val_is_str(u_arg) { .Some(str_get_utf8(vm.strs, val_as_id(u_arg))) } else { .None }
-            cjs_common_module(mut vm, path, code, u) ?? SLOT_UNDEF
-        }
-        MOD_IS_BUILTIN => {
-            let name = lib_text(vm, first)
-            let stripped = if name.starts_with("node:") { name[5..name.len()].clone() } else { name }
-            val_bool(ldr_is_builtin_name(stripped))
-        }
+        CJS_LOAD_FILE => cjs_load_file_op(mut vm, args)
+        CJS_LOAD_CODE_LAST => cjs_load_code_last_op(mut vm, first, bi_core_arg(args, 1))
+        CJS_RESOLVE_LAST => cjs_resolve_last_op(mut vm, detail, args)
+        CJS_GUESS_EXPORTS => cjs_guess_exports_op(mut vm, first, bi_core_arg(args, 1))
+        CJS_COMMON_MODULE => cjs_common_module_op(mut vm, args)
+        MOD_IS_BUILTIN => mod_is_builtin_op(vm, first)
         MOD_CREATE_REQUIRE => cjs_create_require(mut vm, first) ?? SLOT_UNDEF
         MOD_FIND_PKG_JSON => cjs_find_package_json(mut vm, first, bi_core_arg(args, 1)) ?? SLOT_UNDEF
         MOD_STRIP_TS => cjs_strip_ts(mut vm, first, bi_core_arg(args, 1)) ?? SLOT_UNDEF
-        MOD_WRAP => {
-            let code = js_to_text(mut vm, first) ?? return SLOT_UNDEF
-            js_text(mut vm, "(function (exports, require, module, __filename, __dirname) { ${code}\n});")
-        }
-        MOD_REGISTER => {
-            ldr_throw_coded(mut vm, "Error", "ERR_NOT_SUPPORTED", "module.register is not supported by Bless; module.registerHooks is")
-            SLOT_UNDEF
-        }
-        MOD_ENABLE_CACHE => {
-            let obj = js_object(mut vm)
-            lib_put(mut vm, obj, "status", val_int(3))
-            val_obj(obj)
-        }
+        MOD_WRAP => mod_wrap_op(mut vm, first)
+        MOD_REGISTER => { ldr_throw_coded(mut vm, "Error", "ERR_NOT_SUPPORTED", "module.register is not supported by Bless; module.registerHooks is"); SLOT_UNDEF }
+        MOD_ENABLE_CACHE => mod_enable_cache_op(mut vm)
         MOD_NOOP => SLOT_UNDEF
-        MOD_RUN_MAIN => {
-            vm_throw_err(mut vm, "Error", "The program runs already")
-            SLOT_UNDEF
-        }
+        MOD_RUN_MAIN => { vm_throw_err(mut vm, "Error", "The program runs already"); SLOT_UNDEF }
         _ => SLOT_UNDEF,
     }
 }

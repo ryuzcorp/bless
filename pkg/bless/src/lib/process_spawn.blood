@@ -122,57 +122,18 @@ priv fn cp_copy_own(mut vm: Vm, from: Slot, to: u32) -> bool needs { Js } {
     true
 }
 
-priv fn cp_norm_spawn_args(mut vm: Vm, file_in: Slot, args_in: Slot, opts_in: Slot) -> Option<Slot> needs { Js } {
-    let _ = error_check(mut vm, "validateString", [file_in, js_text(mut vm, "file")])
-    if vm.has_exception || !cp_check_null(mut vm, file_in, "file") { return .None }
-    if lib_text(vm, file_in) == "" {
-        let _ = lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [js_text(mut vm, "file"), file_in, js_text(mut vm, "cannot be empty")])
-        return .None
-    }
-    let file = file_in
-    let args_slot = SLOT_UNDEF
-    let opts_raw = opts_in
-    if bi_arr_is_array(vm, args_in) {
-        args_slot = js_call_method(mut vm, args_in, "slice", [])?
-    } else if val_is_nullish(args_in) {
-        args_slot = js_array(mut vm, [])
-    } else if !val_is_obj(args_in) {
-        let _ = lib_wrong_type(mut vm, "args", "object", args_in)
-        return .None
-    } else {
-        opts_raw = args_in
-        args_slot = js_array(mut vm, [])
-    }
-    if !cp_check_nulls(mut vm, args_slot, "args") { return .None }
-    if !val_is_undef(opts_raw) {
-        let _ = error_check(mut vm, "validateObject", [opts_raw, js_text(mut vm, "options")])
-        if vm.has_exception { return .None }
-    }
-    let opts = cp_null_obj(mut vm)
-    vm_hold(mut vm, val_obj(opts))
-    if !cp_copy_own(mut vm, opts_raw, opts) { return .None }
-
+priv fn cp_validate_spawn_opts(mut vm: Vm, opts: u32) -> Option<(Slot, bool)> needs { Js } {
     let cwd = js_own(mut vm, val_obj(opts), "cwd") ?? SLOT_UNDEF
-    if !val_is_nullish(cwd) {
-        cwd = cp_validated_path(mut vm, cwd, "options.cwd")?
-        lib_put(mut vm, opts, "cwd", cwd)
-    }
+    if !val_is_nullish(cwd) { lib_put(mut vm, opts, "cwd", cp_validated_path(mut vm, cwd, "options.cwd")?) }
     let detached = js_own(mut vm, val_obj(opts), "detached") ?? SLOT_UNDEF
-    if !val_is_nullish(detached) {
-        let _ = error_check(mut vm, "validateBoolean", [detached, js_text(mut vm, "options.detached")])
-        if vm.has_exception { return .None }
-    }
+    if !val_is_nullish(detached) { let _ = error_check(mut vm, "validateBoolean", [detached, js_text(mut vm, "options.detached")]); if vm.has_exception { return .None } }
     for (id_name, msg_name) in [("uid", "options.uid"), ("gid", "options.gid")] {
         let v = js_own(mut vm, val_obj(opts), id_name) ?? SLOT_UNDEF
-        if !val_is_nullish(v) && error_check(mut vm, "isInt32", [v]) != SLOT_TRUE {
-            let _ = lib_wrong_type(mut vm, msg_name, "int32", v)
-            return .None
-        }
+        if !val_is_nullish(v) && error_check(mut vm, "isInt32", [v]) != SLOT_TRUE { let _ = lib_wrong_type(mut vm, msg_name, "int32", v); return .None }
     }
     let shell = js_own(mut vm, val_obj(opts), "shell") ?? SLOT_UNDEF
     if !val_is_nullish(shell) && !val_is_bool(shell) && !val_is_str(shell) {
-        let kinds = js_array(mut vm, [js_text(mut vm, "boolean"), js_text(mut vm, "string")])
-        let _ = lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [js_text(mut vm, "options.shell"), kinds, shell])
+        let _ = lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [js_text(mut vm, "options.shell"), js_array(mut vm, [js_text(mut vm, "boolean"), js_text(mut vm, "string")]), shell])
         return .None
     }
     let argv0 = js_own(mut vm, val_obj(opts), "argv0") ?? SLOT_UNDEF
@@ -182,75 +143,68 @@ priv fn cp_norm_spawn_args(mut vm: Vm, file_in: Slot, args_in: Slot, opts_in: Sl
     }
     for bname in ["windowsHide", "windowsVerbatimArguments"] {
         let bv = js_own(mut vm, val_obj(opts), bname) ?? SLOT_UNDEF
-        if !val_is_nullish(bv) {
-            let _ = error_check(mut vm, "validateBoolean", [bv, js_text(mut vm, "options.${bname}")])
-            if vm.has_exception { return .None }
-        }
+        if !val_is_nullish(bv) { let _ = error_check(mut vm, "validateBoolean", [bv, js_text(mut vm, "options.${bname}")]); if vm.has_exception { return .None } }
     }
-    let wva = ops_truthy(vm, js_own(mut vm, val_obj(opts), "windowsVerbatimArguments") ?? SLOT_FALSE)
+    .Some((detached, ops_truthy(vm, js_own(mut vm, val_obj(opts), "windowsVerbatimArguments") ?? SLOT_FALSE)))
+}
 
-    if ops_truthy(vm, shell) {
-        if !cp_check_null(mut vm, shell, "options.shell") { return .None }
-        let arg_items = js_list(mut vm, args_slot)?
-        let cmd = lib_text(vm, file)
-        if !arg_items.is_empty() {
-            cmd.push(" ")
-            for i in 0..arg_items.len() {
-                if i > 0 { cmd.push(" ") }
-                cmd.push(js_to_text(mut vm, arg_items[i])?)
-            }
-        }
-        file = if val_is_str(shell) { shell } else { js_text(mut vm, "/bin/sh") }
-        args_slot = js_array(mut vm, [js_text(mut vm, "-c"), js_text(mut vm, cmd)])
-    }
-    array_unshift(mut vm, args_slot, if val_is_str(argv0) { argv0 } else { file })
-
-    let proc = vm_global_prop(mut vm, js_key(mut vm, "process")) ?? SLOT_UNDEF
-    let proc_env = js_get(mut vm, proc, "env")?
+priv fn cp_build_env_pairs(mut vm: Vm, opts: u32) -> Option<Slot> needs { Js } {
+    let proc_env = js_get(mut vm, vm_global_prop(mut vm, js_key(mut vm, "process")) ?? SLOT_UNDEF, "env")?
     let opt_env = js_own(mut vm, val_obj(opts), "env") ?? SLOT_UNDEF
     let env_obj = js_object(mut vm)
     vm_hold(mut vm, val_obj(env_obj))
-    if ops_truthy(vm, opt_env) {
-        if !cp_copy_own(mut vm, opt_env, env_obj) { return .None }
-    } else {
-        if !cp_copy_own(mut vm, proc_env, env_obj) { return .None }
-    }
+    if !cp_copy_own(mut vm, if ops_truthy(vm, opt_env) { opt_env } else { proc_env }, env_obj) { return .None }
     let cov = js_get(mut vm, proc_env, "NODE_V8_COVERAGE")?
-    if ops_truthy(vm, cov) && (!ops_truthy(vm, opt_env) || js_own(mut vm, opt_env, "NODE_V8_COVERAGE") is .None) {
-        lib_put(mut vm, env_obj, "NODE_V8_COVERAGE", cov)
-    }
-
-    let env_pairs: Vec<Slot> = []
+    if ops_truthy(vm, cov) && (!ops_truthy(vm, opt_env) || js_own(mut vm, opt_env, "NODE_V8_COVERAGE") is .None) { lib_put(mut vm, env_obj, "NODE_V8_COVERAGE", cov) }
     let keys = if ops_truthy(vm, opt_env) {
-        // Include enumerable prototype keys to match Node's `for..in`.
-        let list = js_call_method(mut vm, js_kept(mut vm, "host"), "envKeys", [opt_env])?
-        js_list(mut vm, list)?
+        js_list(mut vm, js_call_method(mut vm, js_kept(mut vm, "host"), "envKeys", [opt_env])?)?
     } else {
         let out_k: Vec<Slot> = []
-        for k in ops_own_keys_full(mut vm, env_obj, false, false)? {
-            if !k.is_sym { out_k.push(val_str(k.key)) }
-        }
+        for k in ops_own_keys_full(mut vm, env_obj, false, false)? { if !k.is_sym { out_k.push(val_str(k.key)) } }
         out_k
     }
-    let env_src = if ops_truthy(vm, opt_env) { opt_env } else { val_obj(env_obj) }
+    let (env_src, env_pairs): (Slot, Vec<Slot>) = (if ops_truthy(vm, opt_env) { opt_env } else { val_obj(env_obj) }, [])
     for key_slot in keys {
         let key_str = lib_text(vm, key_slot)
         let val = js_get(mut vm, env_src, key_str)?
         if val_is_undef(val) { continue }
-        if !cp_check_null(mut vm, key_slot, "options.env['${key_str}']") { return .None }
-        if !cp_check_null(mut vm, val, "options.env['${key_str}']") { return .None }
-        let val_str_t = js_to_text(mut vm, val)?
-        env_pairs.push(js_text(mut vm, "${key_str}=${val_str_t}"))
+        if !cp_check_null(mut vm, key_slot, "options.env['${key_str}']") || !cp_check_null(mut vm, val, "options.env['${key_str}']") { return .None }
+        env_pairs.push(js_text(mut vm, "${key_str}=${js_to_text(mut vm, val)?}"))
     }
-    // Preserve NODE_V8_COVERAGE when opt_env didn't own it.
     if ops_truthy(vm, opt_env) && ops_truthy(vm, cov) && js_own(mut vm, opt_env, "NODE_V8_COVERAGE") is .None {
-        let cov_t = js_to_text(mut vm, cov)?
-        env_pairs.push(js_text(mut vm, "NODE_V8_COVERAGE=${cov_t}"))
+        env_pairs.push(js_text(mut vm, "NODE_V8_COVERAGE=${js_to_text(mut vm, cov)?}"))
     }
+    .Some(js_array(mut vm, env_pairs))
+}
 
+priv fn cp_norm_spawn_args(mut vm: Vm, file_in: Slot, args_in: Slot, opts_in: Slot) -> Option<Slot> needs { Js } {
+    let _ = error_check(mut vm, "validateString", [file_in, js_text(mut vm, "file")])
+    if vm.has_exception || !cp_check_null(mut vm, file_in, "file") { return .None }
+    if lib_text(vm, file_in) == "" { let _ = lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [js_text(mut vm, "file"), file_in, js_text(mut vm, "cannot be empty")]); return .None }
+    let (file, args_slot, opts_raw) = (file_in, SLOT_UNDEF, opts_in)
+    if bi_arr_is_array(vm, args_in) { args_slot = js_call_method(mut vm, args_in, "slice", [])? }
+    else if val_is_nullish(args_in) { args_slot = js_array(mut vm, []) }
+    else if !val_is_obj(args_in) { let _ = lib_wrong_type(mut vm, "args", "object", args_in); return .None }
+    else { opts_raw = args_in; args_slot = js_array(mut vm, []) }
+    if !cp_check_nulls(mut vm, args_slot, "args") { return .None }
+    if !val_is_undef(opts_raw) { let _ = error_check(mut vm, "validateObject", [opts_raw, js_text(mut vm, "options")]); if vm.has_exception { return .None } }
+    let opts = cp_null_obj(mut vm)
+    vm_hold(mut vm, val_obj(opts))
+    if !cp_copy_own(mut vm, opts_raw, opts) { return .None }
+    let (detached, wva) = cp_validate_spawn_opts(mut vm, opts)?
+    let shell = js_own(mut vm, val_obj(opts), "shell") ?? SLOT_UNDEF
+    if ops_truthy(vm, shell) {
+        if !cp_check_null(mut vm, shell, "options.shell") { return .None }
+        let cmd = lib_text(vm, file)
+        for a in js_list(mut vm, args_slot)? { cmd.push(" ${js_to_text(mut vm, a)?}") }
+        file = if val_is_str(shell) { shell } else { js_text(mut vm, "/bin/sh") }
+        args_slot = js_array(mut vm, [js_text(mut vm, "-c"), js_text(mut vm, cmd)])
+    }
+    let argv0 = js_own(mut vm, val_obj(opts), "argv0") ?? SLOT_UNDEF
+    array_unshift(mut vm, args_slot, if val_is_str(argv0) { argv0 } else { file })
     lib_put(mut vm, opts, "args", args_slot)
     lib_put(mut vm, opts, "detached", val_bool(ops_truthy(vm, detached)))
-    lib_put(mut vm, opts, "envPairs", js_array(mut vm, env_pairs))
+    lib_put(mut vm, opts, "envPairs", cp_build_env_pairs(mut vm, opts)?)
     lib_put(mut vm, opts, "file", file)
     lib_put(mut vm, opts, "windowsHide", val_bool(ops_truthy(vm, js_own(mut vm, val_obj(opts), "windowsHide") ?? SLOT_FALSE)))
     lib_put(mut vm, opts, "windowsVerbatimArguments", val_bool(wva))
@@ -660,145 +614,133 @@ priv fn cp_fork(mut vm: Vm, mod_path_in: Slot, args_in: Slot, opts_in: Slot) -> 
     cp_spawn(mut vm, exec_path, js_array(mut vm, full_args), val_obj(opts))
 }
 
+priv fn cp_fork_child_op(mut vm: Vm, fd: Slot, mode: Slot) -> Slot needs { Js } {
+    let p = ch_new(mut vm, true)
+    if vm.has_exception { return SLOT_UNDEF }
+    let _ = js_call_method(mut vm, p, "open", [fd])
+    let _ = js_call_method(mut vm, p, "unref", [])
+    let proc = vm_global_prop(mut vm, js_key(mut vm, "process")) ?? SLOT_UNDEF
+    let control = ch_setup(mut vm, proc, p, mode)
+    let _ = js_call_method(mut vm, proc, "on", [js_text(mut vm, "newListener"), js_closure(mut vm, "", proc_data(CP_FORK_LISTENER, 1), [control], 1u8)])
+    let _ = js_call_method(mut vm, proc, "on", [js_text(mut vm, "removeListener"), js_closure(mut vm, "", proc_data(CP_FORK_LISTENER, 0), [control], 1u8)])
+    SLOT_UNDEF
+}
+
+priv fn cp_write_inherit_stderr(mut vm: Vm, inherit_err: bool, ret: Slot) needs { Js } {
+    if !inherit_err { return }
+    let se = js_get(mut vm, ret, "stderr") ?? SLOT_UNDEF
+    if !ops_truthy(vm, se) { return }
+    let pse = js_get(mut vm, vm_global_prop(mut vm, js_key(mut vm, "process")) ?? SLOT_UNDEF, "stderr") ?? SLOT_UNDEF
+    let _ = js_call_method(mut vm, pse, "write", [se])
+}
+
+priv fn cp_exec_sync_op(mut vm: Vm, first: Slot, opts_in: Slot) -> Slot needs { Js } {
+    let (file, opts, _) = cp_norm_exec_args(mut vm, first, opts_in, SLOT_NULL) ?? return SLOT_UNDEF
+    let inherit_err = !ops_truthy(vm, js_get(mut vm, opts, "stdio") ?? SLOT_UNDEF)
+    let ret = cp_spawn_sync(mut vm, file, SLOT_UNDEF, opts)
+    if vm.has_exception { return SLOT_UNDEF }
+    cp_write_inherit_stderr(mut vm, inherit_err, ret)
+    let err = cp_check_sync_err(mut vm, ret, SLOT_UNDEF, first)
+    if ops_truthy(vm, err) { vm_throw(mut vm, err); return SLOT_UNDEF }
+    js_get(mut vm, ret, "stdout") ?? SLOT_UNDEF
+}
+
+priv fn cp_exec_file_sync_op(mut vm: Vm, first: Slot, args_in: Slot, opts_in: Slot) -> Slot needs { Js } {
+    let (file, fargs, opts, _) = cp_norm_exec_file_args(mut vm, first, args_in, opts_in, SLOT_UNDEF) ?? return SLOT_UNDEF
+    let inherit_err = !ops_truthy(vm, js_get(mut vm, opts, "stdio") ?? SLOT_UNDEF)
+    let ret = cp_spawn_sync(mut vm, file, fargs, opts)
+    if vm.has_exception { return SLOT_UNDEF }
+    cp_write_inherit_stderr(mut vm, inherit_err, ret)
+    let err_args = js_call_method(mut vm, fargs, "slice", []) ?? js_array(mut vm, [])
+    let argv0 = js_get(mut vm, opts, "argv0") ?? SLOT_UNDEF
+    array_unshift(mut vm, err_args, if ops_truthy(vm, argv0) { argv0 } else { file })
+    let err = cp_check_sync_err(mut vm, ret, err_args, SLOT_UNDEF)
+    if ops_truthy(vm, err) { vm_throw(mut vm, err); return SLOT_UNDEF }
+    js_get(mut vm, ret, "stdout") ?? SLOT_UNDEF
+}
+
+priv fn cp_promise_exec_op(mut vm: Vm, orig: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let rest = js_rest(args, 1)
+    let prom_id = prom_new(mut vm)
+    rest.push(js_closure(mut vm, "", proc_data(CP_PROMISE_CB, 0), [val_obj(prom_id)], 3u8))
+    let child = js_call(mut vm, orig, SLOT_UNDEF, rest) ?? return SLOT_UNDEF
+    lib_put(mut vm, prom_id, "child", child)
+    val_obj(prom_id)
+}
+
+priv fn cp_promise_cb_op(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let (pid, err, stdout, stderr) = (val_as_id(bi_core_arg(args, 0)), bi_core_arg(args, 1), bi_core_arg(args, 2), bi_core_arg(args, 3))
+    if !val_is_nullish(err) {
+        let _ = js_set(mut vm, err, "stdout", stdout); let _ = js_set(mut vm, err, "stderr", stderr)
+        prom_reject(mut vm, pid, err)
+    } else {
+        let res = js_object(mut vm)
+        lib_put(mut vm, res, "stdout", stdout); lib_put(mut vm, res, "stderr", stderr)
+        prom_resolve(mut vm, pid, val_obj(res))
+    }
+    SLOT_UNDEF
+}
+
+priv fn cp_ef_err_op(mut vm: Vm, first: Slot, err: Slot) -> Slot needs { Js } {
+    let _ = js_set(mut vm, first, "ex", err)
+    let child = js_own(mut vm, first, "child") ?? SLOT_UNDEF
+    for name in ["stdout", "stderr"] {
+        let s = js_get(mut vm, child, name) ?? SLOT_UNDEF
+        if ops_truthy(vm, s) { let _ = js_call_method(mut vm, s, "destroy", []) }
+    }
+    cp_ef_exit(mut vm, first, SLOT_UNDEF, SLOT_UNDEF)
+}
+
+priv fn cp_spawn_timeout_op(mut vm: Vm, first: Slot, child: Slot, sig: Slot) -> Slot needs { Js } {
+    if ops_truthy(vm, js_own(mut vm, first, "id") ?? SLOT_UNDEF) {
+        let _ = js_call_method(mut vm, child, "kill", [sig])
+        if js_catch(mut vm) is .Some(e) { let _ = js_emit(mut vm, child, "error", [e]) }
+        let _ = js_set(mut vm, first, "id", SLOT_NULL)
+    }
+    SLOT_UNDEF
+}
+
+priv fn cp_spawn_abort_op(mut vm: Vm, child: Slot, ks: Slot, signal: Slot) -> Slot needs { Js } {
+    let killed = js_call_method(mut vm, child, "kill", [ks])
+    if js_catch(mut vm) is .Some(e) { let _ = js_emit(mut vm, child, "error", [e]) }
+    else if killed is .Some(ok) && ops_truthy(vm, ok) {
+        let err = abort_error_made(mut vm, "The operation was aborted", js_get(mut vm, signal, "reason") ?? SLOT_UNDEF)
+        let _ = js_emit(mut vm, child, "error", [err])
+    }
+    SLOT_UNDEF
+}
+
+priv fn cp_exec_op(mut vm: Vm, first: Slot, args_in: Slot, cb_in: Slot) -> Slot needs { Js } {
+    let (file, opts, cb) = cp_norm_exec_args(mut vm, first, args_in, cb_in) ?? return SLOT_UNDEF
+    cp_exec_file(mut vm, file, SLOT_UNDEF, opts, cb)
+}
+
+priv fn cp_spawn_clear_timeout_op(mut vm: Vm, first: Slot) -> Slot needs { Js } {
+    let tid = js_own(mut vm, first, "id") ?? SLOT_UNDEF
+    if ops_truthy(vm, tid) { let _ = js_host_call(mut vm, "stopTimer", [tid]); let _ = js_set(mut vm, first, "id", SLOT_NULL) }
+    SLOT_UNDEF
+}
+
 priv fn lib_cp(mut vm: Vm, op: i64, detail: i64, _this_val: Slot, args: Vec<Slot>, _is_new: bool) -> Slot needs { Js } {
-    let first = bi_core_arg(args, 0)
+    let (first, second, third) = (bi_core_arg(args, 0), bi_core_arg(args, 1), bi_core_arg(args, 2))
     match op {
-        CP_FORK => cp_fork(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2))
-        CP_FORK_CHILD => {
-            let p = ch_new(mut vm, true)
-            if vm.has_exception { return SLOT_UNDEF }
-            let _ = js_call_method(mut vm, p, "open", [first])
-            let _ = js_call_method(mut vm, p, "unref", [])
-            let proc = vm_global_prop(mut vm, js_key(mut vm, "process")) ?? SLOT_UNDEF
-            let control = ch_setup(mut vm, proc, p, bi_core_arg(args, 1))
-            let on_add = js_closure(mut vm, "", proc_data(CP_FORK_LISTENER, 1), [control], 1u8)
-            let on_rem = js_closure(mut vm, "", proc_data(CP_FORK_LISTENER, 0), [control], 1u8)
-            let _ = js_call_method(mut vm, proc, "on", [js_text(mut vm, "newListener"), on_add])
-            let _ = js_call_method(mut vm, proc, "on", [js_text(mut vm, "removeListener"), on_rem])
-            SLOT_UNDEF
-        }
-        CP_FORK_LISTENER => {
-            let name = lib_text(vm, bi_core_arg(args, 1))
-            if name == "message" || name == "disconnect" { ctrl_ref_counted(mut vm, first, detail == 1) }
-            SLOT_UNDEF
-        }
-        CP_EXEC => {
-            let (file, opts, cb) = cp_norm_exec_args(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2)) ?? return SLOT_UNDEF
-            cp_exec_file(mut vm, file, SLOT_UNDEF, opts, cb)
-        }
-        CP_EXEC_FILE => cp_exec_file(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2), bi_core_arg(args, 3))
-        CP_EXEC_SYNC => {
-            let (file, opts, _) = cp_norm_exec_args(mut vm, first, bi_core_arg(args, 1), SLOT_NULL) ?? return SLOT_UNDEF
-            let inherit_err = !ops_truthy(vm, js_get(mut vm, opts, "stdio") ?? SLOT_UNDEF)
-            let ret = cp_spawn_sync(mut vm, file, SLOT_UNDEF, opts)
-            if vm.has_exception { return SLOT_UNDEF }
-            if inherit_err {
-                let se = js_get(mut vm, ret, "stderr") ?? SLOT_UNDEF
-                if ops_truthy(vm, se) {
-                    let proc = vm_global_prop(mut vm, js_key(mut vm, "process")) ?? SLOT_UNDEF
-                    let pse = js_get(mut vm, proc, "stderr") ?? SLOT_UNDEF
-                    let _ = js_call_method(mut vm, pse, "write", [se])
-                }
-            }
-            let err = cp_check_sync_err(mut vm, ret, SLOT_UNDEF, first)
-            if ops_truthy(vm, err) { vm_throw(mut vm, err); return SLOT_UNDEF }
-            js_get(mut vm, ret, "stdout") ?? SLOT_UNDEF
-        }
-        CP_EXEC_FILE_SYNC => {
-            let (file, fargs, opts, _) = cp_norm_exec_file_args(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2), SLOT_UNDEF) ?? return SLOT_UNDEF
-            let inherit_err = !ops_truthy(vm, js_get(mut vm, opts, "stdio") ?? SLOT_UNDEF)
-            let ret = cp_spawn_sync(mut vm, file, fargs, opts)
-            if vm.has_exception { return SLOT_UNDEF }
-            if inherit_err {
-                let se = js_get(mut vm, ret, "stderr") ?? SLOT_UNDEF
-                if ops_truthy(vm, se) {
-                    let proc = vm_global_prop(mut vm, js_key(mut vm, "process")) ?? SLOT_UNDEF
-                    let pse = js_get(mut vm, proc, "stderr") ?? SLOT_UNDEF
-                    let _ = js_call_method(mut vm, pse, "write", [se])
-                }
-            }
-            let err_args = js_call_method(mut vm, fargs, "slice", []) ?? js_array(mut vm, [])
-            let argv0 = js_get(mut vm, opts, "argv0") ?? SLOT_UNDEF
-            array_unshift(mut vm, err_args, if ops_truthy(vm, argv0) { argv0 } else { file })
-            let err = cp_check_sync_err(mut vm, ret, err_args, SLOT_UNDEF)
-            if ops_truthy(vm, err) { vm_throw(mut vm, err); return SLOT_UNDEF }
-            js_get(mut vm, ret, "stdout") ?? SLOT_UNDEF
-        }
-        CP_SPAWN => cp_spawn(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2))
-        CP_SPAWN_SYNC => cp_spawn_sync(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2))
-        CP_PROMISE_EXEC => {
-            let orig = first
-            let rest = js_rest(args, 1)
-            let prom_id = prom_new(mut vm)
-            let cb = js_closure(mut vm, "", proc_data(CP_PROMISE_CB, 0), [val_obj(prom_id)], 3u8)
-            rest.push(cb)
-            let child = js_call(mut vm, orig, SLOT_UNDEF, rest) ?? return SLOT_UNDEF
-            lib_put(mut vm, prom_id, "child", child)
-            val_obj(prom_id)
-        }
-        CP_PROMISE_CB => {
-            let pid = val_as_id(first)
-            let err = bi_core_arg(args, 1)
-            let stdout = bi_core_arg(args, 2)
-            let stderr = bi_core_arg(args, 3)
-            if !val_is_null(err) && !val_is_undef(err) {
-                let _ = js_set(mut vm, err, "stdout", stdout)
-                let _ = js_set(mut vm, err, "stderr", stderr)
-                prom_reject(mut vm, pid, err)
-            } else {
-                let res = js_object(mut vm)
-                lib_put(mut vm, res, "stdout", stdout)
-                lib_put(mut vm, res, "stderr", stderr)
-                prom_resolve(mut vm, pid, val_obj(res))
-            }
-            SLOT_UNDEF
-        }
-        CP_EF_DATA => cp_ef_data(mut vm, first, detail == 1, bi_core_arg(args, 1))
-        CP_EF_EXIT => cp_ef_exit(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2))
-        CP_EF_ERR => {
-            let _ = js_set(mut vm, first, "ex", bi_core_arg(args, 1))
-            let child = js_own(mut vm, first, "child") ?? SLOT_UNDEF
-            for name in ["stdout", "stderr"] {
-                let s = js_get(mut vm, child, name) ?? SLOT_UNDEF
-                if ops_truthy(vm, s) { let _ = js_call_method(mut vm, s, "destroy", []) }
-            }
-            cp_ef_exit(mut vm, first, SLOT_UNDEF, SLOT_UNDEF)
-        }
-        CP_EF_TIMEOUT => {
-            cp_ef_kill(mut vm, first)
-            let _ = js_set(mut vm, first, "timeoutId", SLOT_NULL)
-            SLOT_UNDEF
-        }
-        CP_SPAWN_TIMEOUT => {
-            if ops_truthy(vm, js_own(mut vm, first, "id") ?? SLOT_UNDEF) {
-                let child = bi_core_arg(args, 1)
-                let _ = js_call_method(mut vm, child, "kill", [bi_core_arg(args, 2)])
-                if js_catch(mut vm) is .Some(e) { let _ = js_emit(mut vm, child, "error", [e]) }
-                let _ = js_set(mut vm, first, "id", SLOT_NULL)
-            }
-            SLOT_UNDEF
-        }
-        CP_SPAWN_CLEAR_TIMEOUT => {
-            let tid = js_own(mut vm, first, "id") ?? SLOT_UNDEF
-            if ops_truthy(vm, tid) {
-                let _ = js_host_call(mut vm, "stopTimer", [tid])
-                let _ = js_set(mut vm, first, "id", SLOT_NULL)
-            }
-            SLOT_UNDEF
-        }
-        _ => {
-            let child = first
-            let ks = bi_core_arg(args, 1)
-            let signal = bi_core_arg(args, 2)
-            let killed = js_call_method(mut vm, child, "kill", [ks])
-            if js_catch(mut vm) is .Some(e) {
-                let _ = js_emit(mut vm, child, "error", [e])
-            } else if killed is .Some(ok) && ops_truthy(vm, ok) {
-                let reason = js_get(mut vm, signal, "reason") ?? SLOT_UNDEF
-                let err = abort_error_made(mut vm, "The operation was aborted", reason)
-                let _ = js_emit(mut vm, child, "error", [err])
-            }
-            SLOT_UNDEF
-        }
+        CP_FORK => cp_fork(mut vm, first, second, third)
+        CP_FORK_CHILD => cp_fork_child_op(mut vm, first, second)
+        CP_FORK_LISTENER => { let name = lib_text(vm, second); if name == "message" || name == "disconnect" { ctrl_ref_counted(mut vm, first, detail == 1) }; SLOT_UNDEF }
+        CP_EXEC => cp_exec_op(mut vm, first, second, third)
+        CP_EXEC_FILE => cp_exec_file(mut vm, first, second, third, bi_core_arg(args, 3))
+        CP_EXEC_SYNC => cp_exec_sync_op(mut vm, first, second)
+        CP_EXEC_FILE_SYNC => cp_exec_file_sync_op(mut vm, first, second, third)
+        CP_SPAWN => cp_spawn(mut vm, first, second, third)
+        CP_SPAWN_SYNC => cp_spawn_sync(mut vm, first, second, third)
+        CP_PROMISE_EXEC => cp_promise_exec_op(mut vm, first, args)
+        CP_PROMISE_CB => cp_promise_cb_op(mut vm, args)
+        CP_EF_DATA => cp_ef_data(mut vm, first, detail == 1, second)
+        CP_EF_EXIT => cp_ef_exit(mut vm, first, second, third)
+        CP_EF_ERR => cp_ef_err_op(mut vm, first, second)
+        CP_EF_TIMEOUT => { cp_ef_kill(mut vm, first); let _ = js_set(mut vm, first, "timeoutId", SLOT_NULL); SLOT_UNDEF }
+        CP_SPAWN_TIMEOUT => cp_spawn_timeout_op(mut vm, first, second, third)
+        CP_SPAWN_CLEAR_TIMEOUT => cp_spawn_clear_timeout_op(mut vm, first)
+        _ => cp_spawn_abort_op(mut vm, first, second, third)
     }
 }

@@ -1111,30 +1111,15 @@ priv fn emitter_iter_result(mut vm: Vm, value: Slot, done: bool) -> Slot {
     val_obj(o)
 }
 
-priv fn emitter_on_iter(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
-    let emitter = bi_core_arg(args, 0)
-    let event = bi_core_arg(args, 1)
-    let options = if args.len() > 2 && !val_is_undef(bi_core_arg(args, 2)) { bi_core_arg(args, 2) } else { val_obj(emit_null_obj(mut vm)) }
-    if !emit_validate_object(mut vm, options, "options") { return SLOT_UNDEF }
-    let signal = js_get(mut vm, options, "signal") ?? return SLOT_UNDEF
-    if !emit_validate_signal(mut vm, signal, "options.signal") { return SLOT_UNDEF }
-    if !val_is_nullish(signal) {
-        let aborted = js_get(mut vm, signal, "aborted") ?? return SLOT_UNDEF
-        if ops_truthy(vm, aborted) {
-            let reason = js_get(mut vm, signal, "reason") ?? return SLOT_UNDEF
-            vm_throw(mut vm, emit_abort_error(mut vm, reason))
-            return SLOT_UNDEF
-        }
-    }
-    let hwm = js_get(mut vm, options, "highWaterMark") ?? return SLOT_UNDEF
-    if val_is_nullish(hwm) { hwm = js_get(mut vm, options, "highWatermark") ?? return SLOT_UNDEF }
+priv fn emitter_on_state(mut vm: Vm, emitter: Slot, signal: Slot, options: Slot) -> Option<Slot> needs { Js } {
+    let hwm = js_get(mut vm, options, "highWaterMark")?
+    if val_is_nullish(hwm) { hwm = js_get(mut vm, options, "highWatermark")? }
     if val_is_nullish(hwm) { hwm = val_num(SAFE_INT_MAX) }
-    if !emit_validate_integer(mut vm, hwm, "options.highWaterMark", 1.0) { return SLOT_UNDEF }
-    let lwm = js_get(mut vm, options, "lowWaterMark") ?? return SLOT_UNDEF
-    if val_is_nullish(lwm) { lwm = js_get(mut vm, options, "lowWatermark") ?? return SLOT_UNDEF }
+    if !emit_validate_integer(mut vm, hwm, "options.highWaterMark", 1.0) { return .None }
+    let lwm = js_get(mut vm, options, "lowWaterMark")?
+    if val_is_nullish(lwm) { lwm = js_get(mut vm, options, "lowWatermark")? }
     if val_is_nullish(lwm) { lwm = val_num(1.0) }
-    if !emit_validate_integer(mut vm, lwm, "options.lowWaterMark", 1.0) { return SLOT_UNDEF }
-
+    if !emit_validate_integer(mut vm, lwm, "options.lowWaterMark", 1.0) { return .None }
     let st = js_object(mut vm)
     lib_put(mut vm, st, "emitter", emitter)
     lib_put(mut vm, st, "signal", signal)
@@ -1148,38 +1133,50 @@ priv fn emitter_on_iter(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
     lib_put(mut vm, st, "error", SLOT_NULL)
     lib_put(mut vm, st, "finished", SLOT_FALSE)
     lib_put(mut vm, st, "disposable", SLOT_NULL)
-    let st_slot = val_obj(st)
+    .Some(val_obj(st))
+}
 
-    let k_first = emit_sym(mut vm, "kFirstEventParam")
-    let first_only = ops_truthy(vm, js_get_key(mut vm, options, val_as_id(k_first), true) ?? return SLOT_UNDEF)
+priv fn emitter_on_wire(mut vm: Vm, st_slot: Slot, emitter: Slot, event: Slot, signal: Slot, options: Slot) -> bool needs { Js } {
+    let first_only = ops_truthy(vm, js_get_key(mut vm, options, val_as_id(emit_sym(mut vm, "kFirstEventParam")), true) ?? return false)
     let ev_h = js_closure(mut vm, "", emit_data(EMIT_ON_CB, if first_only { 1 } else { 0 }), [st_slot], 0u8)
     let err_h = js_closure(mut vm, "", emit_data(EMIT_ON_CB, 2), [st_slot], 1u8)
     let cls_h = js_closure(mut vm, "", emit_data(EMIT_ON_CB, 3), [st_slot], 0u8)
     let abt_h = js_closure(mut vm, "", emit_data(EMIT_ON_CB, 4), [st_slot], 0u8)
-    if !emitter_on_record(mut vm, st_slot, emitter, event, ev_h) { return SLOT_UNDEF }
+    if !emitter_on_record(mut vm, st_slot, emitter, event, ev_h) { return false }
     if !emit_is_error_key(vm, event) {
-        let on_fn = js_get(mut vm, emitter, "on") ?? return SLOT_UNDEF
-        if js_is_function(vm, on_fn) {
-            if !emitter_on_record(mut vm, st_slot, emitter, js_text(mut vm, "error"), err_h) { return SLOT_UNDEF }
-        }
+        let on_fn = js_get(mut vm, emitter, "on") ?? return false
+        if js_is_function(vm, on_fn) && !emitter_on_record(mut vm, st_slot, emitter, js_text(mut vm, "error"), err_h) { return false }
     }
-    let close_evs = js_get(mut vm, options, "close") ?? return SLOT_UNDEF
+    let close_evs = js_get(mut vm, options, "close") ?? return false
     if !val_is_nullish(close_evs) {
-        let cl_len = js_get(mut vm, close_evs, "length") ?? return SLOT_UNDEF
+        let cl_len = js_get(mut vm, close_evs, "length") ?? return false
         if val_is_num(cl_len) {
-            let n = val_as_num(cl_len).to_u64()
-            for i in 0..n {
-                let ce = js_at(mut vm, close_evs, i) ?? return SLOT_UNDEF
-                if !emitter_on_record(mut vm, st_slot, emitter, ce, cls_h) { return SLOT_UNDEF }
+            for i in 0..val_as_num(cl_len).to_u64() {
+                let ce = js_at(mut vm, close_evs, i) ?? return false
+                if !emitter_on_record(mut vm, st_slot, emitter, ce, cls_h) { return false }
             }
         }
     }
     if ops_truthy(vm, signal) {
         let disp = emitter_add_abort(mut vm, signal, abt_h)
-        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
-        lib_put(mut vm, st, "disposable", disp)
+        if vm.has_exception || vm.has_fatal { return false }
+        lib_put(mut vm, val_as_id(st_slot), "disposable", disp)
     }
+    true
+}
 
+priv fn emitter_on_iter(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let (emitter, event) = (bi_core_arg(args, 0), bi_core_arg(args, 1))
+    let options = if args.len() > 2 && !val_is_undef(bi_core_arg(args, 2)) { bi_core_arg(args, 2) } else { val_obj(emit_null_obj(mut vm)) }
+    if !emit_validate_object(mut vm, options, "options") { return SLOT_UNDEF }
+    let signal = js_get(mut vm, options, "signal") ?? return SLOT_UNDEF
+    if !emit_validate_signal(mut vm, signal, "options.signal") { return SLOT_UNDEF }
+    if !val_is_nullish(signal) && ops_truthy(vm, js_get(mut vm, signal, "aborted") ?? return SLOT_UNDEF) {
+        vm_throw(mut vm, emit_abort_error(mut vm, js_get(mut vm, signal, "reason") ?? return SLOT_UNDEF))
+        return SLOT_UNDEF
+    }
+    let st_slot = emitter_on_state(mut vm, emitter, signal, options) ?? return SLOT_UNDEF
+    if !emitter_on_wire(mut vm, st_slot, emitter, event, signal, options) { return SLOT_UNDEF }
     let async_iter_proto = vm.heap.objs[vm.protos.async_gen_proto.to_u64()].proto
     let iter = bi_core_new_object(mut vm, async_iter_proto)
     lib_put(mut vm, iter, "next", js_closure(mut vm, "next", emit_data(EMIT_ON_METHOD, 0), [st_slot], 0u8))
@@ -1188,8 +1185,7 @@ priv fn emitter_on_iter(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
     obj_define_prop(mut vm.heap, iter, SYM_ASYNC_ITERATOR, true, bi_core_new_native(mut vm, "[Symbol.asyncIterator]", BI_LIB, emit_data(EMIT_ASYNC_ITER_SELF, 0), 0u8, false), PROP_DEFAULT)
     let wm = js_object(mut vm)
     for (i, name) in [(0i64, "size"), (1, "low"), (2, "high"), (3, "isPaused")] {
-        let getter = js_closure(mut vm, "get ${name}", emit_data(EMIT_ON_WATERMARK, i), [st_slot], 0u8)
-        let pair = heap_alloc_accessor(mut vm.heap, getter, SLOT_UNDEF)
+        let pair = heap_alloc_accessor(mut vm.heap, js_closure(mut vm, "get ${name}", emit_data(EMIT_ON_WATERMARK, i), [st_slot], 0u8), SLOT_UNDEF)
         obj_define_prop(mut vm.heap, wm, js_key(mut vm, name), false, Slot { raw: pair.to_u64() }, PROP_ACCESSOR | PROP_ENUM | PROP_FIXED)
     }
     obj_define_prop(mut vm.heap, iter, val_as_id(emit_sym(mut vm, "kWatermarkData")), true, val_obj(wm), PROP_DEFAULT)
