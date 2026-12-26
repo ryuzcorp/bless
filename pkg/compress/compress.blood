@@ -1,17 +1,16 @@
-/// Bounded streaming `gzip` (RFC 1952), `deflate` (RFC 1950) and `deflate-raw` (RFC 1951) codecs
+/// Bounded streaming `gzip` (RFC 1952), `deflate` (RFC 1950), `deflate-raw` and Brotli (RFC 7932) codecs
 /// behind `__bless_compress`. Each host call moves at most one slice: the encoder emits what
 /// one 32 KiB block gives, the decoder appends at most 64 KiB and says when more output waits.
-/// Streams keep only a 32 KiB history window and small Huffman tables, never the whole input
-/// or output.
+/// History grows with what has been decoded, up to 32 KiB for DEFLATE or 16 MiB for Brotli.
 namespace compress
 
 /// Active compression or decompression streams one table may hold at once. Cancelled, failed
 /// and finished streams release their slot at once; the cell drops a VM's whole table with
-/// the VM, so one VM can never see or break another's streams. An idle open stream keeps only
-/// its history window (32 KiB once fed) and Huffman tables (a few KiB): 256 open streams cost
-/// tens of MiB on the host side at most, outside any VM's heap, and a VM that never
-/// compresses pays nothing because the table starts empty.
+/// the VM, so one VM can never see or break another's streams. The table starts empty.
 pub const MAX_STREAMS: u64 = 256
+/// What the open Brotli streams of one table may remember together: no limit of the VM counts it, and one stream of the
+/// largest kind takes 16 MiB.
+priv const MAX_HISTORY: u64 = 33_554_432
 /// Output bytes one `push` or `finish` call decodes at most. A 10 MiB bomb behind the input
 /// decodes in bounded calls instead of one unbounded one; JavaScript loops the calls and
 /// honours the readable side's backpressure between them.
@@ -48,12 +47,13 @@ priv const DIST_EXTRA: [u64; 30] = [
 priv const CL_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
 @derive(Copy, Eq)
-pub enum Format { Gzip, Zlib, Raw }
+pub enum Format { Gzip, Zlib, Raw, Brotli }
 
 pub struct CodecError { pub kind: str, pub message: str }
 
 pub fn parse_format(name: str) -> Option<Format> {
-    if name == "gzip" { .Some(.Gzip) }
+    if name == "brotli" { .Some(.Brotli) }
+    else if name == "gzip" { .Some(.Gzip) }
     else if name == "deflate" { .Some(.Zlib) }
     else if name == "deflate-raw" { .Some(.Raw) }
     else { .None }
@@ -103,6 +103,7 @@ pub struct Encoder {
     format: Format
     header_sent: bool
     bits: BitOut
+    br: brotli.Writer = brotli.Writer.new()
     pending: Vec<u8>
     win: Vec<u8>
     head: Vec<u64>
@@ -171,11 +172,12 @@ priv fn Encoder.emit_header(mut e: Encoder, mut out: Vec<u8>) {
     match e.format {
         .Gzip => out.append_move([0x1fu8, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03]),
         .Zlib => out.append_move([0x78u8, 0x9c]),
-        .Raw => (),
+        .Raw | .Brotli => (),
     }
 }
 
 priv fn Encoder.encode_piece(mut e: Encoder, piece: [u8], final_block: bool, mut out: Vec<u8>) {
+    if e.format is .Brotli { return e.br.block(piece, mut out) }
     if piece.is_empty() {
         if final_block {
             e.bits.put(mut out, 3, 3)
@@ -276,7 +278,7 @@ pub fn Encoder.push(mut e: Encoder, chunk: [u8], mut out: Vec<u8>) {
             e.total_in = ((e.total_in.to_u64() + chunk.len()) & 0xffff_ffff).to_u32()
         },
         .Zlib => { e.adler = std.compress.deflate.adler32_from(e.adler, chunk) },
-        .Raw => (),
+        .Raw | .Brotli => (),
     }
     let at: u64 = 0
     while at < chunk.len() {
@@ -300,6 +302,7 @@ pub fn Encoder.flush(mut e: Encoder, mut out: Vec<u8>) {
     e.emit_header(mut out)
     let tail = std.mem.replace(mut e.pending, [])
     e.encode_piece(tail, false, mut out)
+    if e.format is .Brotli { return e.br.flush(mut out) }
     e.bits.put(mut out, 0, 3)
     e.bits.align(mut out)
     out.append_move([0x00u8, 0x00, 0xff, 0xff])
@@ -309,6 +312,7 @@ pub fn Encoder.finish(mut e: Encoder, mut out: Vec<u8>) {
     e.emit_header(mut out)
     let tail = std.mem.replace(mut e.pending, [])
     e.encode_piece(tail, true, mut out)
+    if e.format is .Brotli { return e.br.finish(mut out) }
     match e.format {
         .Gzip => {
             let c = e.crc.to_u64()
@@ -320,7 +324,7 @@ pub fn Encoder.finish(mut e: Encoder, mut out: Vec<u8>) {
             let a = e.adler.to_u64()
             for shift in [24u64, 16, 8, 0] { out.push(((a >> shift) & 0xff).to_u8()) }
         },
-        .Raw => (),
+        .Raw | .Brotli => (),
     }
 }
 
@@ -449,6 +453,7 @@ pub struct Decoder {
     /// Something was ignored.
     surplus: bool
     phase: Phase
+    br: Option<brotli.Reader> = .None
     step: u64
     feed: Vec<u8>
     at: u64
@@ -469,9 +474,8 @@ pub struct Decoder {
     cl_huff: Huff
     lit_huff: Huff
     dist_huff: Huff
-    use_fixed: bool
-    fixed_lit: Huff
-    fixed_dist: Huff
+    /// Whether the tables are the fixed ones. A block of ten bits can ask for them, so they are not made each time.
+    is_fixed: bool
     win: Vec<u8>
     win_pos: u64
     member_crc: u32
@@ -483,14 +487,14 @@ pub fn Decoder.new(format: Format, lenient: bool) -> Decoder {
     let phase: Phase = match format {
         .Gzip => .GzipHeader,
         .Zlib => .ZlibHeader,
-        .Raw => .BlockHeader,
+        .Raw | .Brotli => .BlockHeader,
     }
     Decoder {
         format, lenient, surplus: false, phase, step: 0, feed: [], at: 0, bit_acc: 0, bit_nb: 0,
         flags: 0, first_byte: 0, hcrc: 0, extra_left: 0, stored_left: 0, last_block: false,
         hlit: 0, hdist: 0, hclen: 0, cl_lens: [], dyn_lens: [], dyn_idx: 0,
         cl_huff: Huff.empty(), lit_huff: Huff.empty(), dist_huff: Huff.empty(),
-        use_fixed: false, fixed_lit: Huff.empty(), fixed_dist: Huff.empty(),
+        is_fixed: false,
         win: [], win_pos: 0, member_crc: 0, member_out: 0, adler: 1,
     }
 }
@@ -576,7 +580,7 @@ priv fn Decoder.finish_decoded_slice(mut d: Decoder, slice: [u8]) {
             d.member_out += slice.len()
         },
         .Zlib => { d.adler = std.compress.deflate.adler32_from(d.adler, slice) },
-        .Raw => (),
+        .Raw | .Brotli => (),
     }
 }
 
@@ -586,7 +590,7 @@ priv fn Decoder.end_block(mut d: Decoder) {
         d.phase = match d.format {
             .Gzip => .GzipCrc,
             .Zlib => .ZlibAdler,
-            .Raw => .Done,
+            .Raw | .Brotli => .Done,
         }
     } else {
         d.phase = .BlockHeader
@@ -615,6 +619,17 @@ priv fn Decoder.compact_feed(mut d: Decoder) {
 /// as more work left. One call is bounded in time and memory no matter how large the bomb
 /// behind the input is.
 pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u64) -> bool fails { CodecError } {
+    if d.format is .Brotli {
+        let reader = std.mem.replace(mut d.br, .None) ?? brotli.Reader.new()
+        let more = try { reader.push(chunk, mut out, out_limit, false, d.lenient)? } catch {
+            brotli.Error.TrailingGarbage => fail trailing_data(),
+            _ => fail bad_data("Decompression failed."),
+        }
+        if reader.finished() { d.phase = .Done }
+        d.surplus = reader.surplus
+        d.br = .Some(move reader)
+        return more
+    }
     if !chunk.is_empty() {
         for i in 0..chunk.len() { d.feed.push(chunk[i]) }
     }
@@ -716,11 +731,11 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                     d.align_bits()
                     d.phase = .StoredHeader
                 } else if btype == 1 {
-                    if d.fixed_lit.max_bits == 0 {
-                        d.fixed_lit = fixed_lit_huff()
-                        d.fixed_dist = fixed_dist_huff()
+                    if !d.is_fixed {
+                        d.lit_huff = fixed_lit_huff()
+                        d.dist_huff = fixed_dist_huff()
+                        d.is_fixed = true
                     }
-                    d.use_fixed = true
                     d.phase = .Compressed
                 } else if btype == 2 {
                     d.phase = .DynHeader
@@ -821,7 +836,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                 let .Some(dh) = Huff.build(d.dyn_lens[d.hlit..total]) else { fail bad_data("invalid distances set") }
                 d.lit_huff = move lh
                 d.dist_huff = move dh
-                d.use_fixed = false
+                d.is_fixed = false
                 d.phase = .Compressed
             },
             .Compressed => {
@@ -830,7 +845,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                 while true {
                     if out.len() >= out_limit { break }
                     d.refill()
-                    let lit_dec = match (if d.use_fixed { d.fixed_lit } else { d.lit_huff }).decode(d.bit_acc, d.bit_nb, 0) {
+                    let lit_dec = match d.lit_huff.decode(d.bit_acc, d.bit_nb, 0) {
                         .Ok(.Some(pair)) => pair,
                         .Ok(.None) => { stalled = true; break },
                         .Err(_) => fail bad_data("invalid literal/length code"),
@@ -853,7 +868,7 @@ pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>, out_limit: u6
                         let lex = LEN_EXTRA[li]
                         if !d.ensure_bits(lw + lex) { stalled = true; break }
                         d.refill()
-                        let dist_dec = match (if d.use_fixed { d.fixed_dist } else { d.dist_huff }).decode(d.bit_acc, d.bit_nb, lw + lex) {
+                        let dist_dec = match d.dist_huff.decode(d.bit_acc, d.bit_nb, lw + lex) {
                             .Ok(.Some(pair)) => pair,
                             .Ok(.None) => { stalled = true; break },
                             .Err(_) => fail bad_data("invalid distance code"),
@@ -1045,6 +1060,10 @@ pub fn Table.push(mut t: Table, handle: u64, chunk: [u8]) -> (Vec<u8>, bool) fai
     match move taken {
         .Empty => fail closed_stream(),
         .Encode(enc) => {
+            if chunk.len() > ENCODE_SLICE {
+                t.slots[idx].entry = .Encode(move enc)
+                fail CodecError { kind: "RangeError", message: "Too much input at once" }
+            }
             enc.push(chunk, mut out)
             t.slots[idx].entry = .Encode(move enc)
             (out, false)
@@ -1062,10 +1081,22 @@ pub fn Table.push(mut t: Table, handle: u64, chunk: [u8]) -> (Vec<u8>, bool) fai
                     fail dec.failure(move kind, move message)
                 }
             }
+            let remembers = dec.br is .Some(_)
             t.slots[idx].entry = .Decode(move dec)
+            if remembers && t.history() > MAX_HISTORY {
+                t.slots[idx].entry = .Empty
+                t.slots[idx].gen = next_gen(gen)
+                fail CodecError { kind: "RangeError", message: "The open streams remember too much" }
+            }
             (out, more)
         },
     }
+}
+
+priv fn Table.history(t: Table) -> u64 {
+    let sum: u64 = 0
+    for slot in t.slots { if slot.entry is .Decode(dec) && dec.br is .Some(reader) { sum += reader.remembered() } }
+    sum
 }
 
 /// Gives out what an encoder still holds. A decoder never holds anything.

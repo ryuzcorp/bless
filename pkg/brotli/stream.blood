@@ -1,0 +1,267 @@
+/// RFC 7932 with a caller-sized output slice. Keep the bit reader, prefix codes and
+/// last window, and stop even in the middle of a literal run or a single long copy.
+namespace brotli
+
+@derive(Copy, Eq)
+priv enum Step { Window, Header, Skip, Raw, Maps, Trees, Command, Insert, Distance, Copy, Word, End, Done }
+
+priv struct Codes {
+    lit: BlockState
+    cmd: BlockState
+    dist: BlockState
+    postfix: u64
+    direct: u64
+    modes: Vec<u8>
+    literals: Vec<u8>
+    distances: Vec<u8>
+    nlit: u64
+    ndist: u64
+    trees: Vec<Huffman> = []
+}
+
+priv fn Codes.empty() -> Codes {
+    Codes {
+        lit: block_state_empty(), cmd: block_state_empty(), dist: block_state_empty(),
+        postfix: 0, direct: 0, modes: [], literals: [], distances: [], nlit: 0, ndist: 0,
+    }
+}
+
+pub struct Reader {
+    priv d: Decoder
+    priv codes: Codes
+    priv input: Vec<u8> = []
+    priv history: Vec<u8> = []
+    priv written: u64 = 0
+    priv step: Step = .Window
+    priv last: bool = false
+    priv left: u64 = 0
+    priv insert: u64 = 0
+    priv copy: u64 = 0
+    priv explicit: bool = false
+    priv distance: u64 = 0
+    priv word: [u8; 64] = [0u8; 64]
+    priv offset: u64 = 0
+    pub surplus: bool = false
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { d: Decoder.new(std.u64.MAX, 0), codes: Codes.empty() }
+}
+
+pub fn Reader.finished(r: Reader) -> bool { r.step == .Done }
+/// The bytes it keeps because later ones may repeat them.
+pub fn Reader.remembered(r: Reader) -> u64 { r.history.len() }
+
+priv fn Reader.put(mut r: Reader, byte: u8, mut out: Vec<u8>) {
+    let pos = r.written & (r.d.window + 15)
+    if pos == r.history.len() { r.history.push(byte) } else { r.history[pos] = byte }
+    r.written += 1
+    r.d.p2 = r.d.p1
+    r.d.p1 = byte
+    r.left -= 1
+    out.push(byte)
+}
+
+/// Only the header and maps are read together. Even with 256 block types, each
+/// map entry needs at most 15 bits (a run of 2 or more shares its extra bits).
+priv fn read_maps(input: [u8], mut d: Decoder) -> Codes fails { Error } {
+    let sc = huff_scratch_new()
+    let lit = read_block_state(input, mut d, mut sc)?
+    let cmd = read_block_state(input, mut d, mut sc)?
+    let dist = read_block_state(input, mut d, mut sc)?
+    let postfix = take(input, mut d.bits, 2)?
+    let direct = take(input, mut d.bits, 4)? << postfix
+    let modes: Vec<u8> = []
+    for _ in 0..lit.ntypes { modes.push(take(input, mut d.bits, 2)?.to_u8()) }
+    let nlit = read_ntypes(input, mut d)?
+    let literals = Vec.filled(lit.ntypes * 64, 0u8)
+    read_context_map_into(input, mut d, lit.ntypes * 64, nlit, mut sc, mut literals[..])?
+    let ndist = read_ntypes(input, mut d)?
+    let distances = Vec.filled(dist.ntypes * 4, 0u8)
+    read_context_map_into(input, mut d, dist.ntypes * 4, ndist, mut sc, mut distances[..])?
+    Codes { lit, cmd, dist, postfix, direct, modes, literals, distances, nlit, ndist }
+}
+
+priv fn read_tree(input: [u8], mut d: Decoder, mut c: Codes) -> bool fails { Error } {
+    let i = c.trees.len()
+    let alphabet = if i < c.nlit { 256u64 }
+        else if i < c.nlit + c.cmd.ntypes { CMD_SYMBOLS }
+        else { 16 + c.direct + (48u64 << c.postfix) }
+    let sc = huff_scratch_new()
+    c.trees.push(read_prefix_code(input, mut d, alphabet, mut sc)?)
+    c.trees.len() == c.nlit + c.cmd.ntypes + c.ndist
+}
+
+priv fn Reader.header(mut r: Reader, input: [u8]) fails { Error } {
+    match read_meta_header(input, mut r.d.bits)? {
+        .EmptyLast => { r.last = true; r.step = .End },
+        .Metadata { islast } => {
+            if take(input, mut r.d.bits, 1)? != 0 { fail Error.InvalidStream }
+            let n = take(input, mut r.d.bits, 2)?
+            let size = take(input, mut r.d.bits, n * 8)?
+            if n > 1 && size >> (8 * (n - 1)) == 0 { fail Error.InvalidStream }
+            align_checked(input, mut r.d.bits)?
+            r.last = islast
+            r.left = if n == 0 { 0 } else { size + 1 }
+            r.step = .Skip
+        },
+        .Uncompressed { mlen } => {
+            align_checked(input, mut r.d.bits)?
+            r.last = false
+            r.left = mlen
+            r.step = .Raw
+        },
+        .Compressed { mlen, islast } => {
+            r.last = islast
+            r.left = mlen
+            r.step = .Maps
+        },
+    }
+}
+
+priv fn Reader.command(mut r: Reader, input: [u8]) fails { Error } {
+    if r.codes.cmd.count == 0 { return block_switch(input, mut r.d, mut r.codes.cmd)? }
+    let tree = r.codes.nlit + r.codes.cmd.current
+    let cmd = hdecode(input, mut r.d.bits, r.codes.trees[tree])?.to_u64()
+    let packed = CMD_LUT[cmd]
+    let insert = ((packed >> 16) & 0xffff) + take(input, mut r.d.bits, (packed >> 9) & 31)?
+    let copy = ((packed >> 32) & 0xffff) + take(input, mut r.d.bits, (packed >> 4) & 31)?
+    if insert > r.left { fail Error.InvalidStream }
+    r.codes.cmd.count -= 1
+    r.insert = insert
+    r.copy = copy
+    r.explicit = cmd >= 128
+    r.step = .Insert
+}
+
+priv fn Reader.start_copy(mut r: Reader, input: [u8]) fails { Error } {
+    let dc: u64 = 0
+    if r.explicit {
+        if r.codes.dist.count == 0 { return block_switch(input, mut r.d, mut r.codes.dist)? }
+        let ctx = 4 * r.codes.dist.current + distance_context(r.copy)
+        let tree = r.codes.nlit + r.codes.cmd.ntypes + r.codes.distances[ctx].to_u64()
+        dc = hdecode(input, mut r.d.bits, r.codes.trees[tree])?.to_u64()
+    }
+    let recent = r.d.dist
+    let distance = resolve_distance(input, recent[0], recent[1], recent[2], recent[3], mut r.d.bits, dc, r.codes.postfix, r.codes.direct)?
+    if r.explicit { r.codes.dist.count -= 1 }
+    let limit = std.num.min(r.d.window, r.written)
+    if distance > limit {
+        let n = dict_step_inline(mut r.word, 0, distance, limit, r.copy, r.left, 64)
+        if n < 0 { fail Error.InvalidStream }
+        r.copy = n.to_u64()
+        r.offset = 0
+        r.step = .Word
+    } else {
+        if r.copy > r.left { fail Error.InvalidStream }
+        if dc != 0 { push_distance(mut r.d, distance) }
+        r.distance = distance
+        r.step = .Copy
+    }
+}
+
+/// A step commits at a symbol boundary. A short read rolls back just the bit
+/// reader. Block switches commit separately from the symbol that follows.
+priv fn Reader.advance(mut r: Reader, input: [u8], mut out: Vec<u8>, limit: u64) fails { Error } {
+    match r.step {
+        .Window => {
+            let width = read_wbits(input, mut r.d)?
+            r.d.window = (1u64 << width) - 16
+            r.step = .Header
+        },
+        .Header => r.header(input)?,
+        .End => {
+            align_checked(input, mut r.d.bits)?
+            r.step = .Done
+        },
+        .Done => (),
+        .Maps => {
+            r.codes = read_maps(input, mut r.d)?
+            r.step = .Trees
+        },
+        .Trees => {
+            if read_tree(input, mut r.d, mut r.codes)? { r.step = .Command }
+        },
+        .Skip => {
+            let available = (r.d.bits.count >> 3) + input.len() - r.d.bits.at
+            if available == 0 { fail Error.Truncated }
+            let n = std.num.min(available, r.left)
+            skip_bytes(input, mut r.d.bits, n)?
+            r.left -= n
+        },
+        .Raw => {
+            let byte = take(input, mut r.d.bits, 8)?.to_u8()
+            r.put(byte, mut out)
+        },
+        .Command => r.command(input)?,
+        .Insert => {
+            if r.insert == 0 { r.step = .Distance; return }
+            if r.codes.lit.count == 0 { return block_switch(input, mut r.d, mut r.codes.lit)? }
+            let block = r.codes.lit.current
+            let ctx = 64 * block + literal_context(r.codes.modes[block], r.d.p1, r.d.p2)
+            let tree = r.codes.literals[ctx].to_u64()
+            let byte = hdecode(input, mut r.d.bits, r.codes.trees[tree])?.to_u8()
+            r.codes.lit.count -= 1
+            r.insert -= 1
+            r.put(byte, mut out)
+        },
+        .Distance => r.start_copy(input)?,
+        .Copy => {
+            while r.copy > 0 && out.len() < limit {
+                let byte = r.history[(r.written - r.distance) & (r.d.window + 15)]
+                r.put(byte, mut out)
+                r.copy -= 1
+            }
+            if r.copy == 0 { r.step = .Command }
+        },
+        .Word => {
+            while r.offset < r.copy && out.len() < limit {
+                let byte = r.word[r.offset]
+                r.put(byte, mut out)
+                r.offset += 1
+            }
+            if r.offset == r.copy { r.step = .Command }
+        },
+    }
+}
+
+/// Append at most `limit` bytes in all to `out`. A full slice asks the caller to
+/// drain with empty input before sending more. A final short read is an error.
+pub fn Reader.push(mut r: Reader, chunk: [u8], mut out: Vec<u8>, limit: u64, final: bool, lenient: bool) -> bool fails { Error } {
+    if r.surplus && !lenient { fail Error.TrailingGarbage }
+    let start = out.len()
+    if r.input.len() > 65_536 && !chunk.is_empty() { fail Error.OutputTooLarge }
+    let input = std.mem.replace(mut r.input, [])
+    input.push_bytes(chunk)
+    while out.len() < limit && !r.finished() {
+        let before = r.d.bits
+        match try r.advance(input, mut out, limit) {
+            .Ok(_) => (),
+            .Err(.Truncated) => {
+                if final { fail Error.Truncated }
+                r.d.bits = before
+                break
+            },
+            .Err(err) => fail err,
+        }
+        if r.left == 0 && !(r.step is .Done) && !(r.step is .Header) {
+            r.step = if r.last { .End } else { .Header }
+        }
+    }
+    if r.finished() {
+        if r.d.bits.count >= 8 || r.d.bits.at < input.len() {
+            r.surplus = true
+            if !lenient {
+                // Return bytes that precede the error to the waiting reader.
+                if out.len() > start { return true }
+                fail Error.TrailingGarbage
+            }
+        }
+        r.d.bits = Bits.empty()
+        return false
+    }
+    input.consume(r.d.bits.at)
+    r.d.bits.at = 0
+    r.input = move input
+    out.len() >= limit
+}

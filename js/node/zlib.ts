@@ -1,4 +1,4 @@
-// `node:zlib`: DEFLATE/gzip/raw streams and whole-buffer helpers in Blood: pkg/bless/src/lib/zlib.blood.
+// `node:zlib`: DEFLATE/gzip/raw and Brotli streams and whole-buffer helpers in Blood: pkg/bless/src/lib/zlib.blood.
 import { nextTick } from "node:internal/next_tick";
 import { Buffer } from "node:buffer";
 import { Transform, type TransformOptions } from "node:internal/stream_duplex";
@@ -6,6 +6,7 @@ import { finished } from "node:internal/stream_finished";
 import "node:stream";
 
 export interface ZlibOptions extends TransformOptions {
+  params?: Record<number, number | boolean>;
   flush?: number; finishFlush?: number; chunkSize?: number; windowBits?: number; level?: number;
   memLevel?: number; strategy?: number; dictionary?: unknown; info?: boolean; maxOutputLength?: number;
 }
@@ -35,8 +36,9 @@ interface Native {
   deflate: AsyncFn; inflate: AsyncFn; gzip: AsyncFn; gunzip: AsyncFn;
   deflateRaw: AsyncFn; inflateRaw: AsyncFn; unzip: AsyncFn;
   crc32: (data: unknown, value?: unknown) => number;
-  BrotliCompress: StubFn; BrotliDecompress: StubFn; createBrotliCompress: StubFn; createBrotliDecompress: StubFn;
-  brotliCompress: StubFn; brotliCompressSync: StubFn; brotliDecompress: StubFn; brotliDecompressSync: StubFn;
+  BrotliCompress: ZlibCtor; BrotliDecompress: ZlibCtor;
+  createBrotliCompress: (options?: ZlibOptions) => Zlib; createBrotliDecompress: (options?: ZlibOptions) => Zlib;
+  brotliCompress: AsyncFn; brotliCompressSync: SyncFn; brotliDecompress: AsyncFn; brotliDecompressSync: SyncFn;
   ZstdCompress: StubFn; ZstdDecompress: StubFn; createZstdCompress: StubFn; createZstdDecompress: StubFn;
   zstdCompress: StubFn; zstdCompressSync: StubFn; zstdDecompress: StubFn; zstdDecompressSync: StubFn;
 }

@@ -1,0 +1,153 @@
+/// One independent LZ77 parse per 32 KiB meta-block. No promise about the next
+/// block is needed: the last, empty meta-block is written on close.
+namespace brotli
+
+@derive(Copy)
+pub struct Writer { priv bits: u64 = 11, priv count: u64 = 4 } // WBITS = 22
+pub fn Writer.new() -> Writer { Writer {} }
+
+priv fn Writer.put(mut w: Writer, mut out: Vec<u8>, bits: u64, n: u64) {
+    w.bits |= bits << w.count
+    w.count += n
+    while w.count >= 8 {
+        out.push((w.bits & 255).to_u8())
+        w.bits >>= 8
+        w.count -= 8
+    }
+}
+
+priv fn Writer.align(mut w: Writer, mut out: Vec<u8>) {
+    if w.count > 0 { w.put(mut out, 0, 8 - w.count) }
+}
+
+pub fn Writer.flush(mut w: Writer, mut out: Vec<u8>) {
+    // An empty metadata block ends on a byte boundary.
+    if w.count > 0 {
+        w.put(mut out, 6, 6)
+        w.align(mut out)
+    }
+}
+
+pub fn Writer.finish(mut w: Writer, mut out: Vec<u8>) {
+    w.put(mut out, 3, 2)
+    w.align(mut out)
+}
+
+@derive(Copy)
+priv struct Command {
+    start: u64
+    insert: u64
+    copy: u64
+    code: u64
+    distance: u64
+    extra: u64
+    width: u64
+}
+
+priv fn length_code(bases: [u16], n: u64) -> u64 {
+    let i: u64 = 0
+    while i < 23 && bases[i + 1].to_u64() <= n { i += 1 }
+    i
+}
+
+priv fn command(start: u64, insert: u64, copy: u64, dist: u64) -> Command {
+    let i = length_code(INSERT_OFF, insert)
+    let c = length_code(COPY_OFF, copy)
+    let cell: u64 = 2
+    while CMD_INSERT_BASE[cell].to_u64() != (i & 24) || CMD_COPY_BASE[cell].to_u64() != (c & 24) { cell += 1 }
+    let code = (cell << 6) | ((i & 7) << 3) | (c & 7)
+    // With no postfix or direct codes, distance + 3 begins with 10 or 11.
+    let width: u64 = 1
+    while (dist + 3) >> width > 3 { width += 1 }
+    let distance = 16 + 2 * (width - 1) + (((dist + 3) >> width) & 1)
+    Command { start, insert, copy, code, distance, extra: (dist + 3) & bits_mask(width), width }
+}
+
+priv fn parse_commands(src: [u8]) -> Vec<Command> {
+    let head = Vec.filled(4096, 0u16)
+    let commands: Vec<Command> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at + 4 <= src.len() {
+        let v = std.bytes.load_u32_le(src, at).to_u64()
+        let hash = ((v * 2_654_435_761) >> 20) & 4095
+        let prev = head[hash].to_u64()
+        head[hash] = (at + 1).to_u16()
+        let n: u64 = 0
+        if prev > 0 {
+            while at + n < src.len() && src[prev - 1 + n] == src[at + n] { n += 1 }
+        }
+        if n < 4 { at += 1; continue }
+        commands.push(command(start, at - start, n, at + 1 - prev))
+        at += n
+        start = at
+    }
+    // A final insert ends the block without a distance or a copy.
+    if start < src.len() && !commands.is_empty() { commands.push(command(start, src.len() - start, 2, 1)) }
+    commands
+}
+
+/// A complex prefix code with one code length for every symbol. For the 704
+/// commands, give the first 320 nine bits and the other 384 ten bits.
+priv fn Writer.tree(mut w: Writer, mut out: Vec<u8>, width: u64) {
+    w.put(mut out, 0, 2)
+    for symbol in CL_ORDER {
+        if symbol.to_u64() == width || (width == 9 && symbol == 10) {
+            w.put(mut out, 7, 4) // code length 1
+            if symbol == 10 { break }
+        } else { w.put(mut out, 0, 2) }
+    }
+    if width == 9 {
+        for _ in 0..10 { w.put(mut out, 0, 32) }
+        for _ in 0..12 { w.put(mut out, 0xffff_ffff, 32) }
+    }
+}
+
+priv fn Writer.symbol(mut w: Writer, mut out: Vec<u8>, value: u64, width: u64) {
+    w.put(mut out, value.reverse_bits() >> (64 - width), width)
+}
+
+priv fn Writer.compressed(mut w: Writer, mut out: Vec<u8>, src: [u8], commands: [Command]) {
+    // ISLAST = 0, four nibbles, compressed, one block of each type, one tree
+    // of each kind, no context modeling and NPOSTFIX = NDIRECT = 0.
+    w.put(mut out, (src.len() - 1) << 3, 33)
+    w.tree(mut out, 8)
+    let single = commands.len() == 1
+    if single {
+        w.put(mut out, 1 | (commands[0].code << 4), 14)
+        w.put(mut out, 1 | (commands[0].distance << 4), 10)
+    } else {
+        w.tree(mut out, 9)
+        w.tree(mut out, 6)
+    }
+    for i in 0..commands.len() {
+        let c = commands[i]
+        if !single {
+            if c.code < 320 { w.symbol(mut out, c.code, 9) }
+            else { w.symbol(mut out, c.code + 320, 10) }
+        }
+        let packed = CMD_LUT[c.code]
+        w.put(mut out, c.insert - ((packed >> 16) & 0xffff), (packed >> 9) & 31)
+        w.put(mut out, c.copy - ((packed >> 32) & 0xffff), (packed >> 4) & 31)
+        for j in c.start..c.start + c.insert { w.put(mut out, src[j].reverse_bits().to_u64(), 8) }
+        if c.start + c.insert == src.len() { break }
+        if !single { w.symbol(mut out, c.distance, 6) }
+        w.put(mut out, c.extra, c.width)
+    }
+}
+
+pub fn Writer.block(mut w: Writer, src: [u8], mut out: Vec<u8>) {
+    if src.is_empty() { return }
+    let commands = parse_commands(src)
+    if !commands.is_empty() {
+        let saved = w
+        let at = out.len()
+        w.compressed(mut out, src, commands)
+        if out.len() - at < src.len() + 2 { return }
+        out.truncate(at)
+        w = saved
+    }
+    w.put(mut out, ((src.len() - 1) << 3) | (1u64 << 19), 20)
+    w.align(mut out)
+    out.push_bytes(src)
+}

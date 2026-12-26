@@ -248,6 +248,7 @@ priv fn fuzz_range(count: u64, seed0: u64) fails { CodecError } {
                 .Gzip => std.compress.gzip.compress(plain),
                 .Zlib => std.compress.deflate.deflate_zlib(plain),
                 .Raw => std.compress.deflate.deflate(plain),
+                .Brotli => packed.clone(),
             }
             assert decode_pieces(fmt, std_packed, step) == .Ok(plain.clone())
         }
@@ -262,6 +263,7 @@ priv fn fuzz_range(count: u64, seed0: u64) fails { CodecError } {
                 .Gzip => "gzip",
                 .Zlib => "deflate",
                 .Raw => "deflate-raw",
+                .Brotli => "brotli",
             }
             let t = Table.new(1)
             let h = t.open("decompress", name)?
@@ -439,22 +441,97 @@ test "after a flush everything so far can be read" {
     }
 }
 
-test "many empty fixed-Huffman blocks decode without rebuilding tables" {
-    let n = 50_000u64
+test "empty blocks of fixed codes cost no table each" {
     let packed: Vec<u8> = []
     let acc = 0u64
     let nb = 0u64
-    for _ in 0..n {
-        acc = acc | (2u64 << nb)
+    for _ in 0..200_000 {
+        acc |= 2u64 << nb
         nb += 10
-        while nb >= 8 { packed.push((acc & 0xff).to_u8()); acc = acc >> 8; nb -= 8 }
+        while nb >= 8 { packed.push((acc & 0xff).to_u8()); acc >>= 8; nb -= 8 }
     }
-    acc = acc | (3u64 << nb)
-    nb += 10
-    while nb > 0 { packed.push((acc & 0xff).to_u8()); acc = acc >> 8; nb -= 8 }
     let dec = Decoder.new(.Raw, false)
     let out: Vec<u8> = []
-    assert !dec.push(packed, mut out, OUT_PIECE)?
-    assert dec.fixed_lit.max_bits > 0 && dec.fixed_dist.max_bits > 0
+    provide { std.sys.Clock.Live } {
+        let start = std.sys.Clock.now()
+        assert !dec.push(packed, mut out, OUT_PIECE)?
+        assert std.sys.Clock.now() - start < 200_000_000
+    }
     assert out.is_empty()
+}
+
+test "Brotli dictionary words and transforms across single byte reads" {
+    // Node's reference encoder, quality 11.
+    let packed = b"\x1b\x52\x00\x00\x25\x00\x12\x98\x42\x84\x81\x8d\xb1\xb3\xdc\xb5\x42\x12\xdf\xd5\x54\x9b\x1a\xab\xa0\xc2\x86\x01"
+    let plain = b"information compression international development transformation dictionary example"
+    assert decode_pieces(.Brotli, packed, 1) == .Ok(plain.to_vec())
+    assert decode_pieces(.Brotli, packed[0..27], 3).is_err()
+    assert decode_pieces(.Brotli, b"\x11", 1).is_err()
+    assert decode_pieces(.Brotli, b";junk", 2).is_err()
+    let t = Table.new(1)
+    let h = t.open("decompress", "brotli")?
+    let extra = packed.to_vec()
+    extra.push(0)
+    let (bytes, more) = t.push(h, extra)?
+    assert bytes == plain.to_vec() && more
+    assert (try t.push(h, [])).is_err()
+}
+
+test "Brotli round trips stored blocks, matches and flushes" {
+    assert roundtrip(.Brotli, [], 1) == .Some([])
+    assert roundtrip(.Brotli, b"x", 1) == .Some(b"x".to_vec())
+    let seed: u64 = 12345
+    let noise: Vec<u8> = []
+    for _ in 0..100_001 {
+        seed = fuzz_step(seed)
+        noise.push((seed & 255).to_u8())
+    }
+    assert roundtrip(.Brotli, noise, 4096) == .Some(noise.clone())
+    let enc = Encoder.new(.Brotli)
+    let text = std.bytes.of_str("a word again, and again. ".repeat(100_000))
+    let packed: Vec<u8> = []
+    enc.push(text[0..101], mut packed)
+    enc.flush(mut packed)
+    enc.push(text[101..text.len()], mut packed)
+    enc.finish(mut packed)
+    assert packed.len() < text.len() / 4
+    assert decode_pieces(.Brotli, packed, 7) == .Ok(text.clone())
+    assert brotli.decompress(packed, text.len())? == text
+}
+
+test "Brotli stops inside a long match at exactly one output piece" {
+    let t = Table.new(1)
+    let h = t.open("decompress", "brotli")?
+    let (first, more) = t.push(h, b"\x5b\xdf\x93\x84\x5f\x22\x2c\x1e\x0b\x04\x32\x17\x09\x00")?
+    assert first.len() == OUT_PIECE && more
+    let total = first.len()
+    loop {
+        let (piece, again) = t.finish(h)?
+        assert piece.len() <= OUT_PIECE
+        total += piece.len()
+        if !again { break }
+    }
+    assert total == 300_000
+}
+
+test "the open Brotli streams of one table share a limit of memory" {
+    let enc = Encoder.new(.Brotli)
+    let packed: Vec<u8> = []
+    let zeros: Vec<u8> = Vec.filled(1_000_000, 0u8)
+    for _ in 0..5 { enc.push(zeros, mut packed) }
+    enc.flush(mut packed)
+    let t = Table.new(16)
+    let failed_at: Option<u64> = .None
+    for i in 0..9u64 {
+        let h = t.open("decompress", "brotli")?
+        match try t.push(h, packed) { .Err(_) => { failed_at = .Some(i); break }, .Ok(_) => () }
+        loop {
+            match try t.push(h, []) {
+                .Err(_) => { failed_at = .Some(i); break },
+                .Ok((_, more)) => { if !more { break } },
+            }
+        }
+        if failed_at is .Some(_) { break }
+    }
+    assert failed_at == .Some(8)
 }
