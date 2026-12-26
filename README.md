@@ -109,8 +109,9 @@ npm ci && npm run check     # types of js/
 | `pkg/regex` | Regular expressions, from Blood |
 | `pkg/wasm` | WebAssembly: reads, checks and runs modules |
 | `pkg/intl` | What `Intl` knows, in packed tables, with sort keys and text segmentation |
-| `pkg/crypto`, `pkg/rsa` | The arithmetic of `crypto.subtle` |
+| `pkg/crypto`, `pkg/rsa`, `pkg/p521` | The arithmetic of `crypto.subtle` |
 | `pkg/compress` | gzip, deflate and Brotli in pieces |
+| `pkg/codecs` | The search for matches that they share, and Zstandard |
 | `pkg/brotli` | Blood's decoder of Brotli, and streams on its tables |
 | `pkg/command`, `pkg/embed` | `bless`: files, timers, sockets, TLS and the loop. `embed` puts `js/` into it, compiled |
 | `pkg/guest` | The same engine as a WebAssembly library, without files, modules of Node and `Intl` |
