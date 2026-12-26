@@ -56,7 +56,7 @@ const cleanup = finished(rs3, { signal: sig }, () => {});
 cleanup(); cleanup(); ctl.close();
 console.log("finished-web", "ok", rerr, werr, removed);
 
-// Extra fixes from Deno survey
+// Smaller answers of events and crypto
 const et = new EventTarget();
 const ev = new Event("x");
 let insideLen = -1;
