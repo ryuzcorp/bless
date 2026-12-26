@@ -2330,35 +2330,7 @@ priv fn bi_core_set_proto_of(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Hos
         }
         return target
     }
-    let proto_id: i32 = -1i32
-    if val_is_obj(proto) {
-        proto_id = val_as_id(proto).to_i32()
-    } else if !val_is_null(proto) {
-        vm_throw_type(mut vm, "Object prototype may only be an Object or null.")
-        return SLOT_UNDEF
-    }
-    if ops_is_proxy(vm, target) {
-        return bi_core_set_proxy_proto(mut vm, target, proto)
-    }
-    let tid: u64 = val_as_id(target).to_u64()
-    if tid >= vm.heap.objs.len() { return target }
-    if vm.heap.objs[tid].kind == KIND_NAMESPACE {
-        vm_throw_type(mut vm, "Cannot set the prototype of a namespace object.")
-        return SLOT_UNDEF
-    }
-    let tf: u8 = vm.heap.objs[tid].flags
-    let locked: bool = (tf & OBJ_NON_EXTENSIBLE) != 0u8 || (tf & OBJ_SEALED) != 0u8 || (tf & OBJ_FROZEN) != 0u8
-    if locked && vm.heap.objs[tid].proto != proto_id {
-        vm_throw_type(mut vm, "Cannot set the prototype of a non-extensible object.")
-        return SLOT_UNDEF
-    }
-    if bi_core_proto_would_cycle(vm, val_as_id(target), proto_id) {
-        vm_throw_type(mut vm, "Cyclic __proto__ value.")
-        return SLOT_UNDEF
-    }
-    heap_note_proto_change(mut vm.heap, tid)
-    vm.heap.objs[tid].proto = proto_id
-    target
+    bi_core_set_proto(mut vm, target, proto)
 }
 
 /// Whether an object that is no proxy keeps the prototype that it has.
@@ -2367,7 +2339,7 @@ priv fn bi_core_proto_refused(vm: Vm, target: Slot, proto: Slot) -> bool {
     let id: i32 = if val_is_obj(proto) { val_as_id(proto).to_i32() } else { -1i32 }
     let tid: u64 = val_as_id(target).to_u64()
     let is_locked: bool = vm.heap.objs[tid].flags & (OBJ_NON_EXTENSIBLE | OBJ_SEALED | OBJ_FROZEN) != 0u8
-    vm.heap.objs[tid].proto != id && is_locked || vm.heap.objs[tid].kind == KIND_NAMESPACE || bi_core_proto_would_cycle(vm, val_as_id(target), id)
+    vm.heap.objs[tid].proto != id && (is_locked || tid == vm.protos.object_proto.to_u64()) || vm.heap.objs[tid].kind == KIND_NAMESPACE || bi_core_proto_would_cycle(vm, val_as_id(target), id)
 }
 
 /// `Object.getPrototypeOf` of any value: a proxy runs its `getPrototypeOf` trap.
@@ -2378,10 +2350,8 @@ priv fn bi_core_proto_of(mut vm: Vm, v: Slot) -> Option<Slot> needs { ps.Host, p
     .Some(bi_core_proto_slot(vm, val_as_id(v)))
 }
 
-/// `Object.setPrototypeOf` on a proxy: the `setPrototypeOf` trap, which keeps the proxy's own
-/// link in step. A falsy trap result throws here, as every refused set does on this path;
-/// `Reflect.setPrototypeOf` shares this function and reports the same failure.
-priv fn bi_core_set_proxy_proto(mut vm: Vm, target: Slot, proto: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+/// Sets the prototype of any object, or throws: also when a proxy's `setPrototypeOf` trap says no.
+priv fn bi_core_set_proto(mut vm: Vm, target: Slot, proto: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let r: Option<bool> = ops_set_prototype_of(mut vm, target, proto)
     if r is .None { return SLOT_UNDEF }
     if r is .Some(ok) {
@@ -3301,30 +3271,14 @@ priv fn bi_core_object_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot
 
 /// The `__proto__` setter: the receiver's prototype becomes `proto`, silently ignoring a
 /// non-object value and throwing on a cycle or a non-extensible receiver.
-priv fn bi_core_proto_setter(mut vm: Vm, recv: Slot, proto: Slot) -> Slot {
+priv fn bi_core_proto_setter(mut vm: Vm, recv: Slot, proto: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_nullish(recv) {
         vm_throw_type(mut vm, "Cannot convert undefined or null to object.")
         return SLOT_UNDEF
     }
     if !val_is_obj(proto) && !val_is_null(proto) { return SLOT_UNDEF }
     if !val_is_obj(recv) { return SLOT_UNDEF }
-    let tid: u32 = val_as_id(recv)
-    if ops_obj_kind(vm, tid) == KIND_NAMESPACE {
-        vm_throw_invalid_data(mut vm, "Cannot set the prototype of a namespace object.")
-        return SLOT_UNDEF
-    }
-    let proto_id: i32 = if val_is_null(proto) { -1i32 } else { val_as_id(proto).to_i32() }
-    let tf: u8 = vm.heap.objs[tid.to_u64()].flags
-    if ((tf & OBJ_NON_EXTENSIBLE) != 0u8 || (tf & OBJ_SEALED) != 0u8 || (tf & OBJ_FROZEN) != 0u8) && vm.heap.objs[tid.to_u64()].proto != proto_id {
-        vm_throw_type(mut vm, "Cannot set the prototype of a non-extensible object.")
-        return SLOT_UNDEF
-    }
-    if bi_core_proto_would_cycle(vm, tid, proto_id) {
-        vm_throw_type(mut vm, "Cyclic __proto__ value.")
-        return SLOT_UNDEF
-    }
-    heap_note_proto_change(mut vm.heap, tid.to_u64())
-    vm.heap.objs[tid.to_u64()].proto = proto_id
+    let _ = bi_core_set_proto(mut vm, recv, proto)
     SLOT_UNDEF
 }
 
