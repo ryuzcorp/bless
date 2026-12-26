@@ -1,0 +1,435 @@
+/// The streams of `node:fs`. They ask the module `fs` for all they do, or the object that was given in its place, so
+/// a program that wraps `fs.open` or `fs.read` finds its wrapper used here as well.
+namespace ps
+
+priv const FSS_READ_STREAM: i64 = 0
+priv const FSS_WRITE_STREAM: i64 = 1
+priv const FSS_CREATE: i64 = 2
+priv const FSS_OPEN: i64 = 3
+priv const FSS_CONSTRUCT: i64 = 4
+priv const FSS_OPENED: i64 = 5
+priv const FSS_WATCHED_EMIT: i64 = 6
+priv const FSS_READ: i64 = 7
+priv const FSS_READ_DONE: i64 = 8
+priv const FSS_WRITE: i64 = 9
+priv const FSS_WRITE_DONE: i64 = 10
+priv const FSS_WRITTEN: i64 = 11
+priv const FSS_WRITEV: i64 = 12
+priv const FSS_DESTROY: i64 = 13
+priv const FSS_DESTROY_NOW: i64 = 14
+priv const FSS_FLUSHED: i64 = 15
+priv const FSS_CLOSED: i64 = 16
+priv const FSS_CLOSE: i64 = 17
+priv const FSS_PENDING: i64 = 18
+priv const FSS_AUTO_CLOSE: i64 = 19
+priv const FSS_SET_AUTO_CLOSE: i64 = 20
+priv const FSS_HANDLE: i64 = 21
+priv const FSS_HANDLE_OK: i64 = 22
+priv const FSS_HANDLE_FAILED: i64 = 23
+priv const FSS_HANDLE_CLOSED: i64 = 24
+
+/// What a stream asks an open file of `fs.promises` for, by the number that `FSS_HANDLE` gets.
+priv const FSS_HANDLE_CALLS: [str; 6] = ["open", "close", "read", "write", "writev", "sync"]
+
+priv fn fss_data(op: i64, detail: i64) -> i64 { lib_data(LIB_FS_STREAMS, op, detail) }
+
+priv fn fss_symbol(mut vm: Vm, name: str) -> Slot {
+    let kept = js_kept(mut vm, "fss:${name}")
+    if val_is_sym(kept) { return kept }
+    let made = emit_sym_new(mut vm, name)
+    js_keep(mut vm, "fss:${name}", made)
+    made
+}
+
+priv fn fss_streams(mut vm: Vm, out: u32) {
+    for (name, op, base) in [("ReadStream", FSS_READ_STREAM, "readable"), ("WriteStream", FSS_WRITE_STREAM, "writable")] {
+        let ctor = bi_core_new_native(mut vm, name, BI_LIB, fss_data(op, 0), 2u8, true)
+        let proto = bi_core_new_object(mut vm, val_as_id(js_kept(mut vm, "ns:${base}Proto")).to_i32())
+        vm.heap.objs[val_as_id(ctor)].proto = val_as_id(js_kept(mut vm, "ns:${base}Ctor")).to_i32()
+        obj_define_prop(mut vm.heap, val_as_id(ctor), ATOM_PROTOTYPE, false, val_obj(proto), PROP_WRIT | PROP_FIXED)
+        obj_define_prop(mut vm.heap, proto, ATOM_CONSTRUCTOR, false, ctor, PROP_HIDDEN)
+        for (method, does, length) in [("open", FSS_OPEN, 0u8), ("_construct", FSS_CONSTRUCT, 1u8), ("_destroy", FSS_DESTROY, 2u8)] { js_method(mut vm, proto, method, fss_data(does, op), length, true) }
+        js_method(mut vm, proto, "close", fss_data(FSS_CLOSE, op), 1u8, true)
+        js_accessor(mut vm, proto, "autoClose", fss_data(FSS_AUTO_CLOSE, op), fss_data(FSS_SET_AUTO_CLOSE, op), false)
+        js_accessor(mut vm, proto, "pending", fss_data(FSS_PENDING, 0), 0, false)
+        if op == FSS_READ_STREAM { js_method(mut vm, proto, "_read", fss_data(FSS_READ, 0), 1u8, true) } else {
+            js_method(mut vm, proto, "_write", fss_data(FSS_WRITE, 0), 3u8, true)
+            js_method(mut vm, proto, "_writev", fss_data(FSS_WRITEV, 0), 2u8, true)
+            lib_put(mut vm, proto, "destroySoon", js_own(mut vm, js_kept(mut vm, "ns:writableProto"), "end") ?? SLOT_UNDEF)
+        }
+        js_keep(mut vm, "fss:${name}", ctor)
+        js_keep(mut vm, "fss:${name} open", js_own(mut vm, val_obj(proto), "open") ?? SLOT_UNDEF)
+        lib_put(mut vm, out, name, ctor)
+        lib_put(mut vm, out, "File${name}", ctor)
+        lib_put(mut vm, out, "create${name}", bi_core_new_native(mut vm, "create${name}", BI_LIB, fss_data(FSS_CREATE, op), 2u8, true))
+    }
+}
+
+priv fn lib_fs_streams(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    let (first, second) = (bi_core_arg(args, 0), bi_core_arg(args, 1))
+    let _ = match op {
+        FSS_READ_STREAM | FSS_WRITE_STREAM => return fss_new(mut vm, op == FSS_WRITE_STREAM, this_val, args, is_new) ?? SLOT_UNDEF
+        FSS_CREATE => return vm_construct(mut vm, js_kept(mut vm, if detail == FSS_WRITE_STREAM { "fss:WriteStream" } else { "fss:ReadStream" }), [first, second]) ?? SLOT_UNDEF
+        FSS_OPEN => { fs_warn(mut vm, "${if detail == FSS_WRITE_STREAM { "WriteStream" } else { "ReadStream" }}.prototype.open() is deprecated", "DeprecationWarning", "DEP0135"); return SLOT_UNDEF }
+        FSS_CONSTRUCT => fss_construct(mut vm, this_val, first)
+        FSS_OPENED => fss_opened(mut vm, first, second, bi_core_arg(args, 2), bi_core_arg(args, 3))
+        FSS_WATCHED_EMIT => return fss_watched_emit(mut vm, this_val, args) ?? SLOT_UNDEF
+        FSS_READ => fss_read(mut vm, this_val, first)
+        FSS_READ_DONE => fss_read_done(mut vm, first, second, bi_core_arg(args, 2), bi_core_arg(args, 3))
+        FSS_WRITE => fss_write(mut vm, this_val, first, bi_core_arg(args, 2))
+        FSS_WRITEV => fss_writev(mut vm, this_val, first, second)
+        FSS_WRITTEN => fss_written(mut vm, first, bi_core_arg(args, 5), bi_core_arg(args, 6), args)
+        FSS_WRITE_DONE => fss_write_done(mut vm, first, second, bi_core_arg(args, 2))
+        FSS_DESTROY => fss_destroy(mut vm, this_val, first, second)
+        FSS_DESTROY_NOW => fss_let_go(mut vm, first, if ops_truthy(vm, second) { second } else { bi_core_arg(args, 3) }, bi_core_arg(args, 2))
+        FSS_FLUSHED => fss_close_file(mut vm, first, if ops_truthy(vm, second) { second } else { bi_core_arg(args, 3) }, bi_core_arg(args, 2))
+        FSS_CLOSED => js_call(mut vm, second, SLOT_UNDEF, [if ops_truthy(vm, bi_core_arg(args, 2)) { args[2] } else { first }])
+        FSS_CLOSE => fss_close(mut vm, this_val, first, detail == FSS_WRITE_STREAM)
+        FSS_PENDING => return val_bool(val_is_null(js_get(mut vm, this_val, "fd") ?? return SLOT_UNDEF))
+        FSS_AUTO_CLOSE => return fss_auto_close(mut vm, this_val, detail) ?? SLOT_UNDEF
+        FSS_SET_AUTO_CLOSE => { let _ = fss_auto_close(mut vm, this_val, detail) ?? return SLOT_UNDEF; let _ = js_set(mut vm, js_get(mut vm, this_val, fss_state(detail)) ?? return SLOT_UNDEF, "autoDestroy", first); return SLOT_UNDEF }
+        FSS_HANDLE => fss_handle(mut vm, first, detail.to_u64(), args)
+        FSS_HANDLE_OK => { let count = if val_is_obj(second) { js_get(mut vm, second, if detail == 2 { "bytesRead" } else { "bytesWritten" }) ?? return SLOT_UNDEF } else { SLOT_UNDEF }; js_call(mut vm, first, SLOT_UNDEF, [SLOT_NULL, count]) }
+        FSS_HANDLE_FAILED => js_call(mut vm, first, SLOT_UNDEF, [second, val_int(0)])
+        FSS_HANDLE_CLOSED => js_call_method(mut vm, first, "close", [])
+        _ => return SLOT_UNDEF
+    }
+    SLOT_UNDEF
+}
+
+priv fn fss_state(of: i64) -> str { if of == FSS_WRITE_STREAM { "_writableState" } else { "_readableState" } }
+
+priv fn fss_auto_close(mut vm: Vm, stream: Slot, of: i64) -> Option<Slot> needs { Js } {
+    let state = js_get(mut vm, stream, fss_state(of))?
+    if val_is_undef(state) { return .Some(lib_fail(mut vm, "ERR_INVALID_THIS", [js_text(mut vm, if of == FSS_WRITE_STREAM { "WriteStream" } else { "ReadStream" })])) }
+    js_get(mut vm, state, "autoDestroy")
+}
+
+/// What a stream may be told, of which some is for the class below.
+priv const FSS_OPTIONS: [str; 25] = [
+    "flags", "mode", "fd", "fs", "start", "end", "encoding", "autoClose", "emitClose", "highWaterMark", "signal", "flush", "objectMode", "defaultEncoding", "readableObjectMode",
+    "writableObjectMode", "readableHighWaterMark", "writableHighWaterMark", "captureRejections", "read", "write", "writev", "final", "destroy", "construct",
+]
+
+priv fn fss_options(mut vm: Vm, given: Slot) -> Option<u32> needs { Js } {
+    let options = fs_options(mut vm, given)?
+    let copy = js_object(mut vm)
+    vm_hold(mut vm, val_obj(copy))
+    if !val_is_undef(options.encoding) { lib_put(mut vm, copy, "encoding", options.encoding) }
+    if val_is_undef(options.given) { return .Some(copy) }
+    let signal = js_get(mut vm, options.given, "signal")?
+    if !is_signal(vm, signal) { let _ = lib_wrong_type(mut vm, "options.signal", "AbortSignal", signal); return .None }
+    for name in FSS_OPTIONS {
+        let value = js_get(mut vm, options.given, name)?
+        if !val_is_undef(value) { lib_put(mut vm, copy, name, value) }
+    }
+    .Some(copy)
+}
+
+priv fn fss_must_call(mut vm: Vm, module: Slot, name: str) -> Option<()> needs { Js } {
+    fs_check(mut vm, "validateFunction", js_get(mut vm, module, name)?, "options.fs.${name}", .None, .None)
+}
+
+/// Functions and not classes: old packages call them without `new`, and extend them with `ReadStream.call(this)`.
+priv fn fss_new(mut vm: Vm, writes: bool, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Option<Slot> needs { Js } {
+    let new_target = ops_take_new_target(mut vm)
+    let name = if writes { "WriteStream" } else { "ReadStream" }
+    let base = if writes { "writable" } else { "readable" }
+    let ctor = js_kept(mut vm, "fss:${name}")
+    if !is_new && !ops_instanceof(mut vm, this_val, ctor)? { return vm_construct(mut vm, ctor, [bi_core_arg(args, 0), bi_core_arg(args, 1)]) }
+    let stream = this_val
+    if is_new {
+        let proto = val_as_id(js_get(mut vm, ctor, "prototype")?)
+        if val_is_obj(new_target) { vm.pending_new_target = new_target; proto = ops_take_new_target_proto(mut vm, proto)? }
+        stream = val_obj(bi_core_new_object(mut vm, proto.to_i32()))
+        vm_hold(mut vm, stream)
+    }
+    let options = fss_options(mut vm, bi_core_arg(args, 1))?
+    let given = val_obj(options)
+    if writes { lib_put(mut vm, options, "decodeStrings", SLOT_TRUE) } else if val_is_undef(own(mut vm, given, "highWaterMark")) { lib_put(mut vm, options, "highWaterMark", val_int(65536)) }
+
+    let module = own(mut vm, given, "fs")
+    let is_own_module = val_is_nullish(module)
+    if is_own_module { module = js_kept(mut vm, "fs module") }
+    let fd = own(mut vm, given, "fd")
+    if val_is_nullish(fd) {
+        let _ = js_set(mut vm, stream, "fd", SLOT_NULL)
+        fss_must_call(mut vm, module, "open")?
+        let path = bi_core_arg(args, 0)
+        let text = fs_path(mut vm, args, 0, "path")?
+        let is_url = val_is_obj(path) && vm_obj_kind(vm, val_as_id(path)) == KIND_URL
+        let _ = js_set(mut vm, stream, "path", if is_url { js_text(mut vm, text) } else { path })
+        let (flags, mode) = (own(mut vm, given, "flags"), own(mut vm, given, "mode"))
+        let _ = js_set(mut vm, stream, "flags", if val_is_undef(flags) { js_text(mut vm, if writes { "w" } else { "r" }) } else { flags })
+        let _ = js_set(mut vm, stream, "mode", if val_is_undef(mode) { val_int(438) } else { mode })
+    } else {
+        if file_fd(mut vm, fd) is .Some(_) {
+            if !is_own_module { let _ = lib_fail(mut vm, "ERR_METHOD_NOT_IMPLEMENTED", [js_text(mut vm, "FileHandle with fs")]); return .None }
+            module = fss_handle_module(mut vm, fd)
+            fss_put(mut vm, stream, "kHandle", fd)
+            let _ = js_call_method(mut vm, fd, "on", [js_text(mut vm, "close"), js_closure(mut vm, "", fss_data(FSS_HANDLE_CLOSED, 0), [stream], 0u8)])?
+            fd = js_get(mut vm, fd, "fd")?
+        } else if !val_is_num(fd) {
+            let _ = lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [js_text(mut vm, "options.fd"), js_array(mut vm, [js_text(mut vm, "number"), js_text(mut vm, "FileHandle")]), fd])
+            return .None
+        }
+        let _ = js_set(mut vm, stream, "fd", fs_fd(mut vm, [fd])?)
+    }
+    fss_put(mut vm, stream, "kFs", module)
+    let closes = own(mut vm, given, "autoClose")
+    if val_is_undef(closes) { closes = SLOT_TRUE }
+    lib_put(mut vm, options, "autoDestroy", closes)
+    if writes {
+        let is_there = false
+        for method in ["write", "writev"] {
+            if val_is_nullish(js_get(mut vm, module, method)?) { let _ = js_set(mut vm, stream, "_${method}", SLOT_NULL); continue }
+            fss_must_call(mut vm, module, method)?
+            is_there = true
+        }
+        if !is_there { let _ = lib_wrong_type(mut vm, "options.fs.write", "function", js_get(mut vm, module, "write")?); return .None }
+    } else { fss_must_call(mut vm, module, "read")? }
+    if ops_truthy(vm, closes) { fss_must_call(mut vm, module, "close")? }
+    if writes {
+        let flush = own(mut vm, given, "flush")
+        if val_is_nullish(flush) { flush = SLOT_FALSE } else {
+            fs_check(mut vm, "validateBoolean", flush, "options.flush", .None, .None)?
+            fss_must_call(mut vm, module, "fsync")?
+        }
+        let _ = js_set(mut vm, stream, "flush", flush)
+    }
+
+    let (start, end) = (own(mut vm, given, "start"), own(mut vm, given, "end"))
+    let _ = js_set(mut vm, stream, "start", start)
+    if !writes { let _ = js_set(mut vm, stream, "end", if val_is_nullish(end) { val_num(std.f64.INFINITY) } else { end }) }
+    let _ = js_set(mut vm, stream, "pos", SLOT_UNDEF)
+    let _ = js_set(mut vm, stream, if writes { "bytesWritten" } else { "bytesRead" }, val_int(0))
+    fss_put(mut vm, stream, "kIsPerformingIO", SLOT_FALSE)
+    if !val_is_undef(start) {
+        fs_check(mut vm, "validateInteger", start, "start", .Some(0.0), .None)?
+        let _ = js_set(mut vm, stream, "pos", start)
+    }
+    if !writes && !val_is_nullish(end) && !(val_is_num(end) && val_as_num(end) == std.f64.INFINITY) {
+        fs_check(mut vm, "validateInteger", end, "end", .Some(0.0), .None)?
+        if val_is_num(start) && val_as_num(start) > val_as_num(end) { let _ = lib_out_of_range(mut vm, "start", "<= \"end\" (here: ${val_f64_to_str(val_as_num(end))})", start); return .None }
+    }
+    let encoding = own(mut vm, given, "encoding")
+    let _ = js_call(mut vm, js_kept(mut vm, "ns:${base}Ctor"), stream, [given])?
+    if ops_truthy(vm, encoding) { let _ = js_call_method(mut vm, stream, if writes { "setDefaultEncoding" } else { "setEncoding" }, [encoding])? }
+    .Some(stream)
+}
+
+priv fn fss_put(mut vm: Vm, stream: Slot, name: str, value: Slot) {
+    let symbol = fss_symbol(mut vm, name)
+    obj_define_prop(mut vm.heap, val_as_id(stream), val_as_id(symbol), true, value, PROP_DEFAULT)
+}
+
+priv fn fss_of(mut vm: Vm, stream: Slot, name: str) -> Slot needs { Js } {
+    let symbol = fss_symbol(mut vm, name)
+    js_get_key(mut vm, stream, val_as_id(symbol), true) ?? SLOT_UNDEF
+}
+
+/// An operation of the module, with a function of ours at the end.
+priv fn fss_ask(mut vm: Vm, stream: Slot, name: str, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let module = fss_of(mut vm, stream, "kFs")
+    js_call_method(mut vm, module, name, args)
+}
+
+// ---------------------------------------------------------------------------
+// An open file of `fs.promises`, as a module
+// ---------------------------------------------------------------------------
+
+priv fn fss_handle_module(mut vm: Vm, handle: Slot) -> Slot {
+    let module = js_object(mut vm)
+    vm_hold(mut vm, val_obj(module))
+    for i in 0..FSS_HANDLE_CALLS.len() {
+        let name = if FSS_HANDLE_CALLS[i] == "sync" { "fsync" } else { FSS_HANDLE_CALLS[i] }
+        lib_put(mut vm, module, name, js_closure(mut vm, name, fss_data(FSS_HANDLE, i.to_i64()), [handle], 6u8))
+    }
+    val_obj(module)
+}
+
+/// `args` are the file, its descriptor, what the operation takes, and the function to call.
+priv fn fss_handle(mut vm: Vm, handle: Slot, which: u64, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let name = FSS_HANDLE_CALLS[which]
+    if name == "open" { return .Some(lib_fail(mut vm, "ERR_METHOD_NOT_IMPLEMENTED", [js_text(mut vm, "open()")])) }
+    let done = args[args.len() - 1]
+    let answer = js_call_method(mut vm, handle, name, args.slice(2, args.len() - 1))?
+    let then = js_closure(mut vm, "", fss_data(FSS_HANDLE_OK, which.to_i64()), [done], 1u8)
+    vm_hold(mut vm, then)
+    .Some(js_then(mut vm, answer, then, js_closure(mut vm, "", fss_data(FSS_HANDLE_FAILED, 0), [done], 1u8)))
+}
+
+// ---------------------------------------------------------------------------
+// To open and to close
+// ---------------------------------------------------------------------------
+
+priv fn fss_construct(mut vm: Vm, stream: Slot, done: Slot) -> Option<Slot> needs { Js } {
+    if val_is_num(js_get(mut vm, stream, "fd")?) { return js_call(mut vm, done, SLOT_UNDEF, []) }
+    let open = js_get(mut vm, stream, "open")?
+    if open != js_kept(mut vm, "fss:ReadStream open") && open != js_kept(mut vm, "fss:WriteStream open") {
+        // A program that brings its own way to open the file tells of it with an event.
+        let emit = js_get(mut vm, stream, "emit")?
+        let state = js_array(mut vm, [stream, emit, done])
+        let _ = js_set(mut vm, stream, "emit", js_fn(mut vm, "", fss_data(FSS_WATCHED_EMIT, 0), state, 0u8))
+        return js_call(mut vm, open, stream, [])
+    }
+    let (path, flags, mode) = (js_get(mut vm, stream, "path")?, js_get(mut vm, stream, "flags")?, js_get(mut vm, stream, "mode")?)
+    fss_ask(mut vm, stream, "open", [path, flags, mode, js_closure(mut vm, "", fss_data(FSS_OPENED, 0), [stream, done], 2u8)])
+}
+
+priv fn fss_opened(mut vm: Vm, stream: Slot, done: Slot, error: Slot, fd: Slot) -> Option<Slot> needs { Js } {
+    if ops_truthy(vm, error) { return js_call(mut vm, done, SLOT_UNDEF, [error]) }
+    let _ = js_set(mut vm, stream, "fd", fd)
+    let _ = js_call(mut vm, done, SLOT_UNDEF, [])?
+    let _ = js_call_method(mut vm, stream, "emit", [js_text(mut vm, "open"), fd])?
+    js_call_method(mut vm, stream, "emit", [js_text(mut vm, "ready")])
+}
+
+priv fn fss_watched_emit(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let state = js_list(mut vm, js_fn_state(mut vm))?
+    let (stream, emit, done) = (state[0], state[1], state[2])
+    let name = lib_text(vm, bi_core_arg(args, 0))
+    if name == "open" || name == "error" { let _ = js_set(mut vm, stream, "emit", emit) }
+    if name == "error" { return js_call(mut vm, done, SLOT_UNDEF, [bi_core_arg(args, 1)]) }
+    if name == "open" { let _ = js_call(mut vm, done, SLOT_UNDEF, [])? }
+    js_call(mut vm, emit, this_val, args)
+}
+
+/// The file stays open until what is asked of it has come to an end.
+priv fn fss_destroy(mut vm: Vm, stream: Slot, error: Slot, done: Slot) -> Option<Slot> needs { Js } {
+    if fss_of(mut vm, stream, "kIsPerformingIO") != SLOT_TRUE { return fss_let_go(mut vm, stream, error, done) }
+    js_call_method(mut vm, stream, "once", [fss_symbol(mut vm, "kIoDone"), js_closure(mut vm, "", fss_data(FSS_DESTROY_NOW, 0), [stream, error, done], 1u8)])
+}
+
+priv fn fss_let_go(mut vm: Vm, stream: Slot, error: Slot, done: Slot) -> Option<Slot> needs { Js } {
+    let fd = js_get(mut vm, stream, "fd")?
+    if !ops_truthy(vm, fd) { return js_call(mut vm, done, SLOT_UNDEF, [error]) }
+    if !ops_truthy(vm, js_get(mut vm, stream, "flush")?) { return fss_close_file(mut vm, stream, error, done) }
+    fss_ask(mut vm, stream, "fsync", [fd, js_closure(mut vm, "", fss_data(FSS_FLUSHED, 0), [stream, error, done], 1u8)])
+}
+
+priv fn fss_close_file(mut vm: Vm, stream: Slot, error: Slot, done: Slot) -> Option<Slot> needs { Js } {
+    let fd = js_get(mut vm, stream, "fd")?
+    let closed = fss_ask(mut vm, stream, "close", [fd, js_closure(mut vm, "", fss_data(FSS_CLOSED, 0), [error, done], 1u8)])
+    let _ = js_set(mut vm, stream, "fd", SLOT_NULL)
+    closed
+}
+
+priv fn fss_close(mut vm: Vm, stream: Slot, done: Slot, writes: bool) -> Option<Slot> needs { Js } {
+    let has_function = js_is_function(vm, done)
+    if !writes {
+        if has_function { let _ = nf_finished(mut vm, stream, SLOT_UNDEF, done) }
+        return js_call_method(mut vm, stream, "destroy", [])
+    }
+    if has_function {
+        if ops_truthy(vm, js_get(mut vm, stream, "closed")?) { let _ = ns_next_tick(mut vm, done, []); return .None }
+        let _ = js_call_method(mut vm, stream, "on", [js_text(mut vm, "close"), done])?
+    }
+    if !ops_truthy(vm, js_get(mut vm, stream, "autoClose")?) { let _ = js_call_method(mut vm, stream, "on", [js_text(mut vm, "finish"), js_get(mut vm, stream, "destroy")?])? }
+    // What was written before is written still.
+    js_call_method(mut vm, stream, "end", [])
+}
+
+// ---------------------------------------------------------------------------
+// To read and to write
+// ---------------------------------------------------------------------------
+
+priv fn fss_number(mut vm: Vm, stream: Slot, name: str) -> Option<f64> needs { Js } {
+    let value = js_get(mut vm, stream, name)?
+    .Some(if val_is_num(value) { val_as_num(value) } else { 0.0 })
+}
+
+priv fn fss_read(mut vm: Vm, stream: Slot, size: Slot) -> Option<Slot> needs { Js } {
+    let at = js_get(mut vm, stream, "pos")?
+    let from = if val_is_num(at) { val_as_num(at) } else { fss_number(mut vm, stream, "bytesRead")? }
+    let left = fss_number(mut vm, stream, "end")? - from + 1.0
+    let most = if val_is_num(size) && val_as_num(size) < left { val_as_num(size) } else { left }
+    if !(most > 0.0) { return js_call_method(mut vm, stream, "push", [SLOT_NULL]) }
+    let bytes: Vec<u8> = Vec.filled(most.to_u64(), 0u8)
+    let buffer = fs_buffer(mut vm, move bytes)
+    vm_hold(mut vm, buffer)
+    fss_put(mut vm, stream, "kIsPerformingIO", SLOT_TRUE)
+    let fd = js_get(mut vm, stream, "fd")?
+    fss_ask(mut vm, stream, "read", [fd, buffer, val_int(0), val_num(most), at, js_closure(mut vm, "", fss_data(FSS_READ_DONE, 0), [stream, buffer], 3u8)])
+}
+
+priv fn fss_read_done(mut vm: Vm, stream: Slot, buffer: Slot, error: Slot, count: Slot) -> Option<Slot> needs { Js } {
+    fss_put(mut vm, stream, "kIsPerformingIO", SLOT_FALSE)
+    if ops_truthy(vm, js_get(mut vm, stream, "destroyed")?) { return js_call_method(mut vm, stream, "emit", [fss_symbol(mut vm, "kIoDone"), error]) }
+    if ops_truthy(vm, error) { ns_error_or_destroy(mut vm, stream, error, false); return .None }
+    let n = if val_is_num(count) { val_as_num(count) } else { 0.0 }
+    if n <= 0.0 { return js_call_method(mut vm, stream, "push", [SLOT_NULL]) }
+    let at = js_get(mut vm, stream, "pos")?
+    if val_is_num(at) { let _ = js_set(mut vm, stream, "pos", val_num(val_as_num(at) + n)) }
+    let _ = js_set(mut vm, stream, "bytesRead", val_num(fss_number(mut vm, stream, "bytesRead")? + n))
+    let whole = buf_view(vm, buf_range(mut vm, buffer)?)
+    // A short piece does not keep the memory of a long one.
+    let piece = if n.to_u64() < whole.len() { fs_buffer(mut vm, whole[0..n.to_u64()].to_vec()) } else { buffer }
+    js_call_method(mut vm, stream, "push", [piece])
+}
+
+priv fn fss_write(mut vm: Vm, stream: Slot, data: Slot, done: Slot) -> Option<Slot> needs { Js } {
+    let size = fs_size(buf_range(mut vm, data)?).to_f64()
+    fss_put(mut vm, stream, "kIsPerformingIO", SLOT_TRUE)
+    let at = js_get(mut vm, stream, "pos")?
+    let answer = fss_write_all(mut vm, stream, data, at, js_closure(mut vm, "", fss_data(FSS_WRITE_DONE, 0), [stream, done], 1u8), 0)
+    if val_is_num(at) && !vm.has_exception { let _ = js_set(mut vm, stream, "pos", val_num(val_as_num(at) + size)) }
+    answer
+}
+
+/// The pieces that wait, as one.
+priv fn fss_writev(mut vm: Vm, stream: Slot, pieces: Slot, done: Slot) -> Option<Slot> needs { Js } {
+    let list: Vec<Slot> = []
+    for piece in js_list(mut vm, pieces)? { list.push(js_get(mut vm, piece, "chunk")?) }
+    fss_put(mut vm, stream, "kIsPerformingIO", SLOT_TRUE)
+    let size = 0.0
+    for piece in list { size += fs_size(buf_range(mut vm, piece)?).to_f64() }
+    let at = js_get(mut vm, stream, "pos")?
+    let all = js_array(mut vm, list)
+    vm_hold(mut vm, all)
+    let answer = fss_write_all(mut vm, stream, all, at, js_closure(mut vm, "", fss_data(FSS_WRITE_DONE, 0), [stream, done], 1u8), 0)
+    if val_is_num(at) && !vm.has_exception { let _ = js_set(mut vm, stream, "pos", val_num(val_as_num(at) + size)) }
+    answer
+}
+
+/// Writes bytes, or an array of them with `writev`.
+priv fn fss_write_all(mut vm: Vm, stream: Slot, data: Slot, at: Slot, done: Slot, tries: i32) -> Option<Slot> needs { Js } {
+    let fd = js_get(mut vm, stream, "fd")?
+    let then = js_closure(mut vm, "", fss_data(FSS_WRITTEN, 0), [stream, data, at, done, val_int(tries)], 3u8)
+    if bi_typed_view_of(vm, val_as_id(data)) is .None { return fss_ask(mut vm, stream, "writev", [fd, data, at, then]) }
+    let size = fs_size(buf_range(mut vm, data)?)
+    fss_ask(mut vm, stream, "write", [fd, data, val_int(0), val_num(size.to_f64()), at, then])
+}
+
+/// Not all may have been written: the rest is tried again, and nothing five times.
+priv fn fss_written(mut vm: Vm, stream: Slot, error: Slot, count: Slot, known: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let (data, at, done, tries) = (known[1], known[2], known[3], val_as_num(known[4]).to_i32())
+    let is_busy = val_is_obj(error) && lib_text(vm, js_get(mut vm, error, "code")?) == "EAGAIN"
+    if ops_truthy(vm, error) && !is_busy { return js_call(mut vm, done, SLOT_UNDEF, [error]) }
+    if ops_truthy(vm, js_get(mut vm, stream, "destroyed")?) { return js_call(mut vm, done, SLOT_UNDEF, [ns_stream_destroyed(mut vm, "write")]) }
+    let n = if is_busy || !val_is_num(count) { 0.0 } else { val_as_num(count) }
+    let _ = js_set(mut vm, stream, "bytesWritten", val_num(fss_number(mut vm, stream, "bytesWritten")? + n))
+    let next = if n > 0.0 { 0 } else { tries + 1 }
+    let left: Vec<u8> = []
+    let skipped = n.to_u64()
+    let parts: Vec<Slot> = [data]
+    if bi_typed_view_of(vm, val_as_id(data)) is .None { parts = js_list(mut vm, data)? }
+    for part in parts {
+        let bytes = buf_view(vm, buf_range(mut vm, part)?)
+        if skipped >= bytes.len() { skipped -= bytes.len(); continue }
+        left.push_bytes(bytes[skipped..bytes.len()])
+        skipped = 0
+    }
+    if left.len() == 0 { return js_call(mut vm, done, SLOT_UNDEF, []) }
+    if next > 5 { return js_call(mut vm, done, SLOT_UNDEF, [ns_coded_err(mut vm, "EAGAIN", "A system error occurred: write returned EAGAIN (resource temporarily unavailable)", "Error")?]) }
+    let rest = fs_buffer(mut vm, move left)
+    vm_hold(mut vm, rest)
+    fss_write_all(mut vm, stream, rest, if val_is_num(at) { val_num(val_as_num(at) + n) } else { at }, done, next)
+}
+
+priv fn fss_write_done(mut vm: Vm, stream: Slot, done: Slot, error: Slot) -> Option<Slot> needs { Js } {
+    fss_put(mut vm, stream, "kIsPerformingIO", SLOT_FALSE)
+    let is_gone = ops_truthy(vm, js_get(mut vm, stream, "destroyed")?)
+    let _ = js_call(mut vm, done, SLOT_UNDEF, [error])?
+    if is_gone { js_call_method(mut vm, stream, "emit", [fss_symbol(mut vm, "kIoDone"), error]) } else { .None }
+}
