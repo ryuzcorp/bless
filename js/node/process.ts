@@ -1,8 +1,8 @@
-// `node:process`: implemented in Blood (pkg/bless/src/lib/process_node.blood).
-import { EventEmitter } from "node:events";
+// `node:process`: pkg/bless/src/lib/process_node.blood. It extends the class of `node:events`, which has to be there first.
+import "node:events";
 
-void EventEmitter;
-const _proc = __ps_lib("process") as Record<string, unknown>;
+declare const require: (name: string) => unknown;
+const _proc = __ps_lib("process", undefined, (name: string) => require(name)) as Record<string, unknown>;
 export const {
   Process, version, versions, platform, arch, release, argv, argv0, execPath, execArgv, pid, ppid, title,
   env, exitCode, connected, debugPort, noDeprecation, throwDeprecation, traceDeprecation, features,
