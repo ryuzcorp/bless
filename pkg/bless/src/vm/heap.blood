@@ -242,13 +242,15 @@ priv struct Obj {
     props: Vec<Prop>,
 }
 
-/// Immutable `NativeObj` records frozen from a started program and shared across its forks.
+/// Immutable records of functions, frozen from a started program and shared across its forks.
 priv struct NativeBase {
     entries: Vec<NativeObj>,
+    /// The functions written in JavaScript, the program's and the runtime's. A payload below their number is one of these.
+    closures: Vec<ClosureObj>,
 }
 
 priv fn native_base_empty() -> NativeBase {
-    NativeBase { entries: [] }
+    NativeBase { entries: [], closures: [] }
 }
 
 /// Immutable property hash indices frozen from a started program and shared across its forks.
@@ -742,6 +744,25 @@ priv fn heap_natives_len(heap: Heap) -> u64 {
     heap.native_base_len.to_u64() + heap.natives.len()
 }
 
+priv fn heap_closures_len(heap: Heap) -> u64 { heap.native_base.closures.len() + heap.closures.len() }
+
+/// The closure at the absolute index `idx`, as payloads and frames have it. To change one: `heap_closure_own`.
+@inline(always)
+priv fn heap_closure(heap: Heap, idx: u64) -> view ClosureObj from heap {
+    let base: u64 = heap.native_base.closures.len()
+    if idx < base { heap.native_base.closures[idx] } else { heap.closures[idx - base] }
+}
+
+/// Where in `heap.closures` the closure of the object `obj_id` is, once it is the heap's own and may change.
+priv fn heap_closure_own(mut heap: Heap, obj_id: u32) -> u64 {
+    let base: u64 = heap.native_base.closures.len()
+    let idx: u64 = heap.objs[obj_id].payload.to_u64()
+    if idx >= base { return idx - base }
+    let own: u32 = heap_place(mut heap.closures, mut heap.free_slots, KIND_CLOSURE, heap.native_base.closures[idx].clone())
+    heap.objs[obj_id].payload = base.to_u32() + own
+    own.to_u64()
+}
+
 /// Reads the `NativeObj` at absolute index `idx` from either the frozen base or own records.
 @inline(always)
 priv fn heap_native_get(heap: Heap, idx: u64) -> NativeObj {
@@ -831,9 +852,10 @@ priv fn heap_freeze_base(mut heap: Heap) {
     if heap.native_base_len == 0u32 && !heap.natives.is_empty() {
         let nats: Vec<NativeObj> = std.mem.replace(mut heap.natives, [])
         heap.native_base_len = nats.len().to_u32()
-        heap.native_base = NativeBase { entries: move nats }
+        heap.native_base = NativeBase { entries: move nats, closures: std.mem.replace(mut heap.closures, []) }
         if heap.free_slots.len() > KIND_NATIVE.to_u64() {
             heap.free_slots[KIND_NATIVE.to_u64()] = []
+            heap.free_slots[KIND_CLOSURE.to_u64()] = []
         }
     }
     if heap.prop_idx_base_len == 0u32 && !heap.prop_idxs.is_empty() {
@@ -905,6 +927,7 @@ priv fn heap_attach_native_base(mut heap: Heap, move base: NativeBase, base_len:
     heap.native_base_len = base_len
     if heap.free_slots.len() > KIND_NATIVE.to_u64() {
         heap.free_slots[KIND_NATIVE.to_u64()] = []
+        heap.free_slots[KIND_CLOSURE.to_u64()] = []
     }
     true
 }
@@ -1116,6 +1139,9 @@ priv fn heap_find_free_slots(mut heap: Heap, stores: Vec<u32>) {
             if slot >= nbase && (slot - nbase) < used[arena].len() {
                 used[arena][slot - nbase] = true
             }
+        } else if kind == KIND_CLOSURE {
+            let base: u64 = heap.native_base.closures.len()
+            if slot >= base && slot - base < used[arena].len() { used[arena][slot - base] = true }
         } else if slot < used[arena].len() {
             used[arena][slot] = true
         }
@@ -1242,7 +1268,7 @@ priv fn heap_alloc_closure(mut heap: Heap, proto: i32, proto_id: u32) -> u32 {
         fields_proto: -1i32,
         class_parent: -1i32,
     })
-    heap_alloc_obj(mut heap, KIND_CLOSURE, proto, idx)
+    heap_alloc_obj(mut heap, KIND_CLOSURE, proto, heap.native_base.closures.len().to_u32() + idx)
 }
 
 /// A builtin (`native_id` selects it) or host (`is_host`, `host_fn_idx`) function object.

@@ -228,3 +228,44 @@ test "fork_base: bytes for a fork name the program by its hash, and no other pro
         }
     }
 }
+
+test "fork_base: forks share the closures of the program, and one that changes gets its own" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt = started("""
+let n = 0;
+const next = () => ++n;
+class Base { constructor() { this.made = next(); } name() { return "base"; } }
+let dropped = () => n;
+({
+  one: () => [next(), new Base().made, dropped?.() ?? null],
+  adopt() { const o = { next, name: Base.prototype.name, made: { next } }; return [o.next(), o.made.next(), o.name()]; },
+  extend() { globalThis.Sub = class extends Base { name() { return "sub of " + super.name(); } }; return [new Sub().name(), new Sub().made]; },
+  sub: () => [new Sub().name(), new Sub().made],
+  drop() { dropped = undefined; },
+})
+""")
+        assert rt.active_vm.heap.closures.is_empty()
+        let shared = heap_closures_len(rt.active_vm.heap)
+        assert shared > 8
+        let fork = rt_fork(rt, 1)
+        assert fork.active_vm.heap.closures.is_empty()
+        let program = rt_take_program(mut rt)
+        rt_give_program(mut fork, move program)
+        assert rt_session_call(mut fork, "adopt", "[]").value_json == "[1,2,\"base\"]"
+        assert rt_session_call(mut fork, "extend", "[]").value_json == "[\"sub of base\",4]"
+        let _ = rt_session_call(mut fork, "drop", "[]")
+        for _ in 0..3 { let _ = abi_gc_collect(mut fork) }
+        assert rt_session_call(mut fork, "one", "[]").value_json == "[5,6,null]"
+        // The shared ones are where they were.
+        assert fork.active_vm.heap.native_base.closures.len() == shared
+        let saved = saved_bytes(rt_snapshot_fork_bytes(fork))
+        rt_give_program(mut rt, rt_take_program(mut fork))
+        let woken = rt_fork(rt, 2)
+        rt_give_program(mut woken, rt_take_program(mut rt))
+        assert rt_session_call(mut woken, "one", "[]").value_json == "[1,2,2]"
+        assert rt_snapshot_into_fork(mut woken, saved) is .None
+        assert rt_session_call(mut woken, "one", "[]").value_json == "[7,8,null]"
+        assert rt_session_call(mut woken, "sub", "[]").value_json == "[\"sub of base\",10]"
+        assert woken.active_vm.heap.closures.len() < shared
+    }
+}
