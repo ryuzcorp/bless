@@ -61,12 +61,8 @@ const console = {
 const reportError = (error: unknown): void => { console.error(error); };
 
 const _utf8 = (data: string | Uint8Array): Uint8Array => typeof data === "string" ? new TextEncoder().encode(data) : data;
-// The bytes of an ArrayBuffer or of a view of one. They are shared, not copied.
-const _view = (data: ArrayBuffer | ArrayBufferView): Uint8Array => {
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  throw new TypeError("Expected an ArrayBuffer or a view of one");
-};
+/// The bytes of an ArrayBuffer or of a view of one, shared and not copied.
+const _view = __ps_lib("bytes") as unknown as (data: ArrayBuffer | ArrayBufferView) => Uint8Array;
 const _join = (pieces: (Uint8Array | number[])[]): Uint8Array => {
   const all = new Uint8Array(pieces.reduce((length, piece) => length + piece.length, 0));
   let at = 0;

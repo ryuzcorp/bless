@@ -29,6 +29,7 @@ priv const BUF_FILL: i64 = 13
 priv const BUF_IS_ASCII: i64 = 14
 priv const BUF_IS_UTF8: i64 = 15
 priv const BUF_TRANSCODE: i64 = 16
+priv const BUF_BYTES: i64 = 31
 
 /// How a number is kept: `width` is its size in bytes, or 0 where the program says it.
 @derive(Copy)
@@ -101,15 +102,16 @@ priv fn lib_buffer(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<S
     }
     if op == BUF_ENCODE {
         if !val_is_str(bi_core_arg(args, 0)) { return lib_wrong_type(mut vm, "string", "string", bi_core_arg(args, 0)) }
-        let bytes = buf_encoded(mut vm, val_as_id(args[0]), buf_encoding(vm, bi_core_arg(args, 1)))
+        let bytes = buf_encoded(mut vm, val_as_id(bi_core_arg(args, 0)), buf_encoding(vm, bi_core_arg(args, 1)))
         if !bi_typed_charge(mut vm, bytes.len()) { return SLOT_UNDEF }
         return val_obj(bi_typed_ta_of_bytes(mut vm, ELEM_U8, bi_typed_proto_of(vm, ELEM_U8), move bytes))
     }
     if op == BUF_LENGTH {
         if !val_is_str(bi_core_arg(args, 0)) { return lib_wrong_type(mut vm, "string", "string", bi_core_arg(args, 0)) }
-        let id = val_as_id(args[0])
+        let id = val_as_id(bi_core_arg(args, 0))
         return val_num((match str_ascii_bytes(vm.strs, id) { .Some(ascii) => ascii.len(), .None => str_get_utf8(vm.strs, id).len() }).to_f64())
     }
+    if op == BUF_BYTES { return buf_bytes(mut vm, bi_core_arg(args, 0)) }
     // All the others begin with a buffer.
     let .Some(at) = buf_range(mut vm, bi_core_arg(args, 0)) else { return SLOT_UNDEF }
     if op == BUF_IS_ASCII { return val_bool(std.bytes.is_ascii(buf_view(vm, at))) }
@@ -123,7 +125,7 @@ priv fn lib_buffer(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<S
     if op == BUF_FIND_TEXT {
         let given = (val_as_num(bi_core_arg(args, 3))).to_i64()
         let encoding = if given == ENC_UTF16 || given == ENC_LATIN1 { given } else { ENC_UTF8 }
-        let sought = buf_encoded(mut vm, val_as_id(args[1]), encoding)
+        let sought = buf_encoded(mut vm, val_as_id(bi_core_arg(args, 1)), encoding)
         return buf_find(mut vm, at, sought, args, if given == ENC_UTF16 { 2 } else { 1 }, bi_core_arg(args, 4).raw == SLOT_TRUE.raw)
     }
     let .Some(other) = buf_range(mut vm, bi_core_arg(args, 1)) else { return SLOT_UNDEF }
@@ -143,8 +145,8 @@ priv fn lib_buffer(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<S
         return SLOT_UNDEF
     }
     // `source, target, targetStart, sourceStart, targetEnd, sourceEnd`
-    if numbers[1] > at.len().to_f64() { return lib_out_of_range(mut vm, "sourceStart", "<= ${at.len()}", args[3]) }
-    if numbers[0] > other.len().to_f64() { return lib_out_of_range(mut vm, "targetStart", "<= ${other.len()}", args[2]) }
+    if numbers[1] > at.len().to_f64() { return lib_out_of_range(mut vm, "sourceStart", "<= ${at.len()}", bi_core_arg(args, 3)) }
+    if numbers[0] > other.len().to_f64() { return lib_out_of_range(mut vm, "targetStart", "<= ${other.len()}", bi_core_arg(args, 2)) }
     val_num(buf_compare(buf_view(vm, at.part(numbers[1], numbers[3])), buf_view(vm, other.part(numbers[0], numbers[2]))))
 }
 
@@ -166,6 +168,15 @@ priv fn Bytes.part(b: Bytes, start: f64, end: f64) -> Bytes {
 priv fn buf_clamp(x: f64, most: u64) -> u64 { if x > 0.0 { if x >= most.to_f64() { most } else { x.to_u64() } } else { 0 } }
 
 priv fn buf_view(vm: Vm, at: Bytes) -> [u8] { vm.heap.storages[at.store].data.view_range(at.from, at.to) }
+
+/// The bytes of an ArrayBuffer or of a view, shared and not copied. A program may give a view a `byteLength` or a
+/// `buffer` of its own, which are not asked.
+priv fn buf_bytes(mut vm: Vm, value: Slot) -> Slot needs { Js } {
+    let at = buf_range(mut vm, value) ?? return SLOT_UNDEF
+    let of = if bi_typed_view_of(vm, val_as_id(value)) is .Some(view) { view.buffer_obj } else { val_as_id(value).to_i32() }
+    let size = at.to - at.from
+    val_obj(bi_typed_alloc_view(mut vm, bi_typed_proto_of(vm, ELEM_U8), at.store.to_u32(), ELEM_U8, size, at.from, size, of))
+}
 
 /// The bytes of a typed array, a `DataView` or an `ArrayBuffer`. None if they are gone, or if there are none, which the program is told.
 priv fn buf_range(mut vm: Vm, value: Slot) -> Option<Bytes> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
@@ -202,7 +213,7 @@ priv fn buf_compare(a: [u8], b: [u8]) -> f64 {
     if a.len() == b.len() { 0.0 } else if a.len() < b.len() { -1.0 } else { 1.0 }
 }
 
-/// `args[2]` is where the search begins, from the end if it is below zero. `unit` is 2 where only every other byte begins a character.
+/// `bi_core_arg(args, 2)` is where the search begins, from the end if it is below zero. `unit` is 2 where only every other byte begins a character.
 priv fn buf_find(mut vm: Vm, at: Bytes, sought: [u8], args: Vec<Slot>, unit: u64, forward: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let .Some(offset) = lib_whole(mut vm, args, 2, 0.0) else { return SLOT_UNDEF }
     if !buf_is_there(vm, at) { return buf_gone(mut vm) }
@@ -378,8 +389,11 @@ priv fn buf_slice(mut vm: Vm, encoding: i64, this_val: Slot, args: Vec<Slot>) ->
     buf_decoded(mut vm, whole.part(from, to), encoding)
 }
 
-priv fn buf_decoded(mut vm: Vm, at: Bytes, encoding: i64) -> Slot {
+priv fn buf_decoded(mut vm: Vm, at: Bytes, encoding: i64) -> Slot needs { Js } {
     if at.len() == 0 { return val_str(ATOM_EMPTY) }
+    let characters = if encoding == ENC_HEX { at.len() * 2 } else if encoding == ENC_BASE64 || encoding == ENC_BASE64URL { (at.len() + 2) / 3 * 4 } else if encoding == ENC_UTF16 { at.len() / 2 } else { at.len() }
+    // UTF-8 may come to fewer.
+    if characters > MAX_STRING_LEN && (encoding != ENC_UTF8 || characters > MAX_STRING_LEN * 3 || std.bytes.is_ascii(buf_view(vm, at))) { return lib_fail(mut vm, "ERR_STRING_TOO_LONG", []) }
     if encoding == ENC_HEX || encoding == ENC_BASE64 || encoding == ENC_BASE64URL {
         let bytes: Vec<u8> = buf_view(vm, at).to_vec()
         return lib_string(mut vm, if encoding == ENC_HEX { bi_typed_hex_encode(bytes) } else { bi_typed_b64_encode(bytes, encoding == ENC_BASE64URL, encoding == ENC_BASE64) })
@@ -414,7 +428,7 @@ priv fn buf_write(mut vm: Vm, encoding: i64, target: Slot, args: Vec<Slot>, is_c
     if !is_checked && (offset < 0.0 || offset > len) { return lib_fail(mut vm, "ERR_BUFFER_OUT_OF_BOUNDS", [lib_string(mut vm, "offset")]) }
     if !is_checked && length < 0.0 { return lib_fail(mut vm, "ERR_BUFFER_OUT_OF_BOUNDS", [lib_string(mut vm, "length")]) }
     let room = whole.part(offset, offset + length)
-    let bytes = buf_encoded(mut vm, val_as_id(args[0]), encoding)
+    let bytes = buf_encoded(mut vm, val_as_id(bi_core_arg(args, 0)), encoding)
     let count = std.num.min(bytes.len(), room.len())
     // A character that does not fit in whole is left out.
     if encoding == ENC_UTF16 { count -= count % 2 }

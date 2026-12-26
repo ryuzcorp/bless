@@ -730,9 +730,20 @@ priv fn ops_get_prop_recv(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, recv: S
     ops_get_from(mut vm, id.to_i32(), obj, key, is_sym)
 }
 
+/// The index a number is for an object, so that no name has to be made of it.
+@inline
+priv fn ops_element_index(obj: Slot, key: Slot) -> Option<u64> {
+    if !val_is_obj(obj) || !val_is_num(key) { return .None }
+    let number: f64 = val_as_num(key)
+    if number >= 0.0f64 && number < 4294967295.0f64 && number.trunc() == number { .Some(number.to_u64()) } else { .None }
+}
+
 /// [[Get]] for a computed key: the key converts to a property key, and a canonical index reaches
 /// the exotic element storage of arrays, arguments objects, typed arrays and strings.
 priv fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ops_element_index(obj, key) is .Some(at) && ops_obj_kind(vm, val_as_id(obj)) == KIND_ARRAY && !ops_arr_sparse(vm, val_as_id(obj)) {
+        if ops_dense_read(vm, val_as_id(obj), at) is .Some(held) { return .Some(held) }
+    }
     if ops_is_private(vm, key) { return ops_private_get(mut vm, obj, val_as_id(key)) }
     if val_is_lbl(obj) || val_is_lbl(key) {
         let op: (Slot, u32) = lbl_unlabel(vm, obj)
@@ -1553,10 +1564,7 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
     if val_is_str(a) && val_is_str(b) {
         let ia: u32 = val_as_id(a)
         let ib: u32 = val_as_id(b)
-        if !vm_str_len_ok(vm, ia, ib) {
-            vm_set_heap_fatal(mut vm)
-            return .None
-        }
+        if !vm_str_may_join(mut vm, ia, ib) { return .None }
         if !vm_check_str_limit(mut vm) { return .None }
         let joined: u32 = str_concat(mut vm.strs, ia, ib)
         if !vm_str_charge_rooted(mut vm, joined) { return .None }
@@ -1604,10 +1612,7 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
         let ib: u32 = if sy is .Some(v) { v } else { ATOM_EMPTY }
         // Fail closed before allocating: a concatenation whose result would already exceed the
         // heap budget is a memory-limit failure, not a transient allocation the meter catches later.
-        if !vm_str_len_ok(vm, ia, ib) {
-            vm_set_heap_fatal(mut vm)
-            return .None
-        }
+        if !vm_str_may_join(mut vm, ia, ib) { return .None }
         if !vm_check_str_limit(mut vm) { return .None }
         let joined: u32 = str_concat(mut vm.strs, ia, ib)
         if !vm_str_charge_rooted(mut vm, joined) { return .None }
@@ -1938,6 +1943,21 @@ priv fn ops_array_len_value(mut vm: Vm, val: Slot) -> Option<u64> needs { ps.Hos
     .Some(u.to_u64())
 }
 
+/// Gives an element an array does not have to what is above it: to a setter, or to no one if it is read-only there.
+priv fn ops_set_above(mut vm: Vm, id: u32, recv: Slot, key: u32, val: Slot) -> i32 needs { Js } {
+    let at: i32 = vm.heap.objs[id.to_u64()].proto
+    while at >= 0i32 && ops_obj_live(vm, at.to_u32()) && !ops_is_proxy_id(vm, at.to_u32()) {
+        if obj_get_own(vm.heap, at.to_u32(), key, false) is .Some(prop) {
+            if (prop.flags & PROP_ACCESSOR) != 0u8 { return if ops_run_setter(mut vm, prop, recv, val, key, false) { OPS_SET_OK } else { OPS_SET_BAD } }
+            if (prop.flags & PROP_WRIT) != 0u8 { return OPS_SET_NONE }
+            ops_throw_readonly(mut vm, key, false)
+            return OPS_SET_BAD
+        }
+        at = vm.heap.objs[at.to_u64()].proto
+    }
+    OPS_SET_NONE
+}
+
 /// Writes one exotic own property of an object: an array's length or element, an arguments
 /// object's length or element, a typed array's element, or a read-only boxed-string index.
 priv fn ops_set_exotic(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: bool, val: Slot) -> i32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
@@ -2134,6 +2154,11 @@ priv fn ops_set_on(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: 
     if !is_sym && ops_is_callable_kind(kind) && (key == ATOM_NAME || key == ATOM_LENGTH) {
         ops_throw_readonly(mut vm, key, false)
         return false
+    }
+    if kind == KIND_ARRAY && !is_sym && !vm_array_takes(mut vm, val_obj(id)) && str_parse_array_index(vm.strs, key) is .Some(at) {
+        let has: bool = if ops_arr_sparse(vm, id) { obj_get_own(vm.heap, id, key, false) is .Some(_) } else { ops_dense_has(vm, id, at.to_u64()) }
+        let above: i32 = if has { OPS_SET_NONE } else { ops_set_above(mut vm, id, recv, key, val) }
+        if above != OPS_SET_NONE { return above == OPS_SET_OK }
     }
     let ex: i32 = ops_set_exotic(mut vm, id, kind, recv, key, is_sym, val)
     if ex == OPS_SET_OK { return true }
@@ -2461,6 +2486,7 @@ priv fn ops_define_private_method(mut vm: Vm, target: Slot, key: PropKey, fn_slo
 
 /// [[Set]] for a computed key.
 priv fn ops_set_elem(mut vm: Vm, obj: Slot, key: Slot, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if ops_element_index(obj, key) is .Some(at) && vm_fast_set_elem_other(mut vm, obj, at, val) { return true }
     if ops_is_private(vm, key) { return ops_private_set(mut vm, obj, val_as_id(key), val) }
     if val_is_lbl(obj) { return ops_set_elem(mut vm, lbl_see_through(vm, obj), key, val) }
     if val_is_nullish(obj) {
@@ -3944,6 +3970,19 @@ priv fn ops_array_spread(mut vm: Vm, arr: Slot, iterable: Slot) -> bool needs { 
             vm_throw_type(mut vm, "Spread requires a synchronous iterable.")
             return false
         }
+    }
+    if iter_array_is_plain(vm, iterable) {
+        let n: u64 = ops_arr_len(vm, val_as_id(iterable))
+        if ops_arr_len(vm, aid) + n > vm.limits.max_array_length {
+            vm_throw_range(mut vm, "Invalid array length")
+            return false
+        }
+        if !bi_arr_push_from(mut vm, iterable, n, bi_arr_payload(vm, arr)) { return false }
+        // What a hole reads as.
+        let into: u64 = bi_arr_payload(vm, arr)
+        let end: u64 = vm.heap.arrays[into].len()
+        for i in end - n..end { if val_is_uninit(vm.heap.arrays[into][i]) { vm.heap.arrays[into][i] = SLOT_UNDEF } }
+        return vm_heap_point_slot(mut vm, arr)
     }
     let iter_opt: Option<Slot> = iter_get(mut vm, iterable)
     if iter_opt is .None { return false }

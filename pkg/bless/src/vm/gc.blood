@@ -70,10 +70,10 @@ priv const GC_COLLECT_GROWTH: u64 = 16384u64
 /// `GC_METER_MIN_GROWTH` so an adversarial limit is enforced as early as it is today.
 priv const GC_UNBOUNDED_GROWTH: u64 = 131072u64
 
-/// Charged bytes between collection rounds on an unbounded heap: 512 KiB. A burst of typed-array
-/// or host-buffer allocation must not collect the whole heap every few allocations, and with no
-/// limit configured there is nothing to enforce by walking early.
-priv const GC_UNBOUNDED_SLACK: u64 = 524288u64
+/// The bytes made between two collections of an unbounded heap: these, or so many for each object and string that is
+/// there, whichever is more. What a collection takes depends on how many there are, not on how large they are.
+priv const GC_UNBOUNDED_SLACK_EACH: u64 = 32u64
+priv const GC_UNBOUNDED_SLACK: u64 = 4_194_304u64
 
 /// Charged bytes are paced at an eighth of a configured limit, never below this many bytes, so a
 /// tiny limit is still checked before a program can allocate megabytes past it.
@@ -1454,9 +1454,6 @@ priv fn gc_meter_over(m: HeapMeter) -> bool {
     m.has_limit && m.measured > m.limit
 }
 
-/// Charged bytes between collection rounds: an eighth of the limit, never below the minimum charge.
-/// An unlimited heap paces on a wide fixed slack instead, so a program with no limit still collects
-/// without paying a full mark-sweep per burst of allocations.
 /// Whether a collection is due, with `live` objects and strings that may be garbage by now: once
 /// half as many were made as survived the last one.
 priv fn gc_meter_needs_collection(m: HeapMeter, live: u64) -> bool {
@@ -1465,8 +1462,19 @@ priv fn gc_meter_needs_collection(m: HeapMeter, live: u64) -> bool {
     made >= (if m.survivors / 2u64 > least { m.survivors / 2u64 } else { least }) || m.unswept >= gc_meter_slack(m)
 }
 
+/// Charged bytes between collection rounds: an eighth of the limit, never below the minimum charge.
 priv fn gc_meter_slack(m: HeapMeter) -> u64 {
-    if !m.has_limit { return GC_UNBOUNDED_SLACK }
+    if !m.has_limit { return std.num.max(GC_UNBOUNDED_SLACK, m.survivors * GC_UNBOUNDED_SLACK_EACH) }
     let eighth: u64 = m.limit / GC_METER_SLACK_DIV
     if eighth > GC_METER_MIN_CHARGE { eighth } else { GC_METER_MIN_CHARGE }
+}
+
+test "what is collected waits for as much as is there when nothing limits it" {
+    let meter: HeapMeter = gc_meter_new(diag_limits_default())
+    meter.unswept = 5_000_000u64
+    assert gc_meter_needs_collection(meter, 0u64)
+    meter.survivors = 1_000_000u64
+    assert !gc_meter_needs_collection(meter, 1_000_000u64)
+    meter.unswept = 32_000_000u64
+    assert gc_meter_needs_collection(meter, 1_000_000u64)
 }

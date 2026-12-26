@@ -280,6 +280,9 @@ priv struct Vm {
     has_running_job: bool
     running_job: Job
     carried_active_us: u64
+    /// How many properties `Array.prototype` and `Object.prototype` had when `array_protos_plain` was found out.
+    array_protos_seen: (u64, u64)
+    array_protos_plain: bool
     carried_slice_us: u64
     ns_cache: Map<str, u32>
     modules_loaded: Map<str, Slot>
@@ -612,6 +615,8 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         has_running_job: false
         running_job: vm_job_blank()
         carried_active_us: 0u64
+        array_protos_seen: (0u64, 0u64)
+        array_protos_plain: false
         carried_slice_us: 0u64
         ns_cache: Map.new()
         modules_loaded: Map.new()
@@ -4230,17 +4235,29 @@ priv fn vm_str_slice_checked(mut vm: Vm, id: u32, lo: u64, hi: u64) -> Option<u3
     .Some(str_slice_utf16(mut vm.strs, id, lo, end))
 }
 
+/// The longest string that a program can have: as in V8, or as much as its memory holds.
+@inline
+priv fn vm_max_string(vm: Vm) -> u64 {
+    if vm.limits.has_max_heap_bytes && vm.limits.max_heap_bytes < MAX_STRING_LEN { vm.limits.max_heap_bytes } else { MAX_STRING_LEN }
+}
+
 /// Checks whether concatenating `ia` and `ib` fits inside `max_heap_bytes` (1 byte/unit for
-/// ASCII pairs, 2 bytes/unit otherwise). Sums past `MAX_STRING_LEN` are clamped by `str_concat`.
+/// ASCII pairs, 2 bytes/unit otherwise) and is no longer than a string may be.
 @inline
 priv fn vm_str_len_ok(vm: Vm, ia: u32, ib: u32) -> bool {
+    let sum: u64 = str_len_utf16(vm.strs, ia) + str_len_utf16(vm.strs, ib)
+    if sum > MAX_STRING_LEN { return false }
     if !vm.limits.has_max_heap_bytes { return true }
-    let la: u64 = str_len_utf16(vm.strs, ia)
-    let lb: u64 = str_len_utf16(vm.strs, ib)
-    let sum: u64 = la + lb
-    if sum > MAX_STRING_LEN { return true }
     let unit_bytes: u64 = if str_entry_ascii(vm.strs, ia) && str_entry_ascii(vm.strs, ib) { 1u64 } else { 2u64 }
     sum * unit_bytes <= vm.limits.max_heap_bytes
+}
+
+/// The same, telling the program: a string that is too long is its own error, and one that takes
+/// all of the memory ends it before anything is allocated.
+priv fn vm_str_may_join(mut vm: Vm, ia: u32, ib: u32) -> bool {
+    if vm_str_len_ok(vm, ia, ib) { return true }
+    if str_len_utf16(vm.strs, ia) + str_len_utf16(vm.strs, ib) > MAX_STRING_LEN { vm_throw_range(mut vm, "Invalid string length") } else { vm_set_heap_fatal(mut vm) }
+    false
 }
 
 /// Charges the real incremental bytes allocated by the most recent concat helper. If collection
@@ -4262,16 +4279,9 @@ priv fn vm_str_charge_rooted(mut vm: Vm, id: u32) -> bool {
 priv fn vm_str_concat_checked(mut vm: Vm, a: u32, b: u32) -> Option<u32> {
     let la: u64 = str_len_utf16(vm.strs, a)
     let lb: u64 = str_len_utf16(vm.strs, b)
-    if la + lb > MAX_STRING_LEN {
-        vm_throw_range(mut vm, "Invalid string length")
-        return .None
-    }
     if la == 0u64 { return .Some(b) }
     if lb == 0u64 { return .Some(a) }
-    if !vm_str_len_ok(vm, a, b) {
-        vm_set_heap_fatal(mut vm)
-        return .None
-    }
+    if !vm_str_may_join(mut vm, a, b) { return .None }
     if !vm_check_str_limit(mut vm) { return .None }
     let joined: u32 = str_concat(mut vm.strs, a, b)
     if !vm_str_charge_rooted(mut vm, joined) { return .None }
@@ -6038,7 +6048,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                     if val_is_str(lhs) && val_is_str(rhs) {
                         let ia: u32 = val_as_id(lhs)
                         let ib: u32 = val_as_id(rhs)
-                        if str_len_utf16(vm.strs, ia) + str_len_utf16(vm.strs, ib) <= MAX_STRING_LEN && vm_str_len_ok(vm, ia, ib) {
+                        if vm_str_len_ok(vm, ia, ib) {
                             let joined: u32 = str_concat(mut vm.strs, ia, ib)
                             vm.stack[n - 2u64] = val_str(joined)
                             vm.stack.truncate(n - 1u64)
@@ -9168,13 +9178,14 @@ priv fn vm_tv_set_cold(mut vm: Vm, mut c: TvCache, arr: Slot, idx: u64, val: Slo
     if vm.heap.objs[at].kind != KIND_TYPED_VIEW || !val_is_num(val) {
         // A dense array answers here, as the read side does; every other shape keeps the general
         // element path's answer, including an array with flags set (which the general path owns).
-        if !val_is_obj(val) && vm.heap.objs[at].kind == KIND_ARRAY && (vm.heap.objs[at].flags & (OBJ_SPARSE | OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) == 0u8 {
+        if vm.heap.objs[at].kind == KIND_ARRAY && (vm.heap.objs[at].flags & (OBJ_SPARSE | OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) == 0u8 {
             let payload: u64 = vm.heap.objs[at].payload.to_u64()
             if payload < vm.heap.arrays.len() && idx < vm.heap.arrays[payload].len() {
+                if val_is_uninit(vm.heap.arrays[payload][idx]) && !vm_array_takes(mut vm, arr) { return false }
                 vm.heap.arrays[payload][idx] = val
                 return true
             }
-            return false
+            return vm_array_append(mut vm, arr, payload, idx, val)
         }
         return vm_fast_set_elem_other(mut vm, arr, idx, val)
     }
@@ -9276,6 +9287,31 @@ priv fn vm_fast_get_elem_other(vm: Vm, arr: Slot, idx: u64) -> Option<Slot> {
     .None
 }
 
+/// `a[a.length] = val` of a plain dense array, which the general way would look up by the name of the index.
+/// `.false` if that has to do it.
+priv fn vm_array_append(mut vm: Vm, arr: Slot, payload: u64, idx: u64, val: Slot) -> bool {
+    if payload >= vm.heap.arrays.len() || idx != vm.heap.arrays[payload].len() || idx >= vm.limits.max_array_length { return false }
+    if !vm_array_takes(mut vm, arr) { return false }
+    if vm.limits.has_max_heap_bytes { let _: bool = gc_meter_charge(mut vm.meter, 8u64) }
+    vm.heap.arrays[payload].push(val)
+    true
+}
+
+/// Whether an element an array does not have is not above it either, so that writing one makes it. What is above is looked at
+/// again when it has changed.
+@inline
+priv fn vm_array_takes(mut vm: Vm, arr: Slot) -> bool {
+    if vm.heap.objs[val_as_id(arr).to_u64()].proto != vm.protos.array_proto.to_i32() { return false }
+    let (upper, top): (u64, u64) = (vm.protos.array_proto.to_u64(), vm.protos.object_proto.to_u64())
+    let seen: (u64, u64) = (vm.heap.objs[upper].props.len(), vm.heap.objs[top].props.len())
+    if seen != vm.array_protos_seen {
+        vm.array_protos_seen = seen
+        vm.array_protos_plain = vm.heap.arrays[vm.heap.objs[upper].payload.to_u64()].is_empty() && vm.heap.objs[upper].proto == top.to_i32()
+        for at in [upper, top] { for prop in vm.heap.objs[at].props { if !prop.is_sym && str_parse_array_index(vm.strs, prop.key) is .Some(_) { vm.array_protos_plain = false } } }
+    }
+    vm.array_protos_plain && vm.heap.arrays[vm.heap.objs[upper].payload.to_u64()].is_empty()
+}
+
 /// The other half of a Float32 element write, never inlined: a dense array's payload, or
 /// a TypedArray of any other element kind written one word at a time. `.false` when the general
 /// property path owns the store (another receiver, an array index past the end, a frozen array, a
@@ -9293,16 +9329,17 @@ priv fn vm_fast_set_elem_other(mut vm: Vm, arr: Slot, idx: u64, val: Slot) -> bo
         return false
     }
     let okind: u8 = vm.heap.objs[at].kind
-    if !val_is_obj(val) && okind == KIND_ARRAY {
+    if okind == KIND_ARRAY {
         if (vm.heap.objs[at].flags & (OBJ_SPARSE | OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 {
             return false
         }
         let payload: u64 = vm.heap.objs[at].payload.to_u64()
         if payload < vm.heap.arrays.len() && idx < vm.heap.arrays[payload].len() {
+            if val_is_uninit(vm.heap.arrays[payload][idx]) && !vm_array_takes(mut vm, arr) { return false }
             vm.heap.arrays[payload][idx] = val
             return true
         }
-        return false
+        return vm_array_append(mut vm, arr, payload, idx, val)
     }
     if okind == KIND_TYPED_VIEW {
         let tid: u64 = vm.heap.objs[at].payload.to_u64()
@@ -10374,6 +10411,8 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
             if out is .Some(it) {
                 vm.stack.push(it)
             }
+        } else if b == 1u32 && iter_array_is_plain(vm, iterable) {
+            vm.stack.push(iterable)
         } else {
             let out: Option<Slot> = iter_get_ctx(mut vm, iterable, a)
             if out is .Some(it) {
@@ -10394,6 +10433,14 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
         }
         if val_is_undef(it) {
             vm.stack.push(SLOT_UNDEF)
+            return 0u8
+        }
+        if vm_obj_kind(vm, val_as_id(it)) == KIND_ARRAY {
+            // Once past the end an iterator is done, also if the array grows afterwards.
+            if b.to_u64() >= ops_arr_len(vm, val_as_id(it)) {
+                vm.stack[slot] = SLOT_UNDEF
+                vm.stack.push(SLOT_UNDEF)
+            } else if ops_get_elem(mut vm, it, val_num(b.to_f64())) is .Some(value) { vm.stack.push(value) }
             return 0u8
         }
         let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
@@ -10421,6 +10468,13 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
             let empty_arr: Slot = vm_args_array(mut vm, [], 0u64)
             vm.stack.push(empty_arr)
             return 0u8
+        }
+        if vm_obj_kind(vm, val_as_id(it)) == KIND_ARRAY {
+            if iter_get_ctx(mut vm, it, COMP_ITER_CTX_DESTRUCTURE) is .Some(cursor) {
+                vm.heap.iters[iter_payload(vm, val_as_id(cursor))].index = b.to_u64()
+                it = cursor
+                vm.stack[slot] = cursor
+            } else { return 0u8 }
         }
         if iter_known_array_len(vm, it) is .Some(rem) {
             if rem > vm.limits.max_array_length {

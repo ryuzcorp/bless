@@ -40,7 +40,8 @@ Object.defineProperty(finished, _custom, { value: finishedPromise, enumerable: t
 
 export const _isArrayBufferView = (value: unknown): boolean => ArrayBuffer.isView(value);
 export const _isUint8Array = (value: unknown): boolean => value instanceof Uint8Array;
-export const _uint8ArrayToBuffer = (chunk: Uint8Array): Buffer => Buffer.from(chunk.buffer as ArrayBuffer, chunk.byteOffset, chunk.byteLength);
+const _bytes = __ps_lib("bytes") as unknown as (data: Uint8Array) => Uint8Array;
+export const _uint8ArrayToBuffer = (chunk: Uint8Array): Buffer => Object.setPrototypeOf(_bytes(chunk), Buffer.prototype) as Buffer;
 
 export {
   addAbortSignal, compose, destroy, Duplex, duplexPair, finished, getDefaultHighWaterMark, isDestroyed, isDisturbed, isErrored, isReadable, isWritable,

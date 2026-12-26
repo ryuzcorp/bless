@@ -99,7 +99,7 @@ priv fn bi_str_charge(mut vm: Vm, bytes: u64) -> bool {
 
 /// Whether the accumulator `units` already passed `MAX_STRING_LEN`; `.true` with a RangeError.
 priv fn bi_str_too_long(mut vm: Vm, units: Vec<u16>) -> bool {
-    if units.len() <= MAX_STRING_LEN { return false }
+    if units.len() <= vm_max_string(vm) { return false }
     vm_throw_range(mut vm, "Invalid string length")
     true
 }
@@ -486,7 +486,7 @@ priv fn bi_str_m_raw(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
     let len_num: Option<f64> = ops_to_number(mut vm, len_val)
     let len_f: f64 = match len_num { .Some(v) => v, .None => return SLOT_UNDEF }
     let len: u64 = val_to_length(len_f)
-    if len > MAX_STRING_LEN {
+    if len > vm_max_string(vm) {
         vm_throw_range(mut vm, "Invalid string length")
         return SLOT_UNDEF
     }
@@ -583,7 +583,7 @@ priv fn bi_str_m_concat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
         if all_ascii && !str_is_ascii_fast(vm.strs, sid) { all_ascii = false }
         total = total + str_len_utf16(vm.strs, sid)
     }
-    if total > MAX_STRING_LEN {
+    if total > vm_max_string(vm) {
         vm_throw_range(mut vm, "Invalid string length")
         return SLOT_UNDEF
     }
@@ -1001,7 +1001,7 @@ priv fn bi_str_normalize_id(mut vm: Vm, id: u32, form: u8) -> Option<u32> needs 
         } else {
             i = i + 1u64
         }
-        if !bi_norm_decomp_push(cp, compat, 0u64, mut scalars, MAX_STRING_LEN) {
+        if !bi_norm_decomp_push(cp, compat, 0u64, mut scalars, vm_max_string(vm)) {
             vm_throw_range(mut vm, "Invalid string length")
             return .None
         }
@@ -1063,7 +1063,7 @@ priv fn bi_str_normalize_id(mut vm: Vm, id: u32, form: u8) -> Option<u32> needs 
     while i < written {
         let cp: u32 = scalars[i] & 0x1fffffu32
         let need: u64 = if cp > 0xffffu32 { 2u64 } else { 1u64 }
-        if out.len() > MAX_STRING_LEN || MAX_STRING_LEN - out.len() < need {
+        if out.len() > vm_max_string(vm) || vm_max_string(vm) - out.len() < need {
             vm_throw_range(mut vm, "Invalid string length")
             return .None
         }
@@ -1160,7 +1160,7 @@ priv fn bi_str_upper_multi(cp: u32, mut out: Vec<u16>) -> bool {
 
 /// Slow path for multi-scalar uppercase in `bi_str_case_id`. Returns `false` if it threw a limit error.
 priv fn bi_str_case_upper_multi_step(mut vm: Vm, cp: u32, n: u64, mut charged: u64, mut out: Vec<u16>) -> (bool, bool) {
-    if out.len() > MAX_STRING_LEN || MAX_STRING_LEN - out.len() < 4u64 {
+    if out.len() > vm_max_string(vm) || vm_max_string(vm) - out.len() < 4u64 {
         vm_throw_range(mut vm, "Invalid string length")
         return (false, true)
     }
@@ -1258,7 +1258,7 @@ priv fn bi_str_case_id(mut vm: Vm, id: u32, upper: bool) -> Option<u32> {
                     out.push(0x03c3u16)
                 }
             } else if cp == 0x0130u32 {
-                if out.len() > MAX_STRING_LEN || MAX_STRING_LEN - out.len() < 2u64 {
+                if out.len() > vm_max_string(vm) || vm_max_string(vm) - out.len() < 2u64 {
                     vm_throw_range(mut vm, "Invalid string length")
                     return .None
                 }
@@ -1291,30 +1291,22 @@ priv fn bi_str_normal_form(mut vm: Vm, id: u32) -> i32 {
     -1i32
 }
 
-/// A string of count copies of units, built by doubling; `.None` past `MAX_STRING_LEN`.
-priv fn bi_str_repeat_units(units: Vec<u16>, count: u64) -> Option<Vec<u16>> {
-    let n: u64 = units.len()
-    if n == 0u64 || count == 0u64 { return .Some(Vec.new<u16>()) }
-    // Refuse before the multiplication or the reserve can pass the cap.
-    if count > MAX_STRING_LEN / n { return .None }
-    let total: u64 = n * count
+/// `count` copies of the code units, built by doubling.
+priv fn bi_str_repeat_units(units: Vec<u16>, count: u64) -> Vec<u16> {
+    let total: u64 = units.len() * count
     let out: Vec<u16> = Vec.with_capacity<u16>(total)
     bi_str_append_units(units, mut out)
-    let going: bool = true
-    while going {
-        let cur: u64 = out.len()
-        if cur >= total { break }
-        if out.len() > MAX_STRING_LEN { return .None }
-        let take: u64 = if cur * 2u64 > total { total - cur } else { cur }
-        let j: u64 = 0
-        while j < take {
-            let v: u16 = out[j]
-            out.push(v)
-            j = j + 1u64
-        }
-        if out.len() >= total { going = false }
+    while out.len() < total {
+        let take: u64 = std.num.min(out.len(), total - out.len())
+        for i in 0..take { out.push(out[i]) }
     }
-    .Some(out)
+    out
+}
+
+priv fn bi_str_repeat_ascii(text: str, count: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() * count)
+    for _ in 0..count { out.push_str(text) }
+    out
 }
 
 /// Appends every unit of units to out.
@@ -1585,7 +1577,7 @@ priv fn bi_str_replace_finish(mut vm: Vm, mut buf: std.bytes.Bytes, hay_s: str, 
         return .None
     }
     if tail > 0u64 { buf.push_str_range(hay_s, from, tail) }
-    if !all_ascii && buf.len() > MAX_STRING_LEN && bi_str_utf8_u16_len(buf.view_of()) > MAX_STRING_LEN {
+    if !all_ascii && buf.len() > vm_max_string(vm) && bi_str_utf8_u16_len(buf.view_of()) > vm_max_string(vm) {
         vm_throw_range(mut vm, "Invalid string length")
         return .None
     }
@@ -1924,7 +1916,7 @@ priv fn bi_str_replace_regex_inner(mut vm: Vm, hay: u32, re_id: u32, repl: Slot,
                 let hay_d: [u8] = hay_s
                 let hn: u64 = hay_s.len()
                 let all_ascii: bool = str_is_ascii_fast(vm.strs, hay) && str_is_ascii_fast(vm.strs, repl_id)
-                let max_bytes: u64 = if all_ascii { MAX_STRING_LEN } else { MAX_STRING_LEN * 3u64 }
+                let max_bytes: u64 = if all_ascii { vm_max_string(vm) } else { vm_max_string(vm) * 3u64 }
                 let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hn)
                 if source == "\\r\\n" {
                     let crlf_pat: [u8] = "\r\n"
@@ -2277,19 +2269,14 @@ priv fn bi_str_m_repeat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
     }
     let n: u64 = str_len_utf16(vm.strs, this_id)
     if count == 0.0f64 || n == 0u64 { return val_str(ATOM_EMPTY) }
-    if n.to_f64() * count > MAX_STRING_LEN.to_f64() {
+    if n.to_f64() * count > vm_max_string(vm).to_f64() {
         vm_throw_range(mut vm, "Invalid string length")
         return SLOT_UNDEF
     }
-    let units: Vec<u16> = str_to_utf16(vm.strs, this_id)
-    let made: Option<Vec<u16>> = bi_str_repeat_units(units, count.to_u64())
-    if made is .None {
-        vm_throw_range(mut vm, "Invalid string length")
-        return SLOT_UNDEF
-    }
-    let out: Vec<u16> = match made { .Some(v) => v, .None => return SLOT_UNDEF }
-    if !bi_str_charge(mut vm, out.len() * 2u64) { return SLOT_UNDEF }
-    val_str(bi_str_from_units(mut vm, out))
+    let is_ascii: bool = str_is_ascii_fast(vm.strs, this_id)
+    if !bi_str_charge(mut vm, n * count.to_u64() * (if is_ascii { 1u64 } else { 2u64 })) { return SLOT_UNDEF }
+    if is_ascii { return val_str(str_alloc_adopt_ascii_bytes(mut vm.strs, bi_str_repeat_ascii(str_get_utf8(vm.strs, this_id), count.to_u64()))) }
+    val_str(bi_str_from_units(mut vm, bi_str_repeat_units(str_to_utf16(vm.strs, this_id), count.to_u64())))
 }
 
 /// The text of id padded to target code units with fill, at the start or the end; `.None` past
@@ -2299,13 +2286,13 @@ priv fn bi_str_pad_id(mut vm: Vm, id: u32, target: u64, fill: u32, at_start: boo
     if target <= n { return .Some(id) }
     let fill_len: u64 = str_len_utf16(vm.strs, fill)
     if fill_len == 0u64 { return .Some(id) }
-    if target > MAX_STRING_LEN { return .None }
+    if target > vm_max_string(vm) { return .None }
     let total: u64 = target - n
     let out: Vec<u16> = Vec.with_capacity<u16>(target)
     if at_start {
         let k: u64 = 0u64
         while k < total {
-            if out.len() > MAX_STRING_LEN { return .None }
+            if out.len() > vm_max_string(vm) { return .None }
             out.push(bi_str_unit_at(vm.strs, fill, k % fill_len))
             k = k + 1u64
         }
@@ -2314,7 +2301,7 @@ priv fn bi_str_pad_id(mut vm: Vm, id: u32, target: u64, fill: u32, at_start: boo
         bi_str_units_append(vm.strs, id, mut out)
         let k: u64 = 0u64
         while k < total {
-            if out.len() > MAX_STRING_LEN { return .None }
+            if out.len() > vm_max_string(vm) { return .None }
             out.push(bi_str_unit_at(vm.strs, fill, k % fill_len))
             k = k + 1u64
         }
@@ -2336,7 +2323,7 @@ priv fn bi_str_m_pad(mut vm: Vm, this_val: Slot, args: Vec<Slot>, at_start: bool
         str_intern(mut vm.strs, " ")
     }
     if str_len_utf16(vm.strs, fill) == 0u64 { return val_str(this_id) }
-    if target > MAX_STRING_LEN && target > str_len_utf16(vm.strs, this_id) {
+    if target > vm_max_string(vm) && target > str_len_utf16(vm.strs, this_id) {
         vm_throw_range(mut vm, "Invalid string length")
         return SLOT_UNDEF
     }
