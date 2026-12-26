@@ -1,0 +1,1164 @@
+/// `CryptoKey` and the host calls, algorithm normalization, DER/JWK codecs and key creation behind Web Crypto.
+namespace ps
+
+// Private fields of `CLASS_CRYPTO_KEY` (8 fields).
+priv const CK_TYPE: u64 = 0
+priv const CK_ALG: u64 = 1
+priv const CK_EXTRACTABLE: u64 = 2
+priv const CK_USAGES: u64 = 3
+priv const CK_SECRET: u64 = 4
+priv const CK_OPEN: u64 = 5
+priv const CK_RSA: u64 = 6
+priv const CK_PACKED: u64 = 7
+
+// Operations for `LIB_CRYPTO` shared between keys, web crypto and `node:crypto`.
+priv const CR_KEY_NEW: i64 = 0
+priv const CR_KEY_GET: i64 = 1
+priv const CR_KEY_COPY: i64 = 2
+priv const CR_SUBTLE_NEW: i64 = 3
+priv const CR_SUBTLE_OP: i64 = 4
+priv const CR_RANDOM_VALUES: i64 = 5
+priv const CR_RANDOM_UUID: i64 = 6
+priv const CR_DS_NEW: i64 = 7
+priv const CR_DS_GET: i64 = 8
+priv const CR_DS_SINK: i64 = 9
+priv const CR_GEN_RSA_STEP: i64 = 10
+priv const CR_GEN_RSA_NEXT: i64 = 11
+priv const CR_GEN_RSA_DONE: i64 = 12
+priv const CR_NODE_OP: i64 = 13
+priv const CR_NODE_HASH_NEW: i64 = 14
+priv const CR_NODE_HASH_OP: i64 = 15
+priv const CR_NODE_KEY_NEW: i64 = 16
+priv const CR_NODE_KEY_OP: i64 = 17
+priv const CR_NODE_STUB: i64 = 18
+priv const CR_NODE_CB: i64 = 19
+priv const CR_KEY_IS: i64 = 20
+
+priv const DER_SEQ: u8 = 48u8
+priv const DER_INT: u8 = 2u8
+priv const DER_BITS: u8 = 3u8
+priv const DER_OCTETS: u8 = 4u8
+priv const DER_OID: u8 = 6u8
+
+priv const ALL_HASHES: [str; 4] = ["SHA-1", "SHA-256", "SHA-384", "SHA-512"]
+priv const ALL_ALGS: [str; 14] = [
+    "HMAC", "AES-GCM", "AES-CBC", "AES-CTR", "AES-KW", "HKDF", "PBKDF2",
+    "ECDSA", "ECDH", "Ed25519", "X25519", "RSASSA-PKCS1-v1_5", "RSA-PSS", "RSA-OAEP",
+]
+priv const GEN_ALGS: [str; 12] = [
+    "HMAC", "AES-GCM", "AES-CBC", "AES-CTR", "AES-KW",
+    "ECDSA", "ECDH", "Ed25519", "X25519", "RSASSA-PKCS1-v1_5", "RSA-PSS", "RSA-OAEP",
+]
+priv const ENC_ALGS: [str; 4] = ["AES-GCM", "AES-CBC", "AES-CTR", "RSA-OAEP"]
+priv const WRAP_ALGS: [str; 5] = ["AES-GCM", "AES-CBC", "AES-CTR", "RSA-OAEP", "AES-KW"]
+priv const SIGN_ALGS: [str; 5] = ["HMAC", "ECDSA", "Ed25519", "RSASSA-PKCS1-v1_5", "RSA-PSS"]
+priv const DERIVE_ALGS: [str; 4] = ["HKDF", "PBKDF2", "ECDH", "X25519"]
+priv const CURVES: [str; 2] = ["P-256", "P-384"]
+priv const JWK_RSA_FIELDS: [str; 8] = ["n", "e", "d", "p", "q", "dp", "dq", "qi"]
+
+priv fn crypto_data(op: i64, detail: i64) -> i64 { lib_data(LIB_CRYPTO, op, detail) }
+
+// ---------------------------------------------------------------------------
+// Host calls and byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn crypto_refuse(mut vm: Vm, name: str, message: str) -> Slot {
+    let err = js_dom_error(mut vm, name, message)
+    vm_throw(mut vm, err)
+    SLOT_UNDEF
+}
+
+priv fn crypto_store(mut vm: Vm, move bytes: Vec<u8>) -> Slot {
+    let id = heap_alloc_storage(mut vm.heap, vm.protos.array_buffer_proto.to_i32(), move bytes)
+    let slot = val_obj(id)
+    vm_hold(mut vm, slot)
+    slot
+}
+
+priv fn crypto_empty_store(mut vm: Vm) -> Slot {
+    let kept = js_kept(mut vm, "crypto_empty")
+    if val_is_obj(kept) { return kept }
+    let made = crypto_store(mut vm, [])
+    js_keep(mut vm, "crypto_empty", made)
+    made
+}
+
+priv fn crypto_store_view(vm: Vm, slot: Slot) -> [u8] {
+    let sid = vm.heap.objs[val_as_id(slot)].payload.to_u64()
+    vm.heap.storages[sid].data.view_of()
+}
+
+priv fn crypto_b64_slot(mut vm: Vm, bytes: [u8]) -> Slot {
+    js_text(mut vm, bi_typed_b64_encode(bytes, false, true))
+}
+
+priv fn crypto_store_b64(mut vm: Vm, slot: Slot) -> Slot {
+    let text = bi_typed_b64_encode(crypto_store_view(vm, slot), false, true)
+    js_text(mut vm, text)
+}
+
+priv fn crypto_b64_decode(text: str) -> Option<Vec<u8>> {
+    try { .Some(std.enc.base64_decode_vec(text, .Standard)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn crypto_b64url_encode(bytes: [u8]) -> str {
+    bi_typed_b64_encode(bytes, true, false)
+}
+
+priv fn crypto_b64url_decode(mut vm: Vm, text: str) -> Option<Vec<u8>> {
+    bi_typed_b64_parse(mut vm, text, true, 0u32, "base64url")
+}
+
+priv fn crypto_as_ab(mut vm: Vm, move bytes: Vec<u8>) -> Slot {
+    let slot = val_obj(bi_typed_new_buffer(mut vm, move bytes).1)
+    vm_hold(mut vm, slot)
+    slot
+}
+
+priv fn crypto_append_bytes(mut dst: Vec<u8>, src: [u8]) {
+    if src.is_empty() { return }
+    let old = std.mem.replace(mut dst, [])
+    let buf = std.bytes.Bytes.from_vec(move old)
+    buf.push_bytes(src)
+    dst = buf.into_vec()
+}
+
+priv fn crypto_random_bytes(mut vm: Vm, count: u64) -> Option<Vec<u8>> needs { Js } {
+    if count == 0 { return .Some([]) }
+    let host = js_kept(mut vm, "crypto_host")
+    let rand_fn = js_own(mut vm, host, "random") ?? return .None
+    let out: Vec<u8> = Vec.with_capacity<u8>(count)
+    let left = count
+    while left > 0 {
+        let take = std.num.min(left, 65536u64)
+        let answer = js_call(mut vm, rand_fn, SLOT_UNDEF, [val_num(take.to_f64())]) ?? return .None
+        let decoded = crypto_b64_decode(lib_text(vm, answer)) ?? {
+            let _ = crypto_refuse(mut vm, "OperationError", "Random bytes failed")
+            return .None
+        }
+        crypto_append_bytes(mut out, decoded)
+        left -= take
+    }
+    .Some(move out)
+}
+
+/// Calls `__bless_crypto(data, op, ...params)`. `data` is lent directly without base64 or copying.
+priv fn crypto_host_call(mut vm: Vm, op: str, data: Slot, params: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let host = js_kept(mut vm, "crypto_host")
+    let fn_slot = js_own(mut vm, host, "crypto") ?? {
+        let _ = crypto_refuse(mut vm, "OperationError", "Crypto host function is unavailable")
+        return .None
+    }
+    let call_args: Vec<Slot> = [data, js_text(mut vm, op)]
+    for p in params { call_args.push(p) }
+    js_call(mut vm, fn_slot, SLOT_UNDEF, call_args)
+}
+
+/// Calls `__bless_crypto`, returning `Some(Some(bytes))`, `Some(None)` on host null, or `None` on JS throw.
+priv fn crypto_host_try_bytes(mut vm: Vm, op: str, data: Slot, params: Vec<Slot>) -> Option<Option<Vec<u8>>> needs { Js } {
+    let ans = crypto_host_call(mut vm, op, data, params) ?? return .None
+    if val_is_null(ans) || val_is_undef(ans) || !val_is_str(ans) { return .Some(.None) }
+    .Some(crypto_b64_decode(lib_text(vm, ans)))
+}
+
+priv fn crypto_host_bytes(mut vm: Vm, op: str, data: Slot, params: Vec<Slot>) -> Option<Vec<u8>> needs { Js } {
+    let got = crypto_host_try_bytes(mut vm, op, data, params) ?? return .None
+    let .Some(bytes) = got else {
+        let _ = crypto_refuse(mut vm, "OperationError", "The operation failed")
+        return .None
+    }
+    .Some(move bytes)
+}
+
+priv fn crypto_host_bool(mut vm: Vm, op: str, data: Slot, params: Vec<Slot>) -> Option<bool> needs { Js } {
+    let ans = crypto_host_call(mut vm, op, data, params) ?? return .None
+    if val_is_bool(ans) { return .Some(ans == SLOT_TRUE) }
+    if val_is_null(ans) {
+        let _ = crypto_refuse(mut vm, "OperationError", "The operation failed")
+        return .None
+    }
+    .Some(false)
+}
+
+/// Copies bytes of an `ArrayBuffer` or `ArrayBufferView`; detached buffers yield empty bytes.
+priv fn crypto_bytes_of(mut vm: Vm, value: Slot) -> Option<Vec<u8>> {
+    if val_is_obj(value) && bi_typed_view_of(vm, val_as_id(value)) is .Some(view) {
+        if !bi_typed_view_fits(vm, view) { return .Some([]) }
+        return .Some(vm.heap.storages[view.store_id.to_u64()].data.view_range(view.byte_offset, view.byte_offset + view.byte_len).to_vec())
+    }
+    if bi_typed_array_buffer_of(vm, value) is .Some(id) {
+        let store = vm.heap.objs[id].payload.to_u64()
+        if vm.heap.storages[store].detached { return .Some([]) }
+        return .Some(vm.heap.storages[store].data.clone())
+    }
+    vm_throw_type(mut vm, "Expected an ArrayBuffer or a view of one")
+    .None
+}
+
+/// A slot suitable for zero-copy lending to `__bless_crypto` (`KIND_STORAGE` or non-DataView typed array).
+priv fn crypto_lend_slot(mut vm: Vm, value: Slot) -> Option<Slot> {
+    if val_is_obj(value) && bi_typed_view_of(vm, val_as_id(value)) is .Some(view) {
+        if !bi_typed_view_fits(vm, view) { return .Some(crypto_empty_store(mut vm)) }
+        if view.elem_kind != ELEM_DATA_VIEW { return .Some(value) }
+        return .Some(crypto_store(mut vm, vm.heap.storages[view.store_id.to_u64()].data.view_range(view.byte_offset, view.byte_offset + view.byte_len).to_vec()))
+    }
+    if bi_typed_array_buffer_of(vm, value) is .Some(id) {
+        let store = vm.heap.objs[id].payload.to_u64()
+        if vm.heap.storages[store].detached { return .Some(crypto_empty_store(mut vm)) }
+        return .Some(value)
+    }
+    vm_throw_type(mut vm, "Expected an ArrayBuffer or a view of one")
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Algorithm lookup and normalization
+// ---------------------------------------------------------------------------
+
+priv fn ck_str_eq_ci(a: str, b: str) -> bool {
+    bi_web_lower_ascii(a) == bi_web_lower_ascii(b)
+}
+
+priv fn ck_known_list(mut vm: Vm, names: [str], raw: str) -> Option<str> {
+    let low = bi_web_lower_ascii(raw)
+    for one in names {
+        if bi_web_lower_ascii(one) == low { return .Some(one.clone()) }
+    }
+    let _ = crypto_refuse(mut vm, "NotSupportedError", "${raw} is not supported")
+    .None
+}
+
+priv fn ck_known_alg(mut vm: Vm, op: str, raw: str) -> Option<str> {
+    let low = bi_web_lower_ascii(raw)
+    match op {
+        "importKey" => { for one in ALL_ALGS { if bi_web_lower_ascii(one) == low { return .Some(one.clone()) } } }
+        "generateKey" => { for one in GEN_ALGS { if bi_web_lower_ascii(one) == low { return .Some(one.clone()) } } }
+        "encrypt" => { for one in ENC_ALGS { if bi_web_lower_ascii(one) == low { return .Some(one.clone()) } } }
+        "wrapKey" => { for one in WRAP_ALGS { if bi_web_lower_ascii(one) == low { return .Some(one.clone()) } } }
+        "sign" => { for one in SIGN_ALGS { if bi_web_lower_ascii(one) == low { return .Some(one.clone()) } } }
+        _ => { for one in DERIVE_ALGS { if bi_web_lower_ascii(one) == low { return .Some(one.clone()) } } }
+    }
+    let _ = crypto_refuse(mut vm, "NotSupportedError", "${raw} is not supported")
+    .None
+}
+
+priv fn ck_hash_name(mut vm: Vm, given: Slot) -> Option<str> needs { Js } {
+    let raw = if val_is_obj(given) {
+        let name = js_get(mut vm, given, "name") ?? return .None
+        if val_is_undef(name) { vm_throw_type(mut vm, "A hash needs a name"); return .None }
+        js_to_text(mut vm, name) ?? return .None
+    } else if val_is_undef(given) {
+        vm_throw_type(mut vm, "A hash needs a name")
+        return .None
+    } else {
+        js_to_text(mut vm, given) ?? return .None
+    }
+    ck_known_list(mut vm, ALL_HASHES, raw)
+}
+
+priv fn ck_alg_hash(mut vm: Vm, alg: Slot) -> Option<str> needs { Js } {
+    let hash = js_get(mut vm, alg, "hash") ?? return .None
+    ck_hash_name(mut vm, hash)
+}
+
+priv fn ck_key_hash(mut vm: Vm, at: u64) -> Option<str> needs { Js } {
+    ck_alg_hash(mut vm, js_field(vm, at, CK_ALG))
+}
+
+priv fn ck_block_bytes(hash: str) -> u64 {
+    if hash == "SHA-384" || hash == "SHA-512" { 128 } else { 64 }
+}
+
+priv fn ck_digest_bytes(hash: str) -> u64 {
+    match hash { "MD5" => 16, "SHA-1" => 20, "SHA-256" => 32, "SHA-384" => 48, _ => 64 }
+}
+
+priv fn ck_coord_bytes(group: str) -> u64 {
+    match group { "P-256" => 32, "P-384" => 48, _ => 0 }
+}
+
+priv fn ck_is_secret_alg(name: str) -> bool {
+    match name { "HMAC" | "AES-GCM" | "AES-CBC" | "AES-CTR" | "AES-KW" | "HKDF" | "PBKDF2" => true, _ => false }
+}
+
+priv fn ck_alg_fields(op: str, name: str) -> Vec<str> {
+    match op {
+        "importKey" => {
+            if name == "HMAC" { ["hash", "length?"] }
+            else if name.starts_with("RSA") { ["hash"] }
+            else if name.starts_with("EC") { ["namedCurve"] }
+            else if name.starts_with("AES") { ["length?"] }
+            else { [] }
+        }
+        "generateKey" => {
+            if name == "HMAC" { ["hash", "length?"] }
+            else if name.starts_with("AES") { ["length"] }
+            else if name.starts_with("EC") { ["namedCurve"] }
+            else if name.starts_with("RSA") { ["modulusLength", "publicExponent", "hash"] }
+            else { [] }
+        }
+        "encrypt" | "wrapKey" => {
+            if name == "AES-GCM" { ["iv", "additionalData?", "tagLength?"] }
+            else if name == "AES-CBC" { ["iv"] }
+            else if name == "AES-CTR" { ["counter", "length"] }
+            else if name == "RSA-OAEP" { ["label?"] }
+            else { [] }
+        }
+        "sign" => {
+            if name == "ECDSA" { ["hash"] }
+            else if name == "RSA-PSS" { ["saltLength"] }
+            else { [] }
+        }
+        _ => {
+            if name == "HKDF" { ["hash", "salt", "info"] }
+            else if name == "PBKDF2" { ["hash", "salt", "iterations"] }
+            else if name == "ECDH" || name == "X25519" { ["public"] }
+            else { [] }
+        }
+    }
+}
+
+priv fn ck_to_u32(mut vm: Vm, value: Slot, field: str) -> Option<u64> needs { Js } {
+    let n = ops_to_number(mut vm, value) ?? return .None
+    let t = n.trunc()
+    if !(t >= 0.0 && t < 4294967296.0) {
+        vm_throw_type(mut vm, "${field} is out of range")
+        return .None
+    }
+    .Some(t.to_u64())
+}
+
+priv fn ck_normal(mut vm: Vm, given: Slot, op: str) -> Option<Slot> needs { Js } {
+    let is_obj = val_is_obj(given)
+    let raw_name = if is_obj { js_get(mut vm, given, "name") ?? return .None } else { given }
+    if val_is_undef(raw_name) {
+        vm_throw_type(mut vm, "An algorithm needs a name")
+        return .None
+    }
+    let name_text = js_to_text(mut vm, raw_name) ?? return .None
+    let name = ck_known_alg(mut vm, op, name_text) ?? return .None
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    lib_put(mut vm, out, "name", js_text(mut vm, name))
+    for spec in ck_alg_fields(op, name) {
+        let optional = spec.ends_with("?")
+        let field: str = if optional { spec[0..spec.len() - 1].clone() } else { spec.clone() }
+        let value = if is_obj { js_get(mut vm, given, field) ?? return .None } else { SLOT_UNDEF }
+        if val_is_undef(value) {
+            if !optional { vm_throw_type(mut vm, "${name} needs ${field}"); return .None }
+            continue
+        }
+        let stored: Slot = match field {
+            "hash" => {
+                let h = ck_hash_name(mut vm, value) ?? return .None
+                let ho = js_object(mut vm)
+                lib_put(mut vm, ho, "name", js_text(mut vm, h))
+                val_obj(ho)
+            }
+            "namedCurve" => js_text(mut vm, js_to_text(mut vm, value) ?? return .None)
+            "public" => {
+                if js_record(vm, value, CLASS_CRYPTO_KEY) is .None {
+                    vm_throw_type(mut vm, "public must be a CryptoKey")
+                    return .None
+                }
+                value
+            }
+            "length" | "tagLength" | "modulusLength" | "saltLength" | "iterations" => {
+                val_num((ck_to_u32(mut vm, value, field) ?? return .None).to_f64())
+            }
+            _ => {
+                let copy = crypto_bytes_of(mut vm, value) ?? return .None
+                val_obj(bi_typed_ta_of_bytes(mut vm, ELEM_U8, bi_typed_proto_of(vm, ELEM_U8), move copy))
+            }
+        }
+        lib_put(mut vm, out, field, stored)
+    }
+    .Some(val_obj(out))
+}
+
+priv fn ck_usage_allowed(name: str, kind: str, usage: str) -> bool {
+    if kind == "secret" {
+        return match name {
+            "HMAC" => usage == "sign" || usage == "verify"
+            "AES-GCM" | "AES-CBC" | "AES-CTR" => usage == "encrypt" || usage == "decrypt" || usage == "wrapKey" || usage == "unwrapKey"
+            "AES-KW" => usage == "wrapKey" || usage == "unwrapKey"
+            "HKDF" | "PBKDF2" => usage == "deriveKey" || usage == "deriveBits"
+            _ => false
+        }
+    }
+    if kind == "private" {
+        return match name {
+            "ECDSA" | "Ed25519" | "RSASSA-PKCS1-v1_5" | "RSA-PSS" => usage == "sign"
+            "ECDH" | "X25519" => usage == "deriveKey" || usage == "deriveBits"
+            "RSA-OAEP" => usage == "decrypt" || usage == "unwrapKey"
+            _ => false
+        }
+    }
+    match name {
+        "ECDSA" | "Ed25519" | "RSASSA-PKCS1-v1_5" | "RSA-PSS" => usage == "verify"
+        "RSA-OAEP" => usage == "encrypt" || usage == "wrapKey"
+        _ => false
+    }
+}
+
+priv fn ck_read_usages(mut vm: Vm, given: Slot) -> Option<Vec<str>> needs { Js } {
+    let items = js_list(mut vm, given) ?? return .None
+    let out: Vec<str> = []
+    for item in items { out.push(js_to_text(mut vm, item) ?? return .None) }
+    .Some(move out)
+}
+
+priv fn ck_unique_usages(mut vm: Vm, usages: [str]) -> Slot {
+    let unique: Vec<Slot> = []
+    for i in 0..usages.len() {
+        let dup = false
+        for j in 0..i { if usages[j] == usages[i] { dup = true } }
+        if !dup { unique.push(js_text(mut vm, usages[i])) }
+    }
+    js_array(mut vm, unique)
+}
+
+priv fn ck_check_usages(mut vm: Vm, name: str, kind: str, usages: [str]) -> bool {
+    for u in usages {
+        if !ck_usage_allowed(name, kind, u) {
+            let _ = crypto_refuse(mut vm, "SyntaxError", "A ${kind} key for ${name} cannot be used for that")
+            return false
+        }
+    }
+    true
+}
+
+priv fn ck_new(mut vm: Vm, kind: str, alg: Slot, extractable: bool, usages: [str], secret: Slot, open: Slot, rsa: Slot, packed: Slot) -> Option<Slot> needs { Js } {
+    if usages.is_empty() && kind != "public" {
+        let _ = crypto_refuse(mut vm, "SyntaxError", "A key needs a use")
+        return .None
+    }
+    let usage_arr = ck_unique_usages(mut vm, usages)
+    js_new(mut vm, CLASS_CRYPTO_KEY, false, [js_text(mut vm, kind), alg, val_bool(extractable), usage_arr, secret, open, rsa, packed])
+}
+
+priv fn ck_copy(mut vm: Vm, key: Slot) -> Option<Slot> needs { Js } {
+    let at = js_record(vm, key, CLASS_CRYPTO_KEY) ?? {
+        vm_throw_type(mut vm, "Expected a CryptoKey")
+        return .None
+    }
+    let old_alg = js_field(vm, at, CK_ALG)
+    let new_alg = js_object(mut vm)
+    vm_hold(mut vm, val_obj(new_alg))
+    if val_is_obj(old_alg) {
+        let keys = obj_own_keys(vm.heap, val_as_id(old_alg), false, false)
+        for k in keys {
+            if !k.is_sym {
+                if obj_get_own(vm.heap, val_as_id(old_alg), k.key, false) is .Some(own) {
+                    obj_define_prop(mut vm.heap, new_alg, k.key, false, own.val, PROP_DEFAULT)
+                }
+            }
+        }
+    }
+    let old_u = js_field(vm, at, CK_USAGES)
+    let u_copy: Vec<Slot> = []
+    if val_is_obj(old_u) && vm_obj_kind(vm, val_as_id(old_u)) == KIND_ARRAY {
+        let ua = vm.heap.objs[val_as_id(old_u)].payload.to_u64()
+        for item in vm.heap.arrays[ua] { u_copy.push(item) }
+    }
+    let fields: Vec<Slot> = [
+        js_field(vm, at, CK_TYPE), val_obj(new_alg), js_field(vm, at, CK_EXTRACTABLE), js_array(mut vm, u_copy),
+        js_field(vm, at, CK_SECRET), js_field(vm, at, CK_OPEN), js_field(vm, at, CK_RSA), js_field(vm, at, CK_PACKED),
+    ]
+    js_new(mut vm, CLASS_CRYPTO_KEY, false, fields)
+}
+
+priv fn ck_use(mut vm: Vm, key: Slot, alg_name: str, usage: str) -> Option<u64> needs { Js } {
+    let at = js_record(vm, key, CLASS_CRYPTO_KEY) ?? {
+        vm_throw_type(mut vm, "Expected a CryptoKey")
+        return .None
+    }
+    let key_alg = js_field(vm, at, CK_ALG)
+    let kname = lib_text(vm, js_own(mut vm, key_alg, "name") ?? SLOT_UNDEF)
+    let has_usage = false
+    let u_arr = js_field(vm, at, CK_USAGES)
+    if val_is_obj(u_arr) && vm_obj_kind(vm, val_as_id(u_arr)) == KIND_ARRAY {
+        let ua = vm.heap.objs[val_as_id(u_arr)].payload.to_u64()
+        for item in vm.heap.arrays[ua] { if lib_text(vm, item) == usage { has_usage = true } }
+    }
+    if kname != alg_name || !has_usage {
+        let _ = crypto_refuse(mut vm, "InvalidAccessError", "The key cannot be used for that")
+        return .None
+    }
+    .Some(at)
+}
+
+priv fn ck_group_of(mut vm: Vm, alg: Slot) -> Option<str> needs { Js } {
+    let name = lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF)
+    if name.starts_with("EC") {
+        let curve = js_own(mut vm, alg, "namedCurve") ?? SLOT_UNDEF
+        return ck_known_list(mut vm, CURVES, lib_text(vm, curve))
+    }
+    if name.starts_with("RSA") { return .Some("RSA") }
+    .Some(name)
+}
+
+priv fn ck_clz8(b: u8) -> u64 {
+    let n = 0u64
+    let v = b
+    while n < 8 && (v & 0x80u8) == 0 { n += 1; v = v << 1 }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// DER encoding and decoding
+// ---------------------------------------------------------------------------
+
+priv fn der_parse(bytes: [u8]) -> Option<Vec<Vec<u8>>> {
+    let out: Vec<Vec<u8>> = []
+    let at = 0u64
+    while at < bytes.len() {
+        if at + 2 > bytes.len() { return .None }
+        let size = bytes[at + 1].to_u64()
+        at += 2
+        if size > 128 {
+            let count = size - 128
+            if at + count > bytes.len() { return .None }
+            size = 0
+            for _ in 0..count { size = size * 256 + bytes[at].to_u64(); at += 1 }
+        }
+        if at + size > bytes.len() { return .None }
+        out.push(bytes[at..at + size].to_vec())
+        at += size
+    }
+    .Some(move out)
+}
+
+priv fn der_wrap(tag: u8, inside: [u8]) -> Vec<u8> {
+    let size = inside.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(size + 4)
+    out.push(tag)
+    if size < 128 { out.push(size.to_u8()) }
+    else if size < 256 { out.push(129u8); out.push(size.to_u8()) }
+    else { out.push(130u8); out.push(((size >> 8) & 255).to_u8()); out.push((size & 255).to_u8()) }
+    crypto_append_bytes(mut out, inside)
+    move out
+}
+
+priv fn der_concat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let total = 0u64
+    for p in parts { total += p.len() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    for p in parts { crypto_append_bytes(mut out, p) }
+    move out
+}
+
+priv fn der_int(num: [u8]) -> Vec<u8> {
+    if !num.is_empty() && num[0] >= 128u8 {
+        let padded: Vec<u8> = Vec.with_capacity<u8>(num.len() + 1)
+        padded.push(0u8)
+        crypto_append_bytes(mut padded, num)
+        return der_wrap(DER_INT, padded)
+    }
+    der_wrap(DER_INT, num)
+}
+
+priv fn der_positive(num: [u8]) -> Vec<u8> {
+    if num.len() > 1 && num[0] == 0u8 { num[1..num.len()].to_vec() } else { num.to_vec() }
+}
+
+priv fn der_bits(bytes: [u8]) -> Vec<u8> {
+    let inside: Vec<u8> = Vec.with_capacity<u8>(bytes.len() + 1)
+    inside.push(0u8)
+    crypto_append_bytes(mut inside, bytes)
+    der_wrap(DER_BITS, inside)
+}
+
+priv fn der_oid_hex(name: str) -> str {
+    match name {
+        "P-256" => "2a8648ce3d030107"
+        "P-384" => "2b81040022"
+        "Ed25519" => "2b6570"
+        "X25519" => "2b656e"
+        "EC" => "2a8648ce3d0201"
+        _ => "2a864886f70d010101"
+    }
+}
+
+priv fn der_oid(name: str) -> Vec<u8> {
+    let raw = (try std.enc.hex_decode_vec(der_oid_hex(name))).ok() ?? []
+    der_wrap(DER_OID, raw)
+}
+
+priv fn der_identifier(group: str) -> Vec<u8> {
+    if group == "RSA" { return der_wrap(DER_SEQ, der_concat([der_oid("RSA"), [5u8, 0u8]])) }
+    if ck_coord_bytes(group) > 0 { return der_wrap(DER_SEQ, der_concat([der_oid("EC"), der_oid(group)])) }
+    der_wrap(DER_SEQ, der_oid(group))
+}
+
+priv fn der_check_identifier(found: [u8], group: str) -> bool {
+    let .Some(items) = der_parse(found) else { return false }
+    if ck_coord_bytes(group) > 0 {
+        return items.len() >= 2 && bi_typed_hex_encode(items[0]) == der_oid_hex("EC") && bi_typed_hex_encode(items[1]) == der_oid_hex(group)
+    }
+    items.len() >= 1 && bi_typed_hex_encode(items[0]) == der_oid_hex(group)
+}
+
+// ---------------------------------------------------------------------------
+// JWK helpers
+// ---------------------------------------------------------------------------
+
+priv fn ck_jwk_kind(name: str) -> str {
+    if ck_is_secret_alg(name) { "oct" }
+    else if name.starts_with("EC") { "EC" }
+    else if name.starts_with("RSA") { "RSA" }
+    else { "OKP" }
+}
+
+priv fn ck_jwk_name(mut vm: Vm, name: str, alg: Slot, bit_len: u64) -> Option<str> needs { Js } {
+    if name.starts_with("AES-") { return .Some("A${bit_len}${name[4..name.len()]}") }
+    if name == "Ed25519" { return .Some("Ed25519") }
+    let hash_slot = js_own(mut vm, alg, "hash") ?? return .None
+    if !val_is_obj(hash_slot) { return .None }
+    let h = lib_text(vm, js_own(mut vm, hash_slot, "name") ?? SLOT_UNDEF)
+    if h.len() < 4 { return .None }
+    let digits = h[4..h.len()]
+    if name == "RSA-OAEP" { return .Some(if digits == "1" { "RSA-OAEP" } else { "RSA-OAEP-${digits}" }) }
+    match name {
+        "HMAC" => .Some("HS${digits}")
+        "RSASSA-PKCS1-v1_5" => .Some("RS${digits}")
+        "RSA-PSS" => .Some("PS${digits}")
+        _ => .None
+    }
+}
+
+priv fn ck_is_sign_alg(name: str) -> bool {
+    for one in SIGN_ALGS { if one == name { return true } }
+    false
+}
+
+priv fn ck_jwk_field(mut vm: Vm, jwk: Slot, name: str) -> Option<Vec<u8>> needs { Js } {
+    let val = js_get(mut vm, jwk, name) ?? return .None
+    if !val_is_str(val) {
+        let _ = crypto_refuse(mut vm, "DataError", "The key cannot be read: ${name} is missing")
+        return .None
+    }
+    let bytes = crypto_b64url_decode(mut vm, lib_text(vm, val)) ?? {
+        vm.has_exception = false
+        let _ = crypto_refuse(mut vm, "DataError", "The key cannot be read: invalid base64url")
+        return .None
+    }
+    .Some(move bytes)
+}
+
+priv fn ck_secret_key(mut vm: Vm, alg: Slot, name: str, secret: [u8], extractable: bool, usages: [str]) -> Option<Slot> needs { Js } {
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    lib_put(mut vm, out, "name", js_text(mut vm, name))
+    let bits = secret.len() * 8
+    if name == "HMAC" {
+        if bits == 0 { let _ = crypto_refuse(mut vm, "DataError", "The key is empty"); return .None }
+        let len_slot = js_own(mut vm, alg, "length") ?? SLOT_UNDEF
+        let final_len = bits
+        if val_is_num(len_slot) {
+            let want = val_as_num(len_slot).to_u64()
+            if want > bits || want + 8 <= bits {
+                let _ = crypto_refuse(mut vm, "DataError", "The key has another length")
+                return .None
+            }
+            final_len = want
+        }
+        lib_put(mut vm, out, "hash", js_own(mut vm, alg, "hash") ?? SLOT_UNDEF)
+        lib_put(mut vm, out, "length", val_num(final_len.to_f64()))
+    } else if name.starts_with("AES-") {
+        if bits != 128 && bits != 192 && bits != 256 {
+            let _ = crypto_refuse(mut vm, "DataError", "An AES key has 128, 192 or 256 bits")
+            return .None
+        }
+        lib_put(mut vm, out, "length", val_num(bits.to_f64()))
+    } else if extractable {
+        let _ = crypto_refuse(mut vm, "SyntaxError", "Such a key cannot be extractable")
+        return .None
+    }
+    let stored = crypto_store(mut vm, secret.to_vec())
+    ck_new(mut vm, "secret", val_obj(out), extractable, usages, stored, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF)
+}
+
+priv fn ck_curve_key(mut vm: Vm, kind: str, name: str, group: str, extractable: bool, usages: [str], secret: Option<Vec<u8>>, open: Option<Vec<u8>>) -> Option<Slot> needs { Js } {
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    lib_put(mut vm, out, "name", js_text(mut vm, name))
+    if ck_coord_bytes(group) > 0 { lib_put(mut vm, out, "namedCurve", js_text(mut vm, group)) }
+    if kind == "public" {
+        let .Some(pub_bytes) = open else { let _ = crypto_refuse(mut vm, "DataError", "Not a public key"); return .None }
+        let pub_store = crypto_store(mut vm, pub_bytes.clone())
+        let ok = crypto_host_bool(mut vm, "isPublic", pub_store, [js_text(mut vm, group)]) ?? return .None
+        if !ok { let _ = crypto_refuse(mut vm, "DataError", "Not a public key"); return .None }
+        return ck_new(mut vm, kind, val_obj(out), extractable, usages, SLOT_UNDEF, pub_store, SLOT_UNDEF, SLOT_UNDEF)
+    }
+    let .Some(sec_bytes) = secret else { let _ = crypto_refuse(mut vm, "DataError", "Not a private key"); return .None }
+    let empty = crypto_empty_store(mut vm)
+    let got = crypto_host_try_bytes(mut vm, "public", empty, [js_text(mut vm, group), crypto_b64_slot(mut vm, sec_bytes)]) ?? return .None
+    let .Some(own) = got else { let _ = crypto_refuse(mut vm, "DataError", "Not a private key"); return .None }
+    if open is .Some(expected) {
+        if bi_typed_hex_encode(own) != bi_typed_hex_encode(expected) {
+            let _ = crypto_refuse(mut vm, "DataError", "The two halves of the key do not belong together")
+            return .None
+        }
+    }
+    let sec_store = crypto_store(mut vm, sec_bytes.clone())
+    let own_store = crypto_store(mut vm, own.clone())
+    ck_new(mut vm, kind, val_obj(out), extractable, usages, sec_store, own_store, SLOT_UNDEF, SLOT_UNDEF)
+}
+
+priv fn ck_rsa_key(mut vm: Vm, kind: str, name: str, hash_slot: Slot, extractable: bool, usages: [str], numbers: Vec<Vec<u8>>) -> Option<Slot> needs { Js } {
+    if numbers.len() < 2 || numbers[0].is_empty() { let _ = crypto_refuse(mut vm, "DataError", "Invalid RSA key"); return .None }
+    let mod_bits = numbers[0].len() * 8 - ck_clz8(numbers[0][0])
+    if mod_bits < 2048 || numbers[1].len() < 3 {
+        let _ = crypto_refuse(mut vm, "NotSupportedError", "RSA keys need at least 2048 bits and the exponent 65537")
+        return .None
+    }
+    let packed = SLOT_UNDEF
+    if kind == "private" {
+        if numbers.len() < 8 { let _ = crypto_refuse(mut vm, "DataError", "Invalid RSA private key"); return .None }
+        let params: Vec<Slot> = []
+        for i in 0..8u64 { params.push(crypto_b64_slot(mut vm, numbers[i])) }
+        let empty = crypto_empty_store(mut vm)
+        let got = crypto_host_try_bytes(mut vm, "packRsa", empty, params) ?? return .None
+        let .Some(p) = got else { let _ = crypto_refuse(mut vm, "DataError", "The numbers of the key do not belong together"); return .None }
+        packed = crypto_store(mut vm, move p)
+    }
+    let stores: Vec<Slot> = []
+    for num in numbers { stores.push(crypto_store(mut vm, num.clone())) }
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    lib_put(mut vm, out, "name", js_text(mut vm, name))
+    lib_put(mut vm, out, "modulusLength", val_num(mod_bits.to_f64()))
+    lib_put(mut vm, out, "publicExponent", val_obj(bi_typed_ta_of_bytes(mut vm, ELEM_U8, bi_typed_proto_of(vm, ELEM_U8), numbers[1].clone())))
+    lib_put(mut vm, out, "hash", hash_slot)
+    ck_new(mut vm, kind, val_obj(out), extractable, usages, SLOT_UNDEF, SLOT_UNDEF, js_array(mut vm, stores), packed)
+}
+
+// ---------------------------------------------------------------------------
+// Import and export
+// ---------------------------------------------------------------------------
+
+priv fn ck_import_key(mut vm: Vm, format: str, given: Slot, alg: Slot, extractable: bool, usages: [str]) -> Option<Slot> needs { Js } {
+    if format != "raw" && format != "spki" && format != "pkcs8" && format != "jwk" {
+        vm_throw_type(mut vm, "Unknown key format")
+        return .None
+    }
+    let is_buf = val_is_obj(given) && (bi_typed_view_of(vm, val_as_id(given)) is .Some(_) || bi_typed_array_buffer_of(vm, given) is .Some(_))
+    if !val_is_obj(given) || is_buf == (format == "jwk") {
+        vm_throw_type(mut vm, "The key data do not have that format")
+        return .None
+    }
+    let name = lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF)
+    let kind = if ck_is_secret_alg(name) { "secret" }
+        else if format == "pkcs8" { "private" }
+        else if format == "jwk" && !val_is_undef(js_get(mut vm, given, "d") ?? return .None) { "private" }
+        else { "public" }
+    if !ck_check_usages(mut vm, name, kind, usages) { return .None }
+    if format == "jwk" { return ck_import_jwk(mut vm, given, alg, name, kind, extractable, usages) }
+    let data = crypto_bytes_of(mut vm, given) ?? return .None
+    let jkind = ck_jwk_kind(name)
+    if format == "raw" && jkind == "oct" { return ck_secret_key(mut vm, alg, name, data, extractable, usages) }
+    let group = ck_group_of(mut vm, alg) ?? return .None
+    if format == "raw" && jkind != "RSA" { return ck_curve_key(mut vm, kind, name, group, extractable, usages, .None, .Some(move data)) }
+    if (format == "spki" || format == "pkcs8") && (data.is_empty() || data[0] != DER_SEQ) {
+        let _ = crypto_refuse(mut vm, "DataError", "The key cannot be read: Not DER")
+        return .None
+    }
+    if format == "spki" && jkind != "oct" {
+        let .Some(outer) = der_parse(data) else { let _ = crypto_refuse(mut vm, "DataError", "The key cannot be read: bad DER"); return .None }
+        if outer.is_empty() { let _ = crypto_refuse(mut vm, "DataError", "The key cannot be read: bad DER"); return .None }
+        let .Some(parts) = der_parse(outer[0]) else { let _ = crypto_refuse(mut vm, "DataError", "The key cannot be read: bad DER"); return .None }
+        if parts.len() < 2 || !der_check_identifier(parts[0], group) || parts[1].is_empty() || parts[1][0] != 0u8 {
+            let _ = crypto_refuse(mut vm, "DataError", "The key cannot be read: Another kind of key")
+            return .None
+        }
+        let key_bytes = parts[1][1..parts[1].len()].to_vec()
+        if jkind == "RSA" {
+            let .Some(seq) = der_parse(key_bytes) else { let _ = crypto_refuse(mut vm, "DataError", "bad RSA DER"); return .None }
+            if seq.is_empty() { let _ = crypto_refuse(mut vm, "DataError", "bad RSA DER"); return .None }
+            let .Some(raw_nums) = der_parse(seq[0]) else { let _ = crypto_refuse(mut vm, "DataError", "bad RSA DER"); return .None }
+            let nums: Vec<Vec<u8>> = []
+            for rn in raw_nums { nums.push(der_positive(rn)) }
+            return ck_rsa_key(mut vm, kind, name, js_own(mut vm, alg, "hash") ?? SLOT_UNDEF, extractable, usages, nums)
+        }
+        return ck_curve_key(mut vm, kind, name, group, extractable, usages, .None, .Some(move key_bytes))
+    }
+    if format == "pkcs8" && jkind != "oct" {
+        let .Some(outer) = der_parse(data) else { let _ = crypto_refuse(mut vm, "DataError", "The key cannot be read: bad DER"); return .None }
+        if outer.is_empty() { let _ = crypto_refuse(mut vm, "DataError", "The key cannot be read: bad DER"); return .None }
+        let .Some(parts) = der_parse(outer[0]) else { let _ = crypto_refuse(mut vm, "DataError", "The key cannot be read: bad DER"); return .None }
+        if parts.len() < 3 || !der_check_identifier(parts[1], group) {
+            let _ = crypto_refuse(mut vm, "DataError", "The key cannot be read: Another kind of key")
+            return .None
+        }
+        let .Some(wrapped) = der_parse(parts[2]) else { let _ = crypto_refuse(mut vm, "DataError", "bad DER"); return .None }
+        if wrapped.is_empty() { let _ = crypto_refuse(mut vm, "DataError", "bad DER"); return .None }
+        if jkind == "OKP" { return ck_curve_key(mut vm, kind, name, group, extractable, usages, .Some(wrapped[0].clone()), .None) }
+        let .Some(inside) = der_parse(wrapped[0]) else { let _ = crypto_refuse(mut vm, "DataError", "bad DER"); return .None }
+        if jkind == "RSA" {
+            if inside.len() < 9 { let _ = crypto_refuse(mut vm, "DataError", "bad RSA DER"); return .None }
+            let nums: Vec<Vec<u8>> = []
+            for i in 1..9u64 { nums.push(der_positive(inside[i])) }
+            return ck_rsa_key(mut vm, kind, name, js_own(mut vm, alg, "hash") ?? SLOT_UNDEF, extractable, usages, nums)
+        }
+        if inside.len() < 2 { let _ = crypto_refuse(mut vm, "DataError", "bad EC DER"); return .None }
+        return ck_curve_key(mut vm, kind, name, group, extractable, usages, .Some(inside[1].clone()), .None)
+    }
+    let _ = crypto_refuse(mut vm, "NotSupportedError", "Keys for ${name} do not have that format")
+    .None
+}
+
+priv fn ck_import_jwk(mut vm: Vm, jwk: Slot, alg: Slot, name: str, kind: str, extractable: bool, usages: [str]) -> Option<Slot> needs { Js } {
+    let jkind = ck_jwk_kind(name)
+    let kty = js_get(mut vm, jwk, "kty") ?? return .None
+    if lib_text(vm, kty) != jkind { let _ = crypto_refuse(mut vm, "DataError", "Another kind of key"); return .None }
+    let ext = js_get(mut vm, jwk, "ext") ?? return .None
+    if ext == SLOT_FALSE && extractable { let _ = crypto_refuse(mut vm, "DataError", "The key says that it is not extractable"); return .None }
+    let ops = js_get(mut vm, jwk, "key_ops") ?? return .None
+    if !val_is_undef(ops) {
+        if !bi_arr_is_array(vm, ops) { let _ = crypto_refuse(mut vm, "DataError", "Not among its key_ops"); return .None }
+        let list = js_list(mut vm, ops) ?? return .None
+        let seen: Vec<str> = []
+        for item in list {
+            let s = js_to_text(mut vm, item) ?? return .None
+            for prev in seen { if prev == s { let _ = crypto_refuse(mut vm, "DataError", "Not among its key_ops"); return .None } }
+            seen.push(move s)
+        }
+        for u in usages {
+            let found = false
+            for s in seen { if s == u { found = true } }
+            if !found { let _ = crypto_refuse(mut vm, "DataError", "Not among its key_ops"); return .None }
+        }
+    }
+    let use_val = js_get(mut vm, jwk, "use") ?? return .None
+    if !val_is_undef(use_val) && !usages.is_empty() {
+        let want = if ck_is_sign_alg(name) { "sig" } else { "enc" }
+        if lib_text(vm, use_val) != want { let _ = crypto_refuse(mut vm, "DataError", "It is for another use"); return .None }
+    }
+    let jalg = js_get(mut vm, jwk, "alg") ?? return .None
+    if jkind == "oct" {
+        let secret = ck_jwk_field(mut vm, jwk, "k") ?? return .None
+        if !val_is_undef(jalg) {
+            if ck_jwk_name(mut vm, name, alg, secret.len() * 8) is .Some(want) {
+                if lib_text(vm, jalg) != want { let _ = crypto_refuse(mut vm, "DataError", "It is for another algorithm"); return .None }
+            }
+        }
+        return ck_secret_key(mut vm, alg, name, secret, extractable, usages)
+    }
+    if jkind == "RSA" {
+        if !val_is_undef(jalg) {
+            if ck_jwk_name(mut vm, name, alg, 0) is .Some(want) {
+                if lib_text(vm, jalg) != want { let _ = crypto_refuse(mut vm, "DataError", "It is for another algorithm"); return .None }
+            }
+        }
+        let count = if kind == "private" { 8u64 } else { 2u64 }
+        let nums: Vec<Vec<u8>> = []
+        for i in 0..count { nums.push(ck_jwk_field(mut vm, jwk, JWK_RSA_FIELDS[i]) ?? return .None) }
+        return ck_rsa_key(mut vm, kind, name, js_own(mut vm, alg, "hash") ?? SLOT_UNDEF, extractable, usages, nums)
+    }
+    let group = ck_group_of(mut vm, alg) ?? return .None
+    let crv = js_get(mut vm, jwk, "crv") ?? return .None
+    if lib_text(vm, crv) != group { let _ = crypto_refuse(mut vm, "DataError", "Another curve"); return .None }
+    if name == "Ed25519" && !val_is_undef(jalg) {
+        let a = lib_text(vm, jalg)
+        if a != "Ed25519" && a != "EdDSA" { let _ = crypto_refuse(mut vm, "DataError", "It is for another algorithm"); return .None }
+    }
+    let x = ck_jwk_field(mut vm, jwk, "x") ?? return .None
+    let open: Vec<u8> = if jkind == "EC" {
+        let y = ck_jwk_field(mut vm, jwk, "y") ?? return .None
+        let pt: Vec<u8> = Vec.with_capacity<u8>(1 + x.len() + y.len())
+        pt.push(4u8); crypto_append_bytes(mut pt, x); crypto_append_bytes(mut pt, y)
+        move pt
+    } else { move x }
+    if kind == "private" {
+        let d = ck_jwk_field(mut vm, jwk, "d") ?? return .None
+        return ck_curve_key(mut vm, kind, name, group, extractable, usages, .Some(move d), .Some(move open))
+    }
+    ck_curve_key(mut vm, kind, name, group, extractable, usages, .None, .Some(move open))
+}
+
+priv fn ck_export_key(mut vm: Vm, format: str, key: Slot) -> Option<Slot> needs { Js } {
+    let at = js_record(vm, key, CLASS_CRYPTO_KEY) ?? {
+        vm_throw_type(mut vm, "Expected a CryptoKey")
+        return .None
+    }
+    if format != "raw" && format != "spki" && format != "pkcs8" && format != "jwk" {
+        vm_throw_type(mut vm, "Unknown key format")
+        return .None
+    }
+    let alg = js_field(vm, at, CK_ALG)
+    let name = lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF)
+    if name == "HKDF" || name == "PBKDF2" {
+        let _ = crypto_refuse(mut vm, "NotSupportedError", "Such a key cannot be exported")
+        return .None
+    }
+    if js_field(vm, at, CK_EXTRACTABLE) != SLOT_TRUE {
+        let _ = crypto_refuse(mut vm, "InvalidAccessError", "The key is not extractable")
+        return .None
+    }
+    let kind = lib_text(vm, js_field(vm, at, CK_TYPE))
+    let secret = js_field(vm, at, CK_SECRET)
+    let open = js_field(vm, at, CK_OPEN)
+    let rsa = js_field(vm, at, CK_RSA)
+    if format == "jwk" { return ck_export_jwk(mut vm, at, kind, alg, name, secret, open, rsa) }
+    if format == "raw" && kind != "private" {
+        if val_is_obj(secret) { return .Some(crypto_as_ab(mut vm, crypto_store_view(vm, secret).to_vec())) }
+        if val_is_obj(open) { return .Some(crypto_as_ab(mut vm, crypto_store_view(vm, open).to_vec())) }
+    }
+    let group = if kind == "secret" { "" } else { ck_group_of(mut vm, alg) ?? return .None }
+    if format == "spki" && kind == "public" {
+        let body = if val_is_obj(open) { crypto_store_view(vm, open).to_vec() } else {
+            let parts: Vec<Vec<u8>> = []
+            let ra = vm.heap.objs[val_as_id(rsa)].payload.to_u64()
+            for item in vm.heap.arrays[ra] { parts.push(der_int(crypto_store_view(vm, item))) }
+            der_wrap(DER_SEQ, der_concat(parts))
+        }
+        return .Some(crypto_as_ab(mut vm, der_wrap(DER_SEQ, der_concat([der_identifier(group), der_bits(body)]))))
+    }
+    if format == "pkcs8" && kind == "private" {
+        let inside = if val_is_obj(rsa) {
+            let parts: Vec<Vec<u8>> = [[DER_INT, 1u8, 0u8]]
+            let ra = vm.heap.objs[val_as_id(rsa)].payload.to_u64()
+            for item in vm.heap.arrays[ra] { parts.push(der_int(crypto_store_view(vm, item))) }
+            der_wrap(DER_SEQ, der_concat(parts))
+        } else if ck_coord_bytes(group) > 0 {
+            der_wrap(DER_SEQ, der_concat([
+                [DER_INT, 1u8, 1u8],
+                der_wrap(DER_OCTETS, crypto_store_view(vm, secret)),
+                der_wrap(161u8, der_bits(crypto_store_view(vm, open))),
+            ]))
+        } else {
+            der_wrap(DER_OCTETS, crypto_store_view(vm, secret))
+        }
+        return .Some(crypto_as_ab(mut vm, der_wrap(DER_SEQ, der_concat([[DER_INT, 1u8, 0u8], der_identifier(group), der_wrap(DER_OCTETS, inside)]))))
+    }
+    let _ = crypto_refuse(mut vm, if kind == "secret" { "NotSupportedError" } else { "InvalidAccessError" }, "A ${kind} key does not have that format")
+    .None
+}
+
+priv fn ck_export_jwk(mut vm: Vm, at: u64, kind: str, alg: Slot, name: str, secret: Slot, open: Slot, rsa: Slot) -> Option<Slot> needs { Js } {
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+    lib_put(mut vm, out, "kty", js_text(mut vm, ck_jwk_kind(name)))
+    lib_put(mut vm, out, "ext", SLOT_TRUE)
+    let u_copy: Vec<Slot> = []
+    let u_arr = js_field(vm, at, CK_USAGES)
+    if val_is_obj(u_arr) && vm_obj_kind(vm, val_as_id(u_arr)) == KIND_ARRAY {
+        let ua = vm.heap.objs[val_as_id(u_arr)].payload.to_u64()
+        for item in vm.heap.arrays[ua] { u_copy.push(item) }
+    }
+    lib_put(mut vm, out, "key_ops", js_array(mut vm, u_copy))
+    let bit_len = if val_is_obj(secret) { crypto_store_view(vm, secret).len() * 8 } else { 0 }
+    if ck_jwk_name(mut vm, name, alg, bit_len) is .Some(jalg) { lib_put(mut vm, out, "alg", js_text(mut vm, jalg)) }
+    if kind == "secret" {
+        lib_put(mut vm, out, "k", js_text(mut vm, crypto_b64url_encode(crypto_store_view(vm, secret))))
+    } else if val_is_obj(rsa) {
+        let ra = vm.heap.objs[val_as_id(rsa)].payload.to_u64()
+        for i in 0..vm.heap.arrays[ra].len() {
+            lib_put(mut vm, out, JWK_RSA_FIELDS[i], js_text(mut vm, crypto_b64url_encode(crypto_store_view(vm, vm.heap.arrays[ra][i]))))
+        }
+    } else {
+        let group = ck_group_of(mut vm, alg) ?? return .None
+        lib_put(mut vm, out, "crv", js_text(mut vm, group))
+        let half = ck_coord_bytes(group)
+        let pt = crypto_store_view(vm, open)
+        if half > 0 {
+            let x_b64 = crypto_b64url_encode(pt[1..1 + half])
+            let y_b64 = crypto_b64url_encode(pt[1 + half..pt.len()])
+            lib_put(mut vm, out, "x", js_text(mut vm, x_b64))
+            lib_put(mut vm, out, "y", js_text(mut vm, y_b64))
+        } else {
+            let x_b64 = crypto_b64url_encode(pt)
+            lib_put(mut vm, out, "x", js_text(mut vm, x_b64))
+        }
+        if kind == "private" {
+            let d_b64 = crypto_b64url_encode(crypto_store_view(vm, secret))
+            lib_put(mut vm, out, "d", js_text(mut vm, d_b64))
+        }
+    }
+    .Some(val_obj(out))
+}
+
+// ---------------------------------------------------------------------------
+// Key generation
+// ---------------------------------------------------------------------------
+
+priv fn ck_secret_bits(mut vm: Vm, alg: Slot) -> Option<u64> needs { Js } {
+    let name = lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF)
+    let len_slot = js_own(mut vm, alg, "length") ?? SLOT_UNDEF
+    if name == "HMAC" {
+        if val_is_num(len_slot) {
+            let n = val_as_num(len_slot).to_u64()
+            if n == 0 { let _ = crypto_refuse(mut vm, "OperationError", "The key would be empty"); return .None }
+            return .Some(n)
+        }
+        let h = ck_alg_hash(mut vm, alg) ?? return .None
+        return .Some(ck_block_bytes(h) * 8)
+    }
+    if val_is_num(len_slot) {
+        let n = val_as_num(len_slot).to_u64()
+        if n == 128 || n == 192 || n == 256 { return .Some(n) }
+    }
+    let _ = crypto_refuse(mut vm, "OperationError", "An AES key has 128, 192 or 256 bits")
+    .None
+}
+
+priv fn ck_generate_key(mut vm: Vm, alg: Slot, extractable: bool, usages: [str]) -> Option<Slot> needs { Js } {
+    let name = lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF)
+    if ck_is_secret_alg(name) {
+        if !ck_check_usages(mut vm, name, "secret", usages) { return .None }
+        let bits = ck_secret_bits(mut vm, alg) ?? return .None
+        let bytes = crypto_random_bytes(mut vm, (bits + 7) / 8) ?? return .None
+        let key = ck_secret_key(mut vm, alg, name, bytes, extractable, usages) ?? return .None
+        return .Some(js_resolved(mut vm, key))
+    }
+    let own: Vec<str> = []
+    let others: Vec<str> = []
+    for u in usages {
+        if ck_usage_allowed(name, "private", u) { own.push(u.clone()) }
+        else if ck_usage_allowed(name, "public", u) { others.push(u.clone()) }
+        else { let _ = crypto_refuse(mut vm, "SyntaxError", "Keys for ${name} cannot be used for that"); return .None }
+    }
+    let group = ck_group_of(mut vm, alg) ?? return .None
+    if group == "RSA" {
+        let exp = js_own(mut vm, alg, "publicExponent") ?? SLOT_UNDEF
+        let exp_bytes = crypto_bytes_of(mut vm, exp) ?? return .None
+        let hex = bi_typed_hex_encode(exp_bytes)
+        let trim = 0u64
+        while trim < hex.len() && hex.byte(trim) == 48u8 { trim += 1 }
+        if hex[trim..hex.len()] != "10001" {
+            let _ = crypto_refuse(mut vm, "OperationError", "The exponent must be 65537")
+            return .None
+        }
+        if own.is_empty() { let _ = crypto_refuse(mut vm, "SyntaxError", "A key needs a use"); return .None }
+        let bits = js_own(mut vm, alg, "modulusLength") ?? SLOT_UNDEF
+        let seed_a = crypto_store(mut vm, crypto_random_bytes(mut vm, 32) ?? return .None)
+        let seed_b = crypto_store(mut vm, crypto_random_bytes(mut vm, 32) ?? return .None)
+        let own_arr = js_array(mut vm, own.map(|s| js_text(mut vm, s)))
+        let oth_arr = js_array(mut vm, others.map(|s| js_text(mut vm, s)))
+        let p1 = ck_rsa_prime_start(mut vm, seed_a, bits, 0)
+        let next = js_closure(mut vm, "", crypto_data(CR_GEN_RSA_NEXT, 0), [alg, val_bool(extractable), own_arr, oth_arr, bits, seed_b], 1u8)
+        let rej = js_closure(mut vm, "", crypto_data(CR_GEN_RSA_STEP, 1), [], 1u8)
+        return .Some(js_then(mut vm, p1, next, rej))
+    }
+    let size = if ck_coord_bytes(group) > 0 { ck_coord_bytes(group) } else { 32u64 }
+    let empty = crypto_empty_store(mut vm)
+    let secret: Vec<u8> = []
+    let open: Vec<u8> = []
+    while open.is_empty() {
+        secret = crypto_random_bytes(mut vm, size) ?? return .None
+        let got = crypto_host_try_bytes(mut vm, "public", empty, [js_text(mut vm, group), crypto_b64_slot(mut vm, secret)]) ?? return .None
+        if got is .Some(pub_b) { open = move pub_b }
+    }
+    let priv_k = ck_curve_key(mut vm, "private", name, group, extractable, own, .Some(move secret), .None) ?? return .None
+    let pub_k = ck_curve_key(mut vm, "public", name, group, true, others, .None, .Some(move open)) ?? return .None
+    let pair = js_object(mut vm)
+    lib_put(mut vm, pair, "privateKey", priv_k)
+    lib_put(mut vm, pair, "publicKey", pub_k)
+    .Some(js_resolved(mut vm, val_obj(pair)))
+}
+
+priv fn ck_rsa_prime_start(mut vm: Vm, seed: Slot, bits: Slot, count: i32) -> Slot needs { Js } {
+    let p = js_promise(mut vm)
+    let resolve = js_closure(mut vm, "", crypto_data(CR_GEN_RSA_STEP, 2), [val_obj(p)], 1u8)
+    let reject = js_closure(mut vm, "", crypto_data(CR_GEN_RSA_STEP, 3), [val_obj(p)], 1u8)
+    let step = js_closure(mut vm, "", crypto_data(CR_GEN_RSA_STEP, 0), [seed, bits, val_int(count), resolve, reject], 0u8)
+    let host = js_kept(mut vm, "crypto_host")
+    if js_own(mut vm, host, "setTimeout") is .Some(st) {
+        let _ = js_call(mut vm, st, SLOT_UNDEF, [step, val_int(0)])
+    }
+    val_obj(p)
+}
+
+priv fn ck_rsa_prime_step(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    if detail == 1 { return js_rejected(mut vm) }
+    if detail == 2 { prom_resolve(mut vm, val_as_id(args[0]), args[1]); return SLOT_UNDEF }
+    if detail == 3 { prom_reject(mut vm, val_as_id(args[0]), args[1]); return SLOT_UNDEF }
+    let seed = args[0]
+    let bits = args[1]
+    let count = val_as_num(args[2]).to_i32()
+    let resolve = args[3]
+    let reject = args[4]
+    let ans = crypto_host_call(mut vm, "searchPrime", seed, [bits, val_int(count)]) ?? {
+        let err = js_catch(mut vm) ?? return SLOT_UNDEF
+        let _ = js_call(mut vm, reject, SLOT_UNDEF, [err])
+        return SLOT_UNDEF
+    }
+    if val_is_str(ans) {
+        let prime = crypto_b64_decode(lib_text(vm, ans)) ?? []
+        let _ = js_call(mut vm, resolve, SLOT_UNDEF, [crypto_store(mut vm, move prime)])
+        return SLOT_UNDEF
+    }
+    if val_is_null(ans) {
+        let err = js_dom_error(mut vm, "OperationError", "An RSA key has 2048 to 4096 bits, in steps of 128")
+        let _ = js_call(mut vm, reject, SLOT_UNDEF, [err])
+        return SLOT_UNDEF
+    }
+    let step = js_closure(mut vm, "", crypto_data(CR_GEN_RSA_STEP, 0), [seed, bits, val_int(count + 1), resolve, reject], 0u8)
+    let host = js_kept(mut vm, "crypto_host")
+    if js_own(mut vm, host, "setTimeout") is .Some(st) {
+        let _ = js_call(mut vm, st, SLOT_UNDEF, [step, val_int(0)])
+    }
+    SLOT_UNDEF
+}
+
+priv fn ck_rsa_gen_next(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let alg = args[0]; let extractable = args[1]; let own_arr = args[2]; let oth_arr = args[3]
+    let bits = args[4]; let seed_b = args[5]; let p_store = args[6]
+    let p2 = ck_rsa_prime_start(mut vm, seed_b, bits, 0)
+    let done = js_closure(mut vm, "", crypto_data(CR_GEN_RSA_DONE, 0), [alg, extractable, own_arr, oth_arr, bits, p_store], 1u8)
+    let rej = js_closure(mut vm, "", crypto_data(CR_GEN_RSA_STEP, 1), [], 1u8)
+    js_then(mut vm, p2, done, rej)
+}
+
+priv fn ck_rsa_gen_done(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let alg = args[0]; let extractable = args[1] == SLOT_TRUE
+    let own = ck_read_usages(mut vm, args[2]) ?? return js_rejected(mut vm)
+    let others = ck_read_usages(mut vm, args[3]) ?? return js_rejected(mut vm)
+    let bits = args[4]; let p_store = args[5]; let q_store = args[6]
+    let made = crypto_host_bytes(mut vm, "newRsa", p_store, [bits, crypto_store_b64(mut vm, q_store)]) ?? return js_rejected(mut vm)
+    let nums: Vec<Vec<u8>> = []
+    let at = 0u64
+    while at + 2 <= made.len() {
+        let end = at + 2 + made[at].to_u64() * 256 + made[at + 1].to_u64()
+        if end > made.len() { break }
+        nums.push(made[at + 2..end].to_vec())
+        at = end
+    }
+    let name = lib_text(vm, js_own(mut vm, alg, "name") ?? SLOT_UNDEF)
+    let hash_slot = js_own(mut vm, alg, "hash") ?? SLOT_UNDEF
+    let pub_nums: Vec<Vec<u8>> = if nums.len() >= 2 { [nums[0].clone(), nums[1].clone()] } else { [] }
+    let priv_k = ck_rsa_key(mut vm, "private", name, hash_slot, extractable, own, nums) ?? return js_rejected(mut vm)
+    let pub_k = ck_rsa_key(mut vm, "public", name, hash_slot, true, others, pub_nums) ?? return js_rejected(mut vm)
+    let pair = js_object(mut vm)
+    lib_put(mut vm, pair, "privateKey", priv_k)
+    lib_put(mut vm, pair, "publicKey", pub_k)
+    val_obj(pair)
+}
+
+// ---------------------------------------------------------------------------
+// CryptoKey class setup
+// ---------------------------------------------------------------------------
+
+priv fn ck_install(mut vm: Vm) -> Slot {
+    let (ctor, proto) = js_class(mut vm, "CryptoKey", CLASS_CRYPTO_KEY, crypto_data(CR_KEY_NEW, 0), 0u8, SLOT_UNDEF)
+    for (name, field) in [("type", CK_TYPE), ("algorithm", CK_ALG), ("extractable", CK_EXTRACTABLE), ("usages", CK_USAGES)] {
+        js_accessor(mut vm, proto, name, crypto_data(CR_KEY_GET, field.to_i64()), 0, true)
+    }
+    vm_define_global(mut vm, "CryptoKey", ctor)
+    ctor
+}
+
+priv fn ck_dispatch(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    if op == CR_KEY_NEW { vm_throw_type(mut vm, "Illegal constructor"); return SLOT_UNDEF }
+    if op == CR_KEY_GET {
+        let at = js_this(mut vm, this_val, CLASS_CRYPTO_KEY) ?? return SLOT_UNDEF
+        return js_field(vm, at, detail.to_u64())
+    }
+    if op == CR_KEY_COPY { return ck_copy(mut vm, bi_core_arg(args, 0)) ?? SLOT_UNDEF }
+    if op == CR_KEY_IS { return val_bool(js_record(vm, bi_core_arg(args, 0), CLASS_CRYPTO_KEY) is .Some(_)) }
+    if op == CR_GEN_RSA_STEP { return ck_rsa_prime_step(mut vm, detail, args) }
+    if op == CR_GEN_RSA_NEXT { return ck_rsa_gen_next(mut vm, args) }
+    if op == CR_GEN_RSA_DONE { return ck_rsa_gen_done(mut vm, args) }
+    SLOT_UNDEF
+}

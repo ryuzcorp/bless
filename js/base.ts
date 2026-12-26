@@ -74,28 +74,7 @@ const _join = (pieces: (Uint8Array | number[])[]): Uint8Array => {
   return all;
 };
 
-// The VM's own generator is a clock-seeded xorshift; these bytes come from the OS.
 type TimerFn = (...args: unknown[]) => void;
-const crypto: {
-  getRandomValues: <T extends ArrayBufferView>(view: T) => T;
-  randomUUID: () => string;
-  subtle?: SubtleCrypto;
-  DigestStream?: typeof DigestStream;
-} = {
-  getRandomValues<T extends ArrayBufferView>(view: T): T {
-    const bytes = _view(view);
-    if (bytes.length > 65536) throw new DOMException("getRandomValues fills at most 65536 bytes", "QuotaExceededError");
-    if (bytes.length > 0) bytes.set(Uint8Array.fromBase64(__bless_random(bytes.length)));
-    return view;
-  },
-  randomUUID(): string {
-    const b = crypto.getRandomValues(new Uint8Array(16));
-    b[6] = (b[6] & 15) | 64;
-    b[8] = (b[8] & 63) | 128;
-    const h = b.toHex();
-    return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
-  },
-};
 
 type StartTimer = (run: TimerFn, delay?: number, ...args: unknown[]) => number;
 /// `ref` says whether a timer keeps the program running, where one ends when it has nothing left to do.

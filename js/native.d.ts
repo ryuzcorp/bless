@@ -201,3 +201,39 @@ declare class IdentityTransformStream extends TransformStream<ArrayBuffer | Arra
 declare class FixedLengthStream extends IdentityTransformStream {
   constructor(expectedLength: unknown, strategy?: QueuingStrategy | null);
 }
+/// Web Crypto: pkg/bless/src/lib/{crypto_keys,web_crypto}.blood.
+interface KeyAlgorithm { name: string; [key: string]: unknown }
+type JsonWebKey = Record<string, unknown>;
+type CryptoBytes = ArrayBuffer | ArrayBufferView;
+declare class CryptoKey {
+  readonly type: string;
+  readonly algorithm: KeyAlgorithm;
+  readonly extractable: boolean;
+  readonly usages: string[];
+}
+declare class SubtleCrypto {
+  digest(algorithm: unknown, data: CryptoBytes): Promise<ArrayBuffer>;
+  importKey(format: unknown, data: unknown, algorithm: unknown, extractable: unknown, usages: string[]): Promise<CryptoKey>;
+  exportKey(format: unknown, key: CryptoKey): Promise<ArrayBuffer | JsonWebKey>;
+  generateKey(algorithm: unknown, extractable: unknown, usages: string[]): Promise<CryptoKey | { privateKey: CryptoKey; publicKey: CryptoKey }>;
+  sign(algorithm: unknown, key: CryptoKey, data: CryptoBytes): Promise<ArrayBuffer>;
+  verify(algorithm: unknown, key: CryptoKey, signature: CryptoBytes, data: CryptoBytes): Promise<boolean>;
+  encrypt(algorithm: unknown, key: CryptoKey, data: CryptoBytes): Promise<ArrayBuffer>;
+  decrypt(algorithm: unknown, key: CryptoKey, data: CryptoBytes): Promise<ArrayBuffer>;
+  wrapKey(format: unknown, key: CryptoKey, wrappingKey: CryptoKey, wrapAlgorithm: unknown): Promise<ArrayBuffer>;
+  unwrapKey(format: unknown, wrappedKey: CryptoBytes, unwrappingKey: CryptoKey, unwrapAlgorithm: unknown, unwrappedKeyAlgorithm: unknown, extractable: unknown, keyUsages: string[]): Promise<CryptoKey>;
+  deriveBits(algorithm: unknown, baseKey: CryptoKey, length?: number | null): Promise<ArrayBuffer>;
+  deriveKey(algorithm: unknown, baseKey: CryptoKey, derivedKeyType: unknown, extractable: unknown, keyUsages: string[]): Promise<CryptoKey>;
+  timingSafeEqual(a: CryptoBytes, b: CryptoBytes): boolean;
+}
+declare class DigestStream extends WritableStream {
+  constructor(algorithm: unknown, strategy?: QueuingStrategy);
+  readonly digest: Promise<ArrayBuffer>;
+  readonly bytesWritten: bigint;
+}
+declare const crypto: {
+  getRandomValues: <T extends ArrayBufferView>(view: T) => T;
+  randomUUID: () => string;
+  subtle: SubtleCrypto;
+  DigestStream: typeof DigestStream;
+};

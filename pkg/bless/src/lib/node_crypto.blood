@@ -1,0 +1,693 @@
+/// `node:crypto`: streaming `Hash`/`Hmac`, randomness, key derivation, timing-safe comparison and `KeyObject`.
+namespace ps
+
+// Private fields of `CLASS_CRYPTO_HASH` and `CLASS_CRYPTO_HMAC` (4 fields).
+priv const NH_ALG: u64 = 0
+priv const NH_BUF: u64 = 1
+priv const NH_DONE: u64 = 2
+priv const NH_KEY: u64 = 3
+
+// Private field of `CLASS_SECRET_KEY_OBJECT` (1 field).
+priv const KO_BYTES: u64 = 0
+
+// Ops for `CR_NODE_OP`.
+priv const NC_HASH: i64 = 0
+priv const NC_CREATE_HASH: i64 = 1
+priv const NC_CREATE_HMAC: i64 = 2
+priv const NC_RANDOM_BYTES: i64 = 3
+priv const NC_RANDOM_INT: i64 = 4
+priv const NC_RANDOM_FILL_SYNC: i64 = 5
+priv const NC_RANDOM_FILL: i64 = 6
+priv const NC_TIMING_SAFE: i64 = 7
+priv const NC_PBKDF2_SYNC: i64 = 8
+priv const NC_PBKDF2: i64 = 9
+priv const NC_HKDF_SYNC: i64 = 10
+priv const NC_HKDF: i64 = 11
+priv const NC_CREATE_SECRET: i64 = 12
+priv const NC_GET_HASHES: i64 = 13
+priv const NC_GET_CIPHERS: i64 = 14
+priv const NC_GET_CURVES: i64 = 15
+priv const NC_GET_FIPS: i64 = 16
+priv const NC_SECURE_HEAP: i64 = 17
+priv const NC_RANDOM_UUID: i64 = 18
+priv const NC_GET_RANDOM_VALUES: i64 = 19
+
+priv const NC_HASHES: [str; 17] = [
+    "md4", "md5", "sha1", "sha224", "sha256", "sha384", "sha512", "md5-sha1",
+    "RSA-MD5", "RSA-SHA1", "RSA-SHA224", "RSA-SHA256", "RSA-SHA384", "RSA-SHA512",
+    "DSA-SHA", "DSA-SHA1", "ecdsa-with-SHA1",
+]
+priv const NC_CURVES: [str; 4] = ["secp224r1", "prime256v1", "secp384r1", "secp521r1"]
+priv const NC_CIPHERS: [str; 60] = [
+    "AES-128-CBC", "AES-192-CBC", "AES-256-CBC", "AES-128-CTR", "AES-192-CTR", "AES-256-CTR",
+    "AES-128-ECB", "AES-192-ECB", "AES-256-ECB", "AES-128-OFB", "AES-192-OFB", "AES-256-OFB",
+    "AES-128-GCM", "AES-192-GCM", "AES-256-GCM", "DES-CBC", "DES-ECB", "DES-EDE",
+    "DES-EDE-CBC", "DES-EDE3-CBC", "RC2-CBC", "RC4", "aes-128-cbc", "aes-192-cbc",
+    "aes-256-cbc", "aes-128-ctr", "aes-192-ctr", "aes-256-ctr", "aes-128-ecb", "aes-192-ecb",
+    "aes-256-ecb", "aes-128-ofb", "aes-192-ofb", "aes-256-ofb", "aes-128-gcm", "aes-192-gcm",
+    "aes-256-gcm", "des-cbc", "des-ecb", "des-ede", "des-ede-cbc", "des-ede3-cbc", "rc2-cbc",
+    "rc4", "aes-256-eax", "aes-128-ccm-bluetooth", "aes-128-gcm-randnonce", "aes-128-gcm-siv",
+    "aes-128-ccm-matter", "xchacha20-poly1305", "aes-256-gcm-randnonce", "aes-256-gcm-siv",
+    "aes-256-ctr-hmac-sha256", "aes-128-eax", "aes-128-ccm-bluetooth-8", "chacha20-poly1305",
+    "aes-256-gcm", "aes-128-ctr-hmac-sha256", "aes-192-gcm", "aes-128-gcm",
+]
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn nc_buffer_of(mut vm: Vm, move bytes: Vec<u8>) -> Slot {
+    let host = js_kept(mut vm, "nc_host")
+    let proto = match js_own(mut vm, host, "Buffer") {
+        .Some(buf_ctor) => match js_own(mut vm, buf_ctor, "prototype") {
+            .Some(p) => if val_is_obj(p) { val_as_id(p) } else { bi_typed_proto_of(vm, ELEM_U8) }
+            .None => bi_typed_proto_of(vm, ELEM_U8)
+        }
+        .None => bi_typed_proto_of(vm, ELEM_U8)
+    }
+    let slot = val_obj(bi_typed_ta_of_bytes(mut vm, ELEM_U8, proto, move bytes))
+    vm_hold(mut vm, slot)
+    slot
+}
+
+priv fn nc_not_impl(mut vm: Vm, name: str) -> Slot needs { Js } {
+    lib_fail(mut vm, "ERR_METHOD_NOT_IMPLEMENTED", [js_text(mut vm, name)])
+}
+
+priv fn nc_digest_name(mut vm: Vm, alg: Slot) -> Option<str> needs { Js } {
+    if !val_is_str(alg) {
+        let _ = lib_wrong_type(mut vm, "algorithm", "string", alg)
+        return .None
+    }
+    let raw = bi_web_lower_ascii(lib_text(vm, alg)).replace("-", "")
+    match raw {
+        "md5" => .Some("MD5")
+        "sha1" => .Some("SHA-1")
+        "sha256" => .Some("SHA-256")
+        "sha384" => .Some("SHA-384")
+        "sha512" => .Some("SHA-512")
+        _ => {
+            vm_throw_err(mut vm, "Error", "Digest method not supported")
+            .None
+        }
+    }
+}
+
+priv fn nc_as_bytes(mut vm: Vm, data: Slot, name: str, enc_slot: Slot) -> Option<Vec<u8>> needs { Js } {
+    if val_is_str(data) {
+        let id = val_as_id(data)
+        if !val_is_undef(enc_slot) && val_is_str(enc_slot) {
+            let enc = buf_encoding(vm, enc_slot)
+            return .Some(buf_encoded(mut vm, id, enc))
+        }
+        if str_ascii_bytes(vm.strs, id) is .Some(ascii) { return .Some(ascii.to_vec()) }
+        return .Some(std.bytes.of_str(str_get_utf8(vm.strs, id)))
+    }
+    if val_is_obj(data) && bi_typed_view_of(vm, val_as_id(data)) is .Some(view) {
+        if !bi_typed_view_fits(vm, view) { return .Some([]) }
+        return .Some(vm.heap.storages[view.store_id.to_u64()].data.view_range(view.byte_offset, view.byte_offset + view.byte_len).to_vec())
+    }
+    if bi_typed_array_buffer_of(vm, data) is .Some(id) {
+        let store = vm.heap.objs[id].payload.to_u64()
+        if vm.heap.storages[store].detached { return .Some([]) }
+        return .Some(vm.heap.storages[store].data.clone())
+    }
+    let _ = lib_wrong_type(mut vm, name, "of type string or an instance of Buffer, TypedArray, or DataView", data)
+    .None
+}
+
+priv fn nc_as_key(mut vm: Vm, key: Slot, name: str) -> Option<Vec<u8>> needs { Js } {
+    if js_record(vm, key, CLASS_SECRET_KEY_OBJECT) is .Some(at) {
+        let stored = js_field(vm, at, KO_BYTES)
+        return .Some(crypto_store_view(vm, stored).to_vec())
+    }
+    if val_is_str(key) {
+        let id = val_as_id(key)
+        if str_ascii_bytes(vm.strs, id) is .Some(ascii) { return .Some(ascii.to_vec()) }
+        return .Some(std.bytes.of_str(str_get_utf8(vm.strs, id)))
+    }
+    if val_is_obj(key) && bi_typed_view_of(vm, val_as_id(key)) is .Some(view) {
+        if !bi_typed_view_fits(vm, view) { return .Some([]) }
+        return .Some(vm.heap.storages[view.store_id.to_u64()].data.view_range(view.byte_offset, view.byte_offset + view.byte_len).to_vec())
+    }
+    if bi_typed_array_buffer_of(vm, key) is .Some(id) {
+        let store = vm.heap.objs[id].payload.to_u64()
+        if vm.heap.storages[store].detached { return .Some([]) }
+        return .Some(vm.heap.storages[store].data.clone())
+    }
+    let _ = lib_wrong_type(mut vm, name, "of type string or an instance of Buffer, TypedArray, DataView, or KeyObject", key)
+    .None
+}
+
+priv fn nc_encode_digest(mut vm: Vm, move bytes: Vec<u8>, enc_slot: Slot) -> Slot needs { Js } {
+    if val_is_undef(enc_slot) { return nc_buffer_of(mut vm, move bytes) }
+    let raw = js_to_text(mut vm, enc_slot) ?? return SLOT_UNDEF
+    let norm = bi_web_lower_ascii(raw).replace("-", "")
+    if norm == "buffer" { return nc_buffer_of(mut vm, move bytes) }
+    if norm == "hex" { return js_text(mut vm, bi_typed_hex_encode(bytes)) }
+    if norm == "base64" { return js_text(mut vm, bi_typed_b64_encode(bytes, false, true)) }
+    if norm == "base64url" { return js_text(mut vm, bi_typed_b64_encode(bytes, true, false)) }
+    if norm == "latin1" || norm == "binary" { return val_str(bi_typed_latin1_str(mut vm, bytes)) }
+    lib_fail(mut vm, "ERR_UNKNOWN_ENCODING", [enc_slot])
+}
+
+priv fn nc_is_int(value: Slot) -> bool {
+    val_is_num(value) && val_as_num(value).floor() == val_as_num(value) && val_as_num(value).abs() <= 9007199254740991.0
+}
+
+priv fn nc_check_size(mut vm: Vm, size: Slot, name: str) -> Option<u64> needs { Js } {
+    if !nc_is_int(size) || val_as_num(size) < 0.0 {
+        let _ = lib_out_of_range(mut vm, name, "a non-negative integer", size)
+        return .None
+    }
+    .Some(val_as_num(size).to_u64())
+}
+
+priv fn nc_check_int(mut vm: Vm, value: Slot, name: str) -> Option<i64> needs { Js } {
+    if !nc_is_int(value) {
+        let _ = lib_wrong_type(mut vm, name, "an integer", value)
+        return .None
+    }
+    .Some(val_as_num(value).to_i64())
+}
+
+priv fn nc_schedule(mut vm: Vm, cb: Slot, run: Slot) -> Slot needs { Js } {
+    let host = js_kept(mut vm, "nc_host")
+    if js_own(mut vm, host, "nextTick") is .Some(nt) {
+        let _ = js_call(mut vm, nt, SLOT_UNDEF, [run, cb])
+    }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// Hash and Hmac (stream.Transform subclasses)
+// ---------------------------------------------------------------------------
+
+priv fn nc_hash_state(mut vm: Vm, this_val: Slot, is_hmac: bool) -> Option<u64> needs { Js } {
+    let map = js_kept(mut vm, "nc_hash_map")
+    if !val_is_obj(map) { vm_throw_type(mut vm, "Illegal invocation"); return .None }
+    let rec = js_call_method(mut vm, map, "get", [this_val]) ?? return .None
+    js_this(mut vm, rec, if is_hmac { CLASS_CRYPTO_HMAC } else { CLASS_CRYPTO_HASH })
+}
+
+priv fn nc_hash_make(mut vm: Vm, is_hmac: bool, alg_slot: Slot, key_slot: Slot, options: Slot, nt: Slot) -> Option<Slot> needs { Js } {
+    let alg = nc_digest_name(mut vm, alg_slot) ?? return .None
+    let key_store = if is_hmac { crypto_store(mut vm, nc_as_key(mut vm, key_slot, "key") ?? return .None) } else { SLOT_UNDEF }
+    let buf = crypto_store(mut vm, [])
+    let class = if is_hmac { CLASS_CRYPTO_HMAC } else { CLASS_CRYPTO_HASH }
+    let state = js_new(mut vm, class, false, [js_text(mut vm, alg), buf, SLOT_FALSE, key_store]) ?? return .None
+    let host = js_kept(mut vm, "nc_host")
+    let tr_ctor = js_own(mut vm, host, "Transform") ?? return .None
+    let own_ctor = js_kept(mut vm, if is_hmac { "nc_hmac_ctor" } else { "nc_hash_ctor" })
+    let target = if val_is_obj(nt) { nt } else { own_ctor }
+    let made = vm_construct_as(mut vm, tr_ctor, [options], target) ?? return .None
+    let map = js_kept(mut vm, "nc_hash_map")
+    let _ = js_call_method(mut vm, map, "set", [made, state]) ?? return .None
+    .Some(made)
+}
+
+priv fn nc_hash_append(mut vm: Vm, at: u64, data: Slot, enc_slot: Slot) -> bool needs { Js } {
+    if js_field(vm, at, NH_DONE) == SLOT_TRUE {
+        let _ = lib_fail(mut vm, "ERR_CRYPTO_HASH_FINALIZED", [])
+        return false
+    }
+    let bytes: Vec<u8> = if val_is_str(data) {
+        let id = val_as_id(data)
+        if !val_is_undef(enc_slot) && val_is_str(enc_slot) {
+            buf_encoded(mut vm, id, buf_encoding(vm, enc_slot))
+        } else if str_ascii_bytes(vm.strs, id) is .Some(ascii) {
+            let sid = vm.heap.objs[val_as_id(js_field(vm, at, NH_BUF))].payload.to_u64()
+            crypto_append_bytes(mut vm.heap.storages[sid].data, ascii)
+            return true
+        } else {
+            std.bytes.of_str(str_get_utf8(vm.strs, id))
+        }
+    } else {
+        nc_as_bytes(mut vm, data, "data", SLOT_UNDEF) ?? return false
+    }
+    let sid = vm.heap.objs[val_as_id(js_field(vm, at, NH_BUF))].payload.to_u64()
+    crypto_append_bytes(mut vm.heap.storages[sid].data, bytes)
+    true
+}
+
+priv fn nc_hash_finish(mut vm: Vm, at: u64, is_hmac: bool, enc_slot: Slot) -> Slot needs { Js } {
+    if js_field(vm, at, NH_DONE) == SLOT_TRUE { return lib_fail(mut vm, "ERR_CRYPTO_HASH_FINALIZED", []) }
+    js_set_field(mut vm, at, NH_DONE, SLOT_TRUE)
+    let buf = js_field(vm, at, NH_BUF)
+    let alg = js_field(vm, at, NH_ALG)
+    let digest = if is_hmac {
+        let key = js_field(vm, at, NH_KEY)
+        crypto_host_bytes(mut vm, "hmac", buf, [alg, crypto_store_b64(mut vm, key)]) ?? return SLOT_UNDEF
+    } else {
+        crypto_host_bytes(mut vm, "digest", buf, [alg]) ?? return SLOT_UNDEF
+    }
+    nc_encode_digest(mut vm, move digest, enc_slot)
+}
+
+priv fn nc_hash_op(mut vm: Vm, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let is_hmac = (detail & 1) != 0
+    let kind = detail >> 1
+    let at = nc_hash_state(mut vm, this_val, is_hmac) ?? return SLOT_UNDEF
+    if kind == 0 {
+        if !nc_hash_append(mut vm, at, bi_core_arg(args, 0), bi_core_arg(args, 1)) { return SLOT_UNDEF }
+        return this_val
+    }
+    if kind == 1 { return nc_hash_finish(mut vm, at, is_hmac, bi_core_arg(args, 0)) }
+    if kind == 2 {
+        if js_field(vm, at, NH_DONE) == SLOT_TRUE { return lib_fail(mut vm, "ERR_CRYPTO_HASH_FINALIZED", []) }
+        let alg = js_field(vm, at, NH_ALG)
+        let cloned = crypto_store_view(vm, js_field(vm, at, NH_BUF)).to_vec()
+        let copy = nc_hash_make(mut vm, is_hmac, alg, SLOT_UNDEF, bi_core_arg(args, 0), SLOT_UNDEF) ?? return SLOT_UNDEF
+        if nc_hash_state(mut vm, copy, is_hmac) is .Some(cat) {
+            let sid = vm.heap.objs[val_as_id(js_field(vm, cat, NH_BUF))].payload.to_u64()
+            vm.heap.storages[sid].data = move cloned
+        }
+        return copy
+    }
+    if kind == 3 {
+        let cb = bi_core_arg(args, 2)
+        if !nc_hash_append(mut vm, at, bi_core_arg(args, 0), bi_core_arg(args, 1)) {
+            let err = js_catch(mut vm) ?? return SLOT_UNDEF
+            if js_is_function(vm, cb) { let _ = js_call(mut vm, cb, SLOT_UNDEF, [err]) }
+            return SLOT_UNDEF
+        }
+        if js_is_function(vm, cb) { let _ = js_call(mut vm, cb, SLOT_UNDEF, []) }
+        return SLOT_UNDEF
+    }
+    let cb = bi_core_arg(args, 0)
+    let out = nc_hash_finish(mut vm, at, is_hmac, SLOT_UNDEF)
+    if vm.has_exception {
+        let err = js_catch(mut vm) ?? return SLOT_UNDEF
+        if js_is_function(vm, cb) { let _ = js_call(mut vm, cb, SLOT_UNDEF, [err]) }
+        return SLOT_UNDEF
+    }
+    let _ = js_call_method(mut vm, this_val, "push", [out])
+    if js_is_function(vm, cb) { let _ = js_call(mut vm, cb, SLOT_UNDEF, []) }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// randomInt, randomFill, pbkdf2, hkdf
+// ---------------------------------------------------------------------------
+
+priv fn nc_random_int_draw(mut vm: Vm, low: i64, high: i64) -> Option<i64> needs { Js } {
+    let range = (high - low).to_u64()
+    let max_val: u64 = 1u64 << 48
+    let limit = max_val - (max_val % range)
+    while true {
+        let bytes = crypto_random_bytes(mut vm, 6) ?? return .None
+        let val = 0u64
+        for b in bytes { val = (val << 8) | b.to_u64() }
+        if val < limit { return .Some(low + (val % range).to_i64()) }
+    }
+    .Some(low)
+}
+
+priv fn nc_random_int(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let a0 = bi_core_arg(args, 0)
+    let a1 = bi_core_arg(args, 1)
+    let a2 = bi_core_arg(args, 2)
+    let cb = a2
+    let max_slot = a1
+    if js_is_function(vm, a1) { cb = a1; max_slot = SLOT_UNDEF }
+    let low = 0i64
+    let high = 0i64
+    if val_is_undef(max_slot) {
+        high = nc_check_int(mut vm, a0, "max") ?? return SLOT_UNDEF
+    } else {
+        low = nc_check_int(mut vm, a0, "min") ?? return SLOT_UNDEF
+        high = nc_check_int(mut vm, max_slot, "max") ?? return SLOT_UNDEF
+    }
+    if !val_is_undef(cb) && !js_is_function(vm, cb) { return lib_wrong_type(mut vm, "callback", "function", cb) }
+    if high <= low { return lib_out_of_range(mut vm, "max", "greater than min", if val_is_undef(max_slot) { a0 } else { max_slot }) }
+    if (high - low).to_f64() > 281474976710656.0 {
+        return lib_out_of_range(mut vm, "max", "at most 2^48 above min", if val_is_undef(max_slot) { a0 } else { max_slot })
+    }
+    if val_is_undef(cb) { return val_num((nc_random_int_draw(mut vm, low, high) ?? return SLOT_UNDEF).to_f64()) }
+    let run = js_closure(mut vm, "", crypto_data(CR_NODE_CB, 1), [val_num(low.to_f64()), val_num(high.to_f64())], 1u8)
+    nc_schedule(mut vm, cb, run)
+}
+
+priv fn nc_random_fill_sync(mut vm: Vm, buf: Slot, offset_slot: Slot, size_slot: Slot) -> Slot needs { Js } {
+    let is_view = val_is_obj(buf) && bi_typed_view_of(vm, val_as_id(buf)) is .Some(_)
+    let is_ab = !is_view && bi_typed_array_buffer_of(vm, buf) is .Some(_)
+    if !is_view && !is_ab { return lib_wrong_type(mut vm, "buffer", "an instance of TypedArray, DataView, ArrayBuffer, or SharedArrayBuffer", buf) }
+    let offset = if val_is_undef(offset_slot) { 0i64 } else { nc_check_int(mut vm, offset_slot, "offset") ?? return SLOT_UNDEF }
+    let byte_len = if is_view {
+        let v = bi_typed_view_of(vm, val_as_id(buf)) ?? return SLOT_UNDEF
+        if !bi_typed_view_fits(vm, v) { 0u64 } else { v.byte_len }
+    } else {
+        let id = bi_typed_array_buffer_of(vm, buf) ?? return SLOT_UNDEF
+        let store = vm.heap.objs[id].payload.to_u64()
+        if vm.heap.storages[store].detached { 0u64 } else { vm.heap.storages[store].data.len() }
+    }
+    let avail = byte_len.to_i64() - offset
+    let count = if val_is_undef(size_slot) { avail } else { nc_check_int(mut vm, size_slot, "size") ?? return SLOT_UNDEF }
+    if offset < 0 || count < 0 || count > avail { return lib_out_of_range(mut vm, "offset", "within the buffer", offset_slot) }
+    let bytes = crypto_random_bytes(mut vm, count.to_u64()) ?? return SLOT_UNDEF
+    if is_view {
+        let v = bi_typed_view_of(vm, val_as_id(buf)) ?? return SLOT_UNDEF
+        if bi_typed_view_fits(vm, v) && (offset + count).to_u64() <= v.byte_len {
+            let store = v.store_id.to_u64()
+            for i in 0..bytes.len() { vm.heap.storages[store].data[v.byte_offset + offset.to_u64() + i] = bytes[i] }
+        }
+    } else {
+        let id = bi_typed_array_buffer_of(vm, buf) ?? return SLOT_UNDEF
+        let store = vm.heap.objs[id].payload.to_u64()
+        if !vm.heap.storages[store].detached && (offset + count).to_u64() <= vm.heap.storages[store].data.len() {
+            for i in 0..bytes.len() { vm.heap.storages[store].data[offset.to_u64() + i] = bytes[i] }
+        }
+    }
+    buf
+}
+
+priv fn nc_pbkdf2_sync(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let rounds_slot = bi_core_arg(args, 2)
+    let keylen_slot = bi_core_arg(args, 3)
+    if !nc_is_int(rounds_slot) || val_as_num(rounds_slot) <= 0.0 {
+        return lib_out_of_range(mut vm, "iterations", "a positive integer", rounds_slot)
+    }
+    let keylen = nc_check_size(mut vm, keylen_slot, "keylen") ?? return SLOT_UNDEF
+    let pass = nc_as_key(mut vm, bi_core_arg(args, 0), "password") ?? return SLOT_UNDEF
+    let salt = nc_as_key(mut vm, bi_core_arg(args, 1), "salt") ?? return SLOT_UNDEF
+    let alg = nc_digest_name(mut vm, bi_core_arg(args, 4)) ?? return SLOT_UNDEF
+    let pass_store = crypto_store(mut vm, move pass)
+    let out = crypto_host_bytes(mut vm, "pbkdf2", pass_store, [js_text(mut vm, alg), crypto_b64_slot(mut vm, salt), rounds_slot, val_num(keylen.to_f64())]) ?? return SLOT_UNDEF
+    nc_buffer_of(mut vm, move out)
+}
+
+priv fn nc_hkdf_sync(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let alg = nc_digest_name(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
+    let keylen = nc_check_size(mut vm, bi_core_arg(args, 4), "keylen") ?? return SLOT_UNDEF
+    let ikm = nc_as_key(mut vm, bi_core_arg(args, 1), "ikm") ?? return SLOT_UNDEF
+    let salt = nc_as_key(mut vm, bi_core_arg(args, 2), "salt") ?? return SLOT_UNDEF
+    let info = nc_as_key(mut vm, bi_core_arg(args, 3), "info") ?? return SLOT_UNDEF
+    if salt.is_empty() {
+        let zeros = ck_digest_bytes(alg)
+        salt = Vec.filled(zeros, 0u8)
+    }
+    let ikm_store = crypto_store(mut vm, move ikm)
+    let out = crypto_host_bytes(mut vm, "hkdf", ikm_store, [js_text(mut vm, alg), crypto_b64_slot(mut vm, salt), crypto_b64_slot(mut vm, info), val_num(keylen.to_f64())]) ?? return SLOT_UNDEF
+    crypto_as_ab(mut vm, move out)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch and setup
+// ---------------------------------------------------------------------------
+
+priv fn nc_op(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let a0 = bi_core_arg(args, 0)
+    let a1 = bi_core_arg(args, 1)
+    let a2 = bi_core_arg(args, 2)
+    let a3 = bi_core_arg(args, 3)
+    if op == NC_HASH {
+        let alg = nc_digest_name(mut vm, a0) ?? return SLOT_UNDEF
+        let bytes = nc_as_bytes(mut vm, a1, "data", SLOT_UNDEF) ?? return SLOT_UNDEF
+        let store = crypto_store(mut vm, move bytes)
+        let digest = crypto_host_bytes(mut vm, "digest", store, [js_text(mut vm, alg)]) ?? return SLOT_UNDEF
+        return nc_encode_digest(mut vm, move digest, a2)
+    }
+    if op == NC_CREATE_HASH { return nc_hash_make(mut vm, false, a0, SLOT_UNDEF, a1, SLOT_UNDEF) ?? SLOT_UNDEF }
+    if op == NC_CREATE_HMAC { return nc_hash_make(mut vm, true, a0, a1, a2, SLOT_UNDEF) ?? SLOT_UNDEF }
+    if op == NC_RANDOM_BYTES {
+        let count = nc_check_size(mut vm, a0, "size") ?? return SLOT_UNDEF
+        if val_is_undef(a1) {
+            let rand = crypto_random_bytes(mut vm, count) ?? return SLOT_UNDEF
+            return nc_buffer_of(mut vm, move rand)
+        }
+        if !js_is_function(vm, a1) { return lib_wrong_type(mut vm, "callback", "function", a1) }
+        let run = js_closure(mut vm, "", crypto_data(CR_NODE_CB, 0), [val_num(count.to_f64())], 1u8)
+        return nc_schedule(mut vm, a1, run)
+    }
+    if op == NC_RANDOM_INT { return nc_random_int(mut vm, args) }
+    if op == NC_RANDOM_FILL_SYNC { return nc_random_fill_sync(mut vm, a0, a1, a2) }
+    if op == NC_RANDOM_FILL {
+        let off = a1; let size = a2; let cb = a3
+        if js_is_function(vm, a1) { cb = a1; off = val_int(0); size = SLOT_UNDEF }
+        else if js_is_function(vm, a2) { cb = a2; size = SLOT_UNDEF }
+        if !js_is_function(vm, cb) { return lib_wrong_type(mut vm, "callback", "function", cb) }
+        let run = js_closure(mut vm, "", crypto_data(CR_NODE_CB, 2), [a0, off, size], 1u8)
+        return nc_schedule(mut vm, cb, run)
+    }
+    if op == NC_TIMING_SAFE {
+        let first = nc_as_bytes(mut vm, a0, "a", SLOT_UNDEF) ?? return SLOT_UNDEF
+        let second = nc_as_bytes(mut vm, a1, "b", SLOT_UNDEF) ?? return SLOT_UNDEF
+        if first.len() != second.len() { vm_throw_err(mut vm, "Error", "Input buffers must have the same byte length."); return SLOT_UNDEF }
+        return val_bool(crypto_host_bool(mut vm, "equal", crypto_store(mut vm, move first), [crypto_b64_slot(mut vm, second)]) ?? return SLOT_UNDEF)
+    }
+    if op == NC_PBKDF2_SYNC { return nc_pbkdf2_sync(mut vm, args) }
+    if op == NC_PBKDF2 {
+        let cb = bi_core_arg(args, 5)
+        if !js_is_function(vm, cb) { return lib_wrong_type(mut vm, "callback", "function", cb) }
+        let run = js_closure(mut vm, "", crypto_data(CR_NODE_CB, 3), [a0, a1, a2, a3, bi_core_arg(args, 4)], 1u8)
+        return nc_schedule(mut vm, cb, run)
+    }
+    if op == NC_HKDF_SYNC { return nc_hkdf_sync(mut vm, args) }
+    if op == NC_HKDF {
+        let cb = bi_core_arg(args, 5)
+        if !js_is_function(vm, cb) { return lib_wrong_type(mut vm, "callback", "function", cb) }
+        let run = js_closure(mut vm, "", crypto_data(CR_NODE_CB, 4), [a0, a1, a2, a3, bi_core_arg(args, 4)], 1u8)
+        return nc_schedule(mut vm, cb, run)
+    }
+    if op == NC_CREATE_SECRET {
+        let bytes = if val_is_str(a0) {
+            buf_encoded(mut vm, val_as_id(a0), buf_encoding(vm, a1))
+        } else if val_is_obj(a0) && (bi_typed_view_of(vm, val_as_id(a0)) is .Some(_) || bi_typed_array_buffer_of(vm, a0) is .Some(_)) {
+            crypto_bytes_of(mut vm, a0) ?? return SLOT_UNDEF
+        } else {
+            return lib_wrong_type(mut vm, "key", "of type string or an instance of ArrayBuffer, TypedArray, or DataView", a0)
+        }
+        return js_new(mut vm, CLASS_SECRET_KEY_OBJECT, false, [crypto_store(mut vm, move bytes)]) ?? SLOT_UNDEF
+    }
+    if op == NC_GET_HASHES { return nc_str_list(mut vm, NC_HASHES) }
+    if op == NC_GET_CIPHERS { return nc_str_list(mut vm, NC_CIPHERS) }
+    if op == NC_GET_CURVES { return nc_str_list(mut vm, NC_CURVES) }
+    if op == NC_GET_FIPS { return SLOT_TRUE }
+    if op == NC_SECURE_HEAP {
+        let obj = js_object(mut vm)
+        for k in ["total", "used", "utilization", "min"] { lib_put(mut vm, obj, k, val_int(0)) }
+        return val_obj(obj)
+    }
+    if op == NC_RANDOM_UUID { return wc_random_uuid(mut vm) }
+    if op == NC_GET_RANDOM_VALUES { return wc_random_values(mut vm, args) }
+    SLOT_UNDEF
+}
+
+priv fn nc_str_list(mut vm: Vm, list: [str]) -> Slot {
+    let items: Vec<Slot> = []
+    for s in list { items.push(js_text(mut vm, s)) }
+    js_array(mut vm, items)
+}
+
+priv fn nc_cb(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let answer = match detail {
+        0 => {
+            let cb = args[1]
+            let rand = crypto_random_bytes(mut vm, val_as_num(args[0]).to_u64()) ?? return SLOT_UNDEF
+            let made = nc_buffer_of(mut vm, move rand)
+            let _ = js_call(mut vm, cb, SLOT_UNDEF, [SLOT_NULL, made])
+            return SLOT_UNDEF
+        }
+        1 => {
+            let cb = args[2]
+            let val = nc_random_int_draw(mut vm, val_as_num(args[0]).to_i64(), val_as_num(args[1]).to_i64()) ?? return SLOT_UNDEF
+            let _ = js_call(mut vm, cb, SLOT_UNDEF, [SLOT_NULL, val_num(val.to_f64())])
+            return SLOT_UNDEF
+        }
+        2 => {
+            let cb = args[3]
+            let res = nc_random_fill_sync(mut vm, args[0], args[1], args[2])
+            if vm.has_exception { let _ = js_call(mut vm, cb, SLOT_UNDEF, [js_catch(mut vm) ?? return SLOT_UNDEF]) }
+            else { let _ = js_call(mut vm, cb, SLOT_UNDEF, [SLOT_NULL, res]) }
+            return SLOT_UNDEF
+        }
+        3 => (args[5], nc_pbkdf2_sync(mut vm, args[0..5].to_vec()))
+        _ => (args[5], nc_hkdf_sync(mut vm, args[0..5].to_vec()))
+    }
+    if vm.has_exception {
+        let _ = js_call(mut vm, answer.0, SLOT_UNDEF, [js_catch(mut vm) ?? return SLOT_UNDEF])
+    } else {
+        let _ = js_call(mut vm, answer.0, SLOT_UNDEF, [SLOT_NULL, answer.1])
+    }
+    SLOT_UNDEF
+}
+
+priv fn nc_key_op(mut vm: Vm, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let at = js_this(mut vm, this_val, CLASS_SECRET_KEY_OBJECT) ?? return SLOT_UNDEF
+    let key_store = js_field(vm, at, KO_BYTES)
+    if detail == 0 { return js_text(mut vm, "secret") }
+    if detail == 1 { return val_num(crypto_store_view(vm, key_store).len().to_f64()) }
+    if detail == 2 {
+        let opts = bi_core_arg(args, 0)
+        let fmt = if val_is_obj(opts) { js_get(mut vm, opts, "format") ?? return SLOT_UNDEF } else { SLOT_UNDEF }
+        if lib_text(vm, fmt) == "jwk" {
+            let out = js_object(mut vm)
+            vm_hold(mut vm, val_obj(out))
+            lib_put(mut vm, out, "kty", js_text(mut vm, "oct"))
+            lib_put(mut vm, out, "ext", SLOT_TRUE)
+            let k = crypto_b64url_encode(crypto_store_view(vm, key_store))
+            lib_put(mut vm, out, "k", js_text(mut vm, k))
+            return val_obj(out)
+        }
+        let copy = crypto_store_view(vm, key_store).to_vec()
+        return nc_buffer_of(mut vm, move copy)
+    }
+    let other = bi_core_arg(args, 0)
+    if js_record(vm, other, CLASS_KEY_OBJECT) is .None {
+        return lib_wrong_type(mut vm, "otherKeyObject", "an instance of KeyObject", other)
+    }
+    let .Some(oat) = js_record(vm, other, CLASS_SECRET_KEY_OBJECT) else { return SLOT_FALSE }
+    let other_store = js_field(vm, oat, KO_BYTES)
+    if crypto_store_view(vm, other_store).len() != crypto_store_view(vm, key_store).len() { return SLOT_FALSE }
+    val_bool(crypto_host_bool(mut vm, "equal", key_store, [crypto_store_b64(mut vm, other_store)]) ?? return SLOT_UNDEF)
+}
+
+priv fn nc_stub(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let a0 = bi_core_arg(args, 0)
+    let names: [str; 32] = [
+        "getCipherInfo", "setFips", "setEngine", "createCipher", "createCipheriv", "createDecipher", "createDecipheriv",
+        "createSign", "createVerify", "createECDH", "createDiffieHellman", "createDiffieHellmanGroup", "getDiffieHellman",
+        "createPublicKey", "createPrivateKey", "publicEncrypt", "privateDecrypt", "privateEncrypt", "publicDecrypt",
+        "sign", "verify", "diffieHellman", "checkPrime", "generatePrime", "generatePrimeSync", "generateKey",
+        "generateKeySync", "generateKeyPair", "generateKeyPairSync", "scrypt", "scryptSync", "KeyObject",
+    ]
+    let name = names[detail.to_u64()]
+    match detail {
+        4 | 6 | 7 | 8 | 9 => if !val_is_str(a0) { return lib_wrong_type(mut vm, if detail == 9 { "curveName" } else { "algorithm" }, "of type string", a0) }
+        13 | 14 => {
+            let is_buf = val_is_obj(a0) && (bi_typed_view_of(vm, val_as_id(a0)) is .Some(_) || bi_typed_array_buffer_of(vm, a0) is .Some(_))
+            if !val_is_str(a0) && !is_buf { return lib_wrong_type(mut vm, "key", "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView", a0) }
+        }
+        15 | 17 => if val_is_undef(a0) { return lib_fail(mut vm, "ERR_MISSING_ARGS", [js_text(mut vm, "key")]) }
+        16 | 18 => if val_is_undef(a0) { return lib_fail(mut vm, "ERR_MISSING_ARGS", [js_text(mut vm, "privateKey")]) }
+        19 | 20 => { let _ = nc_as_bytes(mut vm, a0, "data", SLOT_UNDEF) ?? return SLOT_UNDEF }
+        21 => if !val_is_obj(a0) { return lib_wrong_type(mut vm, "options", "of type object", a0) }
+        22 => {
+            let is_buf = val_is_obj(a0) && (bi_typed_view_of(vm, val_as_id(a0)) is .Some(_) || bi_typed_array_buffer_of(vm, a0) is .Some(_))
+            if !val_is_big(a0) && !is_buf { return lib_wrong_type(mut vm, "candidate", "of type bigint or an instance of ArrayBuffer, TypedArray, or DataView", a0) }
+        }
+        26 => {
+            let s = js_to_text(mut vm, a0) ?? return SLOT_UNDEF
+            if s != "hmac" && s != "aes" { return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [js_text(mut vm, "type"), a0, js_text(mut vm, "must be one of: 'hmac', 'aes'")]) }
+        }
+        28 => {
+            let s = js_to_text(mut vm, a0) ?? return SLOT_UNDEF
+            if s != "rsa" && s != "ec" && s != "ed25519" && s != "x25519" && s != "dh" {
+                return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [js_text(mut vm, "type"), a0, js_text(mut vm, "must be one of: 'rsa', 'ec', 'ed25519', 'x25519', 'dh'")])
+            }
+        }
+        29 | 30 => { let _ = nc_as_key(mut vm, a0, "password") ?? return SLOT_UNDEF }
+        _ => ()
+    }
+    nc_not_impl(mut vm, name)
+}
+
+priv fn nc_open(mut vm: Vm, _fail: Slot, given: Slot) -> Slot needs { Js } {
+    js_keep(mut vm, "nc_host", given)
+    if vm.globals.lookup(js_key(mut vm, "WeakMap")) is .Some(wm_ctor) {
+        if vm_construct(mut vm, wm_ctor, []) is .Some(wm) { js_keep(mut vm, "nc_hash_map", wm) }
+    }
+    let tr_ctor = js_own(mut vm, given, "Transform") ?? SLOT_UNDEF
+    let out = js_object(mut vm)
+    vm_hold(mut vm, val_obj(out))
+
+    // Hash and Hmac extending Transform.
+    for (name, class, is_hmac) in [("Hash", CLASS_CRYPTO_HASH, 0i64), ("Hmac", CLASS_CRYPTO_HMAC, 1i64)] {
+        let (ctor, proto) = js_class(mut vm, name, class, crypto_data(CR_NODE_HASH_NEW, is_hmac), if is_hmac == 1 { 2u8 } else { 1u8 }, tr_ctor)
+        js_method(mut vm, proto, "update", crypto_data(CR_NODE_HASH_OP, is_hmac), 2u8, false)
+        js_method(mut vm, proto, "digest", crypto_data(CR_NODE_HASH_OP, 2 | is_hmac), 1u8, false)
+        if is_hmac == 0 { js_method(mut vm, proto, "copy", crypto_data(CR_NODE_HASH_OP, 4), 1u8, false) }
+        js_method(mut vm, proto, "_transform", crypto_data(CR_NODE_HASH_OP, 6 | is_hmac), 3u8, false)
+        js_method(mut vm, proto, "_flush", crypto_data(CR_NODE_HASH_OP, 8 | is_hmac), 1u8, false)
+        js_keep(mut vm, if is_hmac == 1 { "nc_hmac_ctor" } else { "nc_hash_ctor" }, ctor)
+        lib_put(mut vm, out, name, ctor)
+    }
+
+    // KeyObject hierarchy.
+    let (ko_ctor, _ko_proto) = js_class(mut vm, "KeyObject", CLASS_KEY_OBJECT, crypto_data(CR_NODE_KEY_NEW, 0), 0u8, SLOT_UNDEF)
+    let (pub_ctor, _) = js_class(mut vm, "PublicKeyObject", CLASS_PUBLIC_KEY_OBJECT, crypto_data(CR_NODE_KEY_NEW, 1), 0u8, ko_ctor)
+    let (priv_ctor, _) = js_class(mut vm, "PrivateKeyObject", CLASS_PRIVATE_KEY_OBJECT, crypto_data(CR_NODE_KEY_NEW, 2), 0u8, ko_ctor)
+    let (sec_ctor, sec_proto) = js_class(mut vm, "SecretKeyObject", CLASS_SECRET_KEY_OBJECT, crypto_data(CR_NODE_KEY_NEW, 3), 0u8, ko_ctor)
+    js_accessor(mut vm, sec_proto, "type", crypto_data(CR_NODE_KEY_OP, 0), 0, false)
+    js_accessor(mut vm, sec_proto, "symmetricKeySize", crypto_data(CR_NODE_KEY_OP, 1), 0, false)
+    js_method(mut vm, sec_proto, "export", crypto_data(CR_NODE_KEY_OP, 2), 1u8, false)
+    js_method(mut vm, sec_proto, "equals", crypto_data(CR_NODE_KEY_OP, 3), 1u8, false)
+    lib_put(mut vm, out, "KeyObject", ko_ctor)
+    lib_put(mut vm, out, "PublicKeyObject", pub_ctor)
+    lib_put(mut vm, out, "PrivateKeyObject", priv_ctor)
+    lib_put(mut vm, out, "SecretKeyObject", sec_ctor)
+
+    for (name, op, len) in [
+        ("hash", NC_HASH, 3u8), ("createHash", NC_CREATE_HASH, 2u8), ("createHmac", NC_CREATE_HMAC, 3u8),
+        ("randomBytes", NC_RANDOM_BYTES, 2u8), ("pseudoRandomBytes", NC_RANDOM_BYTES, 2u8),
+        ("randomInt", NC_RANDOM_INT, 3u8), ("randomFillSync", NC_RANDOM_FILL_SYNC, 3u8), ("randomFill", NC_RANDOM_FILL, 4u8),
+        ("timingSafeEqual", NC_TIMING_SAFE, 2u8), ("pbkdf2Sync", NC_PBKDF2_SYNC, 5u8), ("pbkdf2", NC_PBKDF2, 6u8),
+        ("hkdfSync", NC_HKDF_SYNC, 5u8), ("hkdf", NC_HKDF, 6u8), ("createSecretKey", NC_CREATE_SECRET, 2u8),
+        ("getHashes", NC_GET_HASHES, 0u8), ("getCiphers", NC_GET_CIPHERS, 0u8), ("getCurves", NC_GET_CURVES, 0u8),
+        ("getFips", NC_GET_FIPS, 0u8), ("secureHeapUsed", NC_SECURE_HEAP, 0u8),
+        ("randomUUID", NC_RANDOM_UUID, 0u8), ("getRandomValues", NC_GET_RANDOM_VALUES, 1u8),
+    ] { lib_put_function(mut vm, out, name, crypto_data(CR_NODE_OP, op), len) }
+
+    let stub_list: [(str, i64, u8); 32] = [
+        ("getCipherInfo", 0, 0u8), ("setFips", 1, 0u8), ("setEngine", 2, 0u8),
+        ("createCipher", 3, 0u8), ("createCipheriv", 4, 1u8), ("createDecipher", 5, 0u8), ("createDecipheriv", 6, 1u8),
+        ("createSign", 7, 1u8), ("createVerify", 8, 1u8), ("createECDH", 9, 1u8),
+        ("createDiffieHellman", 10, 0u8), ("createDiffieHellmanGroup", 11, 0u8), ("getDiffieHellman", 12, 0u8),
+        ("createPublicKey", 13, 1u8), ("createPrivateKey", 14, 1u8),
+        ("publicEncrypt", 15, 1u8), ("privateDecrypt", 16, 1u8), ("privateEncrypt", 17, 1u8), ("publicDecrypt", 18, 1u8),
+        ("sign", 19, 1u8), ("verify", 20, 1u8), ("diffieHellman", 21, 1u8),
+        ("checkPrime", 22, 1u8), ("generatePrime", 23, 0u8), ("generatePrimeSync", 24, 0u8),
+        ("generateKey", 25, 0u8), ("generateKeySync", 26, 1u8), ("generateKeyPair", 27, 0u8), ("generateKeyPairSync", 28, 1u8),
+        ("scrypt", 29, 1u8), ("scryptSync", 30, 1u8), ("Cipher", 31, 0u8),
+    ]
+    for (name, idx, len) in stub_list { lib_put_function(mut vm, out, name, crypto_data(CR_NODE_STUB, idx), len) }
+    for name in ["Cipheriv", "Decipher", "Decipheriv"] { lib_put_function(mut vm, out, name, crypto_data(CR_NODE_STUB, 31), 0u8) }
+    lib_put(mut vm, out, "checkPrimeSync", js_own(mut vm, val_obj(out), "checkPrime") ?? SLOT_UNDEF)
+
+    for (name, class, detail) in [
+        ("X509Certificate", CLASS_CRYPTO_X509, 10i64), ("Certificate", CLASS_CRYPTO_CERT, 11i64),
+        ("DiffieHellman", CLASS_CRYPTO_DH, 12i64), ("DiffieHellmanGroup", CLASS_CRYPTO_DH_GROUP, 13i64),
+        ("ECDH", CLASS_CRYPTO_ECDH, 14i64), ("Sign", CLASS_CRYPTO_SIGN, 15i64), ("Verify", CLASS_CRYPTO_VERIFY, 16i64),
+    ] {
+        let (ctor, _) = js_class(mut vm, name, class, crypto_data(CR_NODE_KEY_NEW, detail), 0u8, SLOT_UNDEF)
+        lib_put(mut vm, out, name, ctor)
+    }
+
+    lib_put(mut vm, out, "fips", SLOT_TRUE)
+    lib_put(mut vm, out, "constants", val_obj(js_object(mut vm)))
+    if vm.globals.lookup(js_key(mut vm, "crypto")) is .Some(wc) {
+        lib_put(mut vm, out, "webcrypto", wc)
+        if js_own(mut vm, wc, "subtle") is .Some(sc) { lib_put(mut vm, out, "subtle", sc) }
+    }
+    if vm.globals.lookup(js_key(mut vm, "CryptoKey")) is .Some(ck) { lib_put(mut vm, out, "CryptoKey", ck) }
+    val_obj(out)
+}
+
+priv fn nc_dispatch(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, _is_new: bool) -> Slot needs { Js } {
+    if op == CR_NODE_OP { return nc_op(mut vm, detail, args) }
+    if op == CR_NODE_HASH_NEW {
+        let nt = ops_take_new_target(mut vm)
+        let is_hmac = detail == 1
+        let opts = bi_core_arg(args, if is_hmac { 2 } else { 1 })
+        return nc_hash_make(mut vm, is_hmac, bi_core_arg(args, 0), if is_hmac { bi_core_arg(args, 1) } else { SLOT_UNDEF }, opts, nt) ?? SLOT_UNDEF
+    }
+    if op == CR_NODE_HASH_OP { return nc_hash_op(mut vm, detail, this_val, args) }
+    if op == CR_NODE_KEY_NEW {
+        if detail < 10 { return nc_not_impl(mut vm, "KeyObject") }
+        let names: [str; 7] = ["X509Certificate", "Certificate", "DiffieHellman", "DiffieHellmanGroup", "ECDH", "Sign", "Verify"]
+        let a0 = bi_core_arg(args, 0)
+        if detail == 12 || detail == 13 {
+            let is_buf = val_is_obj(a0) && (bi_typed_view_of(vm, val_as_id(a0)) is .Some(_) || bi_typed_array_buffer_of(vm, a0) is .Some(_))
+            if !val_is_num(a0) && !val_is_str(a0) && !is_buf { return lib_wrong_type(mut vm, "sizeOrKey", "one of type number or string or an instance of ArrayBuffer, TypedArray, or DataView", a0) }
+        } else if detail == 14 && !val_is_str(a0) {
+            return lib_wrong_type(mut vm, "curveName", "of type string", a0)
+        } else if (detail == 15 || detail == 16) && !val_is_str(a0) {
+            return lib_wrong_type(mut vm, "algorithm", "of type string", a0)
+        }
+        return nc_not_impl(mut vm, names[(detail - 10).to_u64()])
+    }
+    if op == CR_NODE_KEY_OP { return nc_key_op(mut vm, detail, this_val, args) }
+    if op == CR_NODE_STUB { return nc_stub(mut vm, detail, args) }
+    if op == CR_NODE_CB { return nc_cb(mut vm, detail, args) }
+    SLOT_UNDEF
+}

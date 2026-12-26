@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # In dependency order: a class must come after the one it extends.
-shared=(web clone base streams form keys subtle global names)
+shared=(web clone base streams form global names)
 command=(intl command/graph command/answers command/hooks command/shared command/stack command/load command/events command/start command/close)
 guest=(command/graph guest/start)
 
