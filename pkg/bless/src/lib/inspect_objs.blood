@@ -188,44 +188,6 @@ priv fn inspect_get_keys_split(mut vm: Vm, id: u32, show_hidden: bool) -> Option
     .Some(out)
 }
 
-priv fn inspect_is_builtin_object(mut vm: Vm, name: str) -> bool {
-    if name.len() < 2 { return false }
-    let first = name.byte(0)
-    if first < 65u8 || first > 90u8 { return false }
-    for i in 1..name.len() {
-        let b = name.byte(i)
-        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
-        if !ok { return false }
-    }
-    let key = str_intern(mut vm.strs, name)
-    vm.globals.lookup(key) is .Some(_)
-}
-
-priv fn inspect_well_known_proto(vm: Vm, proto_id: u32) -> str {
-    let p = vm.protos
-    if proto_id == p.array_proto { return "Array" }
-    if proto_id == p.array_buffer_proto { return "ArrayBuffer" }
-    if proto_id == p.function_proto { return "Function" }
-    if proto_id == p.map_proto { return "Map" }
-    if proto_id == p.set_proto { return "Set" }
-    if proto_id == p.object_proto { return "Object" }
-    if proto_id == p.typed_array_proto { return "TypedArray" }
-    if proto_id == p.regexp_proto { return "RegExp" }
-    if proto_id == p.date_proto { return "Date" }
-    if proto_id == p.data_view_proto { return "DataView" }
-    if proto_id == p.error_proto { return "Error" }
-    if proto_id == p.agg_error_proto { return "AggregateError" }
-    if proto_id == p.range_error_proto { return "RangeError" }
-    if proto_id == p.type_error_proto { return "TypeError" }
-    if proto_id == p.boolean_proto { return "Boolean" }
-    if proto_id == p.number_proto { return "Number" }
-    if proto_id == p.string_proto { return "String" }
-    if proto_id == p.promise_proto { return "Promise" }
-    if proto_id == p.weakmap_proto { return "WeakMap" }
-    if proto_id == p.weakset_proto { return "WeakSet" }
-    ""
-}
-
 priv fn inspect_proto_has(vm: Vm, id: u32, target_proto: u32) -> bool {
     let cur = id.to_i32()
     let hops: i32 = 0
@@ -419,94 +381,6 @@ priv fn inspect_get_ctor_name(mut vm: Vm, mut ctx: InspectCtx, id: u32, recurse_
     .Some(("${res} <${pc}>", true))
 }
 
-priv fn inspect_is_module_ns(vm: Vm, id: u32) -> bool {
-    if !ops_obj_live(vm, id) || vm_obj_kind(vm, id) == KIND_PROXY { return false }
-    if vm.heap.objs[id.to_u64()].proto >= 0i32 { return false }
-    if (vm.heap.objs[id.to_u64()].flags & OBJ_NON_EXTENSIBLE) == 0u8 { return false }
-    if obj_get_own(vm.heap, id, SYM_TO_STRING_TAG, true) is .Some(p) {
-        if (p.flags & PROP_ACCESSOR) == 0u8 && val_is_str(p.val) {
-            return str_get_utf8(vm.strs, val_as_id(p.val)) == "Module"
-        }
-    }
-    false
-}
-
-priv fn inspect_is_boxed(vm: Vm, id: u32) -> bool {
-    ops_obj_live(vm, id) && vm_obj_kind(vm, id) == KIND_BOXED_PRIM
-}
-
-priv fn inspect_is_typed_array(vm: Vm, id: u32) -> bool {
-    if bi_typed_view_of(vm, id) is .Some(v) { return v.elem_kind != ELEM_DATA_VIEW }
-    false
-}
-
-priv fn inspect_is_array_buffer(vm: Vm, id: u32) -> bool {
-    if !ops_obj_live(vm, id) || vm_obj_kind(vm, id) != KIND_STORAGE { return false }
-    let p = vm.heap.objs[id.to_u64()].payload.to_u64()
-    p < vm.heap.storages.len()
-}
-
-priv fn inspect_is_js_url(vm: Vm, id: u32) -> bool {
-    if str_lookup_intern(vm.strs, "URL") is .Some(uk) {
-        if vm.globals.lookup(uk) is .Some(ctor) {
-            if val_is_obj(ctor) {
-                if obj_get_own(vm.heap, val_as_id(ctor), ATOM_PROTOTYPE, false) is .Some(pr) {
-                    if val_is_obj(pr.val) { return inspect_has_proto_target(vm, id, val_as_id(pr.val)) }
-                }
-            }
-        }
-    }
-    false
-}
-
-priv fn inspect_is_data_view(vm: Vm, id: u32) -> bool {
-    if bi_typed_view_of(vm, id) is .Some(v) { return v.elem_kind == ELEM_DATA_VIEW }
-    false
-}
-
-priv fn inspect_has_builtin_to_string(mut vm: Vm, val: Slot) -> bool {
-    if !val_is_obj(val) { return true }
-    let cur = val_as_id(val)
-    let hops: i32 = 0
-    while vm_obj_kind(vm, cur) == KIND_PROXY && hops < 32 {
-        let at = vm.heap.objs[cur.to_u64()].payload.to_u64()
-        if vm.heap.proxies[at].revoked { return true }
-        let tgt = vm.heap.proxies[at].target
-        if !val_is_obj(tgt) { return true }
-        cur = val_as_id(tgt)
-        hops += 1
-    }
-    let has_ts = inspect_has_data_or_acc(vm, cur, ATOM_TO_STRING, false)
-    let has_tp = inspect_has_data_or_acc(vm, cur, SYM_TO_PRIMITIVE, true)
-    if !has_ts {
-        if !has_tp { return true }
-        if inspect_has_own(vm, cur, SYM_TO_PRIMITIVE, true) { return false }
-    } else if inspect_has_own(vm, cur, ATOM_TO_STRING, false) {
-        return false
-    } else if has_tp && inspect_has_own(vm, cur, SYM_TO_PRIMITIVE, true) {
-        return false
-    }
-    let ptr = cur.to_i32()
-    let phops: i32 = 0
-    while ptr >= 0i32 && phops < 128 {
-        let pid = ptr.to_u32()
-        if !ops_obj_live(vm, pid) || vm_obj_kind(vm, pid) == KIND_PROXY { return true }
-        let hit_ts = has_ts && obj_get_own(vm.heap, pid, ATOM_TO_STRING, false) is .Some(_)
-        let hit_tp = has_tp && obj_get_own(vm.heap, pid, SYM_TO_PRIMITIVE, true) is .Some(_)
-        if hit_ts || hit_tp {
-            if obj_get_own(vm.heap, pid, ATOM_CONSTRUCTOR, false) is .Some(p) {
-                if (p.flags & PROP_ACCESSOR) == 0u8 && ops_is_callable(vm, p.val) {
-                    return inspect_is_builtin_object(mut vm, ops_fn_name(vm, p.val))
-                }
-            }
-            return false
-        }
-        ptr = vm.heap.objs[pid.to_u64()].proto
-        phops += 1
-    }
-    true
-}
-
 priv fn inspect_format_fn_base(mut vm: Vm, mut ctx: InspectCtx, id: u32, ctor: str, has_ctor: bool, tag: str) -> Option<str> needs { Js } {
     let text = ops_fn_text(vm, val_obj(id))
     let is_class = false
@@ -582,7 +456,7 @@ priv fn inspect_format_boxed_base(mut vm: Vm, ctx: InspectCtx, id: u32, keys_in:
     let base = "[${tname}"
     if !has_ctor { base.push(" (null prototype)") }
     else if ctor != tname { base.push(" (${ctor})") }
-    let ptext = inspect_format_primitive_raw(mut vm, ctx, inner, false)
+    let ptext = inspect_format_primitive_raw(mut vm, ctx, inner, false) ?? return .None
     base.push(": ${ptext}]")
     if !tag.is_empty() && tag != ctor { base.push(" [${tag}]") }
     if keys.is_empty() { return inspect_stylize(mut vm, ctx, base, style) }
@@ -885,10 +759,8 @@ priv fn inspect_format_namespace(mut vm: Vm, mut ctx: InspectCtx, id: u32, recur
     .Some(out)
 }
 
-priv fn inspect_format_record(mut vm: Vm, mut ctx: InspectCtx, id: u32, recurse_times: i64, ctor: str, has_ctor: bool, tag: str) -> Option<str> needs { Js } {
+priv fn inspect_format_record(mut vm: Vm, mut ctx: InspectCtx, id: u32, recurse_times: i64, ctor: str, has_ctor: bool, tag: str, fields: Vec<(str, u64)>) -> Option<str> needs { Js } {
     let at = vm.heap.objs[id.to_u64()].payload.to_u64()
-    let cls = vm.heap.records[at].class
-    let fields = lib_record_inspect_fields(cls)
     let prefix = inspect_ctx_style(vm, id, ctor, has_ctor, tag)
     if fields.is_empty() { return .Some("${prefix}{}") }
     if !ctx.depth_inf && recurse_times.to_f64() > ctx.depth {
@@ -919,6 +791,39 @@ priv fn inspect_format_record(mut vm: Vm, mut ctx: InspectCtx, id: u32, recurse_
     .Some(inspect_reduce(mut vm, ctx, out, "", "${prefix}{", "}", INSPECT_OBJ_TYPE, r, val_obj(id)))
 }
 
+priv fn inspect_format_getter(mut vm: Vm, mut ctx: InspectCtx, desc: InspectDesc, recurse_times: i64, original: Slot) -> Option<str> needs { Js } {
+    let has_set = !val_is_undef(desc.set)
+    let label = if has_set { "Getter/Setter" } else { "Getter" }
+    let should_call = ctx.getters_mode == 1 || (ctx.getters_mode == 2 && !has_set) || (ctx.getters_mode == 3 && has_set)
+    if !should_call { return inspect_stylize(mut vm, ctx, "[${label}]", "special") }
+    let got = js_call(mut vm, desc.get, original, [])
+    if got is .Some(tmp) {
+        ctx.indent += 2
+        let open_lbl = inspect_stylize(mut vm, ctx, "[${label}:", "special") ?? { ctx.indent -= 2; return .None }
+        let close_lbl = inspect_stylize(mut vm, ctx, "]", "special") ?? { ctx.indent -= 2; return .None }
+        let val_s = if val_is_null(tmp) {
+            let nv = inspect_stylize(mut vm, ctx, "null", "null") ?? { ctx.indent -= 2; return .None }
+            "${open_lbl} ${nv}${close_lbl}"
+        } else if val_is_obj(tmp) {
+            let gl = inspect_stylize(mut vm, ctx, "[${label}]", "special") ?? { ctx.indent -= 2; return .None }
+            let gv = inspect_format_value(mut vm, mut ctx, tmp, recurse_times, false) ?? { ctx.indent -= 2; return .None }
+            "${gl} ${gv}"
+        } else {
+            let pv = inspect_format_primitive(mut vm, ctx, tmp) ?? { ctx.indent -= 2; return .None }
+            "${open_lbl} ${pv}${close_lbl}"
+        }
+        ctx.indent -= 2
+        return .Some(val_s)
+    }
+    let err = js_catch(mut vm) ?? return .None
+    let open_lbl = inspect_stylize(mut vm, ctx, "[${label}:", "special") ?? return .None
+    let close_lbl = inspect_stylize(mut vm, ctx, "]", "special") ?? return .None
+    ctx.indent += 2
+    let err_s = inspect_format_value(mut vm, mut ctx, err, recurse_times, false) ?? { ctx.indent -= 2; return .None }
+    ctx.indent -= 2
+    .Some("${open_lbl} <Inspection threw (${err_s})>${close_lbl}")
+}
+
 priv fn inspect_format_property(mut vm: Vm, mut ctx: InspectCtx, obj_id: u32, recurse_times: i64, pk: PropKey, ptype: i32, desc_opt: Option<InspectDesc>, original: Slot) -> Option<str> needs { Js } {
     let desc = if desc_opt is .Some(d) { d } else { inspect_own_desc(mut vm, obj_id, pk.key, pk.is_sym) }
     let extra = " "
@@ -933,42 +838,7 @@ priv fn inspect_format_property(mut vm: Vm, mut ctx: InspectCtx, obj_id: u32, re
         }
         ctx.indent -= diff
     } else if desc.present && desc.is_accessor && !val_is_undef(desc.get) {
-        let has_set = !val_is_undef(desc.set)
-        let label = if has_set { "Getter/Setter" } else { "Getter" }
-        let should_call = ctx.getters_mode == 1 || (ctx.getters_mode == 2 && !has_set) || (ctx.getters_mode == 3 && has_set)
-        if should_call {
-            let got = js_call(mut vm, desc.get, original, [])
-            if got is .Some(tmp) {
-                ctx.indent += 2
-                let open_lbl = inspect_stylize(mut vm, ctx, "[${label}:", "special") ?? { ctx.indent -= 2; return .None }
-                let close_lbl = inspect_stylize(mut vm, ctx, "]", "special") ?? { ctx.indent -= 2; return .None }
-                if val_is_null(tmp) {
-                    let nv = inspect_stylize(mut vm, ctx, "null", "null") ?? { ctx.indent -= 2; return .None }
-                    str_val = "${open_lbl} ${nv}${close_lbl}"
-                } else if val_is_obj(tmp) {
-                    let gl = inspect_stylize(mut vm, ctx, "[${label}]", "special") ?? { ctx.indent -= 2; return .None }
-                    let gv = inspect_format_value(mut vm, mut ctx, tmp, recurse_times, false) ?? { ctx.indent -= 2; return .None }
-                    str_val = "${gl} ${gv}"
-                } else {
-                    let pv = inspect_format_primitive(mut vm, ctx, tmp) ?? { ctx.indent -= 2; return .None }
-                    str_val = "${open_lbl} ${pv}${close_lbl}"
-                }
-                ctx.indent -= 2
-            } else {
-                let err = js_catch(mut vm) ?? return .None
-                let msg = ""
-                if val_is_obj(err) {
-                    if js_get(mut vm, err, "message") is .Some(m) {
-                        if val_is_str(m) { msg = str_get_utf8(vm.strs, val_as_id(m)) }
-                    }
-                }
-                let open_lbl = inspect_stylize(mut vm, ctx, "[${label}:", "special") ?? return .None
-                let close_lbl = inspect_stylize(mut vm, ctx, "]", "special") ?? return .None
-                str_val = "${open_lbl} <Inspection threw (${msg})>${close_lbl}"
-            }
-        } else {
-            str_val = inspect_stylize(mut vm, ctx, "[${label}]", "special") ?? return .None
-        }
+        str_val = inspect_format_getter(mut vm, mut ctx, desc, recurse_times, original) ?? return .None
     } else if desc.present && desc.is_accessor && !val_is_undef(desc.set) {
         str_val = inspect_stylize(mut vm, ctx, "[Setter]", "special") ?? return .None
     } else {
@@ -993,207 +863,3 @@ priv fn inspect_format_property(mut vm: Vm, mut ctx: InspectCtx, obj_id: u32, re
     .Some("${name}:${extra}${str_val}")
 }
 
-priv fn inspect_identical_seq_range(a: Vec<str>, b: Vec<str>) -> (u64, u64) {
-    if a.len() < 4 || b.len() < 4 { return (0, 0) }
-    for i in 0..(a.len() - 3) {
-        let pos: i64 = -1
-        for j in 0..b.len() {
-            if b[j] == a[i] { pos = j.to_i64(); break }
-        }
-        if pos >= 0 {
-            let p = pos.to_u64()
-            let rest = b.len() - p
-            if rest > 3 {
-                let len: u64 = 1
-                let max_len = if a.len() - i < rest { a.len() - i } else { rest }
-                while len < max_len && a[i + len] == b[p + len] { len += 1 }
-                if len > 3 { return (len, i) }
-            }
-        }
-    }
-    (0, 0)
-}
-
-priv fn inspect_format_error(mut vm: Vm, mut ctx: InspectCtx, id: u32, ctor: str, has_ctor: bool, tag: str, keys_in: Vec<PropKey>) -> Option<(str, Vec<PropKey>)> needs { Js } {
-    let keys = keys_in.clone()
-    let stack = ""
-    let has_stack = false
-    if js_get(mut vm, val_obj(id), "stack") is .Some(st) {
-        if val_is_str(st) {
-            stack = str_get_utf8(vm.strs, val_as_id(st))
-            has_stack = !stack.is_empty()
-        } else if ops_truthy(vm, st) {
-            ctx.seen.push(val_obj(id))
-            ctx.indent += 4
-            let res = inspect_format_value(mut vm, mut ctx, st, 0, false)
-            ctx.indent -= 4
-            if !ctx.seen.is_empty() { ctx.seen.truncate(ctx.seen.len() - 1) }
-            let formatted = res ?? return .None
-            let es = bi_core_error_proto_to_string(mut vm, val_obj(id))
-            let e_str = if val_is_str(es) { str_get_utf8(vm.strs, val_as_id(es)) } else { "Error" }
-            stack = "${e_str}\n    ${formatted}"
-            has_stack = true
-        }
-    } else {
-        let _ = js_catch(mut vm)
-    }
-    if !has_stack {
-        let es = bi_core_error_proto_to_string(mut vm, val_obj(id))
-        stack = if val_is_str(es) { str_get_utf8(vm.strs, val_as_id(es)) } else { "Error" }
-    }
-    let msg_err = false
-    let msg = ""
-    if js_get(mut vm, val_obj(id), "message") is .Some(m) {
-        if val_is_str(m) { msg = str_get_utf8(vm.strs, val_as_id(m)) }
-    } else { let _ = js_catch(mut vm); msg_err = true }
-    let name_err = false
-    let name = "Error"
-    if js_get(mut vm, val_obj(id), "name") is .Some(n) {
-        if val_is_str(n) { name = str_get_utf8(vm.strs, val_as_id(n)) }
-    } else { let _ = js_catch(mut vm); name_err = true }
-    if !ctx.show_hidden && !keys.is_empty() {
-        let kept: Vec<PropKey> = []
-        for pk in keys {
-            if !pk.is_sym && pk.key == ATOM_STACK { continue }
-            if !pk.is_sym && pk.key == ATOM_MESSAGE && !msg_err && (msg.is_empty() || stack.contains(msg)) { continue }
-            if !pk.is_sym && pk.key == ATOM_NAME && !name_err && stack.contains(name) { continue }
-            kept.push(pk)
-        }
-        keys = kept
-    }
-    if inspect_has_own(vm, id, ATOM_CAUSE, false) {
-        let has_k = false
-        for pk in keys { if !pk.is_sym && pk.key == ATOM_CAUSE { has_k = true; break } }
-        if !has_k { keys.push(PropKey { key: ATOM_CAUSE, is_sym: false }) }
-    }
-    if inspect_has_own(vm, id, ATOM_ERRORS, false) {
-        if obj_get_own(vm.heap, id, ATOM_ERRORS, false) is .Some(ev) {
-            if (ev.flags & PROP_ACCESSOR) == 0u8 && val_is_obj(ev.val) && vm_obj_kind(vm, val_as_id(ev.val)) == KIND_ARRAY {
-                let has_k = false
-                for pk in keys { if !pk.is_sym && pk.key == ATOM_ERRORS { has_k = true; break } }
-                if !has_k { keys.push(PropKey { key: ATOM_ERRORS, is_sym: false }) }
-            }
-        }
-    }
-    let pos: i64 = -1
-    if !msg.is_empty() {
-        let found = inspect_str_index_of(stack, msg, 0)
-        if found >= 0 { pos = found + msg.len().to_i64() }
-    }
-    let stack_start = inspect_str_index_of(stack, "\n    at", if pos >= 0 { pos.to_u64() } else { 0 })
-    if stack_start < 0 {
-        stack = "[${stack}]"
-    } else {
-        let ss = stack_start.to_u64()
-        let head = stack[0..ss].clone()
-        let frames = inspect_split_lines(stack[ss + 1..stack.len()].clone())
-        if obj_get_own(vm.heap, id, ATOM_CAUSE, false) is .Some(cause) {
-            if (cause.flags & PROP_ACCESSOR) == 0u8 && val_is_obj(cause.val) && (vm_obj_kind(vm, val_as_id(cause.val)) == KIND_ERROR || inspect_proto_has(vm, val_as_id(cause.val), vm.protos.error_proto)) {
-                if js_get(mut vm, cause.val, "stack") is .Some(cs_prop) {
-                    if val_is_str(cs_prop) {
-                        let cstack = str_get_utf8(vm.strs, val_as_id(cs_prop))
-                        let cpos = inspect_str_index_of(cstack, "\n    at", 0)
-                        if cpos >= 0 {
-                            let cframes = inspect_split_lines(cstack[(cpos + 1).to_u64()..cstack.len()].clone())
-                            let (len, offset) = inspect_identical_seq_range(frames.clone(), cframes)
-                            if len > 2 {
-                                let skipped = len - 2
-                                let m = inspect_stylize(mut vm, ctx, "    ... ${skipped} lines matching cause stack trace ...", "undefined") ?? return .None
-                                let nf: Vec<str> = []
-                                for i in 0..(offset + 1) { nf.push(frames[i].clone()) }
-                                nf.push(m)
-                                for i in (offset + 1 + skipped)..frames.len() { nf.push(frames[i].clone()) }
-                                frames = nf
-                            }
-                        }
-                    }
-                } else { let _ = js_catch(mut vm) }
-            }
-        }
-        let _ = ctor; let _ = has_ctor; let _ = tag
-        stack = "${head}\n${inspect_join(frames, "\n")}"
-    }
-    if ctx.indent != 0 {
-        let rep = "\n${inspect_spaces(ctx.indent)}"
-        stack = inspect_str_replace_all(stack, "\n", rep)
-    }
-    .Some((stack, keys))
-}
-
-priv fn inspect_is_stack_overflow(mut vm: Vm, err: Slot) -> bool needs { Js } {
-    if !val_is_obj(err) || vm_obj_kind(vm, val_as_id(err)) != KIND_ERROR { return false }
-    if js_get(mut vm, err, "name") is .Some(n) {
-        if !val_is_str(n) || str_get_utf8(vm.strs, val_as_id(n)) != "RangeError" { return false }
-    } else { let _ = js_catch(mut vm); return false }
-    if js_get(mut vm, err, "message") is .Some(m) {
-        if val_is_str(m) {
-            let s = str_get_utf8(vm.strs, val_as_id(m))
-            return s.contains("call stack") || s.contains("Call stack") || s.contains("Call Stack")
-        }
-    } else { let _ = js_catch(mut vm) }
-    false
-}
-
-/// `node:internal/types` native predicates.
-priv fn inspect_type_check(vm: Vm, op: i64, val: Slot) -> bool {
-    if !val_is_obj(val) { return false }
-    let id = val_as_id(val)
-    if !ops_obj_live(vm, id) { return false }
-    let kind = vm_obj_kind(vm, id)
-    match op {
-        1 => kind == KIND_DATE
-        2 => kind == KIND_ARGUMENTS
-        3 => kind == KIND_BOXED_PRIM && val_is_big(ops_boxed_inner(vm, id))
-        4 => kind == KIND_BOXED_PRIM && val_is_bool(ops_boxed_inner(vm, id))
-        5 => kind == KIND_BOXED_PRIM && val_is_num(ops_boxed_inner(vm, id))
-        6 => kind == KIND_BOXED_PRIM && val_is_str(ops_boxed_inner(vm, id))
-        7 => kind == KIND_BOXED_PRIM && val_is_sym(ops_boxed_inner(vm, id))
-        8 => kind == KIND_BOXED_PRIM
-        9 => kind == KIND_ERROR
-        10 => kind == KIND_REGEXP
-        11 => kind == KIND_CLOSURE && vm.program.protos[vm.heap.closures[vm.heap.objs[id.to_u64()].payload.to_u64()].proto_id.to_u64()].is_async
-        12 => kind == KIND_CLOSURE && vm.program.protos[vm.heap.closures[vm.heap.objs[id.to_u64()].payload.to_u64()].proto_id.to_u64()].is_generator
-        13 => kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR
-        14 => kind == KIND_PROMISE
-        15 => kind == KIND_MAP
-        16 => kind == KIND_SET
-        17 => kind == KIND_ITER && vm.heap.iters[vm.heap.objs[id.to_u64()].payload.to_u64()].kind == ITER_MAP
-        18 => kind == KIND_ITER && vm.heap.iters[vm.heap.objs[id.to_u64()].payload.to_u64()].kind == ITER_SET
-        19 => kind == KIND_WEAKMAP
-        20 => kind == KIND_WEAKSET
-        21 => inspect_is_array_buffer(vm, id)
-        22 => false
-        23 => inspect_is_data_view(vm, id)
-        24 => inspect_is_array_buffer(vm, id)
-        25 => kind == KIND_PROXY
-        26 => inspect_is_module_ns(vm, id)
-        27 => kind == KIND_TYPED_VIEW
-        28 => inspect_is_typed_array(vm, id)
-        29 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_U8
-        30 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_U8C
-        31 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_U16
-        32 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_U32
-        33 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_I8
-        34 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_I16
-        35 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_I32
-        36 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_F16
-        37 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_F32
-        38 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_F64
-        39 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_BIG_I64
-        40 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_BIG_U64
-        41 => false
-        42 => {
-            if str_lookup_intern(vm.strs, "CryptoKey") is .Some(ck_key) {
-                if vm.globals.lookup(ck_key) is .Some(ck) {
-                    if val_is_obj(ck) {
-                        if obj_get_own(vm.heap, val_as_id(ck), ATOM_PROTOTYPE, false) is .Some(pr) {
-                            if val_is_obj(pr.val) { return inspect_has_proto_target(vm, id, val_as_id(pr.val)) }
-                        }
-                    }
-                }
-            }
-            false
-        }
-        _ => false
-    }
-}

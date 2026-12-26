@@ -1,0 +1,449 @@
+/// Error formatting, duplicate stack frame collapsing, and stack color highlighting for `node:internal/inspect`.
+namespace ps
+
+priv fn inspect_is_error_obj(vm: Vm, id: u32) -> bool {
+    vm_obj_kind(vm, id) == KIND_ERROR || inspect_proto_has(vm, id, vm.protos.error_proto)
+}
+
+priv fn inspect_identical_seq_range(a: Vec<str>, b: Vec<str>) -> (u64, u64) {
+    if a.len() < 4 || b.len() < 4 { return (0, 0) }
+    for i in 0..(a.len() - 3) {
+        let pos: i64 = -1
+        for j in 0..b.len() {
+            if b[j] == a[i] { pos = j.to_i64(); break }
+        }
+        if pos >= 0 {
+            let p = pos.to_u64()
+            let rest = b.len() - p
+            if rest > 3 {
+                let len: u64 = 1
+                let max_len = if a.len() - i < rest { a.len() - i } else { rest }
+                while len < max_len && a[i + len] == b[p + len] { len += 1 }
+                if len > 3 { return (len, i) }
+            }
+        }
+    }
+    (0, 0)
+}
+
+priv fn inspect_find_dup_steps(positions: [u64], cur_idx: u64, start_pos: u64) -> (u64, Vec<u64>) {
+    let range = positions[positions.len() - 1] - start_pos
+    let extra: Vec<u64> = []
+    if cur_idx + 1 >= positions.len() { return (range, extra) }
+    let gcd_r: u64 = 0
+    for j in cur_idx..positions.len() {
+        let dist = positions[j] - start_pos
+        while dist != 0 {
+            let rem = gcd_r % dist
+            if gcd_r != 0 {
+                let seen = false
+                for e in extra { if e == gcd_r { seen = true; break } }
+                if !seen { extra.push(gcd_r) }
+            }
+            gcd_r = dist
+            dist = rem
+        }
+        if gcd_r == 1 { break }
+    }
+    let filtered: Vec<u64> = []
+    for e in extra { if e != gcd_r { filtered.push(e) } }
+    (gcd_r, filtered)
+}
+
+priv fn inspect_measure_dup_run(frames: [str], start: u64, init_range: u64, mut extra: Vec<u64>) -> (u64, u64) {
+    let range = init_range
+    let max_range = range
+    let max_dups: u64 = 0
+    let dups: u64 = 0
+    let next_start = start + range
+    while true {
+        let eq: u64 = 0
+        while eq < range && start + eq < frames.len() && next_start + eq < frames.len() {
+            if frames[start + eq] != frames[next_start + eq] { break }
+            eq += 1
+        }
+        if eq != range {
+            if extra.is_empty() { break }
+            if dups != 0 && max_range * max_dups < range * dups {
+                max_range = range
+                max_dups = dups
+            }
+            let last = extra.len() - 1
+            range = extra[last]
+            extra.truncate(last)
+            next_start = start + range
+            dups = 0
+            continue
+        }
+        dups += 1
+        next_start += range
+    }
+    if max_dups != 0 && max_range * max_dups >= range * dups { return (max_range, max_dups) }
+    (range, dups)
+}
+
+/// Returns flat `[offset, length, duplicateRanges, ...]` matching Node's `getDuplicateErrorFrameRanges`.
+priv fn inspect_dup_frame_ranges(frames: [str]) -> Vec<u64> {
+    let result: Vec<u64> = []
+    let line_map: Map<str, Vec<u64>> = std.Map.new<str, Vec<u64>>()
+    for i in 0..frames.len() {
+        let key = frames[i].clone()
+        if line_map.lookup(key.clone()) is .Some(existing) {
+            let updated = existing.clone()
+            updated.push(i)
+            line_map.insert(move key, move updated)
+        } else {
+            line_map.insert(move key, [i])
+        }
+    }
+    let min_dup: u64 = 3
+    if frames.len() <= line_map.len() + min_dup { return result }
+    let i: u64 = 0
+    while i + min_dup < frames.len() {
+        let positions = line_map.lookup(frames[i].clone()) ?? { i += 1; continue }
+        if positions.len() == 1 || positions[positions.len() - 1] == i { i += 1; continue }
+        let cur_idx = positions.len()
+        for p in 0..positions.len() {
+            if positions[p] == i { cur_idx = p + 1; break }
+        }
+        if cur_idx >= positions.len() { i += 1; continue }
+        if positions[positions.len() - 1] - i < min_dup { i += 1; continue }
+        let (init_r, extra) = inspect_find_dup_steps(positions.view_of(), cur_idx, i)
+        let (range, dups) = inspect_measure_dup_run(frames, i, init_r, mut extra)
+        if dups * range >= 3 {
+            result.push(i + range)
+            result.push(range)
+            result.push(dups)
+            i += range * (dups + 1)
+            continue
+        }
+        i += 1
+    }
+    result
+}
+
+priv fn inspect_is_core_frame(line: str) -> bool {
+    // Matches /^ {4}at (?:[^/\\(]+ \(|)node:(.+):\d+:\d+\)?$/
+    let n = line.len()
+    if n < 15 { return false }
+    if line.byte(0) != 32u8 || line.byte(1) != 32u8 || line.byte(2) != 32u8 || line.byte(3) != 32u8 { return false }
+    if line.byte(4) != 97u8 || line.byte(5) != 116u8 || line.byte(6) != 32u8 { return false }
+    let i: u64 = 7
+    let has_paren = false
+    if !line[i..n].starts_with("node:") {
+        while i < n {
+            let b = line.byte(i)
+            if b == 47u8 || b == 92u8 { return false }
+            if b == 40u8 {
+                if i == 7 || line.byte(i - 1) != 32u8 { return false }
+                has_paren = true
+                i += 1
+                break
+            }
+            i += 1
+        }
+        if !has_paren || !line[i..n].starts_with("node:") { return false }
+    }
+    let mod_start = i + 5
+    let end = n
+    if has_paren {
+        if line.byte(end - 1) != 41u8 { return false }
+        end -= 1
+    } else if line.byte(end - 1) == 41u8 {
+        end -= 1
+    }
+    // Parse trailing :col
+    let c2 = end
+    while c2 > mod_start && line.byte(c2 - 1) >= 48u8 && line.byte(c2 - 1) <= 57u8 { c2 -= 1 }
+    if c2 == end || c2 <= mod_start || line.byte(c2 - 1) != 58u8 { return false }
+    let l_end = c2 - 1
+    let c1 = l_end
+    while c1 > mod_start && line.byte(c1 - 1) >= 48u8 && line.byte(c1 - 1) <= 57u8 { c1 -= 1 }
+    if c1 == l_end || c1 <= mod_start || line.byte(c1 - 1) != 58u8 { return false }
+    c1 - 1 > mod_start
+}
+
+priv fn inspect_mark_node_modules(mut vm: Vm, ctx: InspectCtx, line: str) -> Option<str> needs { Js } {
+    let out = ""
+    let last_pos: u64 = 0
+    let search_from: u64 = 0
+    let n = line.len()
+    while true {
+        let found = inspect_str_index_of(line, "node_modules", search_from)
+        if found < 0 { break }
+        let pos = found.to_u64()
+        let before_ok = pos > 0 && (line.byte(pos - 1) == 47u8 || line.byte(pos - 1) == 92u8)
+        let after_ok = pos + 12 < n && (line.byte(pos + 12) == 47u8 || line.byte(pos + 12) == 92u8)
+        if !before_ok || !after_ok {
+            search_from = pos + 1
+            continue
+        }
+        let sep = line.byte(pos - 1)
+        let mod_start = pos + 13
+        out.push(line[last_pos..mod_start])
+        let sep_s = ""
+        sep_s.push_byte(sep)
+        let mod_end_i = inspect_str_index_of(line, sep_s, mod_start)
+        if mod_start < n && line.byte(mod_start) == 64u8 && mod_end_i >= 0 {
+            mod_end_i = inspect_str_index_of(line, sep_s, (mod_end_i + 1).to_u64())
+        }
+        if mod_end_i < 0 { break }
+        let mod_end = mod_end_i.to_u64()
+        let mod_name = line[mod_start..mod_end].clone()
+        let styled = inspect_stylize(mut vm, ctx, mod_name, "module") ?? return .None
+        out.push(styled)
+        last_pos = mod_end
+        search_from = mod_end
+    }
+    if last_pos == 0 { return .Some(line.clone()) }
+    out.push(line[last_pos..n])
+    .Some(out)
+}
+
+priv fn inspect_mark_cwd(mut vm: Vm, ctx: InspectCtx, line: str, cwd: str) -> Option<str> needs { Js } {
+    if cwd.is_empty() { return .Some(line.clone()) }
+    let pos_i = inspect_str_index_of(line, cwd, 0)
+    if pos_i < 0 { return .Some(line.clone()) }
+    let pos = pos_i.to_u64()
+    let cwd_len = cwd.len()
+    if pos >= 7 && line[pos - 7..pos] == "file://" {
+        pos -= 7
+        cwd_len += 7
+    }
+    let start = if pos > 0 && line.byte(pos - 1) == 40u8 { pos - 1 } else { pos }
+    let has_close = start != pos && line.ends_with(")")
+    let end = if has_close { line.len() - 1 } else { line.len() }
+    let cwd_end = pos + cwd_len + 1
+    if cwd_end > end { cwd_end = end }
+    let out = line[0..start].clone()
+    let head = inspect_stylize(mut vm, ctx, line[start..cwd_end].clone(), "undefined") ?? return .None
+    out.push(head)
+    out.push(line[cwd_end..end])
+    if has_close {
+        let tail = inspect_stylize(mut vm, ctx, ")", "undefined") ?? return .None
+        out.push(tail)
+    }
+    .Some(out)
+}
+
+priv fn inspect_is_uri_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        || b == 45u8 || b == 95u8 || b == 46u8 || b == 33u8 || b == 126u8 || b == 42u8
+        || b == 39u8 || b == 40u8 || b == 41u8 || b == 59u8 || b == 47u8 || b == 63u8
+        || b == 58u8 || b == 64u8 || b == 38u8 || b == 61u8 || b == 43u8 || b == 36u8
+        || b == 44u8 || b == 35u8
+}
+
+priv fn inspect_file_url_href(path: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = "file://"
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if inspect_is_uri_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+    out
+}
+
+priv fn inspect_safe_cwd(mut vm: Vm) -> Option<str> needs { Js } {
+    let pk = str_intern(mut vm.strs, "process")
+    let proc = match vm.globals.lookup(pk) {
+        .Some(p) => p
+        .None => {
+            if vm.global_obj == 0xffff_ffffu32 { return .Some("") }
+            if obj_get_own(vm.heap, vm.global_obj, pk, false) is .Some(own) {
+                if (own.flags & PROP_ACCESSOR) == 0u8 { own.val } else { js_get_key(mut vm, val_obj(vm.global_obj), pk, false) ?? { if vm.has_fatal { return .None }; let _ = js_catch(mut vm); return .Some("") } }
+            } else { return .Some("") }
+        }
+    }
+    if !val_is_obj(proc) { return .Some("") }
+    let res = js_call_method(mut vm, proc, "cwd", [])
+    if res is .Some(v) {
+        return .Some(if val_is_str(v) { str_get_utf8(vm.strs, val_as_id(v)) } else { "" })
+    }
+    if vm.has_fatal { return .None }
+    let _ = js_catch(mut vm)
+    .Some("")
+}
+
+priv fn inspect_get_stack_string(mut vm: Vm, mut ctx: InspectCtx, id: u32) -> Option<str> needs { Js } {
+    let st_opt = js_get(mut vm, val_obj(id), "stack")
+    if st_opt is .Some(st) {
+        if val_is_str(st) { return .Some(str_get_utf8(vm.strs, val_as_id(st))) }
+        if ops_truthy(vm, st) {
+            ctx.seen.push(val_obj(id))
+            ctx.indent += 4
+            let res = inspect_format_value(mut vm, mut ctx, st, 0, false)
+            ctx.indent -= 4
+            if !ctx.seen.is_empty() { ctx.seen.truncate(ctx.seen.len() - 1) }
+            let formatted = res ?? return .None
+            let es = bi_core_error_proto_to_string(mut vm, val_obj(id))
+            if vm.has_exception || vm.has_fatal { return .None }
+            let e_str = if val_is_str(es) { str_get_utf8(vm.strs, val_as_id(es)) } else { "Error" }
+            return .Some("${e_str}\n    ${formatted}")
+        }
+    } else if vm.has_fatal {
+        return .None
+    } else {
+        let _ = js_catch(mut vm)
+    }
+    let es = bi_core_error_proto_to_string(mut vm, val_obj(id))
+    if vm.has_exception || vm.has_fatal { return .None }
+    .Some(if val_is_str(es) { str_get_utf8(vm.strs, val_as_id(es)) } else { "Error" })
+}
+
+priv fn inspect_collapse_cause_frames(mut vm: Vm, ctx: InspectCtx, id: u32, frames_in: Vec<str>) -> Option<Vec<str>> needs { Js } {
+    let cause_opt = obj_get_own(vm.heap, id, ATOM_CAUSE, false) ?? return .Some(frames_in.clone())
+    if (cause_opt.flags & PROP_ACCESSOR) != 0u8 || !val_is_obj(cause_opt.val) { return .Some(frames_in.clone()) }
+    if !inspect_is_error_obj(vm, val_as_id(cause_opt.val)) { return .Some(frames_in.clone()) }
+    let cs_opt = js_get(mut vm, cause_opt.val, "stack")
+    if cs_opt is .None {
+        if vm.has_fatal { return .None }
+        let _ = js_catch(mut vm)
+        return .Some(frames_in.clone())
+    }
+    let cs = cs_opt ?? return .Some(frames_in.clone())
+    if !val_is_str(cs) { return .Some(frames_in.clone()) }
+    let cstack = str_get_utf8(vm.strs, val_as_id(cs))
+    let cpos = inspect_str_index_of(cstack, "\n    at", 0)
+    if cpos < 0 { return .Some(frames_in.clone()) }
+    let cframes = inspect_split_lines(cstack[(cpos + 1).to_u64()..cstack.len()].clone())
+    let (len, offset) = inspect_identical_seq_range(frames_in.clone(), cframes)
+    if len <= 2 { return .Some(frames_in.clone()) }
+    let skipped = len - 2
+    let msg = inspect_stylize(mut vm, ctx, "    ... ${skipped} lines matching cause stack trace ...", "undefined") ?? return .None
+    let nf: Vec<str> = []
+    for i in 0..(offset + 1) { nf.push(frames_in[i].clone()) }
+    nf.push(msg)
+    for i in (offset + 1 + skipped)..frames_in.len() { nf.push(frames_in[i].clone()) }
+    .Some(nf)
+}
+
+priv fn inspect_collapse_dup_frames(mut vm: Vm, ctx: InspectCtx, frames_in: Vec<str>) -> Option<Vec<str>> needs { Js } {
+    if frames_in.len() <= 10 { return .Some(frames_in.clone()) }
+    let ranges = inspect_dup_frame_ranges(frames_in.view_of())
+    if ranges.is_empty() { return .Some(frames_in.clone()) }
+    let frames = frames_in.clone()
+    let r = ranges.len()
+    while r >= 3 {
+        r -= 3
+        let offset = ranges[r]
+        let length = ranges[r + 1]
+        let dup_ranges = ranges[r + 2]
+        let tail = if dup_ranges > 1 { "${length} lines ${dup_ranges} times..." } else { "lines ..." }
+        let raw = "    ... collapsed ${length * dup_ranges} duplicate lines matching above ${tail}"
+        let msg = inspect_stylize(mut vm, ctx, raw, "undefined") ?? return .None
+        let nf: Vec<str> = []
+        for i in 0..offset { nf.push(frames[i].clone()) }
+        nf.push(msg)
+        for i in (offset + length * dup_ranges)..frames.len() { nf.push(frames[i].clone()) }
+        frames = nf
+    }
+    .Some(frames)
+}
+
+priv fn inspect_colorize_frames(mut vm: Vm, ctx: InspectCtx, frames: [str]) -> Option<str> needs { Js } {
+    let cwd = inspect_safe_cwd(mut vm) ?? return .None
+    let esm_cwd = ""
+    let out = ""
+    for line_ref in frames {
+        let line = line_ref.clone()
+        out.push_byte(10u8)
+        if inspect_is_core_frame(line) {
+            out.push(inspect_stylize(mut vm, ctx, line, "undefined") ?? return .None)
+        } else {
+            let mline = inspect_mark_node_modules(mut vm, ctx, line) ?? return .None
+            if !cwd.is_empty() {
+                let cline = inspect_mark_cwd(mut vm, ctx, mline, cwd) ?? return .None
+                if cline == mline {
+                    if esm_cwd.is_empty() { esm_cwd = inspect_file_url_href(cwd) }
+                    cline = inspect_mark_cwd(mut vm, ctx, mline, esm_cwd) ?? return .None
+                }
+                mline = cline
+            }
+            out.push(mline)
+        }
+    }
+    .Some(out)
+}
+
+priv fn inspect_filter_error_keys(mut vm: Vm, id: u32, keys_in: [PropKey], stack: str, msg: str, msg_err: bool, name: str, name_err: bool, show_hidden: bool) -> Vec<PropKey> {
+    let keys: Vec<PropKey> = []
+    for pk in keys_in {
+        if !show_hidden {
+            if !pk.is_sym && pk.key == ATOM_STACK { continue }
+            if !pk.is_sym && pk.key == ATOM_MESSAGE && !msg_err && (msg.is_empty() || stack.contains(msg)) { continue }
+            if !pk.is_sym && pk.key == ATOM_NAME && !name_err && stack.contains(name) { continue }
+        }
+        keys.push(pk)
+    }
+    if inspect_has_own(vm, id, ATOM_CAUSE, false) {
+        let has_c = false
+        for pk in keys { if !pk.is_sym && pk.key == ATOM_CAUSE { has_c = true; break } }
+        if !has_c { keys.push(PropKey { key: ATOM_CAUSE, is_sym: false }) }
+    }
+    if obj_get_own(vm.heap, id, ATOM_ERRORS, false) is .Some(ev) {
+        if (ev.flags & PROP_ACCESSOR) == 0u8 && val_is_obj(ev.val) && vm_obj_kind(vm, val_as_id(ev.val)) == KIND_ARRAY {
+            let has_e = false
+            for pk in keys { if !pk.is_sym && pk.key == ATOM_ERRORS { has_e = true; break } }
+            if !has_e { keys.push(PropKey { key: ATOM_ERRORS, is_sym: false }) }
+        }
+    }
+    let _ = msg_err; let _ = name_err
+    keys
+}
+
+priv fn inspect_format_error(mut vm: Vm, mut ctx: InspectCtx, id: u32, keys_in: Vec<PropKey>) -> Option<(str, Vec<PropKey>)> needs { Js } {
+    let stack = inspect_get_stack_string(mut vm, mut ctx, id) ?? return .None
+    let msg_err = false
+    let msg = ""
+    if js_get(mut vm, val_obj(id), "message") is .Some(m) {
+        if val_is_str(m) { msg = str_get_utf8(vm.strs, val_as_id(m)) }
+    } else if vm.has_fatal { return .None } else { let _ = js_catch(mut vm); msg_err = true }
+    let name_err = false
+    let name = "Error"
+    if js_get(mut vm, val_obj(id), "name") is .Some(n) {
+        if val_is_str(n) { name = str_get_utf8(vm.strs, val_as_id(n)) }
+    } else if vm.has_fatal { return .None } else { let _ = js_catch(mut vm); name_err = true }
+    let keys = inspect_filter_error_keys(mut vm, id, keys_in.view_of(), stack, msg, msg_err, name, name_err, ctx.show_hidden)
+    let pos: u64 = 0
+    if !msg.is_empty() {
+        let found = inspect_str_index_of(stack, msg, 0)
+        if found >= 0 { pos = found.to_u64() + msg.len() }
+    }
+    let stack_start = inspect_str_index_of(stack, "\n    at", pos)
+    if stack_start < 0 {
+        stack = "[${stack}]"
+    } else {
+        let ss = stack_start.to_u64()
+        let head = stack[0..ss].clone()
+        let frames = inspect_split_lines(stack[ss + 1..stack.len()].clone())
+        frames = inspect_collapse_cause_frames(mut vm, ctx, id, frames) ?? return .None
+        frames = inspect_collapse_dup_frames(mut vm, ctx, frames) ?? return .None
+        let tail = if ctx.use_colors { inspect_colorize_frames(mut vm, ctx, frames.view_of()) ?? return .None } else { "\n${inspect_join(frames, "\n")}" }
+        stack = "${head}${tail}"
+    }
+    if ctx.indent != 0 {
+        stack = inspect_str_replace_all(stack, "\n", "\n${inspect_spaces(ctx.indent)}")
+    }
+    .Some((stack, keys))
+}
+
+priv fn inspect_is_stack_overflow(mut vm: Vm, err: Slot) -> bool needs { Js } {
+    if !val_is_obj(err) || !inspect_is_error_obj(vm, val_as_id(err)) { return false }
+    if js_get(mut vm, err, "name") is .Some(n) {
+        if !val_is_str(n) || str_get_utf8(vm.strs, val_as_id(n)) != "RangeError" { return false }
+    } else { let _ = js_catch(mut vm); return false }
+    if js_get(mut vm, err, "message") is .Some(m) {
+        if val_is_str(m) {
+            let s = str_get_utf8(vm.strs, val_as_id(m))
+            return s.contains("call stack") || s.contains("Call stack") || s.contains("Call Stack")
+        }
+    } else { let _ = js_catch(mut vm) }
+    false
+}

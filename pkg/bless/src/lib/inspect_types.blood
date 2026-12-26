@@ -1,0 +1,192 @@
+/// Type predicates and built-in checks for `node:internal/inspect` and `node:internal/types`.
+namespace ps
+
+priv fn inspect_is_builtin_object(mut vm: Vm, name: str) -> bool {
+    if name.len() < 2 { return false }
+    let first = name.byte(0)
+    if first < 65u8 || first > 90u8 { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+        if !ok { return false }
+    }
+    let key = str_intern(mut vm.strs, name)
+    vm.globals.lookup(key) is .Some(_)
+}
+
+priv fn inspect_well_known_proto(vm: Vm, proto_id: u32) -> str {
+    let p = vm.protos
+    if proto_id == p.array_proto { return "Array" }
+    if proto_id == p.array_buffer_proto { return "ArrayBuffer" }
+    if proto_id == p.function_proto { return "Function" }
+    if proto_id == p.map_proto { return "Map" }
+    if proto_id == p.set_proto { return "Set" }
+    if proto_id == p.object_proto { return "Object" }
+    if proto_id == p.typed_array_proto { return "TypedArray" }
+    if proto_id == p.regexp_proto { return "RegExp" }
+    if proto_id == p.date_proto { return "Date" }
+    if proto_id == p.data_view_proto { return "DataView" }
+    if proto_id == p.error_proto { return "Error" }
+    if proto_id == p.agg_error_proto { return "AggregateError" }
+    if proto_id == p.range_error_proto { return "RangeError" }
+    if proto_id == p.type_error_proto { return "TypeError" }
+    if proto_id == p.boolean_proto { return "Boolean" }
+    if proto_id == p.number_proto { return "Number" }
+    if proto_id == p.string_proto { return "String" }
+    if proto_id == p.promise_proto { return "Promise" }
+    if proto_id == p.weakmap_proto { return "WeakMap" }
+    if proto_id == p.weakset_proto { return "WeakSet" }
+    ""
+}
+
+priv fn inspect_is_module_ns(vm: Vm, id: u32) -> bool {
+    if !ops_obj_live(vm, id) || vm_obj_kind(vm, id) == KIND_PROXY { return false }
+    if vm.heap.objs[id.to_u64()].proto >= 0i32 { return false }
+    if (vm.heap.objs[id.to_u64()].flags & OBJ_NON_EXTENSIBLE) == 0u8 { return false }
+    if obj_get_own(vm.heap, id, SYM_TO_STRING_TAG, true) is .Some(p) {
+        if (p.flags & PROP_ACCESSOR) == 0u8 && val_is_str(p.val) {
+            return str_get_utf8(vm.strs, val_as_id(p.val)) == "Module"
+        }
+    }
+    false
+}
+
+priv fn inspect_is_boxed(vm: Vm, id: u32) -> bool {
+    ops_obj_live(vm, id) && vm_obj_kind(vm, id) == KIND_BOXED_PRIM
+}
+
+priv fn inspect_is_typed_array(vm: Vm, id: u32) -> bool {
+    if bi_typed_view_of(vm, id) is .Some(v) { return v.elem_kind != ELEM_DATA_VIEW }
+    false
+}
+
+priv fn inspect_is_array_buffer(vm: Vm, id: u32) -> bool {
+    if !ops_obj_live(vm, id) || vm_obj_kind(vm, id) != KIND_STORAGE { return false }
+    let p = vm.heap.objs[id.to_u64()].payload.to_u64()
+    p < vm.heap.storages.len()
+}
+
+priv fn inspect_is_js_url(vm: Vm, id: u32) -> bool {
+    if str_lookup_intern(vm.strs, "URL") is .Some(uk) {
+        if vm.globals.lookup(uk) is .Some(ctor) {
+            if val_is_obj(ctor) {
+                if obj_get_own(vm.heap, val_as_id(ctor), ATOM_PROTOTYPE, false) is .Some(pr) {
+                    if val_is_obj(pr.val) { return inspect_has_proto_target(vm, id, val_as_id(pr.val)) }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn inspect_is_data_view(vm: Vm, id: u32) -> bool {
+    if bi_typed_view_of(vm, id) is .Some(v) { return v.elem_kind == ELEM_DATA_VIEW }
+    false
+}
+
+priv fn inspect_has_builtin_to_string(mut vm: Vm, val: Slot) -> bool {
+    if !val_is_obj(val) { return true }
+    let cur = val_as_id(val)
+    let hops: i32 = 0
+    while vm_obj_kind(vm, cur) == KIND_PROXY && hops < 32 {
+        let at = vm.heap.objs[cur.to_u64()].payload.to_u64()
+        if vm.heap.proxies[at].revoked { return true }
+        let tgt = vm.heap.proxies[at].target
+        if !val_is_obj(tgt) { return true }
+        cur = val_as_id(tgt)
+        hops += 1
+    }
+    let has_ts = if inspect_get_data_prop(vm, cur, ATOM_TO_STRING, false) is .Some(v) { ops_is_callable(vm, v) } else { false }
+    let has_tp = if inspect_get_data_prop(vm, cur, SYM_TO_PRIMITIVE, true) is .Some(v) { ops_is_callable(vm, v) } else { false }
+    if !has_ts {
+        if !has_tp { return true }
+        if inspect_has_own(vm, cur, SYM_TO_PRIMITIVE, true) { return false }
+    } else if inspect_has_own(vm, cur, ATOM_TO_STRING, false) {
+        return false
+    } else if has_tp && inspect_has_own(vm, cur, SYM_TO_PRIMITIVE, true) {
+        return false
+    }
+    let ptr = cur.to_i32()
+    let phops: i32 = 0
+    while ptr >= 0i32 && phops < 128 {
+        let pid = ptr.to_u32()
+        if !ops_obj_live(vm, pid) || vm_obj_kind(vm, pid) == KIND_PROXY { return true }
+        let hit_ts = has_ts && obj_get_own(vm.heap, pid, ATOM_TO_STRING, false) is .Some(_)
+        let hit_tp = has_tp && obj_get_own(vm.heap, pid, SYM_TO_PRIMITIVE, true) is .Some(_)
+        if hit_ts || hit_tp {
+            if obj_get_own(vm.heap, pid, ATOM_CONSTRUCTOR, false) is .Some(p) {
+                if (p.flags & PROP_ACCESSOR) == 0u8 && ops_is_callable(vm, p.val) {
+                    return inspect_is_builtin_object(mut vm, ops_fn_name(vm, p.val))
+                }
+            }
+            return false
+        }
+        ptr = vm.heap.objs[pid.to_u64()].proto
+        phops += 1
+    }
+    true
+}
+
+/// `node:internal/types` native predicates.
+priv fn inspect_type_check(vm: Vm, op: i64, val: Slot) -> bool {
+    if !val_is_obj(val) { return false }
+    let id = val_as_id(val)
+    if !ops_obj_live(vm, id) { return false }
+    let kind = vm_obj_kind(vm, id)
+    match op {
+        1 => kind == KIND_DATE
+        2 => kind == KIND_ARGUMENTS
+        3 => kind == KIND_BOXED_PRIM && val_is_big(ops_boxed_inner(vm, id))
+        4 => kind == KIND_BOXED_PRIM && val_is_bool(ops_boxed_inner(vm, id))
+        5 => kind == KIND_BOXED_PRIM && val_is_num(ops_boxed_inner(vm, id))
+        6 => kind == KIND_BOXED_PRIM && val_is_str(ops_boxed_inner(vm, id))
+        7 => kind == KIND_BOXED_PRIM && val_is_sym(ops_boxed_inner(vm, id))
+        8 => kind == KIND_BOXED_PRIM
+        9 => kind == KIND_ERROR
+        10 => kind == KIND_REGEXP
+        11 => kind == KIND_CLOSURE && vm.program.protos[vm.heap.closures[vm.heap.objs[id.to_u64()].payload.to_u64()].proto_id.to_u64()].is_async
+        12 => kind == KIND_CLOSURE && vm.program.protos[vm.heap.closures[vm.heap.objs[id.to_u64()].payload.to_u64()].proto_id.to_u64()].is_generator
+        13 => kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR
+        14 => kind == KIND_PROMISE
+        15 => kind == KIND_MAP
+        16 => kind == KIND_SET
+        17 => kind == KIND_ITER && vm.heap.iters[vm.heap.objs[id.to_u64()].payload.to_u64()].kind == ITER_MAP
+        18 => kind == KIND_ITER && vm.heap.iters[vm.heap.objs[id.to_u64()].payload.to_u64()].kind == ITER_SET
+        19 => kind == KIND_WEAKMAP
+        20 => kind == KIND_WEAKSET
+        21 => inspect_is_array_buffer(vm, id)
+        22 => false
+        23 => inspect_is_data_view(vm, id)
+        24 => inspect_is_array_buffer(vm, id)
+        25 => kind == KIND_PROXY
+        26 => inspect_is_module_ns(vm, id)
+        27 => kind == KIND_TYPED_VIEW
+        28 => inspect_is_typed_array(vm, id)
+        29 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_U8
+        30 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_U8C
+        31 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_U16
+        32 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_U32
+        33 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_I8
+        34 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_I16
+        35 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_I32
+        36 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_F16
+        37 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_F32
+        38 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_F64
+        39 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_BIG_I64
+        40 => bi_typed_view_of(vm, id) is .Some(v) && v.elem_kind == ELEM_BIG_U64
+        41 => false
+        42 => {
+            if str_lookup_intern(vm.strs, "CryptoKey") is .Some(ck_key) {
+                if vm.globals.lookup(ck_key) is .Some(ck) {
+                    if val_is_obj(ck) {
+                        if obj_get_own(vm.heap, val_as_id(ck), ATOM_PROTOTYPE, false) is .Some(pr) {
+                            if val_is_obj(pr.val) { return inspect_has_proto_target(vm, id, val_as_id(pr.val)) }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
