@@ -124,17 +124,28 @@ priv fn prom_actx_swap(mut vm: Vm, args: Vec<Slot>) -> Slot {
 /// a resolve/reject pair.
 priv fn prom_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if native_id == PROM_NATIVE_CTOR { return prom_ctor_call(mut vm, this_val, args, is_ctor) }
-    if native_id == PROM_NATIVE_THEN { return prom_then_call(mut vm, this_val, args, false) }
-    if native_id == PROM_NATIVE_CATCH { return prom_then_call(mut vm, this_val, args, true) }
-    if native_id == PROM_NATIVE_FINALLY { return prom_finally_call(mut vm, this_val, args) }
+    if native_id == PROM_NATIVE_THEN || native_id == PROM_NATIVE_CATCH || native_id == PROM_NATIVE_FINALLY || (native_id >= PROM_NATIVE_RESOLVE && native_id <= PROM_NATIVE_TRY && !prom_takes_short_way(mut vm, native_id, this_val, args)) {
+        let mark: (u64, u64) = vm_held(vm)
+        vm_hold(mut vm, this_val)
+        for arg in args { vm_hold(mut vm, arg) }
+        let answer: Option<Slot> = if native_id == PROM_NATIVE_THEN {
+            prom_then_call(mut vm, this_val, bi_core_arg(args, 0), bi_core_arg(args, 1))
+        } else if native_id == PROM_NATIVE_CATCH {
+            prom_catch_call(mut vm, this_val, bi_core_arg(args, 0))
+        } else if native_id == PROM_NATIVE_FINALLY {
+            prom_finally_call(mut vm, this_val, bi_core_arg(args, 0))
+        } else { prom_custom_static(mut vm, native_id, lbl_see_through(vm, this_val), args) }
+        vm_release(mut vm, mark)
+        return answer ?? SLOT_UNDEF
+    }
     if native_id == PROM_NATIVE_RESOLVE { return prom_static_resolve(mut vm, this_val, args) }
-    if native_id == PROM_NATIVE_REJECT { return prom_static_reject(mut vm, this_val, args) }
-    if native_id == PROM_NATIVE_ALL { return prom_combinator(mut vm, PROM_COMB_ALL, this_val, args) }
-    if native_id == PROM_NATIVE_ALL_SETTLED { return prom_combinator(mut vm, PROM_COMB_SETTLED, this_val, args) }
-    if native_id == PROM_NATIVE_RACE { return prom_combinator(mut vm, PROM_COMB_RACE, this_val, args) }
-    if native_id == PROM_NATIVE_ANY { return prom_combinator(mut vm, PROM_COMB_ANY, this_val, args) }
-    if native_id == PROM_NATIVE_WITH_RESOLVERS { return prom_with_resolvers(mut vm, this_val) }
-    if native_id == PROM_NATIVE_TRY { return prom_static_try(mut vm, this_val, args) }
+    if native_id == PROM_NATIVE_REJECT { return prom_static_reject(mut vm, args) }
+    if native_id == PROM_NATIVE_ALL { return prom_combinator(mut vm, PROM_COMB_ALL, args) }
+    if native_id == PROM_NATIVE_ALL_SETTLED { return prom_combinator(mut vm, PROM_COMB_SETTLED, args) }
+    if native_id == PROM_NATIVE_RACE { return prom_combinator(mut vm, PROM_COMB_RACE, args) }
+    if native_id == PROM_NATIVE_ANY { return prom_combinator(mut vm, PROM_COMB_ANY, args) }
+    if native_id == PROM_NATIVE_WITH_RESOLVERS { return prom_with_resolvers(mut vm) }
+    if native_id == PROM_NATIVE_TRY { return prom_static_try(mut vm, args) }
     if native_id == PROM_NATIVE_RESOLVER { return prom_resolver_call(mut vm, data, this_val, args) }
     if native_id == PROM_NATIVE_ACTX_GET { return prom_actx_get(vm) }
     if native_id == PROM_NATIVE_ACTX_SWAP { return prom_actx_swap(mut vm, args) }
@@ -150,11 +161,6 @@ priv fn prom_ctor_call(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_ctor: boo
         vm_throw_type(mut vm, "Constructor Promise requires 'new'.")
         return SLOT_UNDEF
     }
-    // A `super()` call stages its derived class in the VM, so the instance of a subclass
-    // is a real promise over the subclass prototype.
-    let sub: Option<u32> = ops_take_new_target_proto(mut vm, vm.protos.promise_proto)
-    if sub is .None { return SLOT_UNDEF }
-    let cproto: u32 = if sub is .Some(id) { id } else { vm.protos.promise_proto }
     let executor: Slot = if args.len() > 0u64 { args[0u64] } else { SLOT_UNDEF }
     if !prom_supported_callback(vm, executor) {
         if prom_refused_callable(vm, executor) {
@@ -162,8 +168,12 @@ priv fn prom_ctor_call(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_ctor: boo
         } else {
             vm_throw_type(mut vm, "new Promise(...) expects an executor function (e.g. new Promise((resolve, reject) => { ... })).")
         }
+        let _ = ops_take_new_target(mut vm)
         return SLOT_UNDEF
     }
+    // A `super()` call stages its derived class in the VM, so the instance of a subclass
+    // is a real promise over the subclass prototype.
+    let cproto: u32 = ops_take_new_target_proto(mut vm, vm.protos.promise_proto) ?? return SLOT_UNDEF
     let pid: u32 = if cproto != vm.protos.promise_proto { prom_new_with_proto(mut vm, cproto) } else { prom_ctor_target(mut vm, this_val) }
     if pid == PROM_BAD { return SLOT_UNDEF }
     let (resolve_fn, reject_fn): (Slot, Slot) = prom_make_resolver_pair(mut vm, pid)
@@ -193,35 +203,29 @@ priv fn prom_ctor_target(mut vm: Vm, this_val: Slot) -> u32 {
 
 // -- prototype methods --------------------------------------------------------------------
 
-/// Promise.prototype.then and Promise.prototype.catch. as_catch ignores the fulfilment handler and
-/// reads the rejection handler from the first argument. A handler the VM cannot call from a native
-/// frame (a host callable or a namespace) is refused with the reference's wrapping hint.
-priv fn prom_then_call(mut vm: Vm, this_val: Slot, args: Vec<Slot>, as_catch: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let method: str = if as_catch { "Promise.prototype.catch" } else { "Promise.prototype.then" }
-    let pid: u32 = prom_receiver(mut vm, this_val, method)
-    if pid == PROM_BAD { return SLOT_UNDEF }
-    let on_f: Slot = SLOT_UNDEF
-    let on_r: Slot = SLOT_UNDEF
-    if as_catch {
-        on_r = if args.len() > 0u64 { args[0u64] } else { SLOT_UNDEF }
-    } else {
-        on_f = if args.len() > 0u64 { args[0u64] } else { SLOT_UNDEF }
-        on_r = if args.len() > 1u64 { args[1u64] } else { SLOT_UNDEF }
-    }
-    let checked_f: Option<Slot> = prom_handler(mut vm, on_f, method)
-    if checked_f is .None { return SLOT_UNDEF }
-    let checked_r: Option<Slot> = prom_handler(mut vm, on_r, method)
-    if checked_r is .None { return SLOT_UNDEF }
-    let f: Slot = if checked_f is .Some(x) { x } else { SLOT_UNDEF }
-    let r: Slot = if checked_r is .Some(x) { x } else { SLOT_UNDEF }
-    // The derived promise chains through the species prototype, or the default when the
-    // receiver names nothing usable.
-    let sp: Option<u32> = ops_species_proto(mut vm, this_val, vm.protos.promise_proto)
-    if sp is .None { return SLOT_UNDEF }
-    let spro: u32 = if sp is .Some(id) { id } else { vm.protos.promise_proto }
-    let child: u32 = prom_new_with_proto(mut vm, spro)
-    if prom_then_attach(mut vm, pid, f, r, child) == PROM_BAD { return SLOT_UNDEF }
-    val_obj(child)
+/// `Promise.prototype.then`. A handler the VM cannot call from a native frame (a host callable or a
+/// namespace) is refused with the reference's wrapping hint.
+priv fn prom_then_call(mut vm: Vm, this_val: Slot, on_value: Slot, on_error: Slot) -> Option<Slot> needs { Js } {
+    let pid: u32 = prom_receiver(mut vm, this_val, "Promise.prototype.then")
+    if pid == PROM_BAD { return .None }
+    let species: Slot = prom_species(mut vm, this_val)?
+    let f: Slot = prom_handler(mut vm, on_value, "Promise.prototype.then")?
+    let r: Slot = prom_handler(mut vm, on_error, "Promise.prototype.then")?
+    if !val_is_undef(species) { return prom_custom_then(mut vm, pid, species, f, r) }
+    let child: u32 = prom_new(mut vm)
+    if prom_then_attach(mut vm, pid, f, r, child) == PROM_BAD { return .None }
+    .Some(val_obj(child))
+}
+
+/// Whether `then` of `value` is the one of the runtime, so that nobody sees whether it is called.
+priv fn prom_has_plain_then(vm: Vm, value: Slot) -> bool {
+    prom_is_direct(vm, value) && prom_has_native(vm, vm.protos.promise_proto, ATOM_THEN, PROM_NATIVE_THEN)
+}
+
+priv fn prom_catch_call(mut vm: Vm, this_val: Slot, on_error: Slot) -> Option<Slot> needs { Js } {
+    let handler: Slot = prom_handler(mut vm, on_error, "Promise.prototype.catch")?
+    if prom_has_plain_then(vm, this_val) { return prom_then_call(mut vm, this_val, SLOT_UNDEF, handler) }
+    prom_custom_catch(mut vm, this_val, handler)
 }
 
 /// A handler slot after the callable check: a non-function passes through (it means "no handler"),
@@ -235,21 +239,15 @@ priv fn prom_handler(mut vm: Vm, handler: Slot, method: str) -> Option<Slot> {
 
 /// Promise.prototype.finally: the cleanup runs for either outcome, and the original outcome is
 /// passed on once the cleanup's own result (thenable or not) has settled.
-priv fn prom_finally_call(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let pid: u32 = prom_receiver(mut vm, this_val, "Promise.prototype.finally")
-    if pid == PROM_BAD { return SLOT_UNDEF }
-    let raw: Slot = if args.len() > 0u64 { args[0u64] } else { SLOT_UNDEF }
-    let checked: Option<Slot> = prom_handler(mut vm, raw, "Promise.prototype.finally")
-    if checked is .None { return SLOT_UNDEF }
-    let cleanup: Slot = if checked is .Some(x) { x } else { SLOT_UNDEF }
+priv fn prom_finally_call(mut vm: Vm, this_val: Slot, given: Slot) -> Option<Slot> needs { Js } {
+    let cleanup: Slot = prom_handler(mut vm, given, "Promise.prototype.finally")?
+    if !prom_has_plain_then(vm, this_val) || !prom_awaits_itself(vm, this_val) { return prom_custom_finally(mut vm, this_val, cleanup) }
+    let pid: u32 = val_as_id(this_val)
     if !ops_is_callable(vm, cleanup) {
         let plain: u32 = prom_then(mut vm, pid, cleanup, cleanup)
-        if plain == PROM_BAD { return SLOT_UNDEF }
-        return val_obj(plain)
+        return if plain == PROM_BAD { .None } else { .Some(val_obj(plain)) }
     }
-    let fsp: Option<u32> = ops_species_proto(mut vm, this_val, vm.protos.promise_proto)
-    if fsp is .None { return SLOT_UNDEF }
-    let child: u32 = prom_new_with_proto(mut vm, if fsp is .Some(id) { id } else { vm.protos.promise_proto })
+    let child: u32 = prom_new(mut vm)
     prom_attach_reaction(mut vm, pid, Reaction {
         kind: REACT_FINALLY,
         on_fulfill: cleanup,
@@ -259,7 +257,7 @@ priv fn prom_finally_call(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
         aux_idx: 0u32,
         ctx: vm.async_ctx,
     })
-    val_obj(child)
+    .Some(val_obj(child))
 }
 
 /// The promise a prototype method was called on, or a TypeError when the receiver is not one.
@@ -273,50 +271,42 @@ priv fn prom_receiver(mut vm: Vm, this_val: Slot, method: str) -> u32 {
 
 // -- statics ------------------------------------------------------------------------------
 
+/// Whether nobody can tell the statics below from those of promise_custom.blood.
+priv fn prom_takes_short_way(mut vm: Vm, id: u32, this_val: Slot, args: Vec<Slot>) -> bool {
+    if !prom_is_native(vm, lbl_see_through(vm, this_val), PROM_NATIVE_CTOR) { return false }
+    if id != PROM_NATIVE_ALL && id != PROM_NATIVE_ALL_SETTLED && id != PROM_NATIVE_RACE && id != PROM_NATIVE_ANY { return true }
+    prom_is_untouched(mut vm, lbl_see_through(vm, this_val)) && prom_is_plain_list(vm, bi_core_arg(args, 0))
+}
+
 /// Promise.resolve(value): a promise whose constructor is already `this` is returned as it is,
-/// anything else is adopted by a new promise over the species prototype.
-priv fn prom_static_resolve(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let value: Slot = if args.len() > 0u64 { args[0u64] } else { SLOT_UNDEF }
+/// anything else is adopted by a new promise.
+priv fn prom_static_resolve(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let value: Slot = bi_core_arg(args, 0)
     if prom_is_promise(vm, value) {
-        let rmark: (u64, u64) = vm_held(vm)
+        let mark: (u64, u64) = vm_held(vm)
         vm_hold(mut vm, value)
-        let c_opt: Option<Slot> = ops_get_prop(mut vm, value, ATOM_CONSTRUCTOR, false)
-        if c_opt is .None {
-            vm_release(mut vm, rmark)
-            return SLOT_UNDEF
-        }
-        let cv: Slot = if c_opt is .Some(x) { x } else { SLOT_UNDEF }
-        let ci: Slot = lbl_see_through(vm, cv)
-        let ti: Slot = lbl_see_through(vm, this_val)
-        vm_release(mut vm, rmark)
-        if ci.raw == ti.raw { return value }
+        let ctor: Option<Slot> = ops_get_prop(mut vm, value, ATOM_CONSTRUCTOR, false)
+        vm_release(mut vm, mark)
+        if lbl_see_through(vm, ctor ?? return SLOT_UNDEF).raw == lbl_see_through(vm, this_val).raw { return value }
     }
-    let rsp: Option<u32> = ops_proto_of_ctor(mut vm, this_val, vm.protos.promise_proto)
-    if rsp is .None { return SLOT_UNDEF }
-    let pid: u32 = prom_new_with_proto(mut vm, if rsp is .Some(id) { id } else { vm.protos.promise_proto })
+    let pid: u32 = prom_new(mut vm)
     prom_resolve(mut vm, pid, value)
     val_obj(pid)
 }
 
 /// Promise.reject(reason): a new promise already rejected, with no adoption of the reason.
-priv fn prom_static_reject(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let reason: Slot = if args.len() > 0u64 { args[0u64] } else { SLOT_UNDEF }
-    let jsp: Option<u32> = ops_proto_of_ctor(mut vm, this_val, vm.protos.promise_proto)
-    if jsp is .None { return SLOT_UNDEF }
-    let pid: u32 = prom_new_with_proto(mut vm, if jsp is .Some(id) { id } else { vm.protos.promise_proto })
-    prom_reject(mut vm, pid, reason)
+priv fn prom_static_reject(mut vm: Vm, args: Vec<Slot>) -> Slot {
+    let pid: u32 = prom_new(mut vm)
+    prom_reject(mut vm, pid, bi_core_arg(args, 0))
     val_obj(pid)
 }
 
-/// Promise.all, allSettled, race and any. Each element becomes a promise whose settlement feeds
-/// combinator aux; an empty input settles at once (except race, which stays pending).
-priv fn prom_combinator(mut vm: Vm, kind: u8, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let iterable: Slot = if args.len() > 0u64 { args[0u64] } else { SLOT_UNDEF }
-    let csp: Option<u32> = ops_proto_of_ctor(mut vm, this_val, vm.protos.promise_proto)
-    if csp is .None { return SLOT_UNDEF }
-    let out: u32 = prom_new_with_proto(mut vm, if csp is .Some(id) { id } else { vm.protos.promise_proto })
+/// Promise.all, allSettled, race and any over a plain list. Each element becomes a promise whose
+/// settlement feeds combinator aux; an empty input settles at once (except race, which stays pending).
+priv fn prom_combinator(mut vm: Vm, kind: u8, args: Vec<Slot>) -> Slot needs { Js } {
+    let out: u32 = prom_new(mut vm)
     let aux: u32 = heap_alloc_combinator(mut vm.heap, prom_comb_kind(kind), out)
-    if !prom_collect_elements(mut vm, kind, aux, iterable, out) { return val_obj(out) }
+    if !prom_collect_dense(mut vm, kind, aux, val_as_id(args[0]), out) { return val_obj(out) }
     if vm.heap.combinators[aux.to_u64()].remaining == 0u32 {
         prom_comb_empty(mut vm, kind, aux, out)
     }
@@ -346,159 +336,9 @@ priv fn prom_comb_empty(mut vm: Vm, kind: u8, aux: u32, out: u32) needs { ps.Hos
         prom_reject(mut vm, out, agg)
         return
     }
-    if kind == PROM_COMB_RACE {
-        let err: Slot = prom_type_error(mut vm, "Promise.race([]) would never settle; provide at least one promise or value.")
-        prom_reject(mut vm, out, err)
-        return
-    }
+    if kind == PROM_COMB_RACE { return }
     let arr: Slot = prom_results_array(mut vm, aux)
     prom_resolve(mut vm, out, arr)
-}
-
-/// The name Promise.<name> uses when its input is not a synchronous iterable.
-priv fn prom_comb_name(kind: u8) -> str {
-    if kind == PROM_COMB_SETTLED { return "allSettled" }
-    if kind == PROM_COMB_ANY { return "any" }
-    if kind == PROM_COMB_RACE { return "race" }
-    "all"
-}
-
-/// The combinator input's @@iterator method, looked up exactly once (a getter is observable, so the
-/// caller must not consult it again). `.None` covers a nullish input, an input without one and a
-/// getter that threw, which the caller tells apart through `vm.has_exception`.
-priv fn prom_iterable_method(mut vm: Vm, iterable: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if val_is_nullish(iterable) { return .None }
-    if val_is_obj(iterable) {
-        let k: u8 = ops_obj_kind(vm, val_as_id(iterable))
-        if k == KIND_PROMISE || k == KIND_NAMESPACE { return .None }
-    }
-    ops_get_prop(mut vm, iterable, SYM_ITERATOR, true)
-}
-
-/// Whether the combinator can walk `iterable` in place: a dense array whose @@iterator is still the
-/// built-in one. Anything else (an overridden `Symbol.iterator`, a subclass with holes, a generator,
-/// a Map, a Set) keeps the general iterator path.
-priv fn prom_dense_array_input(vm: Vm, iterable: Slot, method: Slot) -> bool {
-    if !val_is_obj(iterable) { return false }
-    let id: u32 = val_as_id(iterable)
-    if id.to_u64() >= vm.heap.objs.len() { return false }
-    if !vm.heap.objs[id.to_u64()].alive { return false }
-    if vm.heap.objs[id.to_u64()].kind != KIND_ARRAY { return false }
-    if ops_arr_sparse(vm, id) { return false }
-    prom_builtin_native(vm, method) && iter_next_intact(vm, vm.protos.array_iter_proto.to_i32())
-}
-
-/// Whether a slot holds a live built-in (native) function: the test for "the array's @@iterator is
-/// still the engine's own", which is what makes walking the element list in place unobservable.
-priv fn prom_builtin_native(vm: Vm, s: Slot) -> bool {
-    if !val_is_obj(s) { return false }
-    let id: u32 = val_as_id(s)
-    if id.to_u64() >= vm.heap.objs.len() { return false }
-    if !vm.heap.objs[id.to_u64()].alive { return false }
-    vm.heap.objs[id.to_u64()].kind == KIND_NATIVE
-}
-
-/// Iterates iterable, resolving each element and attaching its combinator reaction. A failure while
-/// iterating closes the iterator and rejects the result.
-priv fn prom_collect_elements(mut vm: Vm, kind: u8, aux: u32, iterable: Slot, out: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let found: Option<Slot> = prom_iterable_method(mut vm, iterable)
-    if found is .None {
-        // A throwing Symbol.iterator getter rejects with its own error, exactly as iteration does.
-        if vm.has_exception {
-            let err: Slot = vm.exception
-            vm.has_exception = false
-            prom_reject(mut vm, out, err)
-            return false
-        }
-        prom_reject_not_iterable(mut vm, kind, iterable, out)
-        return false
-    }
-    let method: Slot = if found is .Some(m) { m } else { SLOT_UNDEF }
-    if val_is_nullish(method) {
-        prom_reject_not_iterable(mut vm, kind, iterable, out)
-        return false
-    }
-    // The common Promise.all([...]) shape: no cursor object and no per-element dispatch.
-    if prom_dense_array_input(vm, iterable, method) {
-        return prom_collect_dense(mut vm, kind, aux, val_as_id(iterable), out)
-    }
-    let opened: Option<Slot> = iter_get(mut vm, iterable)
-    let it: Slot = SLOT_UNDEF
-    let have: bool = false
-    if opened is .Some(found) { it = found; have = true }
-    if !have {
-        let err: Slot = vm.exception
-        vm.has_exception = false
-        prom_reject(mut vm, out, err)
-        return false
-    }
-    let more: bool = true
-    let index: u32 = 0u32
-    let ok: bool = true
-    let tick: u64 = 0u64
-    while more {
-        // Elements cost fuel in batches of 64, so an infinite iterator (`Promise.all(gen())`) still
-        // stops on max_steps, timeout_ms or slice_ms without a clock read per element.
-        if tick == 0u64 && !vm_check_limits(mut vm, 64u64) {
-            iter_close(mut vm, it)
-            ok = false
-            more = false
-        } else {
-            tick = if tick == 63u64 { 0u64 } else { tick + 1u64 }
-            let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
-            let item: Slot = SLOT_UNDEF
-            let finished: bool = true
-            let got: bool = false
-            if stepped is .Some(pair) { item = pair.0; finished = pair.1; got = true }
-            if !got {
-                let err: Slot = vm.exception
-                vm.has_exception = false
-                prom_reject(mut vm, out, err)
-                ok = false
-                more = false
-            } else if finished {
-                more = false
-            } else {
-                let _ = gc_meter_charge(mut vm.meter, PROM_ELEM_BYTES)
-                let at: u64 = aux.to_u64()
-                let seen: u32 = vm.heap.combinators[at].remaining
-                if (seen & 255u32) == 0u32 && !prom_heap_room(mut vm) {
-                    iter_close(mut vm, it)
-                    ok = false
-                    more = false
-                } else {
-                    let element: u32 = prom_element(mut vm, item)
-                    if element == PROM_BAD {
-                        if vm.has_exception {
-                            let err: Slot = vm.exception
-                            vm.has_exception = false
-                            iter_close(mut vm, it)
-                            prom_reject(mut vm, out, err)
-                        } else {
-                            iter_close(mut vm, it)
-                        }
-                        ok = false
-                        more = false
-                    } else {
-                        vm.heap.combinators[at].results.push(SLOT_UNDEF)
-                        let now_seen: u32 = vm.heap.combinators[at].remaining
-                        vm.heap.combinators[at].remaining = now_seen + 1u32
-                        prom_attach_reaction(mut vm, element, Reaction {
-                            kind: prom_comb_reaction(kind),
-                            on_fulfill: SLOT_UNDEF,
-                            on_reject: SLOT_UNDEF,
-                            child_promise: -1i32,
-                            aux_id: aux,
-                            aux_idx: index,
-                            ctx: vm.async_ctx,
-                        })
-                        index += 1u32
-                    }
-                }
-            }
-        }
-    }
-    ok
 }
 
 /// Re-measures the heap while a combinator builds its element list. Every element already paid its
@@ -601,14 +441,6 @@ priv fn prom_collect_dense(mut vm: Vm, kind: u8, aux: u32, id: u32, out: u32) ->
     ok
 }
 
-/// Rejects a combinator whose input is not a synchronous iterable, with the operator's own wording.
-priv fn prom_reject_not_iterable(mut vm: Vm, kind: u8, iterable: Slot, out: u32) {
-    let op_name: str = prom_comb_name(kind)
-    let described: str = ops_describe(vm, iterable)
-    let refused: Slot = prom_type_error(mut vm, "Promise.${op_name} expects a synchronous iterable, received ${described}.")
-    prom_reject(mut vm, out, refused)
-}
-
 /// Promise.resolve(item) as the combinators need it: the promise itself, or a fresh one adopting a
 /// thenable element.
 priv fn prom_element(mut vm: Vm, item: Slot) -> u32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
@@ -642,10 +474,8 @@ priv fn prom_object(mut vm: Vm) -> u32 {
 }
 
 /// Promise.withResolvers(): an object with promise, resolve and reject, all enumerable.
-priv fn prom_with_resolvers(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let wsp: Option<u32> = ops_proto_of_ctor(mut vm, this_val, vm.protos.promise_proto)
-    if wsp is .None { return SLOT_UNDEF }
-    let pid: u32 = prom_new_with_proto(mut vm, if wsp is .Some(id) { id } else { vm.protos.promise_proto })
+priv fn prom_with_resolvers(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let pid: u32 = prom_new(mut vm)
     let (resolve_fn, reject_fn): (Slot, Slot) = prom_make_resolver_pair(mut vm, pid)
     let oid: u32 = prom_object(mut vm)
     let promise_key: u32 = str_intern(mut vm.strs, "promise")
@@ -659,11 +489,9 @@ priv fn prom_with_resolvers(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host,
 
 /// Promise.try(callback, ...args): a new promise settled with what the callback returns, or with the
 /// error it throws. A non-callable callback rejects the returned promise.
-priv fn prom_static_try(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn prom_static_try(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let callback: Slot = if args.len() > 0u64 { args[0u64] } else { SLOT_UNDEF }
-    let tsp: Option<u32> = ops_proto_of_ctor(mut vm, this_val, vm.protos.promise_proto)
-    if tsp is .None { return SLOT_UNDEF }
-    let pid: u32 = prom_new_with_proto(mut vm, if tsp is .Some(id) { id } else { vm.protos.promise_proto })
+    let pid: u32 = prom_new(mut vm)
     if !prom_supported_callback(vm, callback) {
         let described: str = ops_describe(vm, callback)
         let err: Slot = prom_type_error(mut vm, "Promise.try expects a function, received ${described}.")
@@ -755,6 +583,9 @@ priv fn prom_make_resolver_pair(mut vm: Vm, pid: u32) -> (Slot, Slot) {
     let bound_args: Vec<Slot> = []
     bound_args.push(reject_tag)
     let reject_fn: u32 = heap_alloc_bound(mut vm.heap, function_proto, val_obj(resolve_fn), reject_tag, bound_args)
+    let unnamed: u32 = str_intern(mut vm.strs, "")
+    vm_native_props(mut vm, resolve_fn, unnamed, 1u8)
+    vm_native_props(mut vm, reject_fn, unnamed, 1u8)
     (val_obj(resolve_fn), val_obj(reject_fn))
 }
 
@@ -957,7 +788,7 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
         prom_reject(mut vm, pid, cycle)
         return
     }
-    if prom_is_direct(vm, val) {
+    if prom_has_plain_then(vm, val) && prom_awaits_itself(vm, val) {
         prom_attach_reaction(mut vm, val_as_id(val), Reaction {
             kind: REACT_RESOLVE,
             on_fulfill: SLOT_UNDEF,
@@ -1554,6 +1385,16 @@ priv fn prom_run_finally(mut vm: Vm, child: i32, on_f: Slot, on_r: Slot, phase: 
         prom_forward(mut vm, child, true, err)
         return
     }
+    if prom_awaits_itself(vm, returned) && !prom_has_plain_then(vm, returned) {
+        // The cleanup's promise has a `then` of its own, which is asked.
+        let mark: (u64, u64) = vm_held(vm)
+        let after: Slot = js_closure(mut vm, "", cap_data(if is_reject { CAP_THROW } else { CAP_VALUE }, 0), [value], 0u8)
+        vm_hold(mut vm, after)
+        let next: Option<Slot> = js_call_method(mut vm, returned, "then", [after])
+        if next is .Some(answer) { prom_resolve(mut vm, child.to_u32(), answer) } else if js_catch(mut vm) is .Some(error) { prom_forward(mut vm, child, true, error) }
+        vm_release(mut vm, mark)
+        return
+    }
     let q: u32 = if prom_awaits_itself(vm, returned) {
         val_as_id(returned)
     } else {
@@ -1701,6 +1542,10 @@ priv fn prom_results_array(mut vm: Vm, aux: u32) -> Slot {
 /// The AggregateError a settled Promise.any rejects with: message plus the array of reasons.
 priv fn prom_aggregate_error(mut vm: Vm, aux: u32) -> Slot {
     let errors: Slot = prom_results_array(mut vm, aux)
+    prom_aggregate_of(mut vm, errors)
+}
+
+priv fn prom_aggregate_of(mut vm: Vm, errors: Slot) -> Slot {
     let name_id: u32 = str_intern(mut vm.strs, "AggregateError")
     let msg: u32 = str_intern(mut vm.strs, "All promises were rejected")
     let proto: i32 = vm.protos.agg_error_proto.to_i32()

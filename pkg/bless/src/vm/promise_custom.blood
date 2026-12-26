@@ -1,0 +1,246 @@
+/// The promises of programs that change something about them: a subclass, a `then` or a `resolve` of their own, or
+/// another constructor as `this`. Every step then goes through functions that the program can see, as ECMAScript lists
+/// them. Plain promises take the short ways of promise.blood, which come to the same.
+namespace ps
+
+priv const CAP_EXECUTOR: i64 = 0
+priv const CAP_THEN: i64 = 1
+priv const CAP_CATCH: i64 = 2
+priv const CAP_ELEMENT: i64 = 3
+priv const CAP_THEN_FINALLY: i64 = 4
+priv const CAP_CATCH_FINALLY: i64 = 5
+priv const CAP_VALUE: i64 = 6
+priv const CAP_THROW: i64 = 7
+
+/// What an element function of a combinator does with what it is given.
+priv const ELEMENT_VALUE: i64 = 0
+priv const ELEMENT_FULFILLED: i64 = 1
+priv const ELEMENT_REJECTED: i64 = 2
+priv const ELEMENT_ERROR: i64 = 3
+
+/// A promise that some constructor made, with the functions that settle it.
+priv struct Capability { promise: Slot, resolve: Slot, reject: Slot }
+
+priv fn cap_data(op: i64, detail: i64) -> i64 { lib_data(LIB_PROMISES, op, detail) }
+
+/// Whether `value` is the native function `id` of promise.blood.
+priv fn prom_is_native(vm: Vm, value: Slot, id: u32) -> bool {
+    if !val_is_obj(value) || !vm.heap.objs[val_as_id(value)].alive || vm.heap.objs[val_as_id(value)].kind != KIND_NATIVE { return false }
+    vm.heap.natives[vm.heap.objs[val_as_id(value)].payload.to_u64()].native_id == id
+}
+
+priv fn prom_has_native(vm: Vm, on: u32, key: u32, id: u32) -> bool {
+    obj_get_own(vm.heap, on, key, false) is .Some(p) && (p.flags & PROP_ACCESSOR) == 0u8 && prom_is_native(vm, p.val, id)
+}
+
+/// Whether nobody has touched what `Promise.all` and the others call on `ctor` and on every promise.
+priv fn prom_is_untouched(mut vm: Vm, ctor: Slot) -> bool {
+    if !prom_is_native(vm, ctor, PROM_NATIVE_CTOR) || !prom_has_native(vm, vm.protos.promise_proto, ATOM_THEN, PROM_NATIVE_THEN) { return false }
+    let resolve = js_key(mut vm, "resolve")
+    prom_has_native(vm, val_as_id(ctor), resolve, PROM_NATIVE_RESOLVE)
+}
+
+/// Whether a list can be walked in place: nobody can see it, and no promise in it has a `then` or a class of its own.
+priv fn prom_is_plain_list(vm: Vm, value: Slot) -> bool {
+    if !val_is_obj(value) || vm.heap.objs[val_as_id(value)].kind != KIND_ARRAY || ops_arr_sparse(vm, val_as_id(value)) || !iter_array_iter_intact(vm, value) { return false }
+    for item in vm.heap.arrays[vm.heap.objs[val_as_id(value)].payload.to_u64()] {
+        if prom_is_promise(vm, item) && !(prom_is_direct(vm, item) && prom_awaits_itself(vm, item)) { return false }
+    }
+    true
+}
+
+/// The constructor for what comes after `value`; undefined means the usual one.
+priv fn prom_species(mut vm: Vm, value: Slot) -> Option<Slot> needs { Js } {
+    let ctor = lbl_see_through(vm, js_get_key(mut vm, value, ATOM_CONSTRUCTOR, false)?)
+    if val_is_undef(ctor) { return .Some(SLOT_UNDEF) }
+    if !val_is_obj(ctor) { vm_throw_type(mut vm, "The .constructor property is not an object"); return .None }
+    let species = lbl_see_through(vm, js_get_key(mut vm, ctor, SYM_SPECIES, true)?)
+    if val_is_nullish(species) || prom_is_native(vm, species, PROM_NATIVE_CTOR) { return .Some(SLOT_UNDEF) }
+    if !ops_is_constructor(vm, species) { vm_throw_type(mut vm, "object.constructor[Symbol.species] is not a constructor"); return .None }
+    .Some(species)
+}
+
+priv fn cap_new(mut vm: Vm, ctor: Slot) -> Option<Capability> needs { Js } {
+    if prom_is_native(vm, ctor, PROM_NATIVE_CTOR) {
+        let promise = prom_new(mut vm)
+        vm_hold(mut vm, val_obj(promise))
+        let (resolve, reject) = prom_make_resolver_pair(mut vm, promise)
+        vm_hold(mut vm, resolve)
+        vm_hold(mut vm, reject)
+        return .Some(Capability { promise: val_obj(promise), resolve, reject })
+    }
+    if !ops_is_constructor(vm, ctor) { vm_throw_type(mut vm, "${ops_describe(vm, ctor)} is not a constructor"); return .None }
+    let given = js_array(mut vm, [SLOT_UNDEF, SLOT_UNDEF])
+    vm_hold(mut vm, given)
+    let executor = js_closure(mut vm, "", cap_data(CAP_EXECUTOR, 0), [given], 2u8)
+    vm_hold(mut vm, executor)
+    let promise = vm_construct(mut vm, ctor, [executor])?
+    if vm.has_exception || vm.has_fatal { return .None }
+    vm_hold(mut vm, promise)
+    let (resolve, reject) = (array_item(vm, given, 0), array_item(vm, given, 1))
+    if !js_is_function(vm, resolve) || !js_is_function(vm, reject) { vm_throw_type(mut vm, "Promise resolve or reject function is not callable"); return .None }
+    .Some(Capability { promise, resolve, reject })
+}
+
+/// Puts an error that was thrown into the promise.
+priv fn cap_refuse(mut vm: Vm, cap: Capability) -> Option<Slot> needs { Js } {
+    let error = js_catch(mut vm)?
+    let _ = js_call(mut vm, cap.reject, SLOT_UNDEF, [error])?
+    .Some(cap.promise)
+}
+
+/// `PromiseResolve(C, x)`: a promise that C made is itself.
+priv fn cap_promise_of(mut vm: Vm, ctor: Slot, value: Slot) -> Option<Slot> needs { Js } {
+    if prom_is_promise(vm, value) && lbl_see_through(vm, js_get_key(mut vm, value, ATOM_CONSTRUCTOR, false)?) == ctor { return .Some(value) }
+    let cap = cap_new(mut vm, ctor)?
+    let _ = js_call(mut vm, cap.resolve, SLOT_UNDEF, [value])?
+    .Some(cap.promise)
+}
+
+/// The functions of `Promise` with something else as `this`, or with a changed `Promise`.
+priv fn prom_custom_static(mut vm: Vm, id: u32, ctor: Slot, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    if !val_is_obj(ctor) { vm_throw_type(mut vm, "PromiseResolve called on non-object"); return .None }
+    let first = bi_core_arg(args, 0)
+    if id == PROM_NATIVE_RESOLVE { return cap_promise_of(mut vm, ctor, first) }
+    let cap = cap_new(mut vm, ctor)?
+    if id == PROM_NATIVE_REJECT {
+        let _ = js_call(mut vm, cap.reject, SLOT_UNDEF, [first])?
+        return .Some(cap.promise)
+    }
+    if id == PROM_NATIVE_WITH_RESOLVERS {
+        let made = js_object(mut vm)
+        for (name, value) in [("promise", cap.promise), ("resolve", cap.resolve), ("reject", cap.reject)] { lib_put(mut vm, made, name, value) }
+        return .Some(val_obj(made))
+    }
+    if id == PROM_NATIVE_TRY {
+        let .Some(answer) = js_call(mut vm, first, SLOT_UNDEF, js_rest(args, 1)) else { return cap_refuse(mut vm, cap) }
+        let _ = js_call(mut vm, cap.resolve, SLOT_UNDEF, [answer])?
+        return .Some(cap.promise)
+    }
+    if prom_gather(mut vm, id, ctor, first, cap) is .None { return cap_refuse(mut vm, cap) }
+    .Some(cap.promise)
+}
+
+/// `Promise.all`, `allSettled`, `any` and `race`. `state` is what the functions of the elements share: the list of
+/// values, how many are open, and what to call in the end.
+priv fn prom_gather(mut vm: Vm, id: u32, ctor: Slot, given: Slot, cap: Capability) -> Option<()> needs { Js } {
+    let resolve = js_get(mut vm, ctor, "resolve")?
+    if !js_is_function(vm, resolve) { vm_throw_type(mut vm, "Promise resolve or reject function is not callable"); return .None }
+    let iterator = iter_get(mut vm, given)?
+    vm_hold(mut vm, iterator)
+    let values = js_array(mut vm, [])
+    let state = js_array(mut vm, [values, val_int(1), if id == PROM_NATIVE_ANY { cap.reject } else { cap.resolve }])
+    vm_hold(mut vm, state)
+    let count = 0u64
+    let mark = vm_held(vm)
+    while true {
+        vm_release(mut vm, mark)
+        // An iterator without an end has to stop at the limits of the program.
+        if count % 64 == 0 && (!vm_check_limits(mut vm, 64u64) || !prom_heap_room(mut vm)) { iter_close(mut vm, iterator); return .None }
+        let (item, is_done) = iter_next(mut vm, iterator, SLOT_UNDEF)?
+        if is_done { break }
+        vm_hold(mut vm, item)
+        let _ = gc_meter_charge(mut vm.meter, PROM_ELEM_BYTES)
+        if prom_gather_one(mut vm, id, ctor, resolve, item, count, state, cap) is .None { iter_close(mut vm, iterator); return .None }
+        count += 1
+    }
+    if id == PROM_NATIVE_RACE { return .Some(()) }
+    prom_one_less(mut vm, state, id == PROM_NATIVE_ANY)
+}
+
+priv fn prom_gather_one(mut vm: Vm, id: u32, ctor: Slot, resolve: Slot, item: Slot, at: u64, state: Slot, cap: Capability) -> Option<()> needs { Js } {
+    if id != PROM_NATIVE_RACE { vm.heap.arrays[vm.heap.objs[val_as_id(array_item(vm, state, 0))].payload.to_u64()].push(SLOT_UNDEF) }
+    let promise = js_call(mut vm, resolve, ctor, [item])?
+    let (then, or_else) = (cap.resolve, cap.reject)
+    if id != PROM_NATIVE_RACE {
+        let used = js_array(mut vm, [SLOT_FALSE])
+        vm_hold(mut vm, used)
+        let place = val_num(at.to_f64())
+        if id == PROM_NATIVE_ANY { or_else = js_closure(mut vm, "", cap_data(CAP_ELEMENT, ELEMENT_ERROR), [state, used, place], 1u8); vm_hold(mut vm, or_else) } else {
+            then = js_closure(mut vm, "", cap_data(CAP_ELEMENT, if id == PROM_NATIVE_ALL { ELEMENT_VALUE } else { ELEMENT_FULFILLED }), [state, used, place], 1u8)
+            vm_hold(mut vm, then)
+            if id == PROM_NATIVE_ALL_SETTLED { or_else = js_closure(mut vm, "", cap_data(CAP_ELEMENT, ELEMENT_REJECTED), [state, used, place], 1u8); vm_hold(mut vm, or_else) }
+        }
+        array_put(mut vm, state, 1, val_num(val_as_num(array_item(vm, state, 1)) + 1.0))
+    }
+    let _ = js_call_method(mut vm, promise, "then", [then, or_else])?
+    .Some(())
+}
+
+/// Tells the end if nothing is open any more.
+priv fn prom_one_less(mut vm: Vm, state: Slot, is_error: bool) -> Option<()> needs { Js } {
+    let left = val_as_num(array_item(vm, state, 1)) - 1.0
+    array_put(mut vm, state, 1, val_num(left))
+    if left > 0.0 { return .Some(()) }
+    let values = array_item(vm, state, 0)
+    let _ = js_call(mut vm, array_item(vm, state, 2), SLOT_UNDEF, [if is_error { prom_aggregate_of(mut vm, values) } else { values }])?
+    .Some(())
+}
+
+priv fn prom_element_settled(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Option<()> needs { Js } {
+    let (state, used, at, value) = (args[0], args[1], val_as_num(args[2]).to_u64(), bi_core_arg(args, 3))
+    if array_item(vm, used, 0) == SLOT_TRUE { return .Some(()) }
+    array_put(mut vm, used, 0, SLOT_TRUE)
+    let kept = if detail == ELEMENT_FULFILLED || detail == ELEMENT_REJECTED { prom_settled_record(mut vm, detail == ELEMENT_REJECTED, value) } else { value }
+    array_put(mut vm, array_item(vm, state, 0), at, kept)
+    prom_one_less(mut vm, state, detail == ELEMENT_ERROR)
+}
+
+// ---------------------------------------------------------------------------
+// The methods
+// ---------------------------------------------------------------------------
+
+/// `then` of a promise whose class makes what comes after it.
+priv fn prom_custom_then(mut vm: Vm, promise: u32, species: Slot, on_value: Slot, on_error: Slot) -> Option<Slot> needs { Js } {
+    let cap = cap_new(mut vm, species)?
+    let then = js_closure(mut vm, "", cap_data(CAP_THEN, 0), [on_value, cap.resolve, cap.reject], 1u8)
+    vm_hold(mut vm, then)
+    let or_else = js_closure(mut vm, "", cap_data(CAP_CATCH, 0), [on_error, cap.resolve, cap.reject], 1u8)
+    vm_hold(mut vm, or_else)
+    let unseen = prom_then(mut vm, promise, then, or_else)
+    vm.heap.promises[prom_payload(vm, unseen)].handled = true
+    .Some(cap.promise)
+}
+
+/// `catch` and `finally` of something with a `then` of its own, or of a promise of another class.
+priv fn prom_custom_catch(mut vm: Vm, this_val: Slot, handler: Slot) -> Option<Slot> needs { Js } {
+    if val_is_nullish(this_val) { vm_throw_type(mut vm, "Promise.prototype.catch called on null or undefined"); return .None }
+    js_call_method(mut vm, this_val, "then", [SLOT_UNDEF, handler])
+}
+
+priv fn prom_custom_finally(mut vm: Vm, this_val: Slot, handler: Slot) -> Option<Slot> needs { Js } {
+    if !val_is_obj(this_val) { vm_throw_type(mut vm, "Promise.prototype.finally called on a non-object"); return .None }
+    let ctor = prom_species(mut vm, this_val)?
+    if val_is_undef(ctor) { ctor = js_get_key(mut vm, val_obj(vm.protos.promise_proto), ATOM_CONSTRUCTOR, false)? }
+    if !js_is_function(vm, handler) { return js_call_method(mut vm, this_val, "then", [handler, handler]) }
+    let then = js_closure(mut vm, "", cap_data(CAP_THEN_FINALLY, 0), [handler, ctor], 1u8)
+    vm_hold(mut vm, then)
+    let or_else = js_closure(mut vm, "", cap_data(CAP_CATCH_FINALLY, 0), [handler, ctor], 1u8)
+    vm_hold(mut vm, or_else)
+    js_call_method(mut vm, this_val, "then", [then, or_else])
+}
+
+priv fn lib_promises(mut vm: Vm, op: i64, detail: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    if op == CAP_EXECUTOR {
+        if !val_is_undef(array_item(vm, args[0], 0)) || !val_is_undef(array_item(vm, args[0], 1)) { vm_throw_type(mut vm, "Promise executor has already been invoked with non-undefined arguments"); return SLOT_UNDEF }
+        array_put(mut vm, args[0], 0, bi_core_arg(args, 1))
+        array_put(mut vm, args[0], 1, bi_core_arg(args, 2))
+        return SLOT_UNDEF
+    }
+    if op == CAP_ELEMENT { let _ = prom_element_settled(mut vm, detail, args); return SLOT_UNDEF }
+    if op == CAP_VALUE { return args[0] }
+    if op == CAP_THROW { vm_throw(mut vm, args[0]); return SLOT_UNDEF }
+    if op == CAP_THEN || op == CAP_CATCH {
+        let (handler, resolve, reject, value) = (args[0], args[1], args[2], bi_core_arg(args, 3))
+        if !js_is_function(vm, handler) { return js_call(mut vm, if op == CAP_THEN { resolve } else { reject }, SLOT_UNDEF, [value]) ?? SLOT_UNDEF }
+        if js_call(mut vm, handler, SLOT_UNDEF, [value]) is .Some(answer) { return js_call(mut vm, resolve, SLOT_UNDEF, [answer]) ?? SLOT_UNDEF }
+        let error = js_catch(mut vm) ?? return SLOT_UNDEF
+        return js_call(mut vm, reject, SLOT_UNDEF, [error]) ?? SLOT_UNDEF
+    }
+    // `finally`: its function hears of nothing, and what it gives back is only waited for.
+    let answer = js_call(mut vm, args[0], SLOT_UNDEF, []) ?? return SLOT_UNDEF
+    let promise = cap_promise_of(mut vm, args[1], answer) ?? return SLOT_UNDEF
+    let after = js_closure(mut vm, "", cap_data(if op == CAP_THEN_FINALLY { CAP_VALUE } else { CAP_THROW }, 0), [bi_core_arg(args, 2)], 0u8)
+    vm_hold(mut vm, after)
+    js_call_method(mut vm, promise, "then", [after]) ?? SLOT_UNDEF
+}
