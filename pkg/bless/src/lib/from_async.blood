@@ -1,0 +1,167 @@
+/// `Array.fromAsync`: a loop that goes on each time what it waits for is settled. Its state is an array that only its own
+/// functions know.
+namespace ps
+
+/// What was waited for: a result of `next`, an element of what is only like an array, what the function made of one, or the
+/// `return` of an iterator that is closed because of an error.
+priv const FROM_STEP: i64 = 0
+priv const FROM_ITEM: i64 = 1
+priv const FROM_MAPPED: i64 = 2
+priv const FROM_CLOSED: i64 = 3
+
+// The fields of the state.
+priv const FROM_PROMISE: u64 = 0
+priv const FROM_ITEMS: u64 = 1
+/// The iterator, or `undefined` for what is only like an array.
+priv const FROM_ITERATOR: u64 = 2
+priv const FROM_NEXT: u64 = 3
+priv const FROM_MAP: u64 = 4
+priv const FROM_THIS: u64 = 5
+priv const FROM_LENGTH: u64 = 6
+priv const FROM_INDEX: u64 = 7
+priv const FROM_OUT: u64 = 8
+/// Whether `FROM_OUT` is an array of its own, which nobody has seen yet.
+priv const FROM_PLAIN: u64 = 9
+/// Whether an error closes the iterator now. It does not if the iterator itself failed.
+priv const FROM_CLOSES: u64 = 10
+/// The error it is closed because of.
+priv const FROM_REASON: u64 = 11
+
+priv fn from_data(op: i64, is_failed: bool) -> i64 { lib_data(LIB_FROM_ASYNC, op, if is_failed { 1 } else { 0 }) }
+
+priv fn from_async(mut vm: Vm, constructor: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let promise = val_obj(js_promise(mut vm))
+    vm_hold(mut vm, promise)
+    let map = bi_core_arg(args, 1)
+    let state = js_array(mut vm, [promise, bi_core_arg(args, 0), SLOT_UNDEF, SLOT_UNDEF, map, bi_core_arg(args, 2), val_int(0), val_int(0), SLOT_UNDEF, SLOT_TRUE, SLOT_FALSE, SLOT_UNDEF])
+    vm_hold(mut vm, state)
+    if from_start(mut vm, state, constructor) { from_next(mut vm, state) }
+    if vm.has_exception { from_reject(mut vm, state) }
+    promise
+}
+
+/// Finds out how to go through the items, and makes what they are put in.
+priv fn from_start(mut vm: Vm, state: Slot, constructor: Slot) -> bool needs { Js } {
+    let items = array_item(mut vm, state, FROM_ITEMS)
+    let map = array_item(mut vm, state, FROM_MAP)
+    if !val_is_undef(map) && !js_is_function(vm, map) { vm_throw_type(mut vm, "Array.fromAsync expects a function callback."); return false }
+    if val_is_nullish(items) { vm_throw_type(mut vm, "Array.fromAsync expects an iterable or array-like value."); return false }
+    let method = js_get_key(mut vm, items, SYM_ASYNC_ITERATOR, true) ?? return false
+    if val_is_nullish(method) { method = js_get_key(mut vm, items, SYM_ITERATOR, true) ?? return false }
+    let is_iterable = !val_is_nullish(method)
+    if is_iterable && !js_is_function(vm, method) { vm_throw_type(mut vm, "${ops_describe(vm, items)} is not iterable"); return false }
+    let told: Vec<Slot> = []
+    if !is_iterable {
+        let length = val_num((bi_arr_len_ok(mut vm, items) ?? return false).to_f64())
+        array_put(mut vm, state, FROM_LENGTH, length)
+        told.push(length)
+    }
+    let is_plain = !like_is_another(vm, constructor)
+    let out = if is_plain { js_array(mut vm, []) } else { js_construct(mut vm, constructor, told) ?? return false }
+    array_put(mut vm, state, FROM_OUT, out)
+    array_put(mut vm, state, FROM_PLAIN, val_bool(is_plain))
+    if !is_iterable { return true }
+    let given = iter_get_async(mut vm, items) ?? return false
+    vm_hold(mut vm, given)
+    let iterator = iter_unwrap_custom(vm, given)
+    array_put(mut vm, state, FROM_ITERATOR, iterator)
+    array_put(mut vm, state, FROM_NEXT, js_get(mut vm, iterator, "next") ?? return false)
+    true
+}
+
+/// Asks for the next item, and is done if there is none.
+priv fn from_next(mut vm: Vm, state: Slot) needs { Js } {
+    if !vm_check_limits(mut vm, 16) { return }
+    array_put(mut vm, state, FROM_CLOSES, SLOT_FALSE)
+    let iterator = array_item(mut vm, state, FROM_ITERATOR)
+    if val_is_obj(iterator) {
+        let step = js_call(mut vm, array_item(mut vm, state, FROM_NEXT), iterator, []) ?? return
+        return from_wait(mut vm, state, step, FROM_STEP)
+    }
+    let index = array_item(mut vm, state, FROM_INDEX)
+    if val_as_num(index) >= val_as_num(array_item(mut vm, state, FROM_LENGTH)) { return from_finish(mut vm, state) }
+    let items = array_item(mut vm, state, FROM_ITEMS)
+    from_wait(mut vm, state, js_at(mut vm, items, val_as_num(index).to_u64()) ?? return, FROM_ITEM)
+}
+
+priv fn from_wait(mut vm: Vm, state: Slot, value: Slot, op: i64) needs { Js } {
+    let settled = js_resolved(mut vm, value)
+    vm_hold(mut vm, settled)
+    if vm.has_exception { return }
+    let then = js_closure(mut vm, "", from_data(op, false), [state], 1u8)
+    vm_hold(mut vm, then)
+    let _ = js_then(mut vm, settled, then, js_closure(mut vm, "", from_data(op, true), [state], 1u8))
+}
+
+/// `args`: the state, and what something waited for has become.
+priv fn lib_from_async(mut vm: Vm, op: i64, is_failed: bool, args: Vec<Slot>) -> Slot needs { Js } {
+    let state = bi_core_arg(args, 0)
+    let value = bi_core_arg(args, 1)
+    if op == FROM_CLOSED { vm_throw(mut vm, array_item(mut vm, state, FROM_REASON)) }
+    else if is_failed { vm_throw(mut vm, value) }
+    else if op == FROM_STEP { from_step(mut vm, state, value) }
+    else if op == FROM_ITEM { from_item(mut vm, state, value) }
+    else { from_put(mut vm, state, value) }
+    if !vm.has_exception { return SLOT_UNDEF }
+    if array_item(mut vm, state, FROM_CLOSES) == SLOT_TRUE { from_close(mut vm, state) } else { from_reject(mut vm, state) }
+    SLOT_UNDEF
+}
+
+priv fn from_step(mut vm: Vm, state: Slot, step: Slot) needs { Js } {
+    if !val_is_obj(step) { vm_throw_type(mut vm, "Iterator result ${ops_describe(vm, step)} is not an object"); return }
+    let done = js_get(mut vm, step, "done") ?? return
+    if ops_truthy(vm, done) { return from_finish(mut vm, state) }
+    let value = js_get(mut vm, step, "value") ?? return
+    array_put(mut vm, state, FROM_CLOSES, SLOT_TRUE)
+    from_item(mut vm, state, value)
+}
+
+priv fn from_item(mut vm: Vm, state: Slot, value: Slot) needs { Js } {
+    let map = array_item(mut vm, state, FROM_MAP)
+    if val_is_undef(map) { return from_put(mut vm, state, value) }
+    let mapped = js_call(mut vm, map, array_item(mut vm, state, FROM_THIS), [value, array_item(mut vm, state, FROM_INDEX)]) ?? return
+    from_wait(mut vm, state, mapped, FROM_MAPPED)
+}
+
+priv fn from_put(mut vm: Vm, state: Slot, value: Slot) needs { Js } {
+    let index = val_as_num(array_item(mut vm, state, FROM_INDEX)).to_u64()
+    let out = array_item(mut vm, state, FROM_OUT)
+    if index >= vm.limits.max_array_length { vm_throw_range(mut vm, "Invalid array length"); return }
+    if array_item(mut vm, state, FROM_PLAIN) == SLOT_TRUE {
+        if vm.limits.has_max_heap_bytes { let _ = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES) }
+        array_push(mut vm, out, value)
+    } else {
+        let _ = like_create(mut vm, out, index, value) ?? return
+    }
+    array_put(mut vm, state, FROM_INDEX, val_num((index + 1).to_f64()))
+    from_next(mut vm, state)
+}
+
+priv fn from_finish(mut vm: Vm, state: Slot) needs { Js } {
+    let out = array_item(mut vm, state, FROM_OUT)
+    if array_item(mut vm, state, FROM_PLAIN) != SLOT_TRUE {
+        let _ = like_set_length(mut vm, out, val_as_num(array_item(mut vm, state, FROM_INDEX)).to_u64()) ?? return
+    }
+    st_prom_resolve(mut vm, array_item(mut vm, state, FROM_PROMISE), out)
+}
+
+priv fn from_reject(mut vm: Vm, state: Slot) needs { Js } {
+    let reason = js_catch(mut vm) ?? return
+    st_prom_reject(mut vm, array_item(mut vm, state, FROM_PROMISE), reason)
+}
+
+/// Lets the iterator clean up, and rejects with the first error whatever comes of that.
+priv fn from_close(mut vm: Vm, state: Slot) needs { Js } {
+    let reason = js_catch(mut vm) ?? return
+    array_put(mut vm, state, FROM_REASON, reason)
+    array_put(mut vm, state, FROM_CLOSES, SLOT_FALSE)
+    let iterator = array_item(mut vm, state, FROM_ITERATOR)
+    let method = js_get(mut vm, iterator, "return")
+    if method is .Some(run) && !val_is_nullish(run) {
+        if js_call(mut vm, run, iterator, []) is .Some(answer) { from_wait(mut vm, state, answer, FROM_CLOSED) }
+        if !vm.has_exception { return }
+    }
+    let _ = js_catch(mut vm)
+    vm_throw(mut vm, reason)
+    from_reject(mut vm, state)
+}
