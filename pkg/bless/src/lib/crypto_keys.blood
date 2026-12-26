@@ -125,11 +125,20 @@ priv fn crypto_append_bytes(mut dst: Vec<u8>, src: [u8]) {
 
 priv fn crypto_random_bytes(mut vm: Vm, count: u64) -> Option<Vec<u8>> needs { Js } {
     if count == 0 { return .Some([]) }
+    if vm.limits.has_max_heap_bytes && count > vm.limits.max_heap_bytes {
+        let _ = crypto_refuse(mut vm, "OperationError", "Random bytes exceed the memory limit")
+        return .None
+    }
+    if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, count) {
+        vm_gc_if_needed(mut vm)
+        if vm.has_fatal { return .None }
+    }
     let host = js_kept(mut vm, "crypto_host")
     let rand_fn = js_own(mut vm, host, "random") ?? return .None
     let out: Vec<u8> = Vec.with_capacity<u8>(count)
     let left = count
     while left > 0 {
+        if !vm_check_limits(mut vm, 64) { return .None }
         let take = std.num.min(left, 65536u64)
         let answer = js_call(mut vm, rand_fn, SLOT_UNDEF, [val_num(take.to_f64())]) ?? return .None
         let decoded = crypto_b64_decode(lib_text(vm, answer)) ?? {
@@ -518,7 +527,7 @@ priv fn der_parse(bytes: [u8]) -> Option<Vec<Vec<u8>>> {
         at += 2
         if size > 128 {
             let count = size - 128
-            if at + count > bytes.len() { return .None }
+            if count > 8 || at + count > bytes.len() { return .None }
             size = 0
             for _ in 0..count { size = size * 256 + bytes[at].to_u64(); at += 1 }
         }
@@ -990,6 +999,10 @@ priv fn ck_secret_bits(mut vm: Vm, alg: Slot) -> Option<u64> needs { Js } {
         if val_is_num(len_slot) {
             let n = val_as_num(len_slot).to_u64()
             if n == 0 { let _ = crypto_refuse(mut vm, "OperationError", "The key would be empty"); return .None }
+            if vm.limits.has_max_heap_bytes && (n + 7) / 8 > vm.limits.max_heap_bytes {
+                let _ = crypto_refuse(mut vm, "OperationError", "The key exceeds the memory limit")
+                return .None
+            }
             return .Some(n)
         }
         let h = ck_alg_hash(mut vm, alg) ?? return .None

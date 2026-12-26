@@ -1363,6 +1363,10 @@ priv fn bi_arr_unshift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
         bi_arr_drop(mut vm, this_val, keep_recv)
         return SLOT_UNDEF
     }
+    if !bi_arr_charge(mut vm, bi_arr_bytes(new_len)) {
+        bi_arr_drop(mut vm, this_val, keep_recv)
+        return SLOT_UNDEF
+    }
     let content: Vec<Slot> = []
     content.reserve(new_len)
     let pin_ids: Vec<u32> = Vec.new<u32>()
@@ -1463,10 +1467,13 @@ priv fn bi_arr_splice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
         bi_arr_drop(mut vm, this_val, keep_recv)
         return SLOT_UNDEF
     }
-    if !bi_arr_charge(mut vm, bi_arr_bytes(del + ins)) { bi_arr_drop(mut vm, this_val, keep_recv); return SLOT_UNDEF }
+    if !bi_arr_reserve_ok(mut vm, del) || !bi_arr_charge(mut vm, bi_arr_bytes(del + ins)) { bi_arr_drop(mut vm, this_val, keep_recv); return SLOT_UNDEF }
     let p: u64 = bi_arr_payload(vm, this_val)
     let taken: Vec<Slot> = Vec.with_capacity<Slot>(del)
-    for i in from..from + del { taken.push(vm.heap.arrays[p][i]) }
+    for i in from..from + del {
+        if i % 64 == 0 && !vm_check_limits(mut vm, 64) { bi_arr_drop(mut vm, this_val, keep_recv); return SLOT_UNDEF }
+        taken.push(vm.heap.arrays[p][i])
+    }
     let removed: u32 = bi_arr_new(mut vm)
     vm.heap.arrays[bi_arr_payload(vm, val_obj(removed))] = taken
     // Only what is behind them moves.
@@ -1607,6 +1614,30 @@ priv fn bi_arr_reverse(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
     this_val
 }
 
+/// What an element of a sparse array takes: a property with a name of its own.
+priv const SPARSE_ELEM_BYTES: u64 = 64
+
+/// Whether there is room to write `count` elements.
+priv fn bi_arr_may_fill(mut vm: Vm, is_dense: bool, count: u64) -> bool {
+    if is_dense { return bi_arr_charge(mut vm, bi_arr_bytes(count)) }
+    if vm.limits.has_max_heap_bytes && count > vm.limits.max_heap_bytes / SPARSE_ELEM_BYTES { vm_set_heap_fatal(mut vm); return false }
+    bi_arr_charge(mut vm, count * SPARSE_ELEM_BYTES)
+}
+
+/// `new Array(n).fill(x)` with an `n` for which the holes were not made: they are elements now, so the array is a dense one.
+priv fn bi_arr_fill_anew(mut vm: Vm, of: Slot, from: u64, to: u64, value: Slot) -> bool {
+    if !val_is_obj(of) || !ops_arr_sparse(vm, val_as_id(of)) || like_has_inherited(vm) { return false }
+    let id = val_as_id(of)
+    let at = id.to_u64()
+    if from != 0 || to != ops_arr_len(vm, id) || vm.heap.objs[at].props.len() != 1 || vm.heap.objs[at].props[0].flags != PROP_WRIT { return false }
+    if (vm.heap.objs[at].flags & (OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0 { return false }
+    if vm.limits.has_max_heap_bytes && to > vm.limits.max_heap_bytes / 16 || !bi_arr_charge(mut vm, bi_arr_bytes(to)) { return false }
+    let _ = obj_delete_prop(mut vm.heap, id, ATOM_LENGTH, false)
+    vm.heap.objs[at].flags = vm.heap.objs[at].flags & (OBJ_SPARSE ^ 0xff)
+    vm.heap.arrays[bi_arr_payload(vm, of)] = Vec.filled<Slot>(to, value)
+    true
+}
+
 /// `fill(value, start, end)`.
 priv fn bi_arr_fill(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if bi_arr_check_writable(mut vm, this_val, false, 0i64) { return SLOT_UNDEF }
@@ -1641,11 +1672,16 @@ priv fn bi_arr_fill(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
         bi_arr_drop(mut vm, this_val, keep_recv)
         return this_val
     }
-    if !bi_arr_charge(mut vm, bi_arr_bytes(stop - begin)) {
+    if bi_arr_fill_anew(mut vm, this_val, begin, stop, value) {
+        bi_arr_drop(mut vm, this_val, keep_recv)
+        return this_val
+    }
+    let is_dense: bool = bi_arr_is_dense(vm, this_val)
+    if !bi_arr_may_fill(mut vm, is_dense, stop - begin) {
         bi_arr_drop(mut vm, this_val, keep_recv)
         return SLOT_UNDEF
     }
-    if bi_arr_is_dense(vm, this_val) {
+    if is_dense {
         let p: u64 = bi_arr_payload(vm, this_val)
         let k: u64 = 0
         while begin + k < stop {
@@ -1875,6 +1911,11 @@ priv fn bi_arr_concat_into(mut vm: Vm, src: Slot, spread: bool, op: u64) -> bool
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, src)
     if !(len_opt is .Some(_)) { return false }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
+    if vm.heap.arrays[op].len() + len > vm.limits.max_array_length {
+        vm_throw_range(mut vm, "Invalid array length")
+        return false
+    }
+    if !bi_arr_charge(mut vm, bi_arr_bytes(len)) { return false }
     bi_arr_push_from(mut vm, src, len, op)
 }
 
@@ -2516,7 +2557,7 @@ priv fn bi_arr_join_units_from(mut vm: Vm, target: Slot, sep: u32, has_sep: bool
                 str_append_units_fast(vm.strs, text, mut out)
             }
         }
-        if out.len() > vm_max_string(vm) {
+        if out.len() > vm_max_string(vm) || (vm.limits.has_max_heap_bytes && out.len() * 2u64 > vm.limits.max_heap_bytes) {
             vm_throw_range(mut vm, "Invalid string length")
             return false
         }
@@ -2606,12 +2647,16 @@ priv fn bi_arr_to_locale_string(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> 
             let text: u32 = if text_opt is .Some(x) { x } else { ATOM_EMPTY }
             str_append_units_fast(vm.strs, text, mut out)
         }
-        if out.len() >= vm_max_string(vm) { break }
+        if out.len() >= vm_max_string(vm) || (vm.limits.has_max_heap_bytes && out.len() * 2u64 >= vm.limits.max_heap_bytes) { break }
         i += 1u64
     }
     if out.len() == 0u64 {
         bi_arr_drop(mut vm, this_val, keep_recv)
         return val_str(ATOM_EMPTY)
+    }
+    if !bi_str_charge(mut vm, out.len() * 2u64) {
+        bi_arr_drop(mut vm, this_val, keep_recv)
+        return SLOT_UNDEF
     }
     let joined: u32 = str_alloc_utf16(mut vm.strs, move out)
     bi_arr_drop(mut vm, this_val, keep_recv)

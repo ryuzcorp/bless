@@ -1753,7 +1753,15 @@ priv fn bi_json_snap_str(mut vm: Vm, u: Vec<u16>, mut pos: u64) -> Option<u32> {
 priv fn bi_json_charge(depth: u32) -> u32 { if depth & 3 == 3 { 1 } else { 0 } }
 
 priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, snap_idx: i32, snaps: Vec<BiJsonSnap>, depth: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if depth > bi_json_max_depth(vm) {
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return .None
+    }
     let charge = bi_json_charge(depth)
+    if charge > 0u32 && vm.native_depth >= vm.limits.max_native_depth {
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return .None
+    }
     vm.native_depth += charge
     let made = bi_json_internalize_inner(mut vm, holder, key, reviver, snap_idx, snaps, depth)
     vm.native_depth -= charge
@@ -2370,9 +2378,21 @@ priv fn bi_json_resolve_member(mut vm: Vm, mut st: BiJsonEmitState, v: Slot, key
     .Some(v)
 }
 
+/// Checks that `out` stays within `vm_max_string(vm)` while walking, raising a RangeError.
+priv fn bi_json_out_ok(mut vm: Vm, st: BiJsonEmitState) -> bool {
+    if st.out.len() <= vm_max_string(vm) { return true }
+    bi_json_raise_range(mut vm, st.raise, "Invalid string length")
+    false
+}
+
 /// Writes one already-prepared value at depth.
 priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u32) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !bi_json_out_ok(mut vm, st) { return .None }
     let charge = bi_json_charge(depth)
+    if charge > 0u32 && vm.native_depth >= vm.limits.max_native_depth {
+        bi_json_raise_range(mut vm, st.raise, "Maximum call stack size exceeded")
+        return .None
+    }
     vm.native_depth += charge
     let wrote = bi_json_write_inner(mut vm, mut st, value, depth)
     vm.native_depth -= charge
@@ -2452,6 +2472,12 @@ priv fn bi_json_write_inner(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, de
         st.out.push_byte(0x5bu8)
         let i: u64 = 0u64
         while i < n {
+            if i % 64 == 0 && !vm_check_limits(mut vm, 64) { return .None }
+            if (i & 4095u64) == 4095u64 && vm.limits.has_max_heap_bytes && !vm_check_heap_limit(mut vm) { return .None }
+            if st.out.len() > vm_max_string(vm) {
+                bi_json_raise_range(mut vm, st.raise, "Invalid string length")
+                return .None
+            }
             if i > 0u64 { st.out.push_byte(0x2cu8) }
             bi_json_newline(mut st, depth + 1u32)
             if direct && i < vm.heap.arrays[payload.to_u64()].len() {
@@ -2612,7 +2638,12 @@ priv fn bi_json_pack_key_prefix(xs: [u8]) -> (u64, u8) {
 /// `.false` means the write failed: the reason was raised, or `raise` is off and the whole
 /// document must be dropped, exactly as a `.None` from `bi_json_write` means it.
 priv fn bi_json_write_fast(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !bi_json_out_ok(mut vm, st) { return false }
     let charge = bi_json_charge(depth)
+    if charge > 0u32 && vm.native_depth >= vm.limits.max_native_depth {
+        bi_json_raise_range(mut vm, st.raise, "Maximum call stack size exceeded")
+        return false
+    }
     vm.native_depth += charge
     let wrote = bi_json_write_fast_inner(mut vm, mut st, value, depth)
     vm.native_depth -= charge
@@ -2710,6 +2741,11 @@ priv fn bi_json_write_fast_inner(mut vm: Vm, mut st: BiJsonEmitState, value: Slo
             st.out.push_byte(0x5bu8)
             let i: u64 = 0u64
             while i < n {
+                if i % 64 == 0 && !vm_check_limits(mut vm, 64) { return false }
+                if st.out.len() > vm_max_string(vm) {
+                    bi_json_raise_range(mut vm, st.raise, "Invalid string length")
+                    return false
+                }
                 if i > 0u64 { st.out.push_byte(0x2cu8) }
                 // A member's getter or `toJSON` can shrink the array under the walk: any slot past
                 // the live length reads as a hole (and serializes as `null` per ECMA-262).
@@ -2964,13 +3000,15 @@ priv fn bi_json_stringify_slot(mut vm: Vm, val: Slot, max_depth: u32) -> Option<
 }
 
 /// The property list of an array replacer: string and number entries, first occurrence kept.
-priv fn bi_json_property_list(mut vm: Vm, replacer: Slot) -> Vec<u32> {
+priv fn bi_json_property_list(mut vm: Vm, replacer: Slot) -> Vec<u32> needs { std.sys.Clock } {
     let out: Vec<u32> = Vec.new<u32>()
     if !val_is_obj(replacer) { return out }
     let id: u32 = val_as_id(replacer)
     let n: u64 = bi_str_array_len(vm, id)
+    let seen: Map<str, bool> = Map.new()
     let i: u64 = 0u64
     while i < n {
+        if i % 64 == 0 && !vm_check_limits(mut vm, 64) { return out }
         // A sparse replacer array keeps its elements as own properties named by their index, so
         // the element is the index's own property; its slot store is empty and must not be read.
         let e: Slot = SLOT_UNDEF
@@ -3008,13 +3046,11 @@ priv fn bi_json_property_list(mut vm: Vm, replacer: Slot) -> Vec<u32> {
             }
         }
         if has {
-            let dup: bool = false
-            let j: u64 = 0u64
-            while j < out.len() {
-                if str_eq(vm.strs, out[j], key) { dup = true }
-                j = j + 1u64
+            let ks = if str_entry_ascii(vm.strs, key) { str_get_utf8(vm.strs, key) } else { str_lone_spelling(vm.strs, key) }
+            if !seen.contains_str(ks) {
+                seen.insert(ks, true)
+                out.push(key)
             }
-            if !dup { out.push(key) }
         }
         i = i + 1u64
     }

@@ -330,14 +330,17 @@ priv fn bi_web_uri_reserved(b: u8) -> bool {
     b == 59u8 || b == 47u8 || b == 63u8 || b == 58u8 || b == 64u8 || b == 38u8 || b == 61u8 || b == 43u8 || b == 36u8 || b == 44u8 || b == 35u8
 }
 
-// encodeURI and encodeURIComponent.
-priv fn bi_web_uri_encode(text: str, component: bool) -> str {
-    let out: str = std.text.with_capacity(text.len() + 8u64)
+// encodeURI and encodeURIComponent, limited to `limit` bytes.
+priv fn bi_web_uri_encode_limited(text: str, component: bool, limit: u64) -> Option<str> {
+    if text.len() > limit { return .None }
+    let out: str = std.text.with_capacity(std.num.min(text.len() + 8u64, limit))
     let i: u64 = 0u64
     while i < text.len() {
         let b: u8 = text.byte(i)
         if b < 128u8 {
             let keep: bool = if component { bi_web_uri_component_keep(b) } else { bi_web_uri_keep(b) }
+            let need: u64 = if keep { 1u64 } else { 3u64 }
+            if out.len() + need > limit { return .None }
             if keep {
                 out.push_byte(b)
             } else {
@@ -346,6 +349,7 @@ priv fn bi_web_uri_encode(text: str, component: bool) -> str {
             i = i + 1u64
         } else {
             let w: u64 = bi_web_utf8_width(b)
+            if out.len() + w * 3u64 > limit { return .None }
             let k: u64 = 0u64
             while k < w && i + k < text.len() {
                 bi_web_push_pct(mut out, text.byte(i + k))
@@ -354,7 +358,12 @@ priv fn bi_web_uri_encode(text: str, component: bool) -> str {
             i = i + w
         }
     }
-    out
+    .Some(out)
+}
+
+// encodeURI and encodeURIComponent.
+priv fn bi_web_uri_encode(text: str, component: bool) -> str {
+    match bi_web_uri_encode_limited(text, component, MAX_STRING_LEN) { .Some(v) => v, .None => "" }
 }
 
 // One percent escape byte at i.
@@ -452,22 +461,30 @@ priv fn bi_web_push_unit_hex(mut out: str, u: u16) {
 
 /// `escape`: unreserved units stay, other Latin-1 units become `%XX`, the rest `%uXXXX`.
 /// A lone surrogate encodes as its own `%uXXXX`, like every other unit.
-priv fn bi_web_escape_text(tbl: StrTable, id: u32) -> str {
+priv fn bi_web_escape_text_limited(tbl: StrTable, id: u32, limit: u64) -> Option<str> {
     let n: u64 = str_len_utf16(tbl, id)
-    let out: str = std.text.with_capacity(n + 8u64)
+    if n > limit { return .None }
+    let out: str = std.text.with_capacity(std.num.min(n + 8u64, limit))
     let i: u64 = 0u64
     while i < n {
         let u: u16 = bi_str_unit_at(tbl, id, i)
         if bi_web_escape_keep(u) {
+            if out.len() + 1u64 > limit { return .None }
             out.push_byte(u.to_u8())
         } else if u < 256u16 {
+            if out.len() + 3u64 > limit { return .None }
             bi_web_push_pct(mut out, u.to_u8())
         } else {
+            if out.len() + 6u64 > limit { return .None }
             bi_web_push_unit_hex(mut out, u)
         }
         i += 1u64
     }
-    out
+    .Some(out)
+}
+
+priv fn bi_web_escape_text(tbl: StrTable, id: u32) -> str {
+    match bi_web_escape_text_limited(tbl, id, MAX_STRING_LEN) { .Some(v) => v, .None => "" }
 }
 
 /// The value of the hex digit at `i`, or -1.
@@ -533,7 +550,11 @@ priv fn bi_web_uri_fn(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps
     }
     let text: str = str_get_utf8(vm.strs, id)
     if kind == 4u64 {
-        return bi_web_str_slot(mut vm, bi_web_escape_text(vm.strs, id))
+        let esc_opt: Option<str> = bi_web_escape_text_limited(vm.strs, id, vm_max_string(vm))
+        if esc_opt is .None { vm_throw_range(mut vm, "Invalid string length"); return SLOT_UNDEF }
+        let esc: str = match esc_opt { .Some(v) => v, .None => "" }
+        if !bi_str_charge(mut vm, esc.len()) { return SLOT_UNDEF }
+        return bi_web_str_slot(mut vm, esc)
     }
     if kind == 5u64 {
         let units: Vec<u16> = bi_web_unescape_units(vm.strs, id)
@@ -546,7 +567,11 @@ priv fn bi_web_uri_fn(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps
             vm_throw_uri(mut vm, "${name} received malformed URI data: String contained an illegal UTF-16 sequence.")
             return SLOT_UNDEF
         }
-        let encoded: str = bi_web_uri_encode(text, kind == 1u64)
+        let max_enc: u64 = if vm.limits.has_max_heap_bytes { std.num.min(vm_max_string(vm), vm.limits.max_heap_bytes / 2u64) } else { vm_max_string(vm) }
+        let enc_opt: Option<str> = bi_web_uri_encode_limited(text, kind == 1u64, max_enc)
+        if enc_opt is .None { vm_throw_range(mut vm, "Invalid string length"); return SLOT_UNDEF }
+        let encoded: str = match enc_opt { .Some(v) => v, .None => "" }
+        if !bi_str_charge(mut vm, encoded.len()) { return SLOT_UNDEF }
         return bi_web_str_slot(mut vm, encoded)
     }
     let decoded: Option<str> = bi_web_uri_decode(mut vm, text, kind == 2u64)
@@ -1165,10 +1190,23 @@ priv fn bi_web_pairs_iter(mut vm: Vm, owner: u8, this_val: Slot, kind: u64) -> S
 priv fn bi_web_pair_at(mut vm: Vm, target: u32, index: u64) -> Option<(Slot, Slot)> {
     let p: u64 = vm.heap.objs[target.to_u64()].payload.to_u64()
     let (key, val): (str, str) = if vm.heap.objs[target.to_u64()].kind == KIND_HEADERS {
-        let order: Vec<u32> = bi_web_headers_order(vm.heap.headers[p].entries)
-        if index >= order.len() { return .None }
-        let at: u64 = order[index].to_u64()
-        (vm.heap.headers[p].entries[at].key.clone(), vm.heap.headers[p].entries[at].val.clone())
+        let n: u64 = vm.heap.headers[p].entries.len()
+        if index >= n { return .None }
+        let sorted: bool = true
+        let i: u64 = 1u64
+        while i < n {
+            if bi_web_str_lt(vm.heap.headers[p].entries[i].key, vm.heap.headers[p].entries[i - 1u64].key) {
+                sorted = false
+                break
+            }
+            i += 1u64
+        }
+        if !sorted {
+            let entries: Vec<KeyValPair> = std.mem.replace(mut vm.heap.headers[p].entries, [])
+            bi_web_stable_sort(mut entries)
+            vm.heap.headers[p].entries = entries
+        }
+        (vm.heap.headers[p].entries[index].key.clone(), vm.heap.headers[p].entries[index].val.clone())
     } else {
         if index >= vm.heap.search_params[p].entries.len() { return .None }
         (vm.heap.search_params[p].entries[index].key.clone(), vm.heap.search_params[p].entries[index].val.clone())
@@ -1192,6 +1230,7 @@ priv fn bi_web_pairs_for_each(mut vm: Vm, owner: u8, this_val: Slot, args: Vec<S
     let this_arg: Slot = bi_web_arg(args, 1u64)
     let i: u64 = 0u64
     loop {
+        if i % 64 == 0 && !vm_check_limits(mut vm, 64) { return SLOT_UNDEF }
         let .Some(pair) = bi_web_pair_at(mut vm, val_as_id(this_val), i) else { return SLOT_UNDEF }
         if vm_call(mut vm, cb, this_arg, [pair.1, pair.0, this_val]) is .None { return SLOT_UNDEF }
         i = i + 1u64

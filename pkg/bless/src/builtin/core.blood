@@ -1701,6 +1701,7 @@ priv fn bi_core_array_like(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> needs { ps.
         // A `length` of 1e9 is one number in the source and a billion slots in `out`: the batch
         // check and the element charge are what stop it before the vectors are committed.
         if (i & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) { return .None }
+        if (i & 4095u64) == 4095u64 && vm.limits.has_max_heap_bytes && !vm_check_heap_limit(mut vm) { return .None }
         held = held + HEAP_ELEMENT_BYTES
         if !bi_core_charge_elem(mut vm, held) { return .None }
         let item: Option<Slot> = ops_get_elem(mut vm, s, val_num(i.to_f64()))
@@ -3517,9 +3518,17 @@ priv fn bi_core_function_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Sl
         let tname_slot: Slot = if tname_opt is .Some(v) { v } else { SLOT_UNDEF }
         let bname: str = if val_is_str(tname_slot) {
             let tn: str = str_get_utf8(vm.strs, val_as_id(tname_slot))
+            if 6u64 + tn.len() > vm_max_string(vm) {
+                vm_throw_range(mut vm, "Invalid string length")
+                return SLOT_UNDEF
+            }
             "bound ${tn}"
         } else {
             "bound "
+        }
+        if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, bname.len() + HEAP_OBJECT_BYTES + bound.len() * HEAP_ELEMENT_BYTES) {
+            vm_gc_if_needed(mut vm)
+            if vm.has_fatal { return SLOT_UNDEF }
         }
         let bname_id: u32 = str_intern(mut vm.strs, bname)
         let fp: i32 = vm.protos.function_proto.to_i32()
@@ -3711,13 +3720,12 @@ priv fn bi_core_group_decimal(s: str) -> str {
     }
     let int_len: u64 = dot - start
     if int_len <= 3u64 { return s.clone() }
-    let out: str = if neg { "-" } else { "" }
+    let out: str = std.text.with_capacity(s.len() + int_len / 3u64 + 1u64)
+    if neg { out.push_byte(45u8) }
     let j: u64 = 0u64
     while j < int_len {
-        if j > 0u64 && ((int_len - j) % 3u64) == 0u64 { out.push(",") }
-        let ch_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
-        ch_b.push_byte(s.byte(start + j))
-        out.push(std.text.from_utf8_lossy(ch_b.view_of()))
+        if j > 0u64 && ((int_len - j) % 3u64) == 0u64 { out.push_byte(44u8) }
+        out.push_byte(s.byte(start + j))
         j += 1u64
     }
     if dot < s.len() {
@@ -5242,7 +5250,7 @@ priv fn bi_core_console_count(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.S
 priv fn bi_core_console_label(mut vm: Vm, args: Vec<Slot>, fallback: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let v: Slot = bi_core_arg(args, 0u64)
     if val_is_undef(v) { return fallback.clone() }
-    if val_is_obj(v) { return ops_key_message_inner(mut vm, v, 0u32) }
+    if val_is_obj(v) { return ops_key_message_inner(mut vm, v, 0u32, 256u64) }
     let t: Option<str> = bi_core_to_text(mut vm, v)
     if t is .Some(text) { return text }
     fallback.clone()

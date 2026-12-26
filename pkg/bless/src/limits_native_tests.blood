@@ -1,0 +1,74 @@
+/// Native functions keep to the VM's heap, time, string-length and stack-depth budgets.
+namespace ps
+
+priv struct LimitCase {
+    name: str
+    code: str
+    heap_bytes: u64
+    timeout_ms: u64
+    native_depth: u32
+}
+
+priv fn tln_run(c: LimitCase) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let rt: Runtime = rt_new()
+    let lim: VmLimits = diag_limits_default()
+    lim.has_max_heap_bytes = true
+    lim.max_heap_bytes = c.heap_bytes
+    lim.has_timeout_ms = true
+    lim.timeout_ms = c.timeout_ms
+    lim.max_native_depth = c.native_depth
+    let _ = rt_set_limits(mut rt, lim)
+    rt_allow_units(mut rt)
+    rt_eval(mut rt, c.code)
+}
+
+test "limits_native: mended native functions stop inside small cell budgets" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let cases: Vec<LimitCase> = [
+            LimitCase { name: "json_dag", code: "let a=[1,1]; for(let i=0;i<22;i++) a=[a,a]; return JSON.stringify(a);", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "json_sparse", code: "let a=[]; a[5000000]=1; return JSON.stringify(a);", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "json_replacer", code: "return JSON.stringify({}, Array.from({length:40000},(_,i)=>'k'+i));", heap_bytes: 33_554_432u64, timeout_ms: 20_000u64, native_depth: 100u32 },
+            LimitCase { name: "replace_dollar_quote", code: "return 'a'.repeat(5000).replace('a', \"$'\" .repeat(2000));", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "replace_dollar_angle", code: "return 'a'.replace('a', '$<'.repeat(200000));", heap_bytes: 33_554_432u64, timeout_ms: 20_000u64, native_depth: 100u32 },
+            LimitCase { name: "replace_rx_proto", code: "return RegExp.prototype[Symbol.replace].call({exec(){return {0:'a',index:0,length:1e9};}, global:false, unicode:false}, 'a', 'b');", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "str_indexof_u16", code: "return 'é'.repeat(100000).indexOf('é'.repeat(50000)+'x');", heap_bytes: 33_554_432u64, timeout_ms: 20_000u64, native_depth: 100u32 },
+            LimitCase { name: "str_encode_uri", code: "return encodeURIComponent('\\u{1F600}'.repeat(500000));", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "str_escape", code: "return escape('\\u1234'.repeat(500000));", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "str_to_well_formed", code: "return '\\ud800'.repeat(1500000).toWellFormed().length;", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "str_lone_key", code: "const o={}; o['\\ud800'.repeat(600000)]=1; return 1;", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "re_names_backref", code: "return String(new RegExp('\\\\1'.repeat(60000)));", heap_bytes: 67_108_864u64, timeout_ms: 20_000u64, native_depth: 100u32 },
+            LimitCase { name: "re_emoji_expand", code: "return new RegExp('\\\\p{RGI_Emoji}'.repeat(20000), 'v');", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "re_source_u2028", code: "return new RegExp('\\u2028'.repeat(600000)).source.length;", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "bigint_tostr_10", code: "return ((1n<<1048448n)-1n).toString(10).length;", heap_bytes: 4_194_304u64, timeout_ms: 150u64, native_depth: 100u32 },
+            LimitCase { name: "bigint_tostr_2", code: "return ((1n<<1048500n)-1n).toString(2).length;", heap_bytes: 33_554_432u64, timeout_ms: 20_000u64, native_depth: 100u32 },
+            LimitCase { name: "bigint_0n_churn", code: "for(let i=0;i<500000;i++){let x=0n+0n;} return 1;", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "bound_chain", code: "let f=()=>{}; for(let i=0;i<5000;i++) f=f.bind(); return 1;", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "obj_keys_typed", code: "return Object.keys(new Uint8Array(200000)).length;", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "obj_spread_str", code: "const o={...'a'.repeat(200000)}; return 1;", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "arr_fill_sparse", code: "return Array(500000).fill(0).length;", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "arr_join_u16", code: "return Array(200).fill('\\u{1f600}'.repeat(5000)).join('').length;", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "fn_apply_len_lie", code: "return (function(){return arguments.length;}).apply(null, {length:1e9});", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "for_in_proto", code: "let p={}; for(let i=0;i<15000;i++) p['k'+i]=1; const o=Object.create(p); for(let k in o){} return 1;", heap_bytes: 2_097_152u64, timeout_ms: 200u64, native_depth: 100u32 },
+            LimitCase { name: "key_msg_nested", code: "let a=Array(10).fill(1); for(let i=0;i<8;i++) a=Array(10).fill(a); return null[a];", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "err_stack_name", code: "function f(n){if(n)f(n-1);else throw new Error();} Object.defineProperty(f,'name',{value:'x'.repeat(1000000)}); f(10);", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "unit_cells_huge", code: "return __ps_cells(1e9);", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "assert_diff_big", code: "const a=__ps_lib('assert',undefined,{sourceExpression:()=>undefined,isLikeWorkerd:false}); a.deepStrictEqual(new Array(2000).fill(1), new Array(2000).fill(2));", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "qs_stringify_sparse", code: "const q=__ps_lib('querystring',undefined,{}); const a=[]; a.length=5000000; return q.stringify({a});", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "headers_foreach", code: "const h=new Headers(Array.from({length:3000},(_,i)=>['h'+i,'v'])); h.forEach(()=>{}); return 1;", heap_bytes: 33_554_432u64, timeout_ms: 20_000u64, native_depth: 100u32 },
+            LimitCase { name: "buffer_indexof_quad", code: "const B=__ps_lib('buffer',undefined,{}); const a=new Uint8Array(1000000).fill(97), b=new Uint8Array(500000).fill(97); b[b.length-1]=98; return B.indexOfBuffer(a, b, 0, 1, false);", heap_bytes: 33_554_432u64, timeout_ms: 20_000u64, native_depth: 100u32 },
+            LimitCase { name: "promise_all_sparse", code: "return Promise.all(Array(500000).fill(0));", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+            LimitCase { name: "arr_fill_all", code: "const a=new Array(1500000).fill(7); a.push(8); delete a[1]; if(a.length!==1500001||a[1499999]!==7||a[1500000]!==8||1 in a) throw new Error('wrong'); return JSON.stringify(Object.getOwnPropertyDescriptor(a,'length'));", heap_bytes: 67_108_864u64, timeout_ms: 20_000u64, native_depth: 100u32 },
+            LimitCase { name: "typed_alloc_over", code: "return new Uint8Array(4_000_000);", heap_bytes: 2_097_152u64, timeout_ms: 250u64, native_depth: 100u32 },
+        ]
+        let i: u64 = 0u64
+        while i < cases.len() {
+            let c: LimitCase = cases[i]
+            let start: u64 = vm_mono_ns()
+            let out: OutcomeData = tln_run(c)
+            let seconds: u64 = (vm_mono_ns() - start) / 1_000_000_000u64
+            // Those with much time are short work, unless it is done in the square of their length.
+            if out.ok != (c.timeout_ms > 1000) || seconds >= 3 { assert "${c.name}: ok ${out.ok} after ${seconds} s, ${out.value_json}" == "" }
+            i += 1u64
+        }
+    }
+}

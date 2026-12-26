@@ -1196,7 +1196,7 @@ priv fn vm_take_args(mut vm: Vm, argc: u64) -> Vec<Slot> {
 }
 
 /// Pops one array-or-arguments slot and copies its elements out as call arguments.
-priv fn vm_take_args_array(mut vm: Vm) -> Vec<Slot> needs { ps.Host, ps.OsAbi } {
+priv fn vm_take_args_array(mut vm: Vm) -> Vec<Slot> needs { ps.Host, ps.OsAbi, std.sys.Clock } {
     let out: Vec<Slot> = []
     let raw_arr: Slot = vm_pop(mut vm)
     let arr_set: u32 = lbl_set_of(vm, raw_arr)
@@ -1218,8 +1218,17 @@ priv fn vm_take_args_array(mut vm: Vm) -> Vec<Slot> needs { ps.Host, ps.OsAbi } 
     }
     let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
     let n: u64 = vm.heap.arrays[payload].len()
+    if n > vm.limits.max_array_length {
+        vm_throw_range(mut vm, "Invalid array length")
+        return out
+    }
+    if vm.limits.has_max_heap_bytes && n * 8u64 > vm.limits.max_heap_bytes {
+        vm_set_heap_fatal(mut vm)
+        return out
+    }
     let i: u64 = 0u64
     while i < n {
+        if i % 64 == 0 && !vm_check_limits(mut vm, 64) { return out }
         // A hole in the spread source is one `undefined` argument, never the dense storage's
         // `SLOT_UNINIT` sentinel: it would otherwise reach a parameter slot as an uninitialised
         // value the compiler only uses for its own temporaries.
@@ -1583,6 +1592,14 @@ priv fn vm_peek_chain_data(vm: Vm, obj_id: u32, key: u32) -> Option<Slot> {
     .None
 }
 
+/// Cuts `s` to at most `max_bytes` bytes without splitting a UTF-8 sequence.
+priv fn vm_clamp_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end: u64 = max_bytes
+    while end > 0u64 && (s.byte(end) & 0xc0u8) == 0x80u8 { end -= 1u64 }
+    s[0..end].clone()
+}
+
 /// Lazily prepends `<name>: <message>` to a pending error stack on first read/descriptor/diagnostic.
 priv fn vm_fix_stack(mut vm: Vm, err_id: u32) {
     if !vm_obj_alive(vm, err_id) { return }
@@ -1613,7 +1630,16 @@ priv fn vm_fix_stack(mut vm: Vm, err_id: u32) {
     } else {
         "${name_str}: ${msg_str}"
     }
-    let full: str = "${header}${trace}"
+    let max_len: u64 = if vm.limits.has_max_heap_bytes { std.num.min(vm_max_string(vm), vm.limits.max_heap_bytes / 4u64) } else { vm_max_string(vm) }
+    let full: str = if header.len() + trace.len() > max_len {
+        let keep_h: u64 = std.num.min(header.len(), if max_len > 256u64 { max_len - 256u64 } else { max_len })
+        let h_cut: str = if keep_h < header.len() { vm_clamp_utf8(header, keep_h) } else { header }
+        let rest: u64 = if max_len > h_cut.len() { max_len - h_cut.len() } else { 0u64 }
+        let t_cut: str = if trace.len() > rest { vm_clamp_utf8(trace, rest) } else { trace }
+        "${h_cut}${t_cut}"
+    } else {
+        "${header}${trace}"
+    }
     let sid: u32 = str_intern(mut vm.strs, full)
     vm.heap.objs[at].props[pi].val = val_str(sid)
     vm.heap.objs[at].props[pi].flags = flags & (255u8 ^ PROP_PENDING_STACK)
@@ -1694,7 +1720,8 @@ priv fn vm_capture_stack(mut vm: Vm, err_id: u32) {
             if fname.len() == 0u64 {
                 fname = "<anonymous>"
             }
-            text.push("\n    at ${fname} (${mod_name}:${line}:${col})")
+            let shown_name: str = if fname.len() > 256u64 { "${vm_clamp_utf8(fname, 256u64)}..." } else { fname }
+            text.push("\n    at ${shown_name} (${mod_name}:${line}:${col})")
         }
         shown += 1u64
     }
@@ -3632,11 +3659,17 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
             vm.stack.push(call_args[nai])
             nai += 1u64
         }
+        if vm.native_depth >= vm.limits.max_native_depth {
+            vm_throw_range(mut vm, "Maximum call stack size exceeded")
+            return .None
+        }
+        vm.native_depth += 1u32
         let out: Slot = if vm.labels.live {
             lbl_dispatch_native(mut vm, id, native_id, data, SLOT_UNDEF, call_args, true)
         } else {
             vm_dispatch_native(mut vm, native_id, data, SLOT_UNDEF, call_args, true)
         }
+        vm.native_depth -= 1u32
         vm.native_callee = prev_callee
         vm.stack.truncate(nroot)
         if vm.has_exception || vm.has_fatal {

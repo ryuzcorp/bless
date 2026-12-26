@@ -116,51 +116,67 @@ priv fn bi_re_flags_text(flags: u8) -> str {
     out
 }
 
-// The source text: an empty pattern reads "(?:)", a slash and line terminators escape.
-priv fn bi_re_source_text(src: str) -> str {
-    if src.len() == 0u64 { return "(?:)" }
-    let out: str = std.text.with_capacity(src.len() + 4u64)
+// The source text with a hard output limit so huge escapes fail with RangeError.
+priv fn bi_re_source_text_limited(src: str, limit: u64) -> Option<str> {
+    if src.len() == 0u64 { return .Some("(?:)") }
+    if src.len() > limit { return .None }
+    let out: str = std.text.with_capacity(std.num.min(src.len() + 4u64, limit))
     let i: u64 = 0u64
     let escaped: bool = false
     while i < src.len() {
+        if out.len() + 6u64 > limit && out.len() > limit { return .None }
         let b: u8 = src.byte(i)
         if escaped {
             if b < 128u8 {
+                if out.len() + 1u64 > limit { return .None }
                 out.push_byte(b)
                 i = i + 1u64
             } else {
                 let w: u64 = bi_web_utf8_width(b)
+                if out.len() + w > limit { return .None }
                 out.push(src[i..(i + w)].clone())
                 i = i + w
             }
             escaped = false
         } else if b == 92u8 {
+            if out.len() + 1u64 > limit { return .None }
             out.push_byte(92u8)
             escaped = true
             i = i + 1u64
         } else if b == 47u8 {
+            if out.len() + 2u64 > limit { return .None }
             out.push_byte(92u8)
             out.push_byte(47u8)
             i = i + 1u64
         } else if b == 10u8 {
+            if out.len() + 2u64 > limit { return .None }
             out.push("\\n")
             i = i + 1u64
         } else if b == 13u8 {
+            if out.len() + 2u64 > limit { return .None }
             out.push("\\r")
             i = i + 1u64
         } else if b == 0xe2u8 && i + 2u64 < src.len() && src.byte(i + 1u64) == 0x80u8 && (src.byte(i + 2u64) == 0xa8u8 || src.byte(i + 2u64) == 0xa9u8) {
+            if out.len() + 6u64 > limit { return .None }
             if src.byte(i + 2u64) == 0xa8u8 { out.push("\\u2028") } else { out.push("\\u2029") }
             i = i + 3u64
         } else if b < 128u8 {
+            if out.len() + 1u64 > limit { return .None }
             out.push_byte(b)
             i = i + 1u64
         } else {
             let w: u64 = bi_web_utf8_width(b)
+            if out.len() + w > limit { return .None }
             out.push(src[i..(i + w)].clone())
             i = i + w
         }
     }
-    out
+    .Some(out)
+}
+
+// The source text: an empty pattern reads "(?:)", a slash and line terminators escape.
+priv fn bi_re_source_text(src: str) -> str {
+    match bi_re_source_text_limited(src, MAX_STRING_LEN) { .Some(v) => v, .None => "" }
 }
 
 // Emit one code point in PCRE escape form.
@@ -321,11 +337,8 @@ priv fn bi_re_half_ends_range(pat: str, at: u64, mut out: str) -> bool {
     false
 }
 
-/// Whether the number at `from` is more than the pattern has groups.
-priv fn bi_re_names_no_group(pat: str, from: u64) -> bool {
-    let named = 0u64
-    let to = from
-    while to < pat.len() && pat.byte(to) >= 48 && pat.byte(to) <= 57 && named < 100000 { named = named * 10 + (pat.byte(to) - 48).to_u64(); to += 1 }
+/// How many capturing groups `pat` declares, counted once before translation.
+priv fn bi_re_count_groups(pat: str) -> u64 {
     let groups = 0u64
     let in_class = false
     let i = 0u64
@@ -340,12 +353,20 @@ priv fn bi_re_names_no_group(pat: str, from: u64) -> bool {
         }
         i += 1
     }
+    groups
+}
+
+/// Whether the number at `from` is more than the pattern has groups.
+priv fn bi_re_names_no_group(pat: str, from: u64, groups: u64) -> bool {
+    let named = 0u64
+    let to = from
+    while to < pat.len() && pat.byte(to) >= 48 && pat.byte(to) <= 57 && named < 100000 { named = named * 10 + (pat.byte(to) - 48).to_u64(); to += 1 }
     named > groups
 }
 
 // Translate one backslash escape; returns the index after it.
 @overflow(wrap)
-priv fn bi_re_translate_escape(pat: str, at: u64, unicode: bool, in_class: bool, mut out: str) -> u64 {
+priv fn bi_re_translate_escape(pat: str, at: u64, unicode: bool, in_class: bool, group_count: u64, mut out: str) -> u64 {
     if at + 1u64 >= pat.len() {
         out.push_byte(92u8)
         return at + 1u64
@@ -406,7 +427,7 @@ priv fn bi_re_translate_escape(pat: str, at: u64, unicode: bool, in_class: bool,
         bi_re_emit_cp(mut out, hi.to_u32())
         return at + 6u64
     }
-    if !unicode && !in_class && c >= 49 && c <= 57 && bi_re_names_no_group(pat, at + 1) {
+    if !unicode && !in_class && c >= 49 && c <= 57 && bi_re_names_no_group(pat, at + 1, group_count) {
         // What names no group is a character by its octal number, or the digit itself.
         if c > 55 { out.push_byte(c); return at + 2 }
         let code = 0u32
@@ -918,6 +939,7 @@ priv fn bi_re_translate_pattern(pat: str, flags: u8, mut err: u8) -> str {
     let out: str = std.text.with_capacity(pat.len() + 32u64)
     let in_class: bool = false
     let i: u64 = 0u64
+    let group_count: u64 = if unicode { 0u64 } else { bi_re_count_groups(pat) }
     let v_cache: Vec<VPropEntry> = Vec.new<VPropEntry>()
     let v_work: u64 = 0u64
     while i < pat.len() {
@@ -941,7 +963,7 @@ priv fn bi_re_translate_pattern(pat: str, flags: u8, mut err: u8) -> str {
                 }
             }
             let set: bool = in_class && !unicode && bi_re_is_set(pat, i)
-            i = bi_re_translate_escape(pat, i, unicode, in_class, mut out)
+            i = bi_re_translate_escape(pat, i, unicode, in_class, group_count, mut out)
             if set && i + 1u64 < pat.len() && pat.byte(i) == 45u8 && pat.byte(i + 1u64) != 93u8 {
                 out.push("\\x{2d}")
                 i = i + 1u64
@@ -1159,8 +1181,8 @@ priv fn bi_re_put_cached(mut vm: Vm, pattern: str, flags: u8, mode: u8, est_byte
 
 /// Properties that whole sequences of characters have, written as the patterns that Unicode builds those sequences
 /// after. It matches a few that no font draws, because the list of those in use is not part of the program.
-priv fn bi_re_spell_emoji(source: str) -> str {
-    if !source.contains("\\p{RGI_Emoji") && !source.contains("\\p{Basic_Emoji") && !source.contains("\\p{Emoji_Keycap") { return source.clone() }
+priv fn bi_re_spell_emoji_limited(source: str, limit: u64) -> Option<str> {
+    if !source.contains("\\p{RGI_Emoji") && !source.contains("\\p{Basic_Emoji") && !source.contains("\\p{Emoji_Keycap") { return .Some(source.clone()) }
     let one = "\\p{Extended_Pictographic}(?:\\p{Emoji_Modifier}|\\uFE0F)?"
     let zwj = "${one}(?:\\u200D${one})+"
     let keycap = "[0-9#*]\\uFE0F\\u20E3"
@@ -1168,20 +1190,53 @@ priv fn bi_re_spell_emoji(source: str) -> str {
     let flag = "\\p{Regional_Indicator}{2}"
     let tagged = "\\u{1F3F4}[\\u{E0061}-\\u{E007A}]+\\u{E007F}"
     let basic = "\\p{Extended_Pictographic}\\uFE0F|(?!\\p{Regional_Indicator})\\p{Emoji_Presentation}"
-    source.replace("\\p{RGI_Emoji}", "(?:${zwj}|${tagged}|${flag}|${keycap}|${modified}|${basic})")
-        .replace("\\p{RGI_Emoji_ZWJ_Sequence}", "(?:${zwj})")
-        .replace("\\p{RGI_Emoji_Tag_Sequence}", "(?:${tagged})")
-        .replace("\\p{RGI_Emoji_Flag_Sequence}", "(?:${flag})")
-        .replace("\\p{RGI_Emoji_Modifier_Sequence}", "(?:${modified})")
-        .replace("\\p{Emoji_Keycap_Sequence}", "(?:${keycap})")
-        .replace("\\p{Basic_Emoji}", "(?:${basic})")
+    let pairs: [(str, str); 7] = [
+        ("\\p{RGI_Emoji}", "(?:${zwj}|${tagged}|${flag}|${keycap}|${modified}|${basic})"),
+        ("\\p{RGI_Emoji_ZWJ_Sequence}", "(?:${zwj})"),
+        ("\\p{RGI_Emoji_Tag_Sequence}", "(?:${tagged})"),
+        ("\\p{RGI_Emoji_Flag_Sequence}", "(?:${flag})"),
+        ("\\p{RGI_Emoji_Modifier_Sequence}", "(?:${modified})"),
+        ("\\p{Emoji_Keycap_Sequence}", "(?:${keycap})"),
+        ("\\p{Basic_Emoji}", "(?:${basic})"),
+    ]
+    let out: str = std.text.with_capacity(std.num.min(source.len(), limit))
+    let i = 0u64
+    while i < source.len() {
+        if source.byte(i) == 92u8 {
+            let matched = false
+            for (needle, repl) in pairs {
+                if i + needle.len() <= source.len() && source[i..(i + needle.len())] == needle {
+                    if out.len() + repl.len() > limit { return .None }
+                    out.push(repl)
+                    i += needle.len()
+                    matched = true
+                    break
+                }
+            }
+            if matched { continue }
+        }
+        let w = if source.byte(i) < 128u8 { 1u64 } else { bi_web_utf8_width(source.byte(i)) }
+        if out.len() + w > limit { return .None }
+        out.push(source[i..(i + w)])
+        i += w
+    }
+    .Some(out)
 }
 
 // Compile a pattern through the JS translation, writing its estimated retained size when measure is
 // true; None after a SyntaxError.
 priv fn bi_re_compile_inner(mut vm: Vm, source: str, flags: u8, need_captures: bool, measure: bool, mut out_bytes: u64) -> Option<regex.PcreMatcher> {
+    if vm.limits.has_max_heap_bytes && source.len() > vm.limits.max_heap_bytes / 4u64 {
+        vm_set_heap_fatal(mut vm)
+        return .None
+    }
     let terr: u8 = V_OK
-    let translated: str = bi_re_translate_pattern(if (flags & BI_RE_FLAG_V) != 0 { bi_re_spell_emoji(source) } else { source }, flags, mut terr)
+    let expanded: str = if (flags & BI_RE_FLAG_V) != 0 {
+        let e = bi_re_spell_emoji_limited(source, vm_max_string(vm))
+        if e is .None { vm_throw_range(mut vm, "Invalid string length"); return .None }
+        match e { .Some(v) => v, .None => "" }
+    } else { source.clone() }
+    let translated: str = bi_re_translate_pattern(expanded, flags, mut terr)
     if terr != V_OK {
         vm_throw_syntax(mut vm, bi_re_invalid_message(source, bi_re_v_reason(terr)))
         return .None
@@ -1838,7 +1893,10 @@ priv fn bi_re_getter(mut vm: Vm, which: u64, this_val: Slot) -> Slot needs { ps.
     if which != BI_RE_ID_SOURCE && val_is_obj(this_val) { return rx_flags_of(mut vm, this_val) ?? SLOT_UNDEF }
     if which == BI_RE_ID_SOURCE && ops_strict_eq(vm, this_val, val_obj(vm.protos.regexp_proto)) { return bi_web_str_slot(mut vm, "(?:)") }
     let oid: u32 = bi_re_receiver(mut vm, this_val, if which == BI_RE_ID_SOURCE { "source" } else { "flags" }) ?? return SLOT_UNDEF
-    let text: str = bi_re_source_text(str_get_utf8(vm.strs, vm.heap.regexps[bi_re_payload(vm, oid)].pattern))
+    let text_opt: Option<str> = bi_re_source_text_limited(str_get_utf8(vm.strs, vm.heap.regexps[bi_re_payload(vm, oid)].pattern), vm_max_string(vm))
+    if text_opt is .None { vm_throw_range(mut vm, "Invalid string length"); return SLOT_UNDEF }
+    let text: str = match text_opt { .Some(v) => v, .None => "" }
+    if !bi_str_charge(mut vm, text.len()) { return SLOT_UNDEF }
     bi_web_str_slot(mut vm, text)
 }
 
@@ -1863,18 +1921,23 @@ priv fn bi_re_escape(mut vm: Vm, args: Vec<Slot>) -> Slot {
         return SLOT_UNDEF
     }
     let text: str = str_get_utf8(vm.strs, val_as_id(s))
-    let out: str = std.text.with_capacity(text.len() + 4u64)
+    let max_u: u64 = vm_max_string(vm)
+    if text.len() > max_u { vm_throw_range(mut vm, "Invalid string length"); return SLOT_UNDEF }
+    let out: str = std.text.with_capacity(std.num.min(text.len() + 4u64, max_u))
     let i: u64 = 0u64
     while i < text.len() {
+        if out.len() + 4u64 > max_u && out.len() >= max_u { vm_throw_range(mut vm, "Invalid string length"); return SLOT_UNDEF }
         let b: u8 = text.byte(i)
         let syntax: bool = b == 94u8 || b == 36u8 || b == 92u8 || b == 46u8 || b == 42u8 || b == 43u8 || b == 63u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 124u8 || b == 47u8
         let punctuation: bool = b == 44u8 || b == 45u8 || b == 61u8 || b == 60u8 || b == 62u8 || b == 35u8 || b == 64u8 || b == 126u8 || b == 95u8 || b == 38u8 || b == 33u8 || b == 37u8 || b == 58u8 || b == 59u8 || b == 96u8 || b == 39u8 || b == 34u8
         let leading: bool = i == 0u64 && (bi_web_is_digit(b) || bi_web_is_alpha(b))
         if syntax && b < 128u8 {
+            if out.len() + 2u64 > max_u { vm_throw_range(mut vm, "Invalid string length"); return SLOT_UNDEF }
             out.push_byte(92u8)
             out.push_byte(b)
             i = i + 1u64
         } else if punctuation || leading {
+            if out.len() + 4u64 > max_u { vm_throw_range(mut vm, "Invalid string length"); return SLOT_UNDEF }
             out.push_byte(92u8)
             out.push_byte(120u8)
             out.push_byte(bi_web_hex_lower(b >> 4u8) & 127u8)
@@ -1884,6 +1947,7 @@ priv fn bi_re_escape(mut vm: Vm, args: Vec<Slot>) -> Slot {
             i = bi_re_copy_scalar(text, i, mut out)
         }
     }
+    if !bi_str_charge(mut vm, out.len()) { return SLOT_UNDEF }
     bi_web_str_slot(mut vm, out)
 }
 

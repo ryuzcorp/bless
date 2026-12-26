@@ -1506,6 +1506,10 @@ priv fn ops_to_prop_key(mut vm: Vm, s: Slot) -> Option<PropKey> needs { ps.Host,
     let sid: Option<u32> = ops_to_string(mut vm, p)
     if sid is .None { return .None }
     let spelled: u32 = if sid is .Some(x) { x } else { ATOM_EMPTY }
+    if vm.limits.has_max_heap_bytes && str_len_utf16(vm.strs, spelled) > vm.limits.max_heap_bytes / 8u64 && !str_is_well_formed(vm.strs, spelled) {
+        vm_set_heap_fatal(mut vm)
+        return .None
+    }
     // The key must be the id equal text already holds, or a computed key would name a property no
     // literal lookup of the same text finds (`o[3]` and `o["3"]`, `o[k]` and `o.dynKey`).
     .Some(PropKey { key: str_intern_id(mut vm.strs, spelled), is_sym: false })
@@ -1587,7 +1591,14 @@ priv fn ops_is_callable(vm: Vm, s: Slot) -> bool {
 
 /// Allocates the result of a BigInt operator, or reports the size limit.
 priv fn ops_big_done(mut vm: Vm, r: Option<BigIntVal>) -> Option<Slot> {
-    if r is .Some(b) { return .Some(val_big(heap_alloc_bigint(mut vm.heap, b.clone()))) }
+    if r is .Some(b) {
+        let bytes: u64 = heap_bigint_bytes(b)
+        if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, if bytes > HEAP_BIGINT_BYTES { bytes } else { HEAP_BIGINT_BYTES }) {
+            vm_gc_if_needed(mut vm)
+            if vm.has_fatal { return .None }
+        }
+        return .Some(val_big(heap_alloc_bigint(mut vm.heap, b.clone())))
+    }
     vm_throw_range(mut vm, "Maximum BigInt size exceeded")
     .None
 }
@@ -2000,21 +2011,23 @@ priv fn ops_describe(vm: Vm, s: Slot) -> str {
 
 /// The TypeError a member read of null or undefined throws, naming the raw key as the reference
 /// does (the key is not converted first).
-priv fn ops_key_message_inner(mut vm: Vm, key: Slot, depth: u32) -> str {
-    if depth > 16u32 { return "" }
-    if !val_is_obj(key) { return ops_show(mut vm, key) }
+priv fn ops_key_message_inner(mut vm: Vm, key: Slot, depth: u32, max_len: u64) -> str {
+    if depth > 16u32 || max_len == 0u64 { return "" }
+    if !val_is_obj(key) {
+        return vm_clamp_utf8(ops_show(mut vm, key), max_len)
+    }
     let id: u32 = val_as_id(key)
     let kind: u8 = ops_obj_kind(vm, id)
     if kind == KIND_ARRAY {
         let len: u64 = ops_arr_len(vm, id)
         let out: str = ""
         let i: u64 = 0u64
-        while i < len {
+        while i < len && out.len() < max_len {
             if i > 0u64 { out.push(",") }
             let elem_opt: Option<Slot> = ops_index_read(mut vm, id, i)
             if elem_opt is .Some(ev) {
                 if !val_is_nullish(ev) {
-                    out.push(ops_key_message_inner(mut vm, ev, depth + 1u32))
+                    out.push(ops_key_message_inner(mut vm, ev, depth + 1u32, max_len - out.len()))
                 }
             }
             i += 1u64
@@ -2022,12 +2035,12 @@ priv fn ops_key_message_inner(mut vm: Vm, key: Slot, depth: u32) -> str {
         return out
     }
     if kind == KIND_NAMESPACE { return "[object Object]" }
-    ops_show(mut vm, key)
+    vm_clamp_utf8(ops_show(mut vm, key), max_len)
 }
 
 priv fn ops_throw_nullish_read(mut vm: Vm, base: Slot, key: Slot) {
     let what: str = if val_is_null(base) { "null" } else { "undefined" }
-    let shown: str = ops_key_message_inner(mut vm, key, 0u32)
+    let shown: str = ops_key_message_inner(mut vm, key, 0u32, 256u64)
     vm_throw_type(mut vm, "Cannot read properties of ${what} (reading '${shown}').")
 }
 
@@ -3193,8 +3206,13 @@ priv fn ops_own_keys_full(mut vm: Vm, obj_id: u32, include_non_enum: bool, inclu
         let view: Option<TypedViewObj> = ops_typed_view(vm, obj_id)
         if view is .Some(v) {
             if v.elem_kind != ELEM_DATA_VIEW && bi_typed_view_fits(vm, v) {
+                if v.elem_len > vm.limits.max_array_length || (vm.limits.has_max_heap_bytes && v.elem_len * 128u64 > vm.limits.max_heap_bytes) {
+                    vm_set_heap_fatal(mut vm)
+                    return .None
+                }
                 let i: u64 = 0u64
                 while i < v.elem_len {
+                    if i % 64 == 0 && !vm_check_limits(mut vm, 64) { return .None }
                     idxs.push(i.to_u32())
                     i += 1u64
                 }
@@ -3614,14 +3632,19 @@ priv fn ops_in(mut vm: Vm, key: Slot, obj: Slot) -> Option<bool> needs { ps.Host
     ops_has_proxied(mut vm, obj, k.key, k.is_sym)
 }
 
-/// The regular function a bound function wraps, unwrapping nested binds.
+/// The regular function a bound function wraps, unwrapping nested binds iteratively.
 priv fn ops_unwrap_bound(vm: Vm, s: Slot) -> Slot {
-    if !val_is_obj(s) { return s }
-    let id: u32 = val_as_id(s)
-    if ops_obj_kind(vm, id) != KIND_BOUND { return s }
-    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
-    if p >= vm.heap.bounds.len() { return s }
-    ops_unwrap_bound(vm, vm.heap.bounds[p].target)
+    let cur: Slot = s
+    let hops: u32 = 0u32
+    while val_is_obj(cur) && hops < 100000u32 {
+        let id: u32 = val_as_id(cur)
+        if ops_obj_kind(vm, id) != KIND_BOUND { return cur }
+        let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+        if p >= vm.heap.bounds.len() { return cur }
+        cur = vm.heap.bounds[p].target
+        hops += 1u32
+    }
+    cur
 }
 
 /// Instanceof: while no `Symbol.hasInstance` property was ever defined, exactly the old
@@ -4117,8 +4140,13 @@ priv fn ops_spread_keys(mut vm: Vm, src: Slot) -> Option<Vec<PropKey>> needs { p
     if val_is_str(src) {
         let sid: u32 = val_as_id(src)
         let n: u64 = str_len_utf16(vm.strs, sid)
+        if n > vm.limits.max_array_length || (vm.limits.has_max_heap_bytes && n * 128u64 > vm.limits.max_heap_bytes) {
+            vm_set_heap_fatal(mut vm)
+            return .None
+        }
         let i: u64 = 0u64
         while i < n {
+            if i % 64 == 0 && !vm_check_limits(mut vm, 64) { return .None }
             out.push(PropKey { key: str_from_u32(mut vm.strs, i.to_u32()), is_sym: false })
             i += 1u64
         }
