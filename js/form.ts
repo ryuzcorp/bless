@@ -1,5 +1,5 @@
 // `Blob`, `File` and `FormData` are in Blood: pkg/bless/src/lib/form.blood.
-type BlobPart = string | ArrayBuffer | ArrayBufferView | Blob;
+type BlobPart = string | ArrayBuffer | ArrayBufferView | Pick<Blob, "size" | "type">;
 interface Blob {
   readonly size: number; readonly type: string;
   slice(from?: number, to?: number, type?: string): Blob;
