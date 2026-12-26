@@ -401,6 +401,9 @@ priv fn mime_parameter(header: str, name: str) -> str {
 
 priv fn bytes_find(bytes: [u8], what: [u8], from: u64) -> Option<u64> { buf_first(bytes, what, from, if bytes.len() >= what.len() { bytes.len() - what.len() } else { return .None }, 1) }
 
+priv const MAX_MULTIPART_PART_HEADER_COUNT: u64 = 128
+priv const MAX_MULTIPART_PART_HEADER_SIZE: u64 = 16384
+
 /// Takes the parts of a multipart body. False if it is cut off, or has no form.
 priv fn form_parts(mut vm: Vm, bytes: Vec<u8>, boundary: str, entries: Slot) -> bool needs { Js } {
     let next = std.bytes.of_str("\r\n--${boundary}")
@@ -408,12 +411,30 @@ priv fn form_parts(mut vm: Vm, bytes: Vec<u8>, boundary: str, entries: Slot) -> 
     // The first boundary may be the very start.
     let at = (bytes_find(bytes, next[2..next.len()], 0) ?? return false) + next.len() - 2
     while at + 1 < bytes.len() && !(bytes[at] == 45u8 && bytes[at + 1] == 45u8) {
-        let from = (bytes_find(bytes, head_end, at) ?? return false) + 4
+        let head_start = if bytes[at] == 13u8 && bytes[at + 1] == 10u8 { at + 2 } else { at }
+        let scan_end = head_start + MAX_MULTIPART_PART_HEADER_SIZE + 4
+        let limit = if scan_end < bytes.len() { scan_end } else { bytes.len() }
+        let found_end = buf_first(bytes, head_end, at, if limit >= 4 { limit - 4 } else { 0 }, 1)
+        let .Some(end_at) = found_end else {
+            if bytes.len() > head_start + MAX_MULTIPART_PART_HEADER_SIZE { vm_throw_type(mut vm, "Multipart part headers are too large") }
+            return false
+        }
+        if end_at + 2 - head_start > MAX_MULTIPART_PART_HEADER_SIZE {
+            vm_throw_type(mut vm, "Multipart part headers are too large")
+            return false
+        }
+        let from = end_at + 4
         // An empty part has its end right behind its head.
         let to = bytes_find(bytes, next, from - 2) ?? return false
         let (name, filename, kind): (Option<str>, Option<str>, str) = (.None, .None, "text/plain")
-        for line in std.text.from_utf8_lossy(bytes[at..from]).split("\r\n") {
+        let header_count = 0u64
+        for line in std.text.from_utf8_lossy(bytes[head_start..end_at + 2]).split("\r\n") {
             let cut = (try line.find(":")).ok() ?? continue
+            header_count += 1
+            if header_count > MAX_MULTIPART_PART_HEADER_COUNT {
+                vm_throw_type(mut vm, "Multipart part has too many headers")
+                return false
+            }
             let field = std.text.lower(std.text.trim(line[0..cut]))
             let value = std.text.trim(line[cut + 1..line.len()]).clone()
             if field == "content-type" { kind = value.clone() }

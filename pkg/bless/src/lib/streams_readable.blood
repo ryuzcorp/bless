@@ -130,6 +130,44 @@ priv fn st_rs_is_disturbed(mut vm: Vm, stream: Slot) -> bool {
     js_field(mut vm, at, RS_DISTURBED) == SLOT_TRUE
 }
 
+@derive(Copy)
+priv enum DrainResult { Skip, Closed, Partial, BadChunk }
+
+/// Drains already-queued chunks from an unlocked default-controlled ReadableStream
+/// when `start()` has settled and taking them cannot change `pull()` timing or errors.
+priv fn st_rs_drain_queued(mut vm: Vm, stream: Slot, pieces: Slot) -> DrainResult needs { Js } {
+    let sat = js_record(vm, stream, CLASS_RS) ?? return .Skip
+    if st_rs_is_locked(mut vm, stream) || val_as_num(js_field(mut vm, sat, RS_STATE)).to_i32() != RS_STATE_READABLE { return .Skip }
+    let cat = js_record(vm, js_field(mut vm, sat, RS_CTRL), CLASS_RS_DEFAULT_CTRL) ?? return .Skip
+    if js_field(mut vm, cat, RCTRL_STARTED) != SLOT_TRUE { return .Skip }
+    let queue = js_field(mut vm, cat, RCTRL_QUEUE)
+    if st_queue_is_empty(mut vm, queue) { return .Skip }
+    let close_req = js_field(mut vm, cat, RCTRL_CLOSE_REQ) == SLOT_TRUE
+    let no_pull = val_as_num(js_field(mut vm, cat, RCTRL_INTERNAL)).to_i32() == RCTRL_INT_JS && val_is_undef(js_field(mut vm, cat, RCTRL_PULL))
+    let hwm = val_as_num(js_field(mut vm, cat, RCTRL_HWM))
+    let took = false
+    while !st_queue_is_empty(mut vm, queue) {
+        if !close_req && !no_pull {
+            let qat = js_record(vm, queue, CLASS_STREAM_QUEUE) ?? break
+            let sizes_id = vm.heap.objs[val_as_id(js_field(mut vm, qat, Q_SIZES))].payload.to_u64()
+            let next_size = val_as_num(vm.heap.arrays[sizes_id][val_as_num(js_field(mut vm, qat, Q_HEAD)).to_u64()])
+            if hwm - (st_queue_total(mut vm, queue) - next_size) > 0.0 { break }
+        }
+        let chunk = st_queue_dequeue(mut vm, queue)
+        took = true
+        if !js_has_bytes(vm, chunk) {
+            js_set_field(mut vm, sat, RS_DISTURBED, SLOT_TRUE)
+            if close_req && st_queue_is_empty(mut vm, queue) { st_rctrl_clear_algos(mut vm, cat); st_rs_close(mut vm, stream) }
+            return .BadChunk
+        }
+        array_push(mut vm, pieces, chunk)
+    }
+    if !took { return .Skip }
+    js_set_field(mut vm, sat, RS_DISTURBED, SLOT_TRUE)
+    if close_req && st_queue_is_empty(mut vm, queue) { st_rctrl_clear_algos(mut vm, cat); st_rs_close(mut vm, stream); return .Closed }
+    .Partial
+}
+
 priv fn st_rs_has_default_reader(mut vm: Vm, stream: Slot) -> bool {
     let at = js_record(vm, stream, CLASS_RS) ?? return false
     js_record(vm, js_field(mut vm, at, RS_READER), CLASS_RS_DEFAULT_READER) is .Some(_)

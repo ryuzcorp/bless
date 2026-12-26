@@ -21,22 +21,12 @@ priv const CB_FAILED: i64 = -2
 priv const CB_REPLY: i64 = -102
 priv const CB_BYTES: i64 = -103
 
-/// What an interrupted program would have run at its time.
-@derive(Copy)
-priv struct Timer {
-    id: u64
-    at_ns: u64
-    /// Whether the program goes on for as long as this waits.
-    is_awaited: bool
-}
-
-/// When an immediate is due: in order they are before all others.
-priv const IMMEDIATE: u64 = 0
-
 pub linear struct Host {
-    /// By the time, and by the order of asking where that is the same.
-    timers: Vec<Timer>
-    /// While immediates have their turn: the last one of it.
+    /// Immediate timers (delay 0) and delayed timers, each ordered by `(at_ns, seq)`.
+    immediates: TimerQueue
+    delayed: TimerQueue
+    timer_seq: u64
+    /// While immediates have their turn: the last `seq` of it.
     turn: Option<u64>
     /// An answer until the VM fetches it.
     reply: Vec<u8>
@@ -53,7 +43,7 @@ pub linear struct Host {
 /// `is_node`: whether it stands in for Node, and so has its rules for what is CommonJS.
 pub fn Host.new(is_node: bool) -> Host {
     Host {
-        timers: [], turn: .None, reply: [], files: Files.new(), processes: Processes.new(), network: Network.new(), packages: Packages.new(is_node), tsconfigs: Tsconfigs.new(), codecs: compress.Table.new(1), digests: crypto.Md5Table.new(),
+        immediates: TimerQueue.new(), delayed: TimerQueue.new(), timer_seq: 0, turn: .None, reply: [], files: Files.new(), processes: Processes.new(), network: Network.new(), packages: Packages.new(is_node), tsconfigs: Tsconfigs.new(), codecs: compress.Table.new(1), digests: crypto.Md5Table.new(),
         languages: intl.Tables.new(),
     }
 }
@@ -71,43 +61,34 @@ pub fn Host.close(move h: Host) needs { World } {
 /// there when it began: those that they make have to wait for the next one.
 pub fn Host.next_event(mut h: Host) -> Option<Event> needs { World } {
     while true {
-        let immediates = 0u64
-        while immediates < h.timers.len() && h.timers[immediates].at_ns == IMMEDIATE { immediates += 1 }
-        let later: Option<u64> = if immediates < h.timers.len() { .Some(h.timers[immediates].at_ns) } else { .None }
+        let has_imm = !h.immediates.is_empty()
+        let later: Option<u64> = match h.delayed.peek() { .Some(t) => .Some(t.at_ns), .None => .None }
         if h.turn is .Some(turn) {
-            if h.timers.is_empty() || h.timers[0].at_ns != IMMEDIATE || h.timers[0].id > turn { h.turn = .None; continue }
-            return .Some(h.take_timer(0))
+            match h.immediates.peek() {
+                .Some(top) if top.seq <= turn => return .Some(h.immediates.take()),
+                _ => { h.turn = .None; continue },
+            }
         }
-        let waits = h.processes.is_awaited()
-        for timer in h.timers { if waits { break }; if timer.is_awaited { waits = true } }
-        if !waits { return .None }
-        if later is .Some(at) && at <= std.sys.Clock.now() { return .Some(h.take_timer(immediates)) }
-        if h.processes.next(if immediates > 0 { .Some(0) } else { later }) is .Some(event) { return .Some(event) }
-        if immediates > 0 { h.turn = .Some(h.timers[immediates - 1].id) }
+        if !h.processes.is_awaited() && h.immediates.awaited + h.delayed.awaited == 0 { return .None }
+        if later is .Some(at) && at <= std.sys.Clock.now() { return .Some(h.delayed.take()) }
+        if h.processes.next(if has_imm { .Some(0) } else { later }) is .Some(event) { return .Some(event) }
+        if has_imm { h.turn = .Some(h.timer_seq) }
     }
     .None
 }
 
-priv fn Host.take_timer(mut h: Host, at: u64) -> Event {
-    let id = h.timers[at].id
-    let _ = try h.timers.remove(at)
-    .Timer { id }
-}
-
 priv fn Host.set_timer(mut h: Host, id: u64, delay_ms: Option<u64>) needs { std.sys.Clock } {
-    for i in 0..h.timers.len() { if h.timers[i].id == id { let _ = try h.timers.remove(i); break } }
+    h.delayed.remove_id(id)
+    h.immediates.remove_id(id)
     let .Some(delay) = delay_ms else { return }
-    let at_ns = if delay == 0 { IMMEDIATE } else { std.sys.Clock.now() + delay * 1000000 }
-    let (place, end) = (0u64, h.timers.len())
-    while place < end {
-        let middle = (place + end) / 2
-        if h.timers[middle].at_ns > at_ns { end = middle } else { place = middle + 1 }
-    }
-    h.timers.insert(place, Timer { id, at_ns, is_awaited: true }) ?? ()
+    h.timer_seq += 1
+    let seq = h.timer_seq
+    if delay == 0 { h.immediates.push(Timer { id, at_ns: IMMEDIATE, seq, is_awaited: true }) }
+    else { h.delayed.push(Timer { id, at_ns: std.sys.Clock.now() + delay * 1000000, seq, is_awaited: true }) }
 }
 
 priv fn Host.await_timer(mut h: Host, id: u64, on: bool) {
-    for i in 0..h.timers.len() { if h.timers[i].id == id { h.timers[i].is_awaited = on; return } }
+    if !h.delayed.set_awaited(id, on) { let _ = h.immediates.set_awaited(id, on) }
 }
 
 priv fn arg_text(args: [std.json.Value], i: u64) -> Option<str> { if i < args.len() { args[i].as_str() } else { .None } }
