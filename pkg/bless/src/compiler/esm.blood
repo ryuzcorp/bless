@@ -648,6 +648,8 @@ priv struct DefineScope {
     start: u32
     end: u32
     parent: u64
+    /// Where a `var` below it goes.
+    is_function: bool
     bound: Set<str>
 }
 
@@ -672,21 +674,31 @@ priv fn esm_shadowed(scopes: [DefineScope], pos: u32, name: str) -> bool {
     }
 }
 
+/// Names every declaration of `roots` in the scope that it belongs to.
 priv fn esm_scopes(arena: AstArena, roots: Set<str>) -> Vec<DefineScope> {
-    let scopes: Vec<DefineScope> = [DefineScope { start: 0, end: AST_NONE, parent: 0, bound: Set.new<str>() }]
+    let scopes: Vec<DefineScope> = [DefineScope { start: 0, end: AST_NONE, parent: 0, is_function: true, bound: Set.new<str>() }]
     // The edit ordering puts outer ranges before nested ones, even at the same offset.
     let ranges: Vec<EsmEdit> = []
+    let functions: Vec<bool> = []
     for stmt in arena.stmts {
         if stmt.kind == STMT_IMPORT {
             for i in 0..stmt.d { scopes[0].bound.insert(arena.import_specs[stmt.c + i].local.clone()) }
         }
-        if stmt.kind == STMT_FUNC || stmt.kind == STMT_BLOCK {
+        let is_block = stmt.kind == STMT_BLOCK || stmt.kind == STMT_SWITCH || stmt.kind == STMT_FOR || stmt.kind == STMT_FOR_IN || stmt.kind == STMT_FOR_OF
+        if stmt.kind == STMT_FUNC || is_block {
             ranges.push(EsmEdit { start: stmt.pos, end: stmt.end_pos, text: "" })
+            functions.push(!is_block)
+        }
+        if stmt.kind == STMT_TRY && stmt.flag_a {
+            ranges.push(EsmEdit { start: arena.pats[stmt.d].pos, end: arena.stmts[stmt.c].end_pos, text: "" })
+            functions.push(false)
         }
     }
     for expr in arena.exprs {
         if expr.kind == EXPR_FUNC || expr.kind == EXPR_ARROW || expr.kind == EXPR_CLASS {
-            ranges.push(EsmEdit { start: expr.pos, end: expr.end_pos, text: expr.str_val.clone() })
+            // A method (`op` is 1) does not see its own name.
+            ranges.push(EsmEdit { start: expr.pos, end: expr.end_pos, text: if expr.op == 1u8 { "" } else { expr.str_val.clone() } })
+            functions.push(expr.kind != EXPR_CLASS)
         }
     }
     for i in esm_sort_edit_indices(ranges) {
@@ -694,23 +706,38 @@ priv fn esm_scopes(arena: AstArena, roots: Set<str>) -> Vec<DefineScope> {
         let parent = esm_scope_at(scopes, r.start)
         let bound = Set.new<str>()
         if !r.text.is_empty() { bound.insert(r.text.clone()) }
-        scopes.push(DefineScope { start: r.start, end: r.end, parent, bound })
+        scopes.push(DefineScope { start: r.start, end: r.end, parent, is_function: functions[i], bound })
     }
-    for stmt in arena.stmts {
-        if (stmt.kind == STMT_FUNC || stmt.kind == STMT_CLASS) && roots.contains(stmt.str_val) {
+    let names: Vec<str> = []
+    for sid in 0..arena.stmts.len() {
+        let stmt = arena.stmts[sid]
+        if stmt.kind == STMT_FUNC || stmt.kind == STMT_CLASS || stmt.kind == STMT_VAR {
             let at = esm_scope_at(scopes, stmt.pos)
-            if stmt.kind == STMT_FUNC { at = scopes[at].parent }
-            scopes[at].bound.insert(stmt.str_val.clone())
+            if stmt.kind == STMT_FUNC {
+                for i in 0..stmt.b { esm_collect_pat_names(arena, arena.id_pool[stmt.a + i], mut names) }
+                esm_bind(mut scopes[at].bound, roots, mut names)
+                at = scopes[at].parent
+            }
+            if stmt.kind == STMT_VAR && stmt.sub_kind == VAR_VAR { while !scopes[at].is_function { at = scopes[at].parent } }
+            esm_collect_decl_names(arena, sid.to_u32(), mut names)
+            esm_bind(mut scopes[at].bound, roots, mut names)
+        }
+        if stmt.kind == STMT_TRY && stmt.flag_a {
+            esm_collect_pat_names(arena, stmt.d, mut names)
+            esm_bind(mut scopes[esm_scope_at(scopes, arena.pats[stmt.d].pos)].bound, roots, mut names)
         }
     }
-    // Arrow parameters may have been parsed as expressions before the arrow.
-    for pat in arena.pats {
-        if pat.kind == PAT_IDENT && roots.contains(pat.str_val) {
-            let at = esm_scope_at(scopes, pat.pos)
-            scopes[at].bound.insert(pat.str_val.clone())
-        }
+    for expr in arena.exprs {
+        if expr.kind != EXPR_FUNC && expr.kind != EXPR_ARROW { continue }
+        for i in 0..expr.d { esm_collect_pat_names(arena, arena.id_pool[expr.b + i], mut names) }
+        esm_bind(mut scopes[esm_scope_at(scopes, expr.pos)].bound, roots, mut names)
     }
     scopes
+}
+
+priv fn esm_bind(mut bound: Set<str>, roots: Set<str>, mut names: Vec<str>) {
+    for name in names { if roots.contains(name) { bound.insert(name.clone()) } }
+    names.clear()
 }
 
 /// Substitute only expressions the parser identified. Re-lex the dotted suffix to get
