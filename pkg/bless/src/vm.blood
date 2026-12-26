@@ -279,7 +279,6 @@ priv struct Vm {
     session_exports: Slot
     has_running_job: bool
     running_job: Job
-    pending_promises: u64
     carried_active_us: u64
     carried_slice_us: u64
     ns_cache: Map<str, u32>
@@ -612,7 +611,6 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         session_exports: SLOT_UNDEF
         has_running_job: false
         running_job: vm_job_blank()
-        pending_promises: 0u64
         carried_active_us: 0u64
         carried_slice_us: 0u64
         ns_cache: Map.new()
@@ -4071,11 +4069,9 @@ priv fn vm_live_strs(vm: Vm) -> u64 {
     str_live_count(vm.strs)
 }
 
-/// Forces one full mark-sweep collection, recalibrating pending promises and namespace cache.
+/// Forces one full mark-sweep collection.
 priv fn vm_gc_force(mut vm: Vm) {
     vm_collect(mut vm)
-    let recount: u64 = prom_pending_recount(vm)
-    vm.pending_promises = recount
 }
 
 /// Sets a fatal diagnostic located at the innermost active frame's current instruction site.
@@ -4290,10 +4286,6 @@ priv fn vm_gc_if_needed(mut vm: Vm) {
     vm.gc.counts_bytes = vm.limits.has_max_heap_bytes
     vm_collect(mut vm)
     vm.gc.counts_bytes = false
-    // A pending promise the collector just freed would otherwise leave the incremental counter
-    // high forever; the walk here is already linear, so recalibrating costs nothing extra.
-    let recount: u64 = prom_pending_recount(vm)
-    vm.pending_promises = recount
     // Without a `maxHeapBytes` budget nothing reads what the heap measures to.
     if !vm.limits.has_max_heap_bytes {
         let _: bool = gc_meter_record(mut vm.meter, 0u64, vm.heap.objs.len(), str_total_len(vm.strs))
@@ -4734,7 +4726,6 @@ priv fn vm_suspend_await(mut vm: Vm, awaited: Slot) needs { ps.Host, ps.Secrets,
             val_as_id(awaited)
         } else {
             let w: u32 = prom_new(mut vm)
-            if w == PROM_BAD { return }
             prom_resolve(mut vm, w, awaited)
             w
         }
