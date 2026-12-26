@@ -26,7 +26,7 @@ let _capture: ((e: unknown) => void) | null = null;
 /// Timers that ran since the last `beforeExit`, which is heard once for every time that everything is done.
 let _wasIdle = false;
 /// js/command/node/internal/threads.ts, if this process is a worker.
-let _threads: { begin: (fd: number) => { file: string; code?: string; argv: string[]; pid: number }; fail: (error: unknown) => void } | null = null;
+let _threads: { begin: (fd: number) => { file: string; code?: string; argv: string[]; pid: number; began: number }; fail: (error: unknown) => void } | null = null;
 let _main: Promise<unknown> | undefined, _isMainDone = false, _isModuleMain = false;
 
 const _write = (fd: 1 | 2, text: string): void => {
@@ -279,7 +279,8 @@ const _prepare = ({ env, execPath, argv0, arch, pid }: Started): void => {
     });
   }
 };
-const [_startedAt, _startedOn] = __bless_system("clock") as [ns: number, ofTheDay: number];
+/// On the clock that only goes on, and on that of the day. A worker has the beginning of its program.
+let [_startedAt, _startedOn] = __bless_system("clock") as [ns: number, ofTheDay: number];
 
 /// The name of code that was given as an option, as if it were a file where the program was started.
 const _EVAL = "[eval]";
@@ -367,7 +368,9 @@ const _start = (started: Started): void => {
     if (link !== undefined) {
       delete (_process.env as Record<string, string>).BLESS_WORKER;
       _threads = _builtinExports("internal/threads") as NonNullable<typeof _threads>;
-      const { file, code, argv, pid } = _threads.begin(Number(link));
+      const { file, code, argv, pid, began } = _threads.begin(Number(link));
+      _startedAt -= _startedOn - began;
+      _startedOn = began;
       options.code = code;
       options.rest = [file, ...argv];
       const refuse = (name: string) => (): never => {

@@ -11,7 +11,7 @@ interface NodePort {
 declare global { interface MessagePort extends NodePort {} }
 
 export type Said = { type: string } & Record<string, unknown>;
-export interface Beginning { file: string; code?: string; argv: string[]; workerData: unknown; id: number; name: string; pid: number; shared: Map<unknown, unknown> }
+export interface Beginning { file: string; code?: string; argv: string[]; workerData: unknown; id: number; name: string; pid: number; began: number; shared: Map<unknown, unknown> }
 export interface NativeLink {
   onsaid: (said: Said) => void;
   onend: () => void;
