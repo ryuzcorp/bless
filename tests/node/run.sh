@@ -16,7 +16,7 @@ if [[ ! -d $suite ]]; then
     echo '{}' >"$suite/package.json"
 fi
 
-areas=(assert async-local-storage asyncresource broadcastchannel perf performance performanceobserver buffer child-process console dns event events fs http https messaging microtask module net next-tick os path process promise promises querystring require
+areas=(assert async-local-storage asyncresource broadcastchannel perf performance performanceobserver buffer child-process console dns event events fs http https messaging microtask module net next-tick os path process promise promises querystring readline require
     stream string-decoder timers tty url util whatwg-encoding whatwg-events whatwg-url whatwg-webstreams worker zlib)
 results=$(mktemp -d)
 # Its name decides whether a file may be CommonJS without saying so.

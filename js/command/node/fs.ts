@@ -1,9 +1,11 @@
 // `node:fs` is a part of the library that is written in Blood, over the operations of pkg/command/files.blood. Its streams are still here.
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
+import { loader } from "node:internal/command";
 import { invalidArgType, invalidArgValue, outOfRange, validateInteger } from "node:internal/errors";
+import { createInterface } from "node:readline";
 import { Readable, Writable } from "node:stream";
-import { setImmediate } from "node:timers";
+import { clearInterval, setImmediate, setInterval } from "node:timers";
 
 type Path = string | Uint8Array | URL;
 type Any = (...args: never[]) => unknown;
@@ -23,17 +25,10 @@ interface Fs extends Record<string, Any> {
 declare const process: { cwd: () => string; arch: string };
 
 const _fs = __ps_lib("node/fs", undefined, {
-  file: __bless_file, later: setImmediate, cwd: () => process.cwd(), bufferPrototype: Buffer.prototype, EventEmitter,
+  file: __bless_file, process: __bless_process, watch: loader.events.watch, unwatch: loader.events.unwatch,
+  setInterval, clearInterval, later: setImmediate, cwd: () => process.cwd(), bufferPrototype: Buffer.prototype, EventEmitter,
   constants: process.arch === "arm64" ? { O_DIRECTORY: 0o40000, O_NOFOLLOW: 0o100000, O_DIRECT: 0o200000 } : {},
-  lines: async function* (file: FileHandle, options?: object): AsyncGenerator<string> {
-    let rest = "";
-    for await (const part of file.createReadStream({ encoding: "utf8", ...options }) as AsyncIterable<string>) {
-      const lines = (rest + part).split(/\r?\n/);
-      rest = lines.pop()!;
-      yield* lines;
-    }
-    if (rest !== "") yield rest;
-  },
+  lines: (file: FileHandle, options?: object) => createInterface({ input: file.createReadStream({ encoding: "utf8", ...options }), crlfDelay: Infinity }),
   webStream: (file: FileHandle, options?: object) => (Readable as unknown as { toWeb: Any }).toWeb(file.createReadStream(options) as never),
 }) as unknown as Fs & { promises: Record<string, Any>; constants: Record<string, number>; Stats: Any; Dirent: Any; Dir: Any };
 

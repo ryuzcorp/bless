@@ -1,0 +1,740 @@
+/// `fs.watch`, `fs.watchFile`, `fs.unwatchFile` and `fs.promises.watch`, over Linux `inotify` in the host.
+namespace ps
+
+priv const FS_WATCH: i64 = 22
+priv const FS_WATCH_FILE: i64 = 23
+priv const FS_UNWATCH_FILE: i64 = 24
+priv const FS_PROMISES_WATCH: i64 = 25
+priv const FS_WATCH_DO: i64 = 26
+priv const FS_WATCH_READY: i64 = 27
+priv const FS_WATCH_ABORT: i64 = 28
+priv const FS_WATCH_CLOSE_LATER: i64 = 29
+priv const FS_STAT_WATCH_DO: i64 = 30
+priv const FS_STAT_WATCH_TICK: i64 = 31
+priv const FS_STAT_WATCH_STOP_LATER: i64 = 32
+priv const FS_WATCH_ITER_DO: i64 = 33
+priv const FS_WATCH_ITER_EVENT: i64 = 34
+
+// Linux inotify constants.
+priv const IN_MODIFY: u32 = 2
+priv const IN_ATTRIB: u32 = 4
+priv const IN_MOVED_FROM: u32 = 64
+priv const IN_MOVED_TO: u32 = 128
+priv const IN_CREATE: u32 = 256
+priv const IN_DELETE: u32 = 512
+priv const IN_DELETE_SELF: u32 = 1024
+priv const IN_MOVE_SELF: u32 = 2048
+priv const IN_Q_OVERFLOW: u32 = 16384
+priv const IN_IGNORED: u32 = 32768
+priv const IN_ISDIR: u32 = 1073741824
+priv const IN_WATCH_MASK: u32 = 4038
+
+// Fields of CLASS_FS_WATCH_STATE.
+priv const FSW_FD: u64 = 0
+priv const FSW_ROOT: u64 = 1
+priv const FSW_BASE: u64 = 2
+priv const FSW_IS_DIR: u64 = 3
+priv const FSW_RECURSIVE: u64 = 4
+priv const FSW_PERSISTENT: u64 = 5
+priv const FSW_ENCODING: u64 = 6
+priv const FSW_CLOSED: u64 = 7
+priv const FSW_WATCHES: u64 = 8
+priv const FSW_READY: u64 = 9
+priv const FSW_SIGNAL: u64 = 10
+priv const FSW_ABORT_FN: u64 = 11
+priv const FSW_FIELDS: u64 = 12
+
+// Indices of StatWatcher state array.
+priv const SW_PATH: u64 = 0
+priv const SW_FULL: u64 = 1
+priv const SW_TIMER: u64 = 2
+priv const SW_LAST: u64 = 3
+priv const SW_HAS_LAST: u64 = 4
+priv const SW_BIGINT: u64 = 5
+priv const SW_STOPPED: u64 = 6
+priv const SW_PERSISTENT: u64 = 7
+
+// Fields of CLASS_FS_WATCH_ITER.
+priv const FWI_WATCHER: u64 = 0
+priv const FWI_QUEUE: u64 = 1
+priv const FWI_WAITERS: u64 = 2
+priv const FWI_DONE: u64 = 3
+priv const FWI_CONFIG: u64 = 4
+
+priv const WATCH_DO_CLOSE: i64 = 0
+priv const WATCH_DO_REF: i64 = 1
+priv const WATCH_DO_UNREF: i64 = 2
+priv const WATCH_ITER_NEXT: i64 = 0
+priv const WATCH_ITER_RETURN: i64 = 1
+priv const WATCH_ITER_SELF: i64 = 2
+
+priv fn fs_watch_classes(mut vm: Vm, out: u32) needs { Js } {
+    let emitter = own(mut vm, js_kept(mut vm, "fs host"), "EventEmitter")
+    let (_, w_proto) = js_class(mut vm, "FSWatcher", CLASS_FS_WATCHER, fs_data(FS_WATCH_DO, -1), 0u8, emitter)
+    let _ = obj_delete_prop(mut vm.heap, w_proto, SYM_TO_STRING_TAG, true)
+    for (name, what) in [("close", WATCH_DO_CLOSE), ("ref", WATCH_DO_REF), ("unref", WATCH_DO_UNREF)] {
+        js_method(mut vm, w_proto, name, fs_data(FS_WATCH_DO, what), 0u8, false)
+    }
+    let (_, s_proto) = js_class(mut vm, "StatWatcher", CLASS_STAT_WATCHER, fs_data(FS_STAT_WATCH_DO, -1), 0u8, emitter)
+    let _ = obj_delete_prop(mut vm.heap, s_proto, SYM_TO_STRING_TAG, true)
+    for (name, what) in [("stop", WATCH_DO_CLOSE), ("ref", WATCH_DO_REF), ("unref", WATCH_DO_UNREF)] {
+        js_method(mut vm, s_proto, name, fs_data(FS_STAT_WATCH_DO, what), 0u8, false)
+    }
+    let iter_proto = bi_core_new_object(mut vm, vm.protos.object_proto.to_i32())
+    for (name, what) in [("next", WATCH_ITER_NEXT), ("return", WATCH_ITER_RETURN)] {
+        js_method(mut vm, iter_proto, name, fs_data(FS_WATCH_ITER_DO, what), 0u8, false)
+    }
+    let self_fn = bi_core_new_native(mut vm, "[Symbol.asyncIterator]", BI_LIB, fs_data(FS_WATCH_ITER_DO, WATCH_ITER_SELF), 0u8, false)
+    obj_define_prop(mut vm.heap, iter_proto, SYM_ASYNC_ITERATOR, true, self_fn, PROP_HIDDEN)
+    js_keep(mut vm, "class ${CLASS_FS_WATCH_ITER}", val_obj(iter_proto))
+    let _ = out
+}
+
+priv fn fsw_process(mut vm: Vm, op: str, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let host = js_kept(mut vm, "fs host")
+    let callee = js_own(mut vm, host, "process") ?? return .None
+    let all: Vec<Slot> = [SLOT_NULL, val_str(js_key(mut vm, op))]
+    for arg in args { all.push(arg) }
+    js_call(mut vm, callee, SLOT_UNDEF, all)
+}
+
+priv fn fsw_host_call(mut vm: Vm, name: str, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let host = js_kept(mut vm, "fs host")
+    let callee = js_own(mut vm, host, name) ?? return .Some(SLOT_UNDEF)
+    js_call(mut vm, callee, SLOT_UNDEF, args)
+}
+
+priv fn fsw_base(path: str) -> str {
+    let trimmed = path.clone()
+    while trimmed.len() > 1 && trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+    let last = 0u64
+    let found = false
+    let bytes = std.bytes.of_str(trimmed)
+    for i in 0..bytes.len() { if bytes[i] == 47 { last = i; found = true } }
+    if !found { trimmed } else if last + 1 >= trimmed.len() { trimmed } else { trimmed[last + 1..trimmed.len()].clone() }
+}
+
+priv fn fsw_state(mut vm: Vm, watcher: Slot) -> Option<u64> {
+    if !val_is_obj(watcher) { return .None }
+    js_record(vm, js_noted(mut vm, watcher), CLASS_FS_WATCH_STATE)
+}
+
+priv fn fsw_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | bytes[at + 1].to_u32() << 8 | bytes[at + 2].to_u32() << 16 | bytes[at + 3].to_u32() << 24
+}
+
+priv fn fsw_dispatch(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    match op {
+        FS_WATCH => fsw_create(mut vm, args)
+        FS_WATCH_FILE => fsw_watch_file(mut vm, args)
+        FS_UNWATCH_FILE => fsw_unwatch_file(mut vm, args)
+        FS_PROMISES_WATCH => fsw_promises_watch(mut vm, args)
+        FS_WATCH_DO => if detail < 0 { lib_illegal(mut vm) } else { fsw_do(mut vm, this_val, detail) }
+        FS_WATCH_READY => {
+            let watcher = bi_core_arg(args, 0)
+            if bi_core_arg(args, 1) == SLOT_TRUE { fsw_read(mut vm, watcher) }
+            SLOT_UNDEF
+        }
+        FS_WATCH_ABORT => { fsw_close(mut vm, bi_core_arg(args, 0)); SLOT_UNDEF }
+        FS_WATCH_CLOSE_LATER => { let _ = js_emit(mut vm, bi_core_arg(args, 0), "close", []); SLOT_UNDEF }
+        FS_STAT_WATCH_DO => if detail < 0 { lib_illegal(mut vm) } else { fsw_stat_do(mut vm, this_val, detail) }
+        FS_STAT_WATCH_TICK => { fsw_stat_tick(mut vm, bi_core_arg(args, 0)); SLOT_UNDEF }
+        FS_STAT_WATCH_STOP_LATER => { let _ = js_emit(mut vm, bi_core_arg(args, 0), "stop", []); SLOT_UNDEF }
+        FS_WATCH_ITER_DO => fsw_iter_do(mut vm, this_val, detail)
+        FS_WATCH_ITER_EVENT => fsw_iter_event(mut vm, detail, args)
+        _ => SLOT_UNDEF
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fs.watch (inotify)
+// ---------------------------------------------------------------------------
+
+priv fn fsw_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let path = fs_path(mut vm, args, 0, "filename") ?? return SLOT_UNDEF
+    let second = bi_core_arg(args, 1)
+    let third = bi_core_arg(args, 2)
+    let listener = if js_is_function(vm, second) { second } else { third }
+    let opts = fs_options(mut vm, if js_is_function(vm, second) { SLOT_UNDEF } else { second }) ?? return SLOT_UNDEF
+    let persistent = fsw_opt_bool(mut vm, opts.given, "persistent", "options.persistent", true) ?? return SLOT_UNDEF
+    let recursive = fsw_opt_bool(mut vm, opts.given, "recursive", "options.recursive", false) ?? return SLOT_UNDEF
+    let signal = js_option(mut vm, opts.given, "signal") ?? return SLOT_UNDEF
+    if !val_is_undef(signal) { fs_check(mut vm, "validateAbortSignal", signal, "options.signal", .None, .None) ?? return SLOT_UNDEF }
+    let full = fs_full(mut vm, path) ?? return SLOT_UNDEF
+    let emitter = own(mut vm, js_kept(mut vm, "fs host"), "EventEmitter")
+    let watcher = class_make(mut vm, CLASS_FS_WATCHER, emitter, [], SLOT_UNDEF) ?? return SLOT_UNDEF
+    if js_is_function(vm, listener) {
+        let _ = js_call_method(mut vm, watcher, "on", [val_str(js_key(mut vm, "change")), listener]) ?? return SLOT_UNDEF
+    }
+    let watches = js_array(mut vm, [])
+    let fields: Vec<Slot> = [
+        val_int(-1), js_text(mut vm, full), js_text(mut vm, fsw_base(path)), SLOT_FALSE,
+        val_bool(recursive), val_bool(persistent), opts.encoding, SLOT_TRUE,
+        watches, SLOT_UNDEF, signal, SLOT_UNDEF,
+    ]
+    let state = js_new(mut vm, CLASS_FS_WATCH_STATE, false, fields) ?? return SLOT_UNDEF
+    js_note(mut vm, watcher, state)
+    if !val_is_undef(signal) && fs_stopped(mut vm, signal) == .Some(true) {
+        let _ = js_catch(mut vm)
+        fs_later(mut vm, FS_WATCH_CLOSE_LATER, 0, [watcher])
+        return watcher
+    }
+    if vm.has_exception { let _ = js_catch(mut vm) }
+    if !fsw_start(mut vm, watcher, path, full, recursive, persistent, signal) { return SLOT_UNDEF }
+    watcher
+}
+
+priv fn fsw_opt_bool(mut vm: Vm, options: Slot, name: str, shown: str, fallback: bool) -> Option<bool> needs { Js } {
+    let given = js_option(mut vm, options, name)?
+    if val_is_undef(given) { return .Some(fallback) }
+    if !val_is_bool(given) { let _ = lib_wrong_type(mut vm, shown, "boolean", given); return .None }
+    .Some(given == SLOT_TRUE)
+}
+
+priv fn fsw_start(mut vm: Vm, watcher: Slot, shown: str, full: str, recursive: bool, persistent: bool, signal: Slot) -> bool needs { Js } {
+    let st = fsw_state(mut vm, watcher) ?? return false
+    let fd = fs_ask(mut vm, "watchInit", SLOT_NULL, [], "watch", [shown.clone()]) ?? return false
+    let root_wd = fs_ask(mut vm, "watchAdd", SLOT_NULL, [js_text(mut vm, full), fd, val_num(IN_WATCH_MASK.to_f64())], "watch", [shown.clone()])
+    let .Some(wd) = root_wd else {
+        let _ = fsw_process(mut vm, "close", [fd])
+        return false
+    }
+    let st_status = fs_ask_plainly(mut vm, "status", SLOT_NULL, [js_text(mut vm, full), SLOT_TRUE])
+    let is_dir = if st_status is .Some(s) && fs_refused(mut vm, s) is .None { (stats_field(vm, s, STATUS_MODE) & S_IFMT) == S_IFDIR } else { false }
+    js_set_field(mut vm, st, FSW_FD, fd)
+    js_set_field(mut vm, st, FSW_IS_DIR, val_bool(is_dir))
+    js_set_field(mut vm, st, FSW_CLOSED, SLOT_FALSE)
+    fsw_record_wd(mut vm, st, wd, "")
+    if is_dir && recursive { fsw_add_tree(mut vm, st, fd, full, "") }
+    let ready = js_closure(mut vm, "", fs_data(FS_WATCH_READY, 0), [watcher], 2u8)
+    js_set_field(mut vm, st, FSW_READY, ready)
+    let _ = fsw_host_call(mut vm, "watch", [fd, SLOT_TRUE, SLOT_FALSE, val_bool(persistent), ready]) ?? return false
+    if !val_is_undef(signal) {
+        let on_abort = js_closure(mut vm, "", fs_data(FS_WATCH_ABORT, 0), [watcher], 0u8)
+        js_set_field(mut vm, st, FSW_ABORT_FN, on_abort)
+        let once = js_object(mut vm)
+        lib_put(mut vm, once, "once", SLOT_TRUE)
+        let _ = js_call_method(mut vm, signal, "addEventListener", [js_text(mut vm, "abort"), on_abort, val_obj(once)])
+    }
+    true
+}
+
+priv fn fsw_record_wd(mut vm: Vm, st: u64, wd: Slot, rel: str) {
+    let watches = js_field(vm, st, FSW_WATCHES)
+    let entry = js_array(mut vm, [wd, js_text(mut vm, rel)])
+    array_push(mut vm, watches, entry)
+}
+
+priv fn fsw_find_rel(vm: Vm, st: u64, wd: i32) -> Option<str> {
+    let watches = js_field(vm, st, FSW_WATCHES)
+    if !val_is_obj(watches) { return .None }
+    let arr = vm.heap.objs[val_as_id(watches)].payload.to_u64()
+    for i in 0..vm.heap.arrays[arr].len() {
+        let item = vm.heap.arrays[arr][i]
+        if val_as_num(array_item(vm, item, 0)).to_i32() == wd { return .Some(lib_text(vm, array_item(vm, item, 1))) }
+    }
+    .None
+}
+
+priv fn fsw_remove_wd(mut vm: Vm, st: u64, wd: i32) {
+    let watches = js_field(vm, st, FSW_WATCHES)
+    if !val_is_obj(watches) { return }
+    let arr = vm.heap.objs[val_as_id(watches)].payload.to_u64()
+    let kept: Vec<Slot> = []
+    for i in 0..vm.heap.arrays[arr].len() {
+        let item = vm.heap.arrays[arr][i]
+        if val_as_num(array_item(vm, item, 0)).to_i32() != wd { kept.push(item) }
+    }
+    vm.heap.arrays[arr] = kept
+}
+
+priv fn fsw_has_rel(vm: Vm, st: u64, rel: str) -> bool {
+    let watches = js_field(vm, st, FSW_WATCHES)
+    if !val_is_obj(watches) { return false }
+    let arr = vm.heap.objs[val_as_id(watches)].payload.to_u64()
+    for i in 0..vm.heap.arrays[arr].len() {
+        if lib_text(vm, array_item(vm, vm.heap.arrays[arr][i], 1)) == rel { return true }
+    }
+    false
+}
+
+priv fn fsw_add_tree(mut vm: Vm, st: u64, fd: Slot, root: str, start_rel: str) needs { Js } {
+    let pending: Vec<str> = [start_rel.clone()]
+    let idx = 0u64
+    while idx < pending.len() {
+        let rel = pending[idx].clone()
+        idx += 1
+        let abs = if rel == "" { root.clone() } else { fs_below(root, rel) }
+        let entries = fs_list(mut vm, abs, abs, "watch") ?? continue
+        for (name, kind) in entries {
+            if kind != 2 { continue }
+            let child_rel = if rel == "" { name.clone() } else { "${rel}/${name}" }
+            if fsw_has_rel(vm, st, child_rel) { continue }
+            let child_abs = fs_below(abs, name)
+            let answer = fs_ask_plainly(mut vm, "watchAdd", SLOT_NULL, [js_text(mut vm, child_abs), fd, val_num(IN_WATCH_MASK.to_f64())]) ?? continue
+            if fs_refused(mut vm, answer) is .Some(_) { continue }
+            fsw_record_wd(mut vm, st, answer, child_rel)
+            pending.push(child_rel)
+        }
+    }
+}
+
+priv fn fsw_read(mut vm: Vm, watcher: Slot) needs { Js } {
+    while true {
+        let st = fsw_state(mut vm, watcher) ?? return
+        if js_field(vm, st, FSW_CLOSED) == SLOT_TRUE { return }
+        let fd = js_field(vm, st, FSW_FD)
+        let answer = fsw_process(mut vm, "read", [fd, val_int(65536)]) ?? return
+        if fs_refused(mut vm, answer) is .Some(code) {
+            if code != "EAGAIN" {
+                let _ = fs_error<Slot>(mut vm, code, "watch", [lib_text(vm, js_field(vm, st, FSW_ROOT))])
+                if js_catch(mut vm) is .Some(e) { let _ = js_emit(mut vm, watcher, "error", [e]) }
+            }
+            return
+        }
+        let range = buf_range(mut vm, answer) ?? return
+        let data = buf_view(vm, range)
+        let count = data.len()
+        if count < 16 { return }
+        let raw_events: Vec<(i32, u32, str)> = []
+        let at = 0u64
+        while at + 16 <= count {
+            let wd = fsw_u32_le(data, at).to_i32()
+            let mask = fsw_u32_le(data, at + 4)
+            let name_len = fsw_u32_le(data, at + 12).to_u64()
+            let end = std.num.min(at + 16 + name_len, count)
+            let name_end = end
+            while name_end > at + 16 && data[name_end - 1] == 0 { name_end -= 1 }
+            let name = if name_end > at + 16 { std.text.from_utf8_lossy(data[at + 16..name_end]) } else { "" }
+            raw_events.push((wd, mask, name))
+            at = end
+        }
+        fsw_handle_events(mut vm, watcher, raw_events)
+    }
+}
+
+priv fn fsw_handle_events(mut vm: Vm, watcher: Slot, events: Vec<(i32, u32, str)>) needs { Js } {
+    for (wd, mask, name) in events {
+        let st = fsw_state(mut vm, watcher) ?? return
+        if js_field(vm, st, FSW_CLOSED) == SLOT_TRUE { return }
+        if (mask & IN_Q_OVERFLOW) != 0 {
+            let _ = js_emit(mut vm, watcher, "overflow", [])
+            continue
+        }
+        if (mask & IN_IGNORED) != 0 {
+            fsw_remove_wd(mut vm, st, wd)
+            continue
+        }
+        let .Some(rel) = fsw_find_rel(vm, st, wd) else { continue }
+        let is_dir = js_field(vm, st, FSW_IS_DIR) == SLOT_TRUE
+        let recursive = js_field(vm, st, FSW_RECURSIVE) == SLOT_TRUE
+        let reported = if is_dir {
+            if name == "" { rel.clone() } else if rel == "" { name.clone() } else { "${rel}/${name}" }
+        } else { lib_text(vm, js_field(vm, st, FSW_BASE)) }
+        let is_rename = (mask & (IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF | IN_MOVED_FROM | IN_MOVED_TO)) != 0
+        let event_type = if is_rename { "rename" } else { "change" }
+        if recursive && is_dir && (mask & IN_ISDIR) != 0 && (mask & (IN_CREATE | IN_MOVED_TO)) != 0 && name != "" {
+            let fd = js_field(vm, st, FSW_FD)
+            let root = lib_text(vm, js_field(vm, st, FSW_ROOT))
+            let added = fs_ask_plainly(mut vm, "watchAdd", SLOT_NULL, [js_text(mut vm, fs_below(root, reported)), fd, val_num(IN_WATCH_MASK.to_f64())])
+            if added is .Some(new_wd) && fs_refused(mut vm, new_wd) is .None {
+                fsw_record_wd(mut vm, st, new_wd, reported)
+                fsw_emit_one(mut vm, watcher, event_type, reported)
+                fsw_scan_new_dir(mut vm, watcher, fd, root, reported)
+                continue
+            }
+        }
+        fsw_emit_one(mut vm, watcher, event_type, reported)
+    }
+}
+
+priv fn fsw_scan_new_dir(mut vm: Vm, watcher: Slot, fd: Slot, root: str, start_rel: str) needs { Js } {
+    let pending: Vec<str> = [start_rel.clone()]
+    let idx = 0u64
+    while idx < pending.len() {
+        let rel = pending[idx].clone()
+        idx += 1
+        let abs = fs_below(root, rel)
+        let entries = fs_list(mut vm, abs, abs, "watch") ?? continue
+        for (name, kind) in entries {
+            let st = fsw_state(mut vm, watcher) ?? return
+            if js_field(vm, st, FSW_CLOSED) == SLOT_TRUE { return }
+            let child_rel = "${rel}/${name}"
+            fsw_emit_one(mut vm, watcher, "rename", child_rel)
+            if kind != 2 || fsw_has_rel(vm, st, child_rel) { continue }
+            let child_abs = fs_below(abs, name)
+            let answer = fs_ask_plainly(mut vm, "watchAdd", SLOT_NULL, [js_text(mut vm, child_abs), fd, val_num(IN_WATCH_MASK.to_f64())]) ?? continue
+            if fs_refused(mut vm, answer) is .Some(_) { continue }
+            fsw_record_wd(mut vm, st, answer, child_rel)
+            pending.push(child_rel)
+        }
+    }
+}
+
+priv fn fsw_encode_name(mut vm: Vm, st: u64, name: str) -> Slot {
+    if name == "" { return SLOT_NULL }
+    fs_name(mut vm, name, js_field(vm, st, FSW_ENCODING))
+}
+
+priv fn fsw_emit_one(mut vm: Vm, watcher: Slot, event_type: str, reported: str) needs { Js } {
+    let st = fsw_state(mut vm, watcher) ?? return
+    if js_field(vm, st, FSW_CLOSED) == SLOT_TRUE { return }
+    let encoded = fsw_encode_name(mut vm, st, reported)
+    let _ = js_emit(mut vm, watcher, "change", [js_text(mut vm, event_type), encoded])
+}
+
+priv fn fsw_do(mut vm: Vm, watcher: Slot, what: i64) -> Slot needs { Js } {
+    let st = fsw_state(mut vm, watcher) ?? return watcher
+    if what == WATCH_DO_CLOSE { fsw_close(mut vm, watcher); return SLOT_UNDEF }
+    if js_field(vm, st, FSW_CLOSED) == SLOT_TRUE { return watcher }
+    let awaited = what == WATCH_DO_REF
+    js_set_field(mut vm, st, FSW_PERSISTENT, val_bool(awaited))
+    let _ = fsw_host_call(mut vm, "watch", [js_field(vm, st, FSW_FD), SLOT_TRUE, SLOT_FALSE, val_bool(awaited), js_field(vm, st, FSW_READY)])
+    watcher
+}
+
+priv fn fsw_close(mut vm: Vm, watcher: Slot) needs { Js } {
+    let st = fsw_state(mut vm, watcher) ?? return
+    if js_field(vm, st, FSW_CLOSED) == SLOT_TRUE { return }
+    js_set_field(mut vm, st, FSW_CLOSED, SLOT_TRUE)
+    let fd = js_field(vm, st, FSW_FD)
+    js_set_field(mut vm, st, FSW_FD, val_int(-1))
+    let signal = js_field(vm, st, FSW_SIGNAL)
+    let on_abort = js_field(vm, st, FSW_ABORT_FN)
+    if !val_is_undef(signal) && !val_is_undef(on_abort) {
+        let _ = js_call_method(mut vm, signal, "removeEventListener", [js_text(mut vm, "abort"), on_abort])
+    }
+    js_set_field(mut vm, st, FSW_ABORT_FN, SLOT_UNDEF)
+    if val_is_num(fd) && val_as_num(fd) >= 0.0 {
+        let _ = fsw_host_call(mut vm, "unwatch", [fd])
+        let _ = fsw_process(mut vm, "close", [fd])
+    }
+    fs_later(mut vm, FS_WATCH_CLOSE_LATER, 0, [watcher])
+}
+
+// ---------------------------------------------------------------------------
+// fs.watchFile / fs.unwatchFile
+// ---------------------------------------------------------------------------
+
+priv fn fsw_table(mut vm: Vm) -> u32 {
+    let held = js_kept(mut vm, "fs stat watchers")
+    if val_is_obj(held) { return val_as_id(held) }
+    let made = bi_core_new_object(mut vm, -1)
+    js_keep(mut vm, "fs stat watchers", val_obj(made))
+    made
+}
+
+priv fn fsw_zero_stats(mut vm: Vm, is_big: bool) -> Slot {
+    let fields: Vec<Slot> = [
+        val_int(0), val_int(0), js_text(mut vm, "0"), js_text(mut vm, "0"), js_text(mut vm, "0"), js_text(mut vm, "0"),
+        val_int(0), val_int(0), val_int(0), val_int(0), val_int(0), val_int(0), val_int(0), val_int(0),
+    ]
+    stats_new(mut vm, js_array(mut vm, fields), is_big)
+}
+
+priv fn fsw_stat_now(mut vm: Vm, full: str, is_big: bool) -> (bool, Slot, Slot) needs { Js } {
+    let answer = fs_ask_plainly(mut vm, "status", SLOT_NULL, [js_text(mut vm, full), SLOT_TRUE])
+    if answer is .Some(raw) && fs_refused(mut vm, raw) is .None {
+        return (true, raw, stats_new(mut vm, raw, is_big))
+    }
+    (false, SLOT_UNDEF, fsw_zero_stats(mut vm, is_big))
+}
+
+priv fn fsw_status_same(vm: Vm, a: Slot, b: Slot) -> bool {
+    if !val_is_obj(a) || !val_is_obj(b) { return !val_is_obj(a) && !val_is_obj(b) }
+    for idx in [STATUS_MODE, STATUS_SIZE, STATUS_MTIME, STATUS_CTIME, STATUS_INO, STATUS_DEV, STATUS_NLINK, STATUS_UID, STATUS_GID] {
+        let va = array_item(vm, a, idx)
+        let vb = array_item(vm, b, idx)
+        if !ops_strict_eq(vm, va, vb) { return false }
+    }
+    true
+}
+
+priv fn fsw_watch_file(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let path = fs_path(mut vm, args, 0, "filename") ?? return SLOT_UNDEF
+    let second = bi_core_arg(args, 1)
+    let third = bi_core_arg(args, 2)
+    let has_opts = !js_is_function(vm, second) && !val_is_nullish(second)
+    let listener = if has_opts || (val_is_nullish(second) && args.len() >= 3) { third } else { second }
+    if !js_is_function(vm, listener) { return lib_wrong_type(mut vm, "listener", "Function", listener) }
+    let opts = if has_opts { second } else { SLOT_UNDEF }
+    if !val_is_undef(opts) && !val_is_obj(opts) { return lib_wrong_type(mut vm, "options", "Object", opts) }
+    let persistent = fsw_opt_bool(mut vm, opts, "persistent", "options.persistent", true) ?? return SLOT_UNDEF
+    let is_big = fsw_opt_bool(mut vm, opts, "bigint", "options.bigint", false) ?? return SLOT_UNDEF
+    let interval_raw = js_option(mut vm, opts, "interval") ?? return SLOT_UNDEF
+    let interval = if val_is_undef(interval_raw) { 5007.0 } else if val_is_num(interval_raw) { val_as_num(interval_raw) } else { 5007.0 }
+    if interval <= 0.0 { interval = 1.0 }
+    let full = fs_full(mut vm, path) ?? return SLOT_UNDEF
+    let table = fsw_table(mut vm)
+    let existing = js_own(mut vm, val_obj(table), full)
+    if existing is .Some(watcher) && val_is_obj(watcher) {
+        let _ = js_call_method(mut vm, watcher, "on", [js_text(mut vm, "change"), listener]) ?? return SLOT_UNDEF
+        return watcher
+    }
+    let emitter = own(mut vm, js_kept(mut vm, "fs host"), "EventEmitter")
+    let watcher = class_make(mut vm, CLASS_STAT_WATCHER, emitter, [], SLOT_UNDEF) ?? return SLOT_UNDEF
+    let _ = js_call_method(mut vm, watcher, "on", [js_text(mut vm, "change"), listener]) ?? return SLOT_UNDEF
+    let (exists, raw, _) = fsw_stat_now(mut vm, full, is_big)
+    let state = js_array(mut vm, [js_text(mut vm, path), js_text(mut vm, full), SLOT_UNDEF, raw, val_bool(exists), val_bool(is_big), SLOT_FALSE, val_bool(persistent)])
+    js_note(mut vm, watcher, state)
+    lib_put(mut vm, table, full, watcher)
+    let tick = js_closure(mut vm, "", fs_data(FS_STAT_WATCH_TICK, 0), [watcher], 0u8)
+    let timer = fsw_host_call(mut vm, "setInterval", [tick, val_num(interval)]) ?? return SLOT_UNDEF
+    if !persistent { let _ = js_call_method(mut vm, timer, "unref", []) }
+    let s_at = vm.heap.objs[val_as_id(state)].payload.to_u64()
+    vm.heap.arrays[s_at][SW_TIMER] = timer
+    watcher
+}
+
+priv fn fsw_stat_tick(mut vm: Vm, watcher: Slot) needs { Js } {
+    let state = js_noted(mut vm, watcher)
+    if !val_is_obj(state) { return }
+    let s_at = vm.heap.objs[val_as_id(state)].payload.to_u64()
+    if vm.heap.arrays[s_at][SW_STOPPED] == SLOT_TRUE { return }
+    let full = lib_text(vm, vm.heap.arrays[s_at][SW_FULL])
+    let is_big = vm.heap.arrays[s_at][SW_BIGINT] == SLOT_TRUE
+    let has_last = vm.heap.arrays[s_at][SW_HAS_LAST] == SLOT_TRUE
+    let last_raw = vm.heap.arrays[s_at][SW_LAST]
+    let (exists, curr_raw, curr_stats) = fsw_stat_now(mut vm, full, is_big)
+    if !has_last && !exists {
+        // File started missing: report (zero, zero) once so watchers observe initial ENOENT.
+        let s_at2 = vm.heap.objs[val_as_id(state)].payload.to_u64()
+        vm.heap.arrays[s_at2][SW_HAS_LAST] = SLOT_TRUE
+        vm.heap.arrays[s_at2][SW_LAST] = SLOT_UNDEF
+        let _ = js_emit(mut vm, watcher, "change", [curr_stats, curr_stats])
+        return
+    }
+    if has_last && fsw_status_same(vm, last_raw, curr_raw) { return }
+    let prev_stats = if val_is_obj(last_raw) { stats_new(mut vm, last_raw, is_big) } else { fsw_zero_stats(mut vm, is_big) }
+    let s_at2 = vm.heap.objs[val_as_id(state)].payload.to_u64()
+    vm.heap.arrays[s_at2][SW_HAS_LAST] = SLOT_TRUE
+    vm.heap.arrays[s_at2][SW_LAST] = curr_raw
+    let _ = js_emit(mut vm, watcher, "change", [curr_stats, prev_stats])
+}
+
+priv fn fsw_stat_do(mut vm: Vm, watcher: Slot, what: i64) -> Slot needs { Js } {
+    let state = js_noted(mut vm, watcher)
+    if !val_is_obj(state) { return watcher }
+    let s_at = vm.heap.objs[val_as_id(state)].payload.to_u64()
+    if what == WATCH_DO_CLOSE { fsw_stat_stop(mut vm, watcher); return SLOT_UNDEF }
+    let timer = vm.heap.arrays[s_at][SW_TIMER]
+    if val_is_obj(timer) {
+        let _ = js_call_method(mut vm, timer, if what == WATCH_DO_REF { "ref" } else { "unref" }, [])
+    }
+    vm.heap.arrays[s_at][SW_PERSISTENT] = val_bool(what == WATCH_DO_REF)
+    watcher
+}
+
+priv fn fsw_stat_stop(mut vm: Vm, watcher: Slot) needs { Js } {
+    let state = js_noted(mut vm, watcher)
+    if !val_is_obj(state) { return }
+    let s_at = vm.heap.objs[val_as_id(state)].payload.to_u64()
+    if vm.heap.arrays[s_at][SW_STOPPED] == SLOT_TRUE { return }
+    vm.heap.arrays[s_at][SW_STOPPED] = SLOT_TRUE
+    let full = lib_text(vm, vm.heap.arrays[s_at][SW_FULL])
+    let timer = vm.heap.arrays[s_at][SW_TIMER]
+    vm.heap.arrays[s_at][SW_TIMER] = SLOT_UNDEF
+    if !val_is_undef(timer) { let _ = fsw_host_call(mut vm, "clearInterval", [timer]) }
+    let table = fsw_table(mut vm)
+    let _ = obj_delete_prop(mut vm.heap, table, js_key(mut vm, full), false)
+    fs_later(mut vm, FS_STAT_WATCH_STOP_LATER, 0, [watcher])
+}
+
+priv fn fsw_unwatch_file(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let path = fs_path(mut vm, args, 0, "filename") ?? return SLOT_UNDEF
+    let listener = bi_core_arg(args, 1)
+    let full = fs_full(mut vm, path) ?? return SLOT_UNDEF
+    let table = fsw_table(mut vm)
+    let .Some(watcher) = js_own(mut vm, val_obj(table), full) else { return SLOT_UNDEF }
+    if !val_is_obj(watcher) { return SLOT_UNDEF }
+    if js_is_function(vm, listener) {
+        let _ = js_call_method(mut vm, watcher, "removeListener", [js_text(mut vm, "change"), listener])
+        let count = js_call_method(mut vm, watcher, "listenerCount", [js_text(mut vm, "change")]) ?? return SLOT_UNDEF
+        if val_is_num(count) && val_as_num(count) > 0.0 { return SLOT_UNDEF }
+    } else {
+        let _ = js_call_method(mut vm, watcher, "removeAllListeners", [js_text(mut vm, "change")])
+    }
+    fsw_stat_stop(mut vm, watcher)
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// fs.promises.watch
+// ---------------------------------------------------------------------------
+
+priv fn fsw_promises_watch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let path = fs_path(mut vm, args, 0, "filename") ?? return SLOT_UNDEF
+    let opts = fs_options(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF
+    let _ = fsw_opt_bool(mut vm, opts.given, "persistent", "options.persistent", true) ?? return SLOT_UNDEF
+    let _ = fsw_opt_bool(mut vm, opts.given, "recursive", "options.recursive", false) ?? return SLOT_UNDEF
+    let signal = js_option(mut vm, opts.given, "signal") ?? return SLOT_UNDEF
+    if !val_is_undef(signal) { fs_check(mut vm, "validateAbortSignal", signal, "options.signal", .None, .None) ?? return SLOT_UNDEF }
+    let max_queue_val = js_option(mut vm, opts.given, "maxQueue") ?? return SLOT_UNDEF
+    let max_queue = 2048.0
+    if !val_is_undef(max_queue_val) {
+        fs_check(mut vm, "validateInteger", max_queue_val, "options.maxQueue", .Some(1.0), .None) ?? return SLOT_UNDEF
+        max_queue = val_as_num(max_queue_val)
+    }
+    let overflow_val = js_option(mut vm, opts.given, "overflow") ?? return SLOT_UNDEF
+    let overflow_throw = false
+    if !val_is_undef(overflow_val) {
+        let allowed = js_array(mut vm, [js_text(mut vm, "ignore"), js_text(mut vm, "throw")])
+        let _ = error_check(mut vm, "validateOneOf", [overflow_val, js_text(mut vm, "options.overflow"), allowed])
+        if vm.has_exception { return SLOT_UNDEF }
+        overflow_throw = lib_text(vm, overflow_val) == "throw"
+    }
+    if !val_is_undef(signal) && fs_stopped(mut vm, signal) == .Some(true) {
+        let _ = js_catch(mut vm)
+        let cause = js_option(mut vm, signal, "reason") ?? SLOT_UNDEF
+        let err = abort_error_made(mut vm, "The operation was aborted", cause)
+        let iter = fsw_iter_new(mut vm, SLOT_UNDEF, max_queue, overflow_throw, true) ?? return SLOT_UNDEF
+        let at = js_record(vm, iter, CLASS_FS_WATCH_ITER) ?? return SLOT_UNDEF
+        let obj = bi_core_new_object(mut vm, -1)
+        lib_put(mut vm, obj, "err", err)
+        array_push(mut vm, js_field(vm, at, FWI_QUEUE), val_obj(obj))
+        return iter
+    }
+    let _ = js_catch(mut vm)
+    let pass_opts = if val_is_obj(opts.given) { opts.given } else { val_obj(js_object(mut vm)) }
+    let watcher = fsw_create(mut vm, [js_text(mut vm, path), pass_opts])
+    if vm.has_exception { return SLOT_UNDEF }
+    let iter = fsw_iter_new(mut vm, watcher, max_queue, overflow_throw, false) ?? return SLOT_UNDEF
+    let on_change = js_closure(mut vm, "", fs_data(FS_WATCH_ITER_EVENT, 0), [iter], 2u8)
+    let on_error = js_closure(mut vm, "", fs_data(FS_WATCH_ITER_EVENT, 1), [iter], 1u8)
+    let on_close = js_closure(mut vm, "", fs_data(FS_WATCH_ITER_EVENT, 2), [iter], 0u8)
+    let _ = js_call_method(mut vm, watcher, "on", [js_text(mut vm, "change"), on_change])
+    let _ = js_call_method(mut vm, watcher, "on", [js_text(mut vm, "error"), on_error])
+    let _ = js_call_method(mut vm, watcher, "on", [js_text(mut vm, "close"), on_close])
+    if !val_is_undef(signal) {
+        let on_abort = js_closure(mut vm, "", fs_data(FS_WATCH_ITER_EVENT, 3), [iter, signal], 0u8)
+        let once = js_object(mut vm)
+        lib_put(mut vm, once, "once", SLOT_TRUE)
+        let _ = js_call_method(mut vm, signal, "addEventListener", [js_text(mut vm, "abort"), on_abort, val_obj(once)])
+    }
+    iter
+}
+
+priv fn fsw_iter_new(mut vm: Vm, watcher: Slot, max_queue: f64, overflow_throw: bool, done: bool) -> Option<Slot> needs { Js } {
+    let cfg = js_array(mut vm, [val_num(max_queue), val_bool(overflow_throw), SLOT_UNDEF])
+    js_new(mut vm, CLASS_FS_WATCH_ITER, false, [watcher, js_array(mut vm, []), js_array(mut vm, []), val_bool(done), cfg])
+}
+
+priv fn fsw_iter_event(mut vm: Vm, kind: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let iter = bi_core_arg(args, 0)
+    let at = js_record(vm, iter, CLASS_FS_WATCH_ITER) ?? return SLOT_UNDEF
+    if kind == 3 {
+        let sig = bi_core_arg(args, 1)
+        let cause = js_option(mut vm, sig, "reason") ?? SLOT_UNDEF
+        let err = abort_error_made(mut vm, "The operation was aborted", cause)
+        fsw_iter_reject_or_queue(mut vm, at, err)
+        js_set_field(mut vm, at, FWI_DONE, SLOT_TRUE)
+        let watcher = js_field(vm, at, FWI_WATCHER)
+        if val_is_obj(watcher) { fsw_close(mut vm, watcher) }
+        return SLOT_UNDEF
+    }
+    if kind == 2 {
+        js_set_field(mut vm, at, FWI_DONE, SLOT_TRUE)
+        fsw_iter_finish_waiters(mut vm, at)
+        return SLOT_UNDEF
+    }
+    if kind == 1 {
+        let err = bi_core_arg(args, 1)
+        fsw_iter_reject_or_queue(mut vm, at, err)
+        js_set_field(mut vm, at, FWI_DONE, SLOT_TRUE)
+        return SLOT_UNDEF
+    }
+    let item = js_object(mut vm)
+    lib_put(mut vm, item, "eventType", bi_core_arg(args, 1))
+    lib_put(mut vm, item, "filename", bi_core_arg(args, 2))
+    let waiters = js_field(vm, at, FWI_WAITERS)
+    if val_is_obj(waiters) && vm.heap.arrays[vm.heap.objs[val_as_id(waiters)].payload.to_u64()].len() > 0 {
+        let pair = array_shift(mut vm, waiters)
+        let res = js_object(mut vm)
+        lib_put(mut vm, res, "value", val_obj(item))
+        lib_put(mut vm, res, "done", SLOT_FALSE)
+        prom_resolve(mut vm, val_as_id(array_item(vm, pair, 0)), val_obj(res))
+        return SLOT_UNDEF
+    }
+    let cfg = js_field(vm, at, FWI_CONFIG)
+    let max_q = val_as_num(array_item(vm, cfg, 0))
+    let queue = js_field(vm, at, FWI_QUEUE)
+    if vm.heap.arrays[vm.heap.objs[val_as_id(queue)].payload.to_u64()].len().to_f64() < max_q {
+        array_push(mut vm, queue, val_obj(item))
+    } else if array_item(vm, cfg, 1) == SLOT_TRUE {
+        let _ = lib_throw_coded(mut vm, "Error", "ERR_INVALID_STATE", "Watch queue overflow")
+        if js_catch(mut vm) is .Some(e) { fsw_iter_reject_or_queue(mut vm, at, e) }
+    }
+    SLOT_UNDEF
+}
+
+priv fn fsw_iter_reject_or_queue(mut vm: Vm, at: u64, err: Slot) needs { Js } {
+    let waiters = js_field(vm, at, FWI_WAITERS)
+    if val_is_obj(waiters) && vm.heap.arrays[vm.heap.objs[val_as_id(waiters)].payload.to_u64()].len() > 0 {
+        let pair = array_shift(mut vm, waiters)
+        prom_reject(mut vm, val_as_id(array_item(vm, pair, 0)), err)
+        fsw_iter_finish_waiters(mut vm, at)
+        return
+    }
+    let cfg = js_field(vm, at, FWI_CONFIG)
+    let c_at = vm.heap.objs[val_as_id(cfg)].payload.to_u64()
+    if val_is_undef(vm.heap.arrays[c_at][2]) { vm.heap.arrays[c_at][2] = err }
+}
+
+priv fn fsw_iter_finish_waiters(mut vm: Vm, at: u64) needs { Js } {
+    let waiters = js_field(vm, at, FWI_WAITERS)
+    if !val_is_obj(waiters) { return }
+    while vm.heap.arrays[vm.heap.objs[val_as_id(waiters)].payload.to_u64()].len() > 0 {
+        let pair = array_shift(mut vm, waiters)
+        let res = js_object(mut vm)
+        lib_put(mut vm, res, "value", SLOT_UNDEF)
+        lib_put(mut vm, res, "done", SLOT_TRUE)
+        prom_resolve(mut vm, val_as_id(array_item(vm, pair, 0)), val_obj(res))
+    }
+}
+
+priv fn fsw_iter_do(mut vm: Vm, this_val: Slot, what: i64) -> Slot needs { Js } {
+    if what == WATCH_ITER_SELF { return this_val }
+    let at = js_this(mut vm, this_val, CLASS_FS_WATCH_ITER) ?? return SLOT_UNDEF
+    if what == WATCH_ITER_RETURN {
+        js_set_field(mut vm, at, FWI_DONE, SLOT_TRUE)
+        let watcher = js_field(vm, at, FWI_WATCHER)
+        if val_is_obj(watcher) { fsw_close(mut vm, watcher) }
+        fsw_iter_finish_waiters(mut vm, at)
+        let res = js_object(mut vm)
+        lib_put(mut vm, res, "value", SLOT_UNDEF)
+        lib_put(mut vm, res, "done", SLOT_TRUE)
+        return js_resolved(mut vm, val_obj(res))
+    }
+    let cfg = js_field(vm, at, FWI_CONFIG)
+    let pending_err = array_item(vm, cfg, 2)
+    if !val_is_undef(pending_err) {
+        let c_at = vm.heap.objs[val_as_id(cfg)].payload.to_u64()
+        vm.heap.arrays[c_at][2] = SLOT_UNDEF
+        let p = js_promise(mut vm)
+        prom_reject(mut vm, p, pending_err)
+        return val_obj(p)
+    }
+    let queue = js_field(vm, at, FWI_QUEUE)
+    if val_is_obj(queue) && vm.heap.arrays[vm.heap.objs[val_as_id(queue)].payload.to_u64()].len() > 0 {
+        let item = array_shift(mut vm, queue)
+        if val_is_obj(item) && own(mut vm, item, "err") != SLOT_UNDEF {
+            let p = js_promise(mut vm)
+            prom_reject(mut vm, p, own(mut vm, item, "err"))
+            return val_obj(p)
+        }
+        let res = js_object(mut vm)
+        lib_put(mut vm, res, "value", item)
+        lib_put(mut vm, res, "done", SLOT_FALSE)
+        return js_resolved(mut vm, val_obj(res))
+    }
+    if js_field(vm, at, FWI_DONE) == SLOT_TRUE {
+        let res = js_object(mut vm)
+        lib_put(mut vm, res, "value", SLOT_UNDEF)
+        lib_put(mut vm, res, "done", SLOT_TRUE)
+        return js_resolved(mut vm, val_obj(res))
+    }
+    let p = js_promise(mut vm)
+    let waiters = js_field(vm, at, FWI_WAITERS)
+    array_push(mut vm, waiters, js_array(mut vm, [val_obj(p)]))
+    val_obj(p)
+}

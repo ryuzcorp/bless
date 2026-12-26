@@ -1,0 +1,515 @@
+/// Line editing (`terminal: true`), history, tab completion, and line splitting (`terminal: false`) for `node:readline`.
+namespace ps
+
+priv fn rl_write_output(mut vm: Vm, iface: Slot, text: str) needs { Js } {
+    let output = rl_sget(mut vm, iface, RLS_OUTPUT)
+    if val_is_obj(output) && text != "" {
+        let _ = js_call_method(mut vm, output, "write", [js_text(mut vm, text)])
+    }
+}
+
+priv fn rl_write(mut vm: Vm, iface: Slot, data: Slot, key: Slot) needs { Js } {
+    if rl_sget(mut vm, iface, RLS_CLOSED) == SLOT_TRUE { return }
+    if rl_sget(mut vm, iface, RLS_PAUSED) == SLOT_TRUE { rl_resume(mut vm, iface) }
+    if rl_sget(mut vm, iface, RLS_TERMINAL) == SLOT_TRUE {
+        if val_is_obj(key) {
+            let s = if val_is_str(data) { lib_text(vm, data) } else { "" }
+            rl_tty_write(mut vm, iface, s, key)
+            return
+        }
+        let input = rl_sget(mut vm, iface, RLS_INPUT)
+        if val_is_obj(input) && val_is_str(data) {
+            let _ = rl_emit_keypress_events(mut vm, [input, iface])
+            let _ = js_emit(mut vm, input, "data", [data])
+            return
+        }
+        if val_is_str(data) { rl_tty_write(mut vm, iface, lib_text(vm, data), SLOT_UNDEF) }
+        return
+    }
+    rl_on_data(mut vm, iface, data)
+}
+
+priv fn rl_on_data(mut vm: Vm, iface: Slot, chunk: Slot) needs { Js } {
+    let text = ""
+    if val_is_str(chunk) {
+        text = lib_text(vm, chunk)
+    } else if val_is_obj(chunk) {
+        let dec = rl_sget(mut vm, iface, RLS_DECODER)
+        if val_is_obj(dec) {
+            let decoded = js_call_method(mut vm, dec, "write", [chunk]) ?? return
+            text = lib_text(vm, decoded)
+        } else {
+            text = js_to_text(mut vm, chunk) ?? return
+        }
+    } else { return }
+    rl_normal_write(mut vm, iface, text)
+}
+
+priv fn rl_normal_write(mut vm: Vm, iface: Slot, text: str) needs { Js } {
+    if text == "" { return }
+    let prev = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE_BUF))
+    let combined = "${prev}${text}"
+    let saw_at = val_as_num(rl_sget(mut vm, iface, RLS_SAW_RETURN_AT))
+    let crlf_delay = val_as_num(rl_sget(mut vm, iface, RLS_CRLF_DELAY))
+    let now = vm_now_ms().to_f64()
+    let bytes = std.bytes.of_str(combined)
+    let start = 0u64
+    let i = 0u64
+    if saw_at > 0.0 && prev == "" && bytes.len() > 0 && bytes[0] == 10 {
+        if now - saw_at <= crlf_delay {
+            start = 1
+            i = 1
+            rl_sset(mut vm, iface, RLS_SAW_RETURN_AT, val_num(0.0))
+        }
+    }
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 10 {
+            let line = combined[start..i].clone()
+            rl_emit_line(mut vm, iface, line)
+            start = i + 1
+            i += 1
+            continue
+        }
+        if b == 13 {
+            let line = combined[start..i].clone()
+            rl_emit_line(mut vm, iface, line)
+            if i + 1 < bytes.len() && bytes[i + 1] == 10 {
+                start = i + 2
+                i += 2
+            } else {
+                if i + 1 == bytes.len() { rl_sset(mut vm, iface, RLS_SAW_RETURN_AT, val_num(now)) }
+                start = i + 1
+                i += 1
+            }
+            continue
+        }
+        // U+2028 (E2 80 A8) and U+2029 (E2 80 A9)
+        if b == 226 && i + 2 < bytes.len() && bytes[i + 1] == 128 && (bytes[i + 2] == 168 || bytes[i + 2] == 169) {
+            let line = combined[start..i].clone()
+            rl_emit_line(mut vm, iface, line)
+            start = i + 3
+            i += 3
+            continue
+        }
+        i += 1
+    }
+    let rest = if start < bytes.len() { combined[start..bytes.len()].clone() } else { "" }
+    rl_sset(mut vm, iface, RLS_LINE_BUF, js_text(mut vm, rest))
+}
+
+priv fn rl_on_end(mut vm: Vm, iface: Slot) needs { Js } {
+    if rl_sget(mut vm, iface, RLS_CLOSED) == SLOT_TRUE { return }
+    let line = if rl_sget(mut vm, iface, RLS_TERMINAL) == SLOT_TRUE {
+        let cur = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+        rl_sset(mut vm, iface, RLS_LINE, js_text(mut vm, ""))
+        rl_sset(mut vm, iface, RLS_CURSOR, val_int(0))
+        cur
+    } else {
+        let cur = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE_BUF))
+        rl_sset(mut vm, iface, RLS_LINE_BUF, js_text(mut vm, ""))
+        cur
+    }
+    if line != "" { rl_emit_line(mut vm, iface, line) }
+    rl_close(mut vm, iface)
+}
+
+priv fn rl_emit_line(mut vm: Vm, iface: Slot, line: str) needs { Js } {
+    let qcb = rl_sget(mut vm, iface, RLS_QUESTION_CB)
+    let line_slot = js_text(mut vm, line)
+    if js_is_function(vm, qcb) {
+        rl_clear_q_signal(mut vm, iface)
+        rl_sset(mut vm, iface, RLS_QUESTION_CB, SLOT_UNDEF)
+        let old = rl_sget(mut vm, iface, RLS_OLD_PROMPT)
+        if !val_is_undef(old) { rl_sset(mut vm, iface, RLS_PROMPT, old); rl_sset(mut vm, iface, RLS_OLD_PROMPT, SLOT_UNDEF) }
+        let _ = js_call(mut vm, qcb, SLOT_UNDEF, [line_slot])
+        return
+    }
+    if rl_sget(mut vm, iface, RLS_TERMINAL) == SLOT_TRUE { rl_add_history(mut vm, iface, line) }
+    let _ = js_emit(mut vm, iface, "line", [line_slot])
+}
+
+priv fn rl_add_history(mut vm: Vm, iface: Slot, line: str) {
+    if line == "" { return }
+    let max_size = val_as_num(rl_sget(mut vm, iface, RLS_HISTORY_SIZE)).to_u64()
+    if max_size == 0 { return }
+    let hist = rl_sget(mut vm, iface, RLS_HISTORY)
+    if !val_is_obj(hist) { return }
+    let arr = vm.heap.objs[val_as_id(hist)].payload.to_u64()
+    if rl_sget(mut vm, iface, RLS_REMOVE_DUP) == SLOT_TRUE {
+        let kept: Vec<Slot> = []
+        for item in vm.heap.arrays[arr] { if lib_text(vm, item) != line { kept.push(item) } }
+        vm.heap.arrays[arr] = kept
+    }
+    array_unshift(mut vm, hist, js_text(mut vm, line))
+    let arr2 = vm.heap.objs[val_as_id(hist)].payload.to_u64()
+    if vm.heap.arrays[arr2].len() > max_size { vm.heap.arrays[arr2].truncate(max_size) }
+    rl_sset(mut vm, iface, RLS_HISTORY_IDX, val_int(-1))
+}
+
+// ---------------------------------------------------------------------------
+// Terminal key handling (`_ttyWrite`)
+// ---------------------------------------------------------------------------
+
+priv fn rl_on_keypress(mut vm: Vm, iface: Slot, ch: Slot, key: Slot) needs { Js } {
+    if rl_sget(mut vm, iface, RLS_CLOSED) == SLOT_TRUE { return }
+    if rl_sget(mut vm, iface, RLS_PAUSED) == SLOT_TRUE { rl_resume(mut vm, iface) }
+    let s = if val_is_str(ch) { lib_text(vm, ch) } else { "" }
+    rl_tty_write(mut vm, iface, s, key)
+}
+
+priv fn rl_tty_write(mut vm: Vm, iface: Slot, s: str, key: Slot) needs { Js } {
+    let name = if val_is_obj(key) { lib_text(vm, own(mut vm, key, "name")) } else { "" }
+    let ctrl = val_is_obj(key) && ops_truthy(vm, own(mut vm, key, "ctrl"))
+    let meta = val_is_obj(key) && ops_truthy(vm, own(mut vm, key, "meta"))
+    let prev_key = rl_sget(mut vm, iface, RLS_PREV_KEY)
+    rl_sset(mut vm, iface, RLS_PREV_KEY, key)
+    if ctrl {
+        match name {
+            "a" => rl_move_cursor_to(mut vm, iface, 0)
+            "e" => rl_move_cursor_to(mut vm, iface, rl_line_len(mut vm, iface))
+            "b" => rl_step_cursor(mut vm, iface, -1)
+            "f" => rl_step_cursor(mut vm, iface, 1)
+            "h" => rl_delete_left(mut vm, iface)
+            "d" => {
+                if rl_line_len(mut vm, iface) == 0 && rl_sget(mut vm, iface, RLS_CURSOR) == val_int(0) { rl_close(mut vm, iface) }
+                else { rl_delete_right(mut vm, iface) }
+            }
+            "u" => rl_delete_line_left(mut vm, iface)
+            "k" => rl_delete_line_right(mut vm, iface)
+            "w" => rl_delete_word_left(mut vm, iface)
+            "p" => rl_history_prev(mut vm, iface)
+            "n" => rl_history_next(mut vm, iface)
+            "t" => rl_transpose(mut vm, iface)
+            "l" => { rl_write_output(mut vm, iface, "\x1b[2J\x1b[H"); rl_refresh_line(mut vm, iface) }
+            "c" => {
+                let count = js_call_method(mut vm, iface, "listenerCount", [js_text(mut vm, "SIGINT")]) ?? return
+                if val_is_num(count) && val_as_num(count) > 0.0 { let _ = js_emit(mut vm, iface, "SIGINT", []) }
+                else { rl_close(mut vm, iface) }
+            }
+            "z" => {
+                let count = js_call_method(mut vm, iface, "listenerCount", [js_text(mut vm, "SIGTSTP")]) ?? return
+                if val_is_num(count) && val_as_num(count) > 0.0 { let _ = js_emit(mut vm, iface, "SIGTSTP", []) }
+            }
+            _ => ()
+        }
+        return
+    }
+    if meta {
+        match name {
+            "b" => rl_word_left(mut vm, iface)
+            "f" => rl_word_right(mut vm, iface)
+            "d" => rl_delete_word_right(mut vm, iface)
+            "backspace" => rl_delete_word_left(mut vm, iface)
+            _ => ()
+        }
+        return
+    }
+    match name {
+        "return" | "enter" => {
+            let line = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+            rl_sset(mut vm, iface, RLS_LINE, js_text(mut vm, ""))
+            rl_sset(mut vm, iface, RLS_CURSOR, val_int(0))
+            rl_write_output(mut vm, iface, "\r\n")
+            rl_emit_line(mut vm, iface, line)
+        }
+        "left" => rl_step_cursor(mut vm, iface, -1)
+        "right" => rl_step_cursor(mut vm, iface, 1)
+        "home" => rl_move_cursor_to(mut vm, iface, 0)
+        "end" => rl_move_cursor_to(mut vm, iface, rl_line_len(mut vm, iface))
+        "up" => rl_history_prev(mut vm, iface)
+        "down" => rl_history_next(mut vm, iface)
+        "backspace" => rl_delete_left(mut vm, iface)
+        "delete" => rl_delete_right(mut vm, iface)
+        "tab" => rl_tab_complete(mut vm, iface, val_is_obj(prev_key) && lib_text(vm, own(mut vm, prev_key, "name")) == "tab")
+        _ => { if s != "" { rl_insert_string(mut vm, iface, s) } }
+    }
+}
+
+priv fn rl_line_len(mut vm: Vm, iface: Slot) -> i64 {
+    let line = rl_sget(mut vm, iface, RLS_LINE)
+    if val_is_str(line) { str_len_utf16(vm.strs, val_as_id(line)).to_i64() } else { 0 }
+}
+
+priv fn rl_units(line: str) -> Vec<u8> { std.bytes.of_str(line) }
+
+priv fn rl_is_word(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+priv fn rl_is_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+priv fn rl_insert_string(mut vm: Vm, iface: Slot, s: str) needs { Js } {
+    let line = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+    let cur = val_as_num(rl_sget(mut vm, iface, RLS_CURSOR)).to_i64()
+    let byte_cur = rl_char_to_byte(line, cur)
+    let updated = "${line[0..byte_cur]}${s}${line[byte_cur..line.len()]}"
+    let added = str_len_utf16(vm.strs, str_alloc(mut vm.strs, s)).to_i64()
+    let at_end = byte_cur == line.len()
+    rl_sset(mut vm, iface, RLS_LINE, js_text(mut vm, updated))
+    rl_sset(mut vm, iface, RLS_CURSOR, val_num((cur + added).to_f64()))
+    if at_end { rl_write_output(mut vm, iface, s) } else { rl_refresh_line(mut vm, iface) }
+}
+
+priv fn rl_char_to_byte(line: str, unit_pos: i64) -> u64 {
+    if unit_pos <= 0 { return 0 }
+    let bytes = rl_units(line)
+    let i = 0u64
+    let units = 0i64
+    while i < bytes.len() && units < unit_pos {
+        let (cp, sz) = rl_utf8_at(bytes, i)
+        units += if cp >= 65536 { 2 } else { 1 }
+        i += sz
+    }
+    i
+}
+
+priv fn rl_byte_to_char(line: str, byte_pos: u64) -> i64 {
+    let bytes = rl_units(line)
+    let i = 0u64
+    let units = 0i64
+    let limit = std.num.min(byte_pos, bytes.len())
+    while i < limit {
+        let (cp, sz) = rl_utf8_at(bytes, i)
+        units += if cp >= 65536 { 2 } else { 1 }
+        i += sz
+    }
+    units
+}
+
+priv fn rl_move_cursor_to(mut vm: Vm, iface: Slot, pos: i64) needs { Js } {
+    let max_pos = rl_line_len(mut vm, iface)
+    let target = if pos < 0 { 0 } else if pos > max_pos { max_pos } else { pos }
+    rl_sset(mut vm, iface, RLS_CURSOR, val_num(target.to_f64()))
+    rl_refresh_line(mut vm, iface)
+}
+
+priv fn rl_step_cursor(mut vm: Vm, iface: Slot, delta: i64) needs { Js } {
+    let cur = val_as_num(rl_sget(mut vm, iface, RLS_CURSOR)).to_i64()
+    rl_move_cursor_to(mut vm, iface, cur + delta)
+}
+
+priv fn rl_word_left(mut vm: Vm, iface: Slot) needs { Js } {
+    let line = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+    let cur = val_as_num(rl_sget(mut vm, iface, RLS_CURSOR)).to_i64()
+    let bpos = rl_char_to_byte(line, cur)
+    let bytes = rl_units(line)
+    while bpos > 0 && rl_is_space(bytes[bpos - 1]) { bpos -= 1 }
+    if bpos > 0 {
+        if rl_is_word(bytes[bpos - 1]) { while bpos > 0 && rl_is_word(bytes[bpos - 1]) { bpos -= 1 } }
+        else { while bpos > 0 && !rl_is_word(bytes[bpos - 1]) && !rl_is_space(bytes[bpos - 1]) { bpos -= 1 } }
+    }
+    rl_move_cursor_to(mut vm, iface, rl_byte_to_char(line, bpos))
+}
+
+priv fn rl_word_right(mut vm: Vm, iface: Slot) needs { Js } {
+    let line = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+    let cur = val_as_num(rl_sget(mut vm, iface, RLS_CURSOR)).to_i64()
+    let bpos = rl_char_to_byte(line, cur)
+    let bytes = rl_units(line)
+    if bpos < bytes.len() {
+        if rl_is_word(bytes[bpos]) { while bpos < bytes.len() && rl_is_word(bytes[bpos]) { bpos += 1 } }
+        else if !rl_is_space(bytes[bpos]) { while bpos < bytes.len() && !rl_is_word(bytes[bpos]) && !rl_is_space(bytes[bpos]) { bpos += 1 } }
+        while bpos < bytes.len() && rl_is_space(bytes[bpos]) { bpos += 1 }
+    }
+    rl_move_cursor_to(mut vm, iface, rl_byte_to_char(line, bpos))
+}
+
+priv fn rl_delete_left(mut vm: Vm, iface: Slot) needs { Js } {
+    let line = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+    let cur = val_as_num(rl_sget(mut vm, iface, RLS_CURSOR)).to_i64()
+    if cur <= 0 { return }
+    let end_b = rl_char_to_byte(line, cur)
+    let start_b = end_b - 1
+    let bytes = rl_units(line)
+    while start_b > 0 && (bytes[start_b] & 192) == 128 { start_b -= 1 }
+    let updated = "${line[0..start_b]}${line[end_b..line.len()]}"
+    rl_sset(mut vm, iface, RLS_LINE, js_text(mut vm, updated))
+    rl_sset(mut vm, iface, RLS_CURSOR, val_num(rl_byte_to_char(line, start_b).to_f64()))
+    rl_refresh_line(mut vm, iface)
+}
+
+priv fn rl_delete_right(mut vm: Vm, iface: Slot) needs { Js } {
+    let line = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+    let cur = val_as_num(rl_sget(mut vm, iface, RLS_CURSOR)).to_i64()
+    let start_b = rl_char_to_byte(line, cur)
+    let bytes = rl_units(line)
+    if start_b >= bytes.len() { return }
+    let (_, sz) = rl_utf8_at(bytes, start_b)
+    let updated = "${line[0..start_b]}${line[start_b + sz..line.len()]}"
+    rl_sset(mut vm, iface, RLS_LINE, js_text(mut vm, updated))
+    rl_refresh_line(mut vm, iface)
+}
+
+priv fn rl_delete_line_left(mut vm: Vm, iface: Slot) needs { Js } {
+    let line = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+    let cur = val_as_num(rl_sget(mut vm, iface, RLS_CURSOR)).to_i64()
+    let end_b = rl_char_to_byte(line, cur)
+    rl_sset(mut vm, iface, RLS_LINE, js_text(mut vm, line[end_b..line.len()].clone()))
+    rl_sset(mut vm, iface, RLS_CURSOR, val_int(0))
+    rl_refresh_line(mut vm, iface)
+}
+
+priv fn rl_delete_line_right(mut vm: Vm, iface: Slot) needs { Js } {
+    let line = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+    let cur = val_as_num(rl_sget(mut vm, iface, RLS_CURSOR)).to_i64()
+    let end_b = rl_char_to_byte(line, cur)
+    rl_sset(mut vm, iface, RLS_LINE, js_text(mut vm, line[0..end_b].clone()))
+    rl_refresh_line(mut vm, iface)
+}
+
+priv fn rl_delete_word_left(mut vm: Vm, iface: Slot) needs { Js } {
+    let line = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+    let cur = val_as_num(rl_sget(mut vm, iface, RLS_CURSOR)).to_i64()
+    let end_b = rl_char_to_byte(line, cur)
+    let bpos = end_b
+    let bytes = rl_units(line)
+    while bpos > 0 && rl_is_space(bytes[bpos - 1]) { bpos -= 1 }
+    if bpos > 0 {
+        if rl_is_word(bytes[bpos - 1]) { while bpos > 0 && rl_is_word(bytes[bpos - 1]) { bpos -= 1 } }
+        else { while bpos > 0 && !rl_is_word(bytes[bpos - 1]) && !rl_is_space(bytes[bpos - 1]) { bpos -= 1 } }
+    }
+    rl_sset(mut vm, iface, RLS_LINE, js_text(mut vm, "${line[0..bpos]}${line[end_b..line.len()]}"))
+    rl_sset(mut vm, iface, RLS_CURSOR, val_num(rl_byte_to_char(line, bpos).to_f64()))
+    rl_refresh_line(mut vm, iface)
+}
+
+priv fn rl_delete_word_right(mut vm: Vm, iface: Slot) needs { Js } {
+    let line = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+    let cur = val_as_num(rl_sget(mut vm, iface, RLS_CURSOR)).to_i64()
+    let start_b = rl_char_to_byte(line, cur)
+    let bpos = start_b
+    let bytes = rl_units(line)
+    if bpos < bytes.len() {
+        if rl_is_word(bytes[bpos]) { while bpos < bytes.len() && rl_is_word(bytes[bpos]) { bpos += 1 } }
+        else if !rl_is_space(bytes[bpos]) { while bpos < bytes.len() && !rl_is_word(bytes[bpos]) && !rl_is_space(bytes[bpos]) { bpos += 1 } }
+        while bpos < bytes.len() && rl_is_space(bytes[bpos]) { bpos += 1 }
+    }
+    rl_sset(mut vm, iface, RLS_LINE, js_text(mut vm, "${line[0..start_b]}${line[bpos..line.len()]}"))
+    rl_refresh_line(mut vm, iface)
+}
+
+priv fn rl_transpose(mut vm: Vm, iface: Slot) needs { Js } {
+    let line = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+    let total = rl_line_len(mut vm, iface)
+    if total < 2 { return }
+    let cur = val_as_num(rl_sget(mut vm, iface, RLS_CURSOR)).to_i64()
+    if cur == 0 { return }
+    let pos = if cur == total { cur - 1 } else { cur }
+    let b1 = rl_char_to_byte(line, pos - 1)
+    let b2 = rl_char_to_byte(line, pos)
+    let b3 = rl_char_to_byte(line, pos + 1)
+    let updated = "${line[0..b1]}${line[b2..b3]}${line[b1..b2]}${line[b3..line.len()]}"
+    rl_sset(mut vm, iface, RLS_LINE, js_text(mut vm, updated))
+    rl_sset(mut vm, iface, RLS_CURSOR, val_num((pos + 1).to_f64()))
+    rl_refresh_line(mut vm, iface)
+}
+
+priv fn rl_history_prev(mut vm: Vm, iface: Slot) needs { Js } {
+    let hist = rl_sget(mut vm, iface, RLS_HISTORY)
+    if !val_is_obj(hist) { return }
+    let len = vm.heap.arrays[vm.heap.objs[val_as_id(hist)].payload.to_u64()].len().to_i64()
+    let idx = val_as_num(rl_sget(mut vm, iface, RLS_HISTORY_IDX)).to_i64()
+    if idx + 1 >= len { return }
+    idx += 1
+    let item = array_item(vm, hist, idx.to_u64())
+    rl_sset(mut vm, iface, RLS_HISTORY_IDX, val_num(idx.to_f64()))
+    rl_sset(mut vm, iface, RLS_LINE, item)
+    rl_sset(mut vm, iface, RLS_CURSOR, val_num(rl_line_len(mut vm, iface).to_f64()))
+    rl_refresh_line(mut vm, iface)
+}
+
+priv fn rl_history_next(mut vm: Vm, iface: Slot) needs { Js } {
+    let idx = val_as_num(rl_sget(mut vm, iface, RLS_HISTORY_IDX)).to_i64()
+    if idx < 0 { return }
+    idx -= 1
+    rl_sset(mut vm, iface, RLS_HISTORY_IDX, val_num(idx.to_f64()))
+    if idx < 0 {
+        rl_sset(mut vm, iface, RLS_LINE, js_text(mut vm, ""))
+        rl_sset(mut vm, iface, RLS_CURSOR, val_int(0))
+    } else {
+        let item = array_item(vm, rl_sget(mut vm, iface, RLS_HISTORY), idx.to_u64())
+        rl_sset(mut vm, iface, RLS_LINE, item)
+        rl_sset(mut vm, iface, RLS_CURSOR, val_num(rl_line_len(mut vm, iface).to_f64()))
+    }
+    rl_refresh_line(mut vm, iface)
+}
+
+priv fn rl_tab_complete(mut vm: Vm, iface: Slot, last_was_tab: bool) needs { Js } {
+    let completer = rl_sget(mut vm, iface, RLS_COMPLETER)
+    if !js_is_function(vm, completer) { rl_insert_string(mut vm, iface, "  "); return }
+    let line = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+    let cur = val_as_num(rl_sget(mut vm, iface, RLS_CURSOR)).to_i64()
+    let prefix = line[0..rl_char_to_byte(line, cur)].clone()
+    let arity = own(mut vm, completer, "length")
+    if val_is_num(arity) && val_as_num(arity) >= 2.0 {
+        let cb = js_closure(mut vm, "", rl_data(RL_TAB_DONE, if last_was_tab { 1 } else { 0 }), [iface], 2u8)
+        let _ = js_call(mut vm, completer, iface, [js_text(mut vm, prefix), cb])
+        return
+    }
+    let res = js_call(mut vm, completer, iface, [js_text(mut vm, prefix)]) ?? return
+    rl_tab_apply(mut vm, iface, SLOT_NULL, res, SLOT_UNDEF, last_was_tab)
+}
+
+priv fn rl_tab_apply(mut vm: Vm, iface: Slot, err: Slot, res: Slot, _extra: Slot, last_was_tab: bool) needs { Js } {
+    if !val_is_nullish(err) {
+        let msg = js_to_text(mut vm, err) ?? return
+        rl_write_output(mut vm, iface, "Tab completion error: ${msg}\r\n")
+        return
+    }
+    if !val_is_obj(res) { return }
+    let hits = array_item(vm, res, 0)
+    let sub = lib_text(vm, array_item(vm, res, 1))
+    if !val_is_obj(hits) { return }
+    let arr = vm.heap.objs[val_as_id(hits)].payload.to_u64()
+    let count = vm.heap.arrays[arr].len()
+    if count == 0 { return }
+    if count == 1 {
+        let hit = lib_text(vm, vm.heap.arrays[arr][0])
+        if hit.len() > sub.len() { rl_insert_string(mut vm, iface, hit[sub.len()..hit.len()].clone()) }
+        return
+    }
+    if last_was_tab {
+        let output = rl_sget(mut vm, iface, RLS_OUTPUT)
+        let cols = if val_is_obj(output) { own(mut vm, output, "columns") } else { SLOT_UNDEF }
+        let sep = if val_is_num(cols) && val_as_num(cols) > 0.0 { "  " } else { "\r\n" }
+        let out = "\r\n"
+        for i in 0..count {
+            let h = lib_text(vm, vm.heap.arrays[arr][i])
+            if i > 0 { out.push(sep) }
+            out.push(h)
+        }
+        out.push("\r\n")
+        rl_write_output(mut vm, iface, out)
+        rl_refresh_line(mut vm, iface)
+        return
+    }
+    let common = lib_text(vm, vm.heap.arrays[arr][0])
+    for i in 1..count {
+        let other = lib_text(vm, vm.heap.arrays[arr][i])
+        let cb = std.bytes.of_str(common)
+        let ob = std.bytes.of_str(other)
+        let m = 0u64
+        while m < cb.len() && m < ob.len() && cb[m] == ob[m] { m += 1 }
+        common = common[0..m].clone()
+    }
+    if common.len() > sub.len() { rl_insert_string(mut vm, iface, common[sub.len()..common.len()].clone()) }
+}
+
+priv fn rl_get_cursor_pos(mut vm: Vm, iface: Slot) -> Slot needs { Js } {
+    let line = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+    let cur = val_as_num(rl_sget(mut vm, iface, RLS_CURSOR)).to_i64()
+    let before = line[0..rl_char_to_byte(line, cur)].clone()
+    let prompt_w = inspect_string_width_str(mut vm, lib_text(vm, rl_sget(mut vm, iface, RLS_PROMPT)), false)
+    let before_w = inspect_string_width_str(mut vm, before, false)
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "rows", val_int(0))
+    lib_put(mut vm, out, "cols", val_num((prompt_w + before_w).to_f64()))
+    val_obj(out)
+}
+
+priv fn rl_refresh_line(mut vm: Vm, iface: Slot) needs { Js } {
+    let prompt = lib_text(vm, rl_sget(mut vm, iface, RLS_PROMPT))
+    let line = lib_text(vm, rl_sget(mut vm, iface, RLS_LINE))
+    let cur = val_as_num(rl_sget(mut vm, iface, RLS_CURSOR)).to_i64()
+    let before_cur = line[0..rl_char_to_byte(line, cur)].clone()
+    let col = inspect_string_width_str(mut vm, prompt, false) + inspect_string_width_str(mut vm, before_cur, false) + 1
+    rl_write_output(mut vm, iface, "\x1b[1G\x1b[0J${prompt}${line}\x1b[${col}G")
+}

@@ -1,0 +1,594 @@
+/// `node:readline` and `node:readline/promises`: `Interface`, `createInterface`, `question` with `AbortSignal`,
+/// `history`, `crlfDelay`, and `[Symbol.asyncIterator]`.
+namespace ps
+
+priv const RL_NEW_BASE: i64 = 0
+priv const RL_NEW_IFACE: i64 = 1
+priv const RL_NEW_PROMISES: i64 = 2
+priv const RL_CREATE: i64 = 3
+priv const RL_CREATE_PROMISES: i64 = 4
+priv const RL_METHOD: i64 = 5
+priv const RL_GET: i64 = 6
+priv const RL_SET: i64 = 7
+priv const RL_ON_KEY: i64 = 8
+priv const RL_ON_DATA: i64 = 9
+priv const RL_ON_END: i64 = 10
+priv const RL_ON_ERROR: i64 = 11
+priv const RL_ON_ABORT: i64 = 12
+priv const RL_ITER_DO: i64 = 13
+priv const RL_ITER_EVENT: i64 = 14
+priv const RL_QUESTION_CB: i64 = 15
+priv const RL_TAB_DONE: i64 = 16
+
+// Method detail codes.
+priv const RLM_SET_PROMPT: i64 = 0
+priv const RLM_GET_PROMPT: i64 = 1
+priv const RLM_PROMPT: i64 = 2
+priv const RLM_CLOSE: i64 = 3
+priv const RLM_PAUSE: i64 = 4
+priv const RLM_RESUME: i64 = 5
+priv const RLM_WRITE: i64 = 6
+priv const RLM_CLEAR_LINE: i64 = 7
+priv const RLM_GET_CURSOR_POS: i64 = 8
+priv const RLM_QUESTION: i64 = 9
+priv const RLM_QUESTION_PROMISE: i64 = 10
+priv const RLM_ASYNC_ITER: i64 = 11
+
+// State array indices stored via `js_note(iface, state)`.
+priv const RLS_INPUT: u64 = 0
+priv const RLS_OUTPUT: u64 = 1
+priv const RLS_TERMINAL: u64 = 2
+priv const RLS_COMPLETER: u64 = 3
+priv const RLS_PROMPT: u64 = 4
+priv const RLS_LINE: u64 = 5
+priv const RLS_CURSOR: u64 = 6
+priv const RLS_HISTORY: u64 = 7
+priv const RLS_HISTORY_IDX: u64 = 8
+priv const RLS_HISTORY_SIZE: u64 = 9
+priv const RLS_REMOVE_DUP: u64 = 10
+priv const RLS_CLOSED: u64 = 11
+priv const RLS_PAUSED: u64 = 12
+priv const RLS_CRLF_DELAY: u64 = 13
+priv const RLS_ESC_TIMEOUT: u64 = 14
+priv const RLS_TAB_SIZE: u64 = 15
+priv const RLS_LINE_BUF: u64 = 16
+priv const RLS_SAW_RETURN_AT: u64 = 17
+priv const RLS_SAW_KEY: u64 = 18
+priv const RLS_PREV_KEY: u64 = 19
+priv const RLS_QUESTION_CB: u64 = 20
+priv const RLS_OLD_PROMPT: u64 = 21
+priv const RLS_DECODER: u64 = 22
+priv const RLS_KEY_FN: u64 = 23
+priv const RLS_DATA_FN: u64 = 24
+priv const RLS_END_FN: u64 = 25
+priv const RLS_ERR_FN: u64 = 26
+priv const RLS_ABORT_SIG: u64 = 27
+priv const RLS_ABORT_FN: u64 = 28
+priv const RLS_Q_SIG: u64 = 29
+priv const RLS_Q_ABORT_FN: u64 = 30
+priv const RLS_ITER: u64 = 31
+priv const RLS_COUNT: u64 = 32
+
+// Async iterator record fields.
+priv const RLI_IFACE: u64 = 0
+priv const RLI_QUEUE: u64 = 1
+priv const RLI_WAITERS: u64 = 2
+priv const RLI_DONE: u64 = 3
+priv const RLI_FNS: u64 = 4
+
+priv fn rl_data(op: i64, detail: i64) -> i64 { lib_data(LIB_READLINE, op, detail) }
+
+priv fn rl_host_call(mut vm: Vm, name: str, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let host = js_kept(mut vm, "rl host")
+    let callee = js_own(mut vm, host, name) ?? return .Some(SLOT_UNDEF)
+    js_call(mut vm, callee, SLOT_UNDEF, args)
+}
+
+priv fn rl_sget(mut vm: Vm, iface: Slot, idx: u64) -> Slot {
+    let st = js_noted(mut vm, iface)
+    array_item(vm, st, idx)
+}
+
+priv fn rl_sset(mut vm: Vm, iface: Slot, idx: u64, val: Slot) {
+    let st = js_noted(mut vm, iface)
+    if !val_is_obj(st) { return }
+    let at = vm.heap.objs[val_as_id(st)].payload.to_u64()
+    vm.heap.arrays[at][idx] = val
+}
+
+priv fn rl_state_ok(mut vm: Vm, iface: Slot) -> bool {
+    val_is_obj(iface) && val_is_obj(js_noted(mut vm, iface))
+}
+
+priv fn rl_class_ctor(mut vm: Vm, class: u32) -> Slot {
+    let proto = js_kept(mut vm, "class ${class}")
+    own(mut vm, proto, "constructor")
+}
+
+priv fn lib_readline_open(mut vm: Vm, host: Slot) -> Slot needs { Js } {
+    js_keep(mut vm, "rl host", host)
+    let emitter = own(mut vm, host, "EventEmitter")
+    let (base_ctor, base_proto) = js_class(mut vm, "Interface", CLASS_RL_BASE, rl_data(RL_NEW_BASE, 0), 4u8, emitter)
+    let _ = obj_delete_prop(mut vm.heap, base_proto, SYM_TO_STRING_TAG, true)
+    for (name, det, len) in [
+        ("setPrompt", RLM_SET_PROMPT, 1u8), ("getPrompt", RLM_GET_PROMPT, 0u8), ("prompt", RLM_PROMPT, 1u8),
+        ("close", RLM_CLOSE, 0u8), ("pause", RLM_PAUSE, 0u8), ("resume", RLM_RESUME, 0u8),
+        ("write", RLM_WRITE, 2u8), ("clearLine", RLM_CLEAR_LINE, 0u8), ("getCursorPos", RLM_GET_CURSOR_POS, 0u8),
+    ] { js_method(mut vm, base_proto, name, rl_data(RL_METHOD, det), len, false) }
+    for (sym, det, name) in [(SYM_ASYNC_ITERATOR, RLM_ASYNC_ITER, "[Symbol.asyncIterator]"), (SYM_DISPOSE, RLM_CLOSE, "[Symbol.dispose]")] {
+        let f = bi_core_new_native(mut vm, name, BI_LIB, rl_data(RL_METHOD, det), 0u8, false)
+        obj_define_prop(mut vm.heap, base_proto, sym, true, f, PROP_HIDDEN)
+    }
+    for (name, idx, set_ok) in [
+        ("line", RLS_LINE, false), ("cursor", RLS_CURSOR, false), ("terminal", RLS_TERMINAL, true),
+        ("history", RLS_HISTORY, true), ("closed", RLS_CLOSED, false), ("paused", RLS_PAUSED, false),
+        ("crlfDelay", RLS_CRLF_DELAY, true), ("escapeCodeTimeout", RLS_ESC_TIMEOUT, false),
+        ("tabSize", RLS_TAB_SIZE, false), ("input", RLS_INPUT, false), ("output", RLS_OUTPUT, false),
+        ("completer", RLS_COMPLETER, false), ("historySize", RLS_HISTORY_SIZE, false),
+        ("removeHistoryDuplicates", RLS_REMOVE_DUP, false),
+    ] {
+        js_accessor(mut vm, base_proto, name, rl_data(RL_GET, idx.to_i64()), if set_ok { rl_data(RL_SET, idx.to_i64()) } else { 0 }, false)
+    }
+    let (iface_ctor, iface_proto) = js_class(mut vm, "Interface", CLASS_RL_INTERFACE, rl_data(RL_NEW_IFACE, 0), 4u8, base_ctor)
+    let _ = obj_delete_prop(mut vm.heap, iface_proto, SYM_TO_STRING_TAG, true)
+    js_method(mut vm, iface_proto, "question", rl_data(RL_METHOD, RLM_QUESTION), 3u8, false)
+
+    let (piface_ctor, piface_proto) = js_class(mut vm, "Interface", CLASS_RL_PROMISES_INTERFACE, rl_data(RL_NEW_PROMISES, 0), 4u8, base_ctor)
+    let _ = obj_delete_prop(mut vm.heap, piface_proto, SYM_TO_STRING_TAG, true)
+    js_method(mut vm, piface_proto, "question", rl_data(RL_METHOD, RLM_QUESTION_PROMISE), 1u8, false)
+
+    let (prl_ctor, prl_proto) = js_class(mut vm, "Readline", CLASS_RL_PROMISES_READLINE, rl_data(RL_PROMISES_RL, 0), 1u8, SLOT_UNDEF)
+    let _ = obj_delete_prop(mut vm.heap, prl_proto, SYM_TO_STRING_TAG, true)
+    for (name, what, len) in [
+        ("cursorTo", PR_RL_CURSOR_TO, 2u8), ("moveCursor", PR_RL_MOVE_CURSOR, 2u8), ("clearLine", PR_RL_CLEAR_LINE, 1u8),
+        ("clearScreenDown", PR_RL_CLEAR_DOWN, 0u8), ("commit", PR_RL_COMMIT, 0u8), ("rollback", PR_RL_ROLLBACK, 0u8),
+    ] { js_method(mut vm, prl_proto, name, rl_data(RL_PROMISES_RL_DO, what), len, false) }
+
+    let iter_proto = bi_core_new_object(mut vm, vm.protos.object_proto.to_i32())
+    for (name, what) in [("next", 0i64), ("return", 1i64)] { js_method(mut vm, iter_proto, name, rl_data(RL_ITER_DO, what), 0u8, false) }
+    let self_fn = bi_core_new_native(mut vm, "[Symbol.asyncIterator]", BI_LIB, rl_data(RL_ITER_DO, 2), 0u8, false)
+    obj_define_prop(mut vm.heap, iter_proto, SYM_ASYNC_ITERATOR, true, self_fn, PROP_HIDDEN)
+    js_keep(mut vm, "class ${CLASS_RL_ITER}", val_obj(iter_proto))
+
+    let promises = js_object(mut vm)
+    lib_put(mut vm, promises, "Interface", piface_ctor)
+    lib_put(mut vm, promises, "Readline", prl_ctor)
+    lib_put_function(mut vm, promises, "createInterface", rl_data(RL_CREATE_PROMISES, 0), 4u8)
+    js_keep(mut vm, "rl promises", val_obj(promises))
+
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "Interface", iface_ctor)
+    lib_put_function(mut vm, out, "createInterface", rl_data(RL_CREATE, 0), 4u8)
+    lib_put_function(mut vm, out, "clearLine", rl_data(RL_CLEAR_LINE, 0), 3u8)
+    lib_put_function(mut vm, out, "clearScreenDown", rl_data(RL_CLEAR_DOWN, 0), 2u8)
+    lib_put_function(mut vm, out, "cursorTo", rl_data(RL_CURSOR_TO, 0), 4u8)
+    lib_put_function(mut vm, out, "moveCursor", rl_data(RL_MOVE_CURSOR, 0), 4u8)
+    lib_put_function(mut vm, out, "emitKeypressEvents", rl_data(RL_EMIT_KEYS, 0), 2u8)
+    lib_put(mut vm, out, "promises", val_obj(promises))
+    js_keep(mut vm, "rl module", val_obj(out))
+    val_obj(out)
+}
+
+priv fn lib_readline_promises_open(mut vm: Vm) -> Slot {
+    let held = js_kept(mut vm, "rl promises")
+    if val_is_obj(held) { return held }
+    SLOT_UNDEF
+}
+
+priv fn lib_readline(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    match op {
+        RL_NEW_BASE => rl_construct(mut vm, CLASS_RL_BASE, args, this_val, is_new)
+        RL_NEW_IFACE => rl_construct(mut vm, CLASS_RL_INTERFACE, args, this_val, is_new)
+        RL_NEW_PROMISES => rl_construct(mut vm, CLASS_RL_PROMISES_INTERFACE, args, this_val, is_new)
+        RL_CREATE => rl_create(mut vm, CLASS_RL_INTERFACE, args)
+        RL_CREATE_PROMISES => rl_create(mut vm, CLASS_RL_PROMISES_INTERFACE, args)
+        RL_METHOD => rl_method(mut vm, this_val, detail, args)
+        RL_GET => if !rl_state_ok(mut vm, this_val) { SLOT_UNDEF } else { rl_sget(mut vm, this_val, detail.to_u64()) }
+        RL_SET => {
+            if rl_state_ok(mut vm, this_val) { rl_sset(mut vm, this_val, detail.to_u64(), bi_core_arg(args, 0)) }
+            SLOT_UNDEF
+        }
+        RL_ON_KEY => { rl_on_keypress(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1), bi_core_arg(args, 2)); SLOT_UNDEF }
+        RL_ON_DATA => { rl_on_data(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1)); SLOT_UNDEF }
+        RL_ON_END => { rl_on_end(mut vm, bi_core_arg(args, 0)); SLOT_UNDEF }
+        RL_ON_ERROR => { let _ = js_emit(mut vm, bi_core_arg(args, 0), "error", [bi_core_arg(args, 1)]); SLOT_UNDEF }
+        RL_ON_ABORT => { rl_close(mut vm, bi_core_arg(args, 0)); SLOT_UNDEF }
+        RL_ITER_DO => rl_iter_do(mut vm, this_val, detail)
+        RL_ITER_EVENT => rl_iter_event(mut vm, detail, args)
+        RL_QUESTION_CB => rl_question_resolve(mut vm, detail, args)
+        RL_TAB_DONE => { rl_tab_apply(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1), bi_core_arg(args, 2), bi_core_arg(args, 3), detail == 1); SLOT_UNDEF }
+        RL_CLEAR_LINE => rl_clear_line(mut vm, args)
+        RL_CLEAR_DOWN => rl_clear_screen_down(mut vm, args)
+        RL_CURSOR_TO => rl_cursor_to(mut vm, args)
+        RL_MOVE_CURSOR => rl_move_cursor(mut vm, args)
+        RL_EMIT_KEYS => rl_emit_keypress_events(mut vm, args)
+        RL_KP_DATA | RL_KP_ADD | RL_KP_REMOVE | RL_KP_TIMEOUT => rl_kp_handle(mut vm, op, args)
+        RL_PROMISES_RL => rlp_readline_new(mut vm, args, is_new)
+        RL_PROMISES_RL_DO => rlp_readline_do(mut vm, this_val, detail, args)
+        _ => SLOT_UNDEF
+    }
+}
+
+priv fn rl_create(mut vm: Vm, class: u32, args: Vec<Slot>) -> Slot needs { Js } {
+    let ctor = rl_class_ctor(mut vm, class)
+    vm_construct(mut vm, ctor, args) ?? SLOT_UNDEF
+}
+
+priv fn rl_construct(mut vm: Vm, class: u32, args: Vec<Slot>, this_val: Slot, is_new: bool) -> Slot needs { Js } {
+    let on = if !is_new && val_is_obj(this_val) && obj_is_below(vm, this_val, js_kept(mut vm, "class ${class}")) { this_val } else { SLOT_UNDEF }
+    let emitter = own(mut vm, js_kept(mut vm, "rl host"), "EventEmitter")
+    let made = class_make(mut vm, class, emitter, [], on) ?? return SLOT_UNDEF
+    let first = bi_core_arg(args, 0)
+    let is_opts = val_is_obj(first) && !val_is_null(first) && val_is_undef(own(mut vm, first, "readable")) && !js_is_function(vm, own(mut vm, first, "on"))
+    let input = if is_opts { js_get(mut vm, first, "input") ?? return SLOT_UNDEF } else { first }
+    let output = if is_opts { js_get(mut vm, first, "output") ?? return SLOT_UNDEF } else { bi_core_arg(args, 1) }
+    let completer = if is_opts { js_get(mut vm, first, "completer") ?? return SLOT_UNDEF } else { bi_core_arg(args, 2) }
+    let term_raw = if is_opts { js_get(mut vm, first, "terminal") ?? return SLOT_UNDEF } else { bi_core_arg(args, 3) }
+    let terminal = if val_is_undef(term_raw) { val_is_obj(output) && ops_truthy(vm, own(mut vm, output, "isTTY")) } else { ops_truthy(vm, term_raw) }
+    if !val_is_undef(completer) && !js_is_function(vm, completer) { return lib_wrong_type(mut vm, "completer", "Function", completer) }
+    let prompt_str = "> "
+    let history = js_array(mut vm, [])
+    let history_size = 30.0
+    let remove_dup = false
+    let crlf_delay = 100.0
+    let esc_timeout = 500.0
+    let tab_size = 8.0
+    let signal = SLOT_UNDEF
+    if is_opts {
+        let p_opt = js_get(mut vm, first, "prompt") ?? return SLOT_UNDEF
+        if val_is_str(p_opt) { prompt_str = lib_text(vm, p_opt) }
+        let h_opt = js_get(mut vm, first, "history") ?? return SLOT_UNDEF
+        if !val_is_undef(h_opt) {
+            if !bi_arr_is_array(vm, h_opt) { return lib_wrong_type(mut vm, "options.history", "Array", h_opt) }
+            history = h_opt
+        }
+        let hs = js_get(mut vm, first, "historySize") ?? return SLOT_UNDEF
+        if !val_is_undef(hs) {
+            if !val_is_num(hs) || val_as_num(hs) < 0.0 { return lib_out_of_range(mut vm, "options.historySize", ">= 0", hs) }
+            history_size = val_as_num(hs)
+        }
+        let rd = js_get(mut vm, first, "removeHistoryDuplicates") ?? return SLOT_UNDEF
+        if !val_is_undef(rd) { remove_dup = ops_truthy(vm, rd) }
+        let cd = js_get(mut vm, first, "crlfDelay") ?? return SLOT_UNDEF
+        if val_is_num(cd) { crlf_delay = if val_as_num(cd) > 100.0 { val_as_num(cd) } else { 100.0 } }
+        let et = js_get(mut vm, first, "escapeCodeTimeout") ?? return SLOT_UNDEF
+        if !val_is_undef(et) {
+            if !val_is_num(et) || !val_as_num(et).is_finite() || val_as_num(et) < 0.0 {
+                return lib_fail(mut vm, "ERR_INVALID_ARG_VALUE", [lib_string(mut vm, "options.escapeCodeTimeout"), et, lib_string(mut vm, "must be a positive number")])
+            }
+            esc_timeout = val_as_num(et)
+        }
+        let ts = js_get(mut vm, first, "tabSize") ?? return SLOT_UNDEF
+        if val_is_num(ts) && val_as_num(ts) >= 1.0 { tab_size = val_as_num(ts) }
+        signal = js_get(mut vm, first, "signal") ?? return SLOT_UNDEF
+        if !val_is_undef(signal) { fs_check(mut vm, "validateAbortSignal", signal, "options.signal", .None, .None) ?? return SLOT_UNDEF }
+    }
+    let decoder = SLOT_UNDEF
+    let sd_ctor = own(mut vm, js_kept(mut vm, "rl host"), "StringDecoder")
+    if js_is_function(vm, sd_ctor) { decoder = vm_construct(mut vm, sd_ctor, [js_text(mut vm, "utf8")]) ?? SLOT_UNDEF }
+    let empty = js_text(mut vm, "")
+    let state = js_array(mut vm, [
+        input, output, val_bool(terminal), completer, js_text(mut vm, prompt_str), empty, val_int(0),
+        history, val_int(-1), val_num(history_size), val_bool(remove_dup), SLOT_FALSE, SLOT_FALSE,
+        val_num(crlf_delay), val_num(esc_timeout), val_num(tab_size), empty, val_num(0.0), SLOT_FALSE,
+        SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, decoder, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF,
+        signal, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF,
+    ])
+    js_note(mut vm, made, state)
+    if !rl_attach_input(mut vm, made, input, terminal, signal) { return SLOT_UNDEF }
+    made
+}
+
+priv fn rl_attach_input(mut vm: Vm, made: Slot, input: Slot, terminal: bool, signal: Slot) -> bool needs { Js } {
+    if !val_is_undef(signal) {
+        if fs_stopped(mut vm, signal) == .Some(true) {
+            let _ = js_catch(mut vm)
+            rl_close(mut vm, made)
+            return true
+        }
+        let _ = js_catch(mut vm)
+        let on_abort = js_closure(mut vm, "", rl_data(RL_ON_ABORT, 0), [made], 0u8)
+        rl_sset(mut vm, made, RLS_ABORT_FN, on_abort)
+        let once = js_object(mut vm)
+        lib_put(mut vm, once, "once", SLOT_TRUE)
+        let _ = js_call_method(mut vm, signal, "addEventListener", [js_text(mut vm, "abort"), on_abort, val_obj(once)])
+    }
+    if !val_is_obj(input) { return true }
+    if terminal {
+        let _ = rl_emit_keypress_events(mut vm, [input, made])
+        if js_is_function(vm, own(mut vm, input, "setRawMode")) {
+            let _ = js_call_method(mut vm, input, "setRawMode", [SLOT_TRUE])
+        }
+        let key_fn = js_closure(mut vm, "onkeypress", rl_data(RL_ON_KEY, 0), [made], 2u8)
+        rl_sset(mut vm, made, RLS_KEY_FN, key_fn)
+        let _ = js_call_method(mut vm, input, "on", [js_text(mut vm, "keypress"), key_fn])
+    } else {
+        let data_fn = js_closure(mut vm, "ondata", rl_data(RL_ON_DATA, 0), [made], 1u8)
+        rl_sset(mut vm, made, RLS_DATA_FN, data_fn)
+        let _ = js_call_method(mut vm, input, "on", [js_text(mut vm, "data"), data_fn])
+    }
+    let end_fn = js_closure(mut vm, "onend", rl_data(RL_ON_END, 0), [made], 0u8)
+    let err_fn = js_closure(mut vm, "onerror", rl_data(RL_ON_ERROR, 0), [made], 1u8)
+    rl_sset(mut vm, made, RLS_END_FN, end_fn)
+    rl_sset(mut vm, made, RLS_ERR_FN, err_fn)
+    let _ = js_call_method(mut vm, input, "on", [js_text(mut vm, "end"), end_fn])
+    let _ = js_call_method(mut vm, input, "on", [js_text(mut vm, "error"), err_fn])
+    if js_is_function(vm, own(mut vm, input, "resume")) {
+        let _ = js_call_method(mut vm, input, "resume", [])
+    }
+    true
+}
+
+priv fn rl_method(mut vm: Vm, this_val: Slot, det: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    if !rl_state_ok(mut vm, this_val) { return lib_fail(mut vm, "ERR_INVALID_THIS", [lib_string(mut vm, "Interface")]) }
+    match det {
+        RLM_SET_PROMPT => {
+            let p = bi_core_arg(args, 0)
+            rl_sset(mut vm, this_val, RLS_PROMPT, if val_is_str(p) { p } else { js_text(mut vm, js_to_text(mut vm, p) ?? return SLOT_UNDEF) })
+            SLOT_UNDEF
+        }
+        RLM_GET_PROMPT => rl_sget(mut vm, this_val, RLS_PROMPT)
+        RLM_PROMPT => {
+            if rl_sget(mut vm, this_val, RLS_CLOSED) == SLOT_TRUE { return SLOT_UNDEF }
+            if rl_sget(mut vm, this_val, RLS_PAUSED) == SLOT_TRUE { rl_resume(mut vm, this_val) }
+            if rl_sget(mut vm, this_val, RLS_TERMINAL) == SLOT_TRUE {
+                if bi_core_arg(args, 0) != SLOT_TRUE { rl_sset(mut vm, this_val, RLS_CURSOR, val_int(0)) }
+                rl_refresh_line(mut vm, this_val)
+            } else {
+                rl_write_output(mut vm, this_val, lib_text(vm, rl_sget(mut vm, this_val, RLS_PROMPT)))
+            }
+            SLOT_UNDEF
+        }
+        RLM_CLOSE => { rl_close(mut vm, this_val); SLOT_UNDEF }
+        RLM_PAUSE => { rl_pause(mut vm, this_val); this_val }
+        RLM_RESUME => { rl_resume(mut vm, this_val); this_val }
+        RLM_WRITE => { rl_write(mut vm, this_val, bi_core_arg(args, 0), bi_core_arg(args, 1)); SLOT_UNDEF }
+        RLM_CLEAR_LINE => { rl_sset(mut vm, this_val, RLS_LINE, js_text(mut vm, "")); rl_sset(mut vm, this_val, RLS_CURSOR, val_int(0)); SLOT_UNDEF }
+        RLM_GET_CURSOR_POS => rl_get_cursor_pos(mut vm, this_val)
+        RLM_QUESTION => { rl_question(mut vm, this_val, args); SLOT_UNDEF }
+        RLM_QUESTION_PROMISE => rl_question_promise(mut vm, this_val, args)
+        RLM_ASYNC_ITER => rl_async_iter(mut vm, this_val)
+        _ => SLOT_UNDEF
+    }
+}
+
+priv fn rl_pause(mut vm: Vm, iface: Slot) needs { Js } {
+    if rl_sget(mut vm, iface, RLS_PAUSED) == SLOT_TRUE { return }
+    let input = rl_sget(mut vm, iface, RLS_INPUT)
+    if val_is_obj(input) && js_is_function(vm, own(mut vm, input, "pause")) {
+        let _ = js_call_method(mut vm, input, "pause", [])
+    }
+    rl_sset(mut vm, iface, RLS_PAUSED, SLOT_TRUE)
+    let _ = js_emit(mut vm, iface, "pause", [])
+}
+
+priv fn rl_resume(mut vm: Vm, iface: Slot) needs { Js } {
+    if rl_sget(mut vm, iface, RLS_PAUSED) != SLOT_TRUE { return }
+    let input = rl_sget(mut vm, iface, RLS_INPUT)
+    if val_is_obj(input) && js_is_function(vm, own(mut vm, input, "resume")) {
+        let _ = js_call_method(mut vm, input, "resume", [])
+    }
+    rl_sset(mut vm, iface, RLS_PAUSED, SLOT_FALSE)
+    let _ = js_emit(mut vm, iface, "resume", [])
+}
+
+priv fn rl_close(mut vm: Vm, iface: Slot) needs { Js } {
+    if rl_sget(mut vm, iface, RLS_CLOSED) == SLOT_TRUE { return }
+    rl_sset(mut vm, iface, RLS_CLOSED, SLOT_TRUE)
+    rl_pause(mut vm, iface)
+    let sig = rl_sget(mut vm, iface, RLS_ABORT_SIG)
+    let afn = rl_sget(mut vm, iface, RLS_ABORT_FN)
+    if !val_is_undef(sig) && !val_is_undef(afn) {
+        let _ = js_call_method(mut vm, sig, "removeEventListener", [js_text(mut vm, "abort"), afn])
+    }
+    rl_clear_q_signal(mut vm, iface)
+    let input = rl_sget(mut vm, iface, RLS_INPUT)
+    if val_is_obj(input) {
+        for (ev, idx) in [("keypress", RLS_KEY_FN), ("data", RLS_DATA_FN), ("end", RLS_END_FN), ("error", RLS_ERR_FN)] {
+            let fn_val = rl_sget(mut vm, iface, idx)
+            if !val_is_undef(fn_val) { let _ = js_call_method(mut vm, input, "removeListener", [js_text(mut vm, ev), fn_val]) }
+        }
+        if rl_sget(mut vm, iface, RLS_TERMINAL) == SLOT_TRUE && js_is_function(vm, own(mut vm, input, "setRawMode")) {
+            let _ = js_call_method(mut vm, input, "setRawMode", [SLOT_FALSE])
+        }
+    }
+    let _ = js_emit(mut vm, iface, "close", [])
+}
+
+priv fn rl_clear_q_signal(mut vm: Vm, iface: Slot) needs { Js } {
+    let sig = rl_sget(mut vm, iface, RLS_Q_SIG)
+    let afn = rl_sget(mut vm, iface, RLS_Q_ABORT_FN)
+    if !val_is_undef(sig) && !val_is_undef(afn) {
+        let _ = js_call_method(mut vm, sig, "removeEventListener", [js_text(mut vm, "abort"), afn])
+    }
+    rl_sset(mut vm, iface, RLS_Q_SIG, SLOT_UNDEF)
+    rl_sset(mut vm, iface, RLS_Q_ABORT_FN, SLOT_UNDEF)
+}
+
+priv fn rl_question(mut vm: Vm, iface: Slot, args: Vec<Slot>) needs { Js } {
+    let query = js_to_text(mut vm, bi_core_arg(args, 0)) ?? return
+    let second = bi_core_arg(args, 1)
+    let third = bi_core_arg(args, 2)
+    let cb = if js_is_function(vm, second) { second } else { third }
+    let opts = if js_is_function(vm, second) { SLOT_UNDEF } else { second }
+    if !js_is_function(vm, cb) { return }
+    let signal = js_option(mut vm, opts, "signal") ?? return
+    if !val_is_undef(signal) { fs_check(mut vm, "validateAbortSignal", signal, "options.signal", .None, .None) ?? return }
+    if !val_is_undef(signal) && fs_stopped(mut vm, signal) == .Some(true) { let _ = js_catch(mut vm); return }
+    let _ = js_catch(mut vm)
+    if rl_sget(mut vm, iface, RLS_CLOSED) == SLOT_TRUE {
+        let _ = lib_throw_coded(mut vm, "Error", "ERR_USE_AFTER_CLOSE", "readline was closed")
+        return
+    }
+    let old_prompt = rl_sget(mut vm, iface, RLS_PROMPT)
+    rl_sset(mut vm, iface, RLS_OLD_PROMPT, old_prompt)
+    rl_sset(mut vm, iface, RLS_PROMPT, js_text(mut vm, query))
+    rl_sset(mut vm, iface, RLS_QUESTION_CB, cb)
+    if !val_is_undef(signal) {
+        let on_abort = js_closure(mut vm, "", rl_data(RL_QUESTION_CB, 0), [iface], 0u8)
+        rl_sset(mut vm, iface, RLS_Q_SIG, signal)
+        rl_sset(mut vm, iface, RLS_Q_ABORT_FN, on_abort)
+        let once = js_object(mut vm)
+        lib_put(mut vm, once, "once", SLOT_TRUE)
+        let _ = js_call_method(mut vm, signal, "addEventListener", [js_text(mut vm, "abort"), on_abort, val_obj(once)])
+    }
+    let _ = rl_method(mut vm, iface, RLM_PROMPT, [])
+}
+
+priv fn rl_question_promise(mut vm: Vm, iface: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let query = js_to_text(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
+    let opts = bi_core_arg(args, 1)
+    let signal = js_option(mut vm, opts, "signal") ?? return SLOT_UNDEF
+    if !val_is_undef(signal) { fs_check(mut vm, "validateAbortSignal", signal, "options.signal", .None, .None) ?? return SLOT_UNDEF }
+    if rl_sget(mut vm, iface, RLS_CLOSED) == SLOT_TRUE {
+        let p = js_promise(mut vm)
+        let _ = lib_throw_coded(mut vm, "Error", "ERR_USE_AFTER_CLOSE", "readline was closed")
+        if js_catch(mut vm) is .Some(err) { prom_reject(mut vm, p, err) }
+        return val_obj(p)
+    }
+    let p = js_promise(mut vm)
+    if !val_is_undef(signal) && fs_stopped(mut vm, signal) == .Some(true) {
+        let _ = js_catch(mut vm)
+        let err = abort_error_made(mut vm, "The operation was aborted", SLOT_UNDEF)
+        prom_reject(mut vm, p, err)
+        return val_obj(p)
+    }
+    let _ = js_catch(mut vm)
+    let resolve_fn = js_closure(mut vm, "", rl_data(RL_QUESTION_CB, 1), [val_obj(p)], 1u8)
+    let q_args: Vec<Slot> = if val_is_undef(opts) { [js_text(mut vm, query), resolve_fn] } else { [js_text(mut vm, query), opts, resolve_fn] }
+    rl_question(mut vm, iface, q_args)
+    if !val_is_undef(signal) {
+        let on_abort = js_closure(mut vm, "", rl_data(RL_QUESTION_CB, 2), [iface, val_obj(p)], 0u8)
+        let once = js_object(mut vm)
+        lib_put(mut vm, once, "once", SLOT_TRUE)
+        let _ = js_call_method(mut vm, signal, "addEventListener", [js_text(mut vm, "abort"), on_abort, val_obj(once)])
+    }
+    val_obj(p)
+}
+
+priv fn rl_question_resolve(mut vm: Vm, kind: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    if kind == 1 {
+        prom_resolve(mut vm, val_as_id(bi_core_arg(args, 0)), bi_core_arg(args, 1))
+        return SLOT_UNDEF
+    }
+    let iface = bi_core_arg(args, 0)
+    rl_clear_q_signal(mut vm, iface)
+    rl_sset(mut vm, iface, RLS_QUESTION_CB, SLOT_UNDEF)
+    let old = rl_sget(mut vm, iface, RLS_OLD_PROMPT)
+    if !val_is_undef(old) { rl_sset(mut vm, iface, RLS_PROMPT, old); rl_sset(mut vm, iface, RLS_OLD_PROMPT, SLOT_UNDEF) }
+    if kind == 2 {
+        let err = abort_error_made(mut vm, "The operation was aborted", SLOT_UNDEF)
+        prom_reject(mut vm, val_as_id(bi_core_arg(args, 1)), err)
+    }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// [Symbol.asyncIterator]
+// ---------------------------------------------------------------------------
+
+priv fn rl_async_iter(mut vm: Vm, iface: Slot) -> Slot needs { Js } {
+    let existing = rl_sget(mut vm, iface, RLS_ITER)
+    if val_is_obj(existing) { return existing }
+    let iter = js_new(mut vm, CLASS_RL_ITER, false, [iface, js_array(mut vm, []), js_array(mut vm, []), rl_sget(mut vm, iface, RLS_CLOSED), SLOT_UNDEF]) ?? return SLOT_UNDEF
+    rl_sset(mut vm, iface, RLS_ITER, iter)
+    let on_line = js_closure(mut vm, "", rl_data(RL_ITER_EVENT, 0), [iter], 1u8)
+    let on_close = js_closure(mut vm, "", rl_data(RL_ITER_EVENT, 1), [iter], 0u8)
+    let on_err = js_closure(mut vm, "", rl_data(RL_ITER_EVENT, 2), [iter], 1u8)
+    let at = js_record(vm, iter, CLASS_RL_ITER) ?? return SLOT_UNDEF
+    js_set_field(mut vm, at, RLI_FNS, js_array(mut vm, [on_line, on_close, on_err]))
+    let _ = js_call_method(mut vm, iface, "on", [js_text(mut vm, "line"), on_line])
+    let _ = js_call_method(mut vm, iface, "on", [js_text(mut vm, "close"), on_close])
+    let _ = js_call_method(mut vm, iface, "on", [js_text(mut vm, "error"), on_err])
+    iter
+}
+
+priv fn rl_iter_event(mut vm: Vm, kind: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let iter = bi_core_arg(args, 0)
+    let at = js_record(vm, iter, CLASS_RL_ITER) ?? return SLOT_UNDEF
+    if kind == 1 {
+        js_set_field(mut vm, at, RLI_DONE, SLOT_TRUE)
+        rl_iter_cleanup(mut vm, at)
+        rl_iter_drain_waiters(mut vm, at)
+        return SLOT_UNDEF
+    }
+    if kind == 2 {
+        js_set_field(mut vm, at, RLI_DONE, SLOT_TRUE)
+        rl_iter_cleanup(mut vm, at)
+        let waiters = js_field(vm, at, RLI_WAITERS)
+        if val_is_obj(waiters) && vm.heap.arrays[vm.heap.objs[val_as_id(waiters)].payload.to_u64()].len() > 0 {
+            prom_reject(mut vm, val_as_id(array_shift(mut vm, waiters)), bi_core_arg(args, 1))
+        }
+        rl_iter_drain_waiters(mut vm, at)
+        return SLOT_UNDEF
+    }
+    let line = bi_core_arg(args, 1)
+    let waiters = js_field(vm, at, RLI_WAITERS)
+    if val_is_obj(waiters) && vm.heap.arrays[vm.heap.objs[val_as_id(waiters)].payload.to_u64()].len() > 0 {
+        let p = array_shift(mut vm, waiters)
+        let res = js_object(mut vm)
+        lib_put(mut vm, res, "value", line)
+        lib_put(mut vm, res, "done", SLOT_FALSE)
+        prom_resolve(mut vm, val_as_id(p), val_obj(res))
+        return SLOT_UNDEF
+    }
+    array_push(mut vm, js_field(vm, at, RLI_QUEUE), line)
+    rl_pause(mut vm, js_field(vm, at, RLI_IFACE))
+    SLOT_UNDEF
+}
+
+priv fn rl_iter_cleanup(mut vm: Vm, at: u64) needs { Js } {
+    let iface = js_field(vm, at, RLI_IFACE)
+    let fns = js_field(vm, at, RLI_FNS)
+    if !val_is_obj(fns) { return }
+    for (ev, i) in [("line", 0u64), ("close", 1u64), ("error", 2u64)] {
+        let f = array_item(vm, fns, i)
+        if !val_is_undef(f) { let _ = js_call_method(mut vm, iface, "removeListener", [js_text(mut vm, ev), f]) }
+    }
+    js_set_field(mut vm, at, RLI_FNS, SLOT_UNDEF)
+}
+
+priv fn rl_iter_drain_waiters(mut vm: Vm, at: u64) needs { Js } {
+    let waiters = js_field(vm, at, RLI_WAITERS)
+    if !val_is_obj(waiters) { return }
+    while vm.heap.arrays[vm.heap.objs[val_as_id(waiters)].payload.to_u64()].len() > 0 {
+        let p = array_shift(mut vm, waiters)
+        let res = js_object(mut vm)
+        lib_put(mut vm, res, "value", SLOT_UNDEF)
+        lib_put(mut vm, res, "done", SLOT_TRUE)
+        prom_resolve(mut vm, val_as_id(p), val_obj(res))
+    }
+}
+
+priv fn rl_iter_do(mut vm: Vm, this_val: Slot, what: i64) -> Slot needs { Js } {
+    if what == 2 { return this_val }
+    let at = js_this(mut vm, this_val, CLASS_RL_ITER) ?? return SLOT_UNDEF
+    if what == 1 {
+        js_set_field(mut vm, at, RLI_DONE, SLOT_TRUE)
+        rl_iter_cleanup(mut vm, at)
+        rl_close(mut vm, js_field(vm, at, RLI_IFACE))
+        rl_iter_drain_waiters(mut vm, at)
+        let res = js_object(mut vm)
+        lib_put(mut vm, res, "value", SLOT_UNDEF)
+        lib_put(mut vm, res, "done", SLOT_TRUE)
+        return js_resolved(mut vm, val_obj(res))
+    }
+    let queue = js_field(vm, at, RLI_QUEUE)
+    if val_is_obj(queue) && vm.heap.arrays[vm.heap.objs[val_as_id(queue)].payload.to_u64()].len() > 0 {
+        let line = array_shift(mut vm, queue)
+        let res = js_object(mut vm)
+        lib_put(mut vm, res, "value", line)
+        lib_put(mut vm, res, "done", SLOT_FALSE)
+        return js_resolved(mut vm, val_obj(res))
+    }
+    if js_field(vm, at, RLI_DONE) == SLOT_TRUE {
+        let res = js_object(mut vm)
+        lib_put(mut vm, res, "value", SLOT_UNDEF)
+        lib_put(mut vm, res, "done", SLOT_TRUE)
+        return js_resolved(mut vm, val_obj(res))
+    }
+    rl_resume(mut vm, js_field(vm, at, RLI_IFACE))
+    let p = js_promise(mut vm)
+    array_push(mut vm, js_field(vm, at, RLI_WAITERS), val_obj(p))
+    val_obj(p)
+}
