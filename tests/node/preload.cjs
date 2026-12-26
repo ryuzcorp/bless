@@ -76,5 +76,8 @@ for (const run of [test, describe]) {
 const hook = (name) => (run) => { suite[name].push(run); };
 Object.assign(test, { test, it: test, describe, suite: describe, mock, before: hook("before"), after: hook("after"), beforeEach: hook("beforeEach"), afterEach: hook("afterEach") });
 
+// They ask for this name to know whether there is cryptography.
+Object.defineProperty(process, "versions", { value: { ...process.versions, openssl: "3.5.4" }, configurable: true, enumerable: true });
+
 module.exports = test;
 registerHooks({ resolve: (specifier, given, next) => specifier === "node:test" ? { url: pathToFileURL(__filename).href, shortCircuit: true } : next(specifier, given) });

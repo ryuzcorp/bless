@@ -16,8 +16,9 @@ if [[ ! -d $suite ]]; then
     echo '{}' >"$suite/package.json"
 fi
 
-areas=(assert async-local-storage asyncresource broadcastchannel perf performance performanceobserver buffer child-process console dns event events fs http https messaging microtask module net next-tick os path process promise promises querystring readline require
-    stream string-decoder timers tty url util whatwg-encoding whatwg-events whatwg-url whatwg-webstreams worker zlib)
+# What these are about is not there: modules, options of the command and tools that Bless leaves out, and Node's own insides.
+# The last ends before it finds that `v8.serialize` is missing, or after.
+others='cluster|code|compile|coverage|corepack|cppheap|debug|debugger|dgram|domain|eslint|find|freelist|gc|h2|h2leak|heap|heapdump|heapsnapshot|http2|inspector|internal|js|macos|node|npm|openssl|permission|primordials|quic|repl|runner|sea|setproctitle|shadow|snapshot|sqlite|strace|testcfg|trace|tracing|v8|vfs|vm|wasi|watch|webstorage|windows|worker-cleanexit-with-js'
 results=$(mktemp -d)
 # Its name decides whether a file may be CommonJS without saying so.
 cp bin/bless "$results/node"
@@ -43,7 +44,7 @@ export -f one
 
 list=tests/node/passing.txt
 if [[ ${1-} == --update ]]; then
-    for area in "${areas[@]}"; do find "$suite/parallel" \( -name "test-$area.js" -o -name "test-$area-*.js" \) -printf '%f\n'; done | sort -u >"$results/all"
+    find "$suite/parallel" -name "test-*.js" -printf '%f\n' | grep -vE "^test-($others)[-.]" | sort >"$results/all"
 else
     cp "$list" "$results/all"
 fi

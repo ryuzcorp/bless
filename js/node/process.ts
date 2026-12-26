@@ -216,6 +216,7 @@ const _stdio = (fd: number, writable: boolean): { fd: number; write: (text: unkn
   read: (): null => null,
 });
 
+Object.defineProperty(Process, "name", { value: "process" });
 const process = new Process();
 
 export const {

@@ -263,6 +263,8 @@ const _prepare = ({ env, execPath, argv0, arch, pid }: Started): void => {
     setTimeout: timers.setTimeout, setInterval: timers.setInterval, setImmediate: timers.setImmediate,
     clearTimeout: timers.clearTimeout, clearInterval: timers.clearInterval, clearImmediate: timers.clearImmediate,
   });
+  Object.defineProperty(_globalThis, Symbol.toStringTag, { value: "global", configurable: true });
+  Object.defineProperty(_process, Symbol.toStringTag, { value: "process", writable: true });
   const stream = _builtinExports("internal/stdio") as { stdin: unknown; stdout: unknown; stderr: unknown };
   Object.defineProperties(_process, Object.getOwnPropertyDescriptors(stream));
   // How Node shows them, and its errors.
