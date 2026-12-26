@@ -33,7 +33,7 @@ one() {
     own=$(mktemp -d "$results/XXX")
     # Not with `&`: that would make it deaf to SIGINT.
     # shellcheck disable=SC2086
-    NODE_SKIP_FLAG_CHECK=1 NODE_TEST_KNOWN_GLOBALS=0 NODE_TEST_DIR="$own" sh -c 'echo $$ >"$0"; exec "$@"' "$results/$name.pid" \
+    TERM=xterm NODE_SKIP_FLAG_CHECK=1 NODE_TEST_KNOWN_GLOBALS=0 NODE_TEST_DIR="$own" sh -c 'echo $$ >"$0"; exec "$@"' "$results/$name.pid" \
         timeout 30 "$bless" -r "$PWD/tests/node/preload.cjs" $options "$suite/parallel/$name" >"$results/$name.log" 2>&1 </dev/null || status=$?
     # One that fails does not get to end the processes that it started. `timeout` made a group of them all.
     kill -KILL -- "-$(<"$results/$name.pid")" 2>/dev/null || true
