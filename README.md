@@ -2,8 +2,8 @@
 <h1 align="center">BLESS</h1>
 <p align="center"><b>B</b>lood <b>L</b>ang <b>E</b>CMA<b>S</b>cript <b>S</b>ubstrate</p>
 
-A JavaScript engine and runtime in pure [Blood](https://github.com/anomalyco/blood). No V8, no JavaScriptCore, no JIT, and
-no foreign code.
+A minimal JavaScript runtime for Durable Objects, in pure [Blood](https://github.com/anomalyco/blood), that also runs scripts as
+a small `node` for [Nub](https://nubjs.com). No V8, no JavaScriptCore, no JIT, and no foreign code.
 
 It has two halves:
 
@@ -31,9 +31,8 @@ sockets, TLS, DNS, HTTP servers and clients, `fetch`, child processes, exit code
 Socket.IO and Axios run as they are. It starts in about 4 ms.
 
 TLS is version 1.3 only and always checks certificates. A worker thread is a process of its own, so messages go between
-them, and no shared memory. What it does not have yet: HTTP/2, UDP sockets,
-`node:vm`, `node:test`, and in `node:crypto` ciphers and keys. It compiles nothing to machine code, so work that keeps the
-processor busy is many times slower than in Node.
+them, and no shared memory. It compiles nothing to machine code, so work that keeps the processor busy is many times slower
+than in Node.
 
 It runs TypeScript and JSX as they are, enums and namespaces too, and checks no types. Of the nearest tsconfig.json it
 follows `jsx` and what belongs to it, `experimentalDecorators`, `emitDecoratorMetadata` and `verbatimModuleSyntax`. The
@@ -48,11 +47,16 @@ PATH=~/bin:$PATH nub app.ts
 
 ## Where it goes
 
-A small `node`, close enough that [Nub](https://nubjs.com) can drive it like the real one, for scripts, workers and TypeScript. Nub has the scripts and the packages. So Bless has no package
-manager, bundler or test runner, and no interfaces of its own that a program could come to depend on.
+Two uses decide what belongs here:
 
-Native addons (`.node`) need foreign code, so Bless will not load them. Those that also come as WebAssembly can run in its
-interpreter.
+- **Durable Objects.** Thousands of small programs in one process, each with its own memory, limits on memory and time, and the
+  ability to be saved and to go on later. So what counts is what one costs that waits, how fast it starts, and that none
+  reaches another.
+- **Nub.** Close enough to `node` that Nub can drive it, for scripts, workers and TypeScript. Nub has the scripts and the packages.
+
+What neither needs stays out: a package manager, bundler or test runner, HTTP/2, UDP sockets, `node:vm`, `node:test`, ciphers and
+keys of `node:crypto`, and interfaces of its own that a program could come to depend on. Native addons (`.node`) need foreign
+code; those that also come as WebAssembly can run in its interpreter.
 
 ## In a browser, a worker or another engine
 
@@ -73,7 +77,7 @@ It takes about twice as long for a program as `bin/bless` does.
 
 | | |
 |---|---|
-| [test262](https://github.com/tc39/test262), the language | 38,739 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
+| [test262](https://github.com/tc39/test262), the language | 38,768 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
 | [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), without those of modules that Bless leaves out | 1,406 of 2,683 pass; `tests/node/passing.txt` lists them |
 | [TypeScript's own tests](https://github.com/microsoft/TypeScript/tree/v5.9.3/tests/cases), for its compiler | 11,856 of 12,068 files become what TypeScript makes of them; most of the others are no valid programs |
 | [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |
