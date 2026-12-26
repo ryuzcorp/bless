@@ -95,7 +95,7 @@ npm ci && npm run check     # types of js/
 
 | Path | |
 |---|---|
-| `pkg/bless` | The engine. No capabilities: a program reaches only the host functions it is given |
+| `pkg/bless` | The engine, and in `src/lib` the library: the web's APIs, the `node:` modules and `Intl`. No capabilities: a program reaches only the host functions it is given |
 | `pkg/regex` | Regular expressions, from Blood |
 | `pkg/wasm` | WebAssembly: reads, checks and runs modules |
 | `pkg/intl` | What `Intl` knows, in packed tables, with sort keys and text segmentation |
@@ -103,7 +103,7 @@ npm ci && npm run check     # types of js/
 | `pkg/compress` | gzip and deflate in pieces |
 | `pkg/command`, `pkg/embed` | `bless`: files, timers, sockets, TLS and the loop. `embed` puts `js/` into it, compiled |
 | `pkg/guest` | The same engine as a WebAssembly library, without files, modules of Node and `Intl` |
-| `js/` | The runtime. `command/` is what only `bless` has, such as the module loader; `guest/` belongs to the WebAssembly library; `node/` has the `node:` modules, `intl/` the classes of `Intl`, and `host.d.ts` the functions that whoever embeds Bless provides |
+| `js/` | What is not in Blood yet: the module loader and the start of `bless` in `command/`, `console` and parts of `process`. The rest of it hands on the names of `pkg/bless/src/lib`. `guest/` belongs to the WebAssembly library, and `host.d.ts` has the functions that whoever embeds Bless provides |
 | `scripts/upstream.sh` | Merges what is new in PsychoScript |
 
 ## Where it comes from
