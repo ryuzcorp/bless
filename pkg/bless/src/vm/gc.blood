@@ -22,11 +22,9 @@ namespace ps
 // caller hand over the whole cell arena once instead of chasing it per frame.
 //
 // Ephemerons: a `WeakMap` never keeps its keys alive, and a value is reachable only when its key
-// is. So `gc_ephemerons` repeats `drain -> scan every live weak container -> mark newly reachable
-// values` until a full scan marks nothing new, and `gc_weak_sweep` then drops every entry whose key
-// object is still `GC_WHITE`. That deletion is what makes a `WeakMap` observe collection. Both
-// steps are skipped when the heap owns no map arena at all, which is every program that never
-// builds a `Map`, `Set`, `WeakMap` or `WeakSet`.
+// is. So `gc_ephemerons` repeats `drain -> mark the values of keys that are marked by now` until a
+// round marks nothing new, and `gc_weak_sweep` then drops every entry whose key object is still
+// `GC_WHITE`. That deletion is what makes a `WeakMap` observe collection.
 //
 // Bigints are marked and measured like strings but never swept, because the heap gives them no
 // free list; only objects and strings are recycled here.
@@ -99,6 +97,11 @@ priv struct GcState {
     /// The coroutines that a reaction resumes, as they are found, and which of them are marked. Only `at_rest`.
     waiting: Vec<u32>
     coro_marked: Vec<u8>
+    /// The weak containers that this collection reached, how many of them `gc_ephemerons` has read, and the keys and
+    /// values of their entries that nothing else holds so far.
+    weak: Vec<u32>
+    weak_read: u64
+    undecided: Vec<(Slot, Slot)>
     /// Whether the next collection says in `bytes` what it leaves behind.
     counts_bytes: bool
     bytes: u64
@@ -144,6 +147,9 @@ priv fn gc_new() -> GcState {
         at_rest: false
         waiting: []
         coro_marked: []
+        weak: []
+        weak_read: 0u64
+        undecided: []
         counts_bytes: false
         bytes: 0u64
         cell_marked
@@ -439,6 +445,9 @@ priv fn gc_reset_marks(mut gc: GcState, heap: Heap, strs: StrTable, cells: Vec<S
     gc_fit(mut gc.colors, heap.objs.len(), GC_WHITE)
     gc_fit(mut gc.str_marked, str_own_len(strs), GC_WHITE)
     gc.str_base_len = strs.base_len
+    gc.weak.clear()
+    gc.weak_read = 0u64
+    gc.undecided.clear()
     gc_fit(mut gc.cell_marked, cells.len(), GC_WHITE)
     for i in 0..heap.objs.len() {
         if heap.objs[i].alive { gc.colors[i] = GC_WHITE } else { gc.colors[i] = GC_FREE }
@@ -467,6 +476,9 @@ priv fn gc_marks_for(heap: Heap, strs: StrTable, cells: Vec<Slot>) -> GcState {
         at_rest: false
         waiting: []
         coro_marked: []
+        weak: []
+        weak_read: 0u64
+        undecided: []
         counts_bytes: false
         bytes: 0u64
         // `GC_WHITE` is zero, so a zeroed vector is an unmarked cell arena.
@@ -702,10 +714,14 @@ priv fn gc_trace_obj(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_ma
 /// header list, a namespace) costs a chain of comparisons and nothing else; `KIND_ORDINARY` never
 /// reaches here at all, because `gc_trace_obj` returns first.
 ///
-/// `KIND_WEAKMAP` and `KIND_WEAKSET` deliberately have no branch: their keys are not traced, or the
-/// map would keep them alive, and their values wait for `gc_ephemerons`.
+/// Of a `KIND_WEAKMAP` or `KIND_WEAKSET` it only notes that it is there: tracing the keys would keep
+/// them alive, and the values wait for `gc_ephemerons`.
 priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_marks: Vec<u8>, big_count: u64, cells: Vec<Slot>, kind: u8, at: u64) {
     let p: u64 = heap.objs[at].payload.to_u64()
+    if kind == KIND_WEAKMAP || kind == KIND_WEAKSET {
+        gc.weak.push(at.to_u32())
+        return
+    }
     if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
         if p < heap.arrays.len() {
             let n: u64 = heap.arrays[p].len()
@@ -1079,63 +1095,53 @@ priv fn gc_mark_waiting(mut gc: GcState, mut grey: Vec<u32>, r: Reaction) {
 
 // --- ephemeron fixpoint ------------------------------------------------------------------------
 
-/// Whether the heap could own a `WeakMap` or `WeakSet` at all.
-///
-/// Both kinds, and plain `Map`/`Set` too, are created by `heap_alloc_omap`, which pushes one
-/// `OrderedMapObj` into `heap.maps`; snapshot restore writes the same arena through
-/// `snap_place_map`. So an empty arena means no weak container exists, whatever path built the
-/// heap, and an ephemeron scan of every object would find nothing. This is the one guard on the
-/// hot path, and it is a single length compare.
-@inline
-priv fn gc_has_weak_containers(heap: Heap) -> bool {
-    heap.maps.len() > 0u64
-}
-
-/// Run the Hayes fixpoint: drain, then mark every value whose weak key is already marked, until a
-/// whole round marks nothing. The worklist cursor is local, so each round only traces what the
-/// previous one added. `traced` says how much of `grey` was before; what the answer says is now.
+/// Drain, then mark every value whose weak key is marked, until a whole round marks nothing. The
+/// worklist cursor is local, so each round only traces what the previous one added. `traced` says how
+/// much of `grey` was before; what the answer says is now.
 ///
 /// A key counts as live only when it is `GC_GREY` or `GC_BLACK`; a key that is `GC_WHITE` (or
 /// `GC_FREE`) is exactly the case the weak sweep drops. Primitive keys are strong, since only objects
 /// are weak in JavaScript. A `WeakSet` entry has no value to mark; only its key decides its fate.
 ///
-/// The round scan only runs when the heap owns an `OrderedMapObj` at all. Every `WeakMap` and
-/// `WeakSet` is allocated through `heap_alloc_omap`, and snapshot restore fills the same arena, so
-/// `maps.len() == 0` proves there is no weak container to find — a program that only uses arrays,
-/// objects, promises or closures skips the whole object scan. The drain still happens first, because
-/// that is what traces the ordinary roots.
+/// A container is read once, when it was reached. Later rounds look only at the entries that were
+/// left undecided, not at the heap again.
 priv fn gc_ephemerons(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, traced: u64, cells: Vec<Slot>, big_count: u64, mut big_marks: Vec<u8>) -> u64 {
     let at: u64 = traced
     let changed: bool = true
     while changed {
         changed = false
         at = gc_drain(mut gc, heap, mut grey, at, cells, big_count, mut big_marks)
-        if !gc_has_weak_containers(heap) { return at }
-        for oid in 0..heap.objs.len() {
-            if !heap.objs[oid].alive { continue }
-            let kind: u8 = heap.objs[oid].kind
-            if kind != KIND_WEAKMAP { continue }
-            let color: u8 = gc.colors[oid]
-            if color != GC_GREY && color != GC_BLACK { continue }
+        let kept: u64 = 0u64
+        for i in 0..gc.undecided.len() {
+            let entry: (Slot, Slot) = gc.undecided[i]
+            if gc_slot_live(gc, big_marks, big_count, entry.0) {
+                if gc_mark_slot_changed(mut gc, mut grey, mut big_marks, big_count, entry.1) { changed = true }
+            } else {
+                gc.undecided[kept] = entry
+                kept += 1u64
+            }
+        }
+        gc.undecided.truncate(kept)
+        while gc.weak_read < gc.weak.len() {
+            let oid: u64 = gc.weak[gc.weak_read].to_u64()
+            gc.weak_read += 1u64
             let p: u64 = heap.objs[oid].payload.to_u64()
-            if p >= heap.maps.len() { continue }
-            let ne: u64 = heap.maps[p].entries.len()
-            for j in 0..ne {
+            if heap.objs[oid].kind != KIND_WEAKMAP || p >= heap.maps.len() { continue }
+            for j in 0..heap.maps[p].entries.len() {
                 if !heap.maps[p].entries[j].alive { continue }
                 let key: Slot = heap.maps[p].entries[j].key
-                if !gc_slot_live(gc, big_marks, big_count, key) { continue }
                 let val: Slot = heap.maps[p].entries[j].val
                 if gc_slot_live(gc, big_marks, big_count, val) { continue }
-                if gc_mark_slot_changed(mut gc, mut grey, mut big_marks, big_count, val) {
-                    changed = true
+                if gc_slot_live(gc, big_marks, big_count, key) {
+                    if gc_mark_slot_changed(mut gc, mut grey, mut big_marks, big_count, val) { changed = true }
+                } else {
+                    gc.undecided.push((key, val))
                 }
             }
         }
     }
     at
 }
-
-// --- sweep -------------------------------------------------------------------------------------
 
 /// True when `s` is already known live: a marked object, a marked string, a marked bigint, or a
 /// primitive that needs no heap to exist.
@@ -1172,19 +1178,10 @@ priv fn gc_has_weak_refs(heap: Heap) -> bool {
 
 /// Drop every `WeakMap`/`WeakSet` entry whose key object did not survive. During a call dead entries
 /// only become tombstones, because callers may hold entry indexes.
-///
-/// With no `OrderedMapObj` in the heap there is no weak container either, so the whole scan is
-/// skipped; see `gc_ephemerons` for why `maps.len()` settles the question.
 priv fn gc_weak_sweep(mut heap: Heap, gc: GcState) {
-    if !gc_has_weak_containers(heap) && !gc_has_weak_refs(heap) { return }
-    gc_weak_sweep_refs(mut heap, gc)
-    if !gc_has_weak_containers(heap) { return }
-    let n: u64 = heap.objs.len()
-    for oid in 0..n {
-        if !heap.objs[oid].alive { continue }
-        let kind: u8 = heap.objs[oid].kind
-        if kind != KIND_WEAKMAP && kind != KIND_WEAKSET { continue }
-        let p: u64 = heap.objs[oid].payload.to_u64()
+    if gc_has_weak_refs(heap) { gc_weak_sweep_refs(mut heap, gc) }
+    for oid in gc.weak {
+        let p: u64 = heap.objs[oid.to_u64()].payload.to_u64()
         if p >= heap.maps.len() { continue }
         let ne: u64 = heap.maps[p].entries.len()
         for j in 0..ne {
