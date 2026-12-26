@@ -1,0 +1,347 @@
+/// Exact decimal representation and rounding for `Intl.NumberFormat` and `Intl.PluralRules`.
+namespace ps
+
+priv const DIG_INT: u64 = 0
+priv const DIG_MIN_FRAC: u64 = 1
+priv const DIG_MAX_FRAC: u64 = 2
+priv const DIG_MIN_SIG: u64 = 3
+priv const DIG_MAX_SIG: u64 = 4
+priv const DIG_KIND: u64 = 5
+priv const DIG_MODE: u64 = 6
+priv const DIG_INC: u64 = 7
+priv const DIG_ZEROS: u64 = 8
+
+priv const DEC_NORMAL: u8 = 0
+priv const DEC_NAN: u8 = 1
+priv const DEC_INF: u8 = 2
+
+priv struct IntlDecimal {
+    negative: bool,
+    digits: str,
+    scale: i64,
+    special: u8,
+}
+
+priv struct IntlShown { whole: str, decimals: str }
+
+priv const INTL_ROUNDING_MODES: [str; 9] = ["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"]
+priv const INTL_INCREMENTS: [i64; 15] = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000]
+
+priv fn intl_dec_parse(text: str) -> Option<IntlDecimal> {
+    let n = text.len()
+    if n == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    let b0 = text.byte(0)
+    if b0 == '-' { neg = true; i = 1 } else if b0 == '+' { i = 1 }
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let seen_dot = false
+    let frac_len: i64 = 0
+    let any_digit = false
+    while i < n {
+        let b = text.byte(i)
+        if intl_is_digit(b) {
+            any_digit = true
+            if buf.len() > 0 || b != '0' { buf.push_byte(b) }
+            if seen_dot { frac_len += 1 }
+            i += 1
+        } else if b == '.' && !seen_dot {
+            seen_dot = true
+            i += 1
+        } else {
+            break
+        }
+    }
+    if !any_digit { return .None }
+    let exp: i64 = 0
+    if i < n && (text.byte(i) == 'e' || text.byte(i) == 'E') {
+        i += 1
+        let eneg = false
+        if i < n && text.byte(i) == '-' { eneg = true; i += 1 }
+        else if i < n && text.byte(i) == '+' { i += 1 }
+        let edigits: u64 = 0
+        while i < n && intl_is_digit(text.byte(i)) {
+            if edigits >= 4 { return .None }
+            exp = exp * 10 + (text.byte(i) - '0').to_i64()
+            edigits += 1
+            i += 1
+        }
+        if edigits == 0 { return .None }
+        if eneg { exp = -exp }
+    }
+    if i != n { return .None }
+    let digits = std.text.from_utf8_lossy(buf.view_of())
+    if digits.is_empty() { return .Some(IntlDecimal { negative: neg, digits: "", scale: 0, special: DEC_NORMAL }) }
+    .Some(IntlDecimal { negative: neg, digits, scale: frac_len - exp, special: DEC_NORMAL })
+}
+
+priv fn intl_dec_from_f64(value: f64) -> IntlDecimal {
+    if std.f64.is_nan(value) { return IntlDecimal { negative: false, digits: "", scale: 0, special: DEC_NAN } }
+    if std.f64.is_infinite(value) { return IntlDecimal { negative: value < 0.0, digits: "", scale: 0, special: DEC_INF } }
+    if value == 0.0 {
+        let is_neg = (1.0 / value) < 0.0
+        return IntlDecimal { negative: is_neg, digits: "", scale: 0, special: DEC_NORMAL }
+    }
+    let text = val_f64_to_str(value)
+    intl_dec_parse(text) ?? IntlDecimal { negative: value < 0.0, digits: "", scale: 0, special: DEC_NORMAL }
+}
+
+priv fn intl_dec_from_big(b: BigIntVal) -> IntlDecimal {
+    let text = big_to_str(b, 10u32)
+    intl_dec_parse(text) ?? IntlDecimal { negative: b.neg, digits: "", scale: 0, special: DEC_NORMAL }
+}
+
+priv fn intl_dec_from_str(mut vm: Vm, raw: str) -> IntlDecimal {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && raw.byte(start) <= 0x20u8 { start += 1 }
+    while end > start && raw.byte(end - 1) <= 0x20u8 { end -= 1 }
+    let trimmed = raw[start..end]
+    if intl_dec_parse(trimmed) is .Some(d) { return d }
+    let _ = vm
+    intl_dec_from_f64(val_str_to_f64(trimmed))
+}
+
+priv fn intl_numeric(mut vm: Vm, value: Slot) -> Option<IntlDecimal> needs { Js } {
+    if val_is_num(value) { return .Some(intl_dec_from_f64(val_as_num(value))) }
+    if val_is_big(value) { return .Some(intl_dec_from_big(vm.heap.bigints[val_as_id(value).to_u64()])) }
+    if val_is_str(value) { return .Some(intl_dec_from_str(mut vm, str_get_utf8(vm.strs, val_as_id(value)))) }
+    if val_is_obj(value) {
+        let prim = ops_to_primitive(mut vm, value, HINT_NUMBER) ?? return .None
+        if val_is_big(prim) { return .Some(intl_dec_from_big(vm.heap.bigints[val_as_id(prim).to_u64()])) }
+        if val_is_str(prim) { return .Some(intl_dec_from_str(mut vm, str_get_utf8(vm.strs, val_as_id(prim)))) }
+        let n = ops_to_number(mut vm, prim) ?? return .None
+        return .Some(intl_dec_from_f64(n))
+    }
+    let n = ops_to_number(mut vm, value) ?? return .None
+    .Some(intl_dec_from_f64(n))
+}
+
+priv fn intl_magnitude(d: IntlDecimal) -> i64 {
+    if d.digits.is_empty() { 0 } else { d.digits.len().to_i64() - d.scale - 1 }
+}
+
+priv fn intl_big_pow10(exp: u64) -> BigIntVal {
+    let cur = big_from_u64(1)
+    let base = big_from_u64(10)
+    let e = exp
+    while e > 0 {
+        if (e & 1) == 1 { cur = big_mul(cur, base) ?? cur }
+        e >>= 1
+        if e > 0 { base = big_mul(base, base) ?? base }
+    }
+    cur
+}
+
+priv fn intl_all_zero(s: str, from: u64) -> bool {
+    for i in from..s.len() { if s.byte(i) != '0' { return false } }
+    true
+}
+
+priv fn intl_round_up(mode: str, negative: bool, rest: i32, odd: bool) -> bool {
+    if rest == 0 { return false }
+    match mode {
+        "ceil" => !negative
+        "floor" => negative
+        "expand" => true
+        "trunc" => false
+        "halfCeil" => rest == 3 || (rest == 2 && !negative)
+        "halfFloor" => rest == 3 || (rest == 2 && negative)
+        "halfExpand" => rest >= 2
+        "halfTrunc" => rest == 3
+        "halfEven" => rest == 3 || (rest == 2 && odd)
+        _ => rest >= 2
+    }
+}
+
+priv fn intl_round_decimal(value: IntlDecimal, places: i64, increment: i64, mode: str) -> IntlDecimal {
+    let drop = value.scale - places
+    if value.digits.is_empty() || (drop <= 0 && increment == 1) { return value.clone() }
+    let kept: BigIntVal = big_zero()
+    let rest: i32 = 0
+    if increment == 1 {
+        let at = value.digits.len().to_i64() - drop
+        if at <= 0 {
+            let lost = if at < 0 { "0${value.digits}" } else { value.digits.clone() }
+            kept = big_zero()
+            rest = if intl_all_zero(lost, 0) { 0 }
+                else if lost.byte(0) < '5' { 1 }
+                else if lost.byte(0) == '5' && intl_all_zero(lost, 1) { 2 }
+                else { 3 }
+        } else {
+            let split = at.to_u64()
+            let head = value.digits[0..split]
+            let tail = value.digits[split..value.digits.len()]
+            kept = big_from_str(head) ?? big_zero()
+            rest = if intl_all_zero(tail, 0) { 0 }
+                else if tail.byte(0) < '5' { 1 }
+                else if tail.byte(0) == '5' && intl_all_zero(tail, 1) { 2 }
+                else { 3 }
+        }
+    } else {
+        let unit = big_mul(big_from_u64(increment.to_u64()), intl_big_pow10((if drop > 0 { drop } else { 0 }).to_u64())) ?? big_from_u64(1)
+        let all = big_mul(big_from_str(value.digits) ?? big_zero(), intl_big_pow10((if drop < 0 { -drop } else { 0 }).to_u64())) ?? big_zero()
+        let (q_limbs, r_limbs) = big_divmod_abs(all, unit)
+        kept = big_pack(q_limbs, false)
+        let rem = big_pack(r_limbs, false)
+        if big_is_zero(rem) { rest = 0 } else {
+            let twice = big_mul(rem, big_from_u64(2)) ?? rem
+            let cmp = big_abs_cmp(twice, unit)
+            rest = if cmp < 0 { 1 } else if cmp == 0 { 2 } else { 3 }
+        }
+    }
+    let odd = big_test_bit(kept, 0)
+    if intl_round_up(mode, value.negative, rest, odd) {
+        kept = big_abs_inc(kept)
+    }
+    if increment != 1 {
+        kept = big_mul(kept, big_from_u64(increment.to_u64())) ?? kept
+    }
+    if big_is_zero(kept) {
+        IntlDecimal { negative: value.negative, digits: "", scale: 0, special: DEC_NORMAL }
+    } else {
+        IntlDecimal { negative: value.negative, digits: big_to_str(kept, 10u32), scale: places, special: DEC_NORMAL }
+    }
+}
+
+priv struct IntlDigits {
+    integer: i64,
+    min_frac: i64,
+    max_frac: i64,
+    min_sig: i64,
+    max_sig: i64,
+    kind: str,
+    mode: str,
+    increment: i64,
+    zeros: str,
+}
+
+priv fn intl_digits_parse(mut vm: Vm, options: Slot, least: i64, most: i64, compact: bool) -> Option<IntlDigits> needs { Js } {
+    let min_int_s = js_get(mut vm, options, "minimumIntegerDigits") ?? return .None
+    let integer = (intl_number_option(mut vm, min_int_s, "minimumIntegerDigits", 1.0, 21.0) ?? return .None) ?? 1
+    let min_f_raw = js_get(mut vm, options, "minimumFractionDigits") ?? return .None
+    let max_f_raw = js_get(mut vm, options, "maximumFractionDigits") ?? return .None
+    let min_s_raw = js_get(mut vm, options, "minimumSignificantDigits") ?? return .None
+    let max_s_raw = js_get(mut vm, options, "maximumSignificantDigits") ?? return .None
+    let inc_raw = js_get(mut vm, options, "roundingIncrement") ?? return .None
+    let increment = (intl_number_option(mut vm, inc_raw, "roundingIncrement", 1.0, 5000.0) ?? return .None) ?? 1
+    let inc_ok = false
+    for x in INTL_INCREMENTS { if x == increment { inc_ok = true; break } }
+    if !inc_ok { vm_throw_range(mut vm, "roundingIncrement value is out of range."); return .None }
+    let mode = intl_option_req(mut vm, options, "roundingMode", INTL_ROUNDING_MODES, "halfExpand") ?? return .None
+    let priority = intl_option_req(mut vm, options, "roundingPriority", ["auto", "morePrecision", "lessPrecision"], "auto") ?? return .None
+    let zeros = intl_option_req(mut vm, options, "trailingZeroDisplay", ["auto", "stripIfInteger"], "auto") ?? return .None
+    let eff_most = if increment != 1 { least } else { most }
+    let has_sig = !val_is_undef(min_s_raw) || !val_is_undef(max_s_raw)
+    let has_frac = !val_is_undef(min_f_raw) || !val_is_undef(max_f_raw)
+    let need_sig = priority != "auto" || has_sig
+    let need_frac = priority != "auto" || !(need_sig || (!has_frac && compact))
+    let min_sig: i64 = 0
+    let max_sig: i64 = 0
+    if need_sig {
+        min_sig = (intl_number_option(mut vm, min_s_raw, "minimumSignificantDigits", 1.0, 21.0) ?? return .None) ?? 1
+        max_sig = (intl_number_option(mut vm, max_s_raw, "maximumSignificantDigits", min_sig.to_f64(), 21.0) ?? return .None) ?? 21
+    }
+    let min_frac: i64 = 0
+    let max_frac: i64 = 0
+    if need_frac {
+        let low = intl_number_option(mut vm, min_f_raw, "minimumFractionDigits", 0.0, 100.0) ?? return .None
+        let high = intl_number_option(mut vm, max_f_raw, "maximumFractionDigits", 0.0, 100.0) ?? return .None
+        let hi_val = high ?? eff_most
+        min_frac = low ?? (if least < hi_val { least } else { hi_val })
+        max_frac = high ?? (if eff_most > min_frac { eff_most } else { min_frac })
+        if min_frac > max_frac { vm_throw_range(mut vm, "maximumFractionDigits value is out of range."); return .None }
+    }
+    let kind = if !need_sig && !need_frac {
+        min_sig = 1; max_sig = 2; "more"
+    } else if priority == "morePrecision" { "more" }
+    else if priority == "lessPrecision" { "less" }
+    else if has_sig { "significant" }
+    else { "fraction" }
+    if increment != 1 {
+        if kind != "fraction" { vm_throw_type(mut vm, "roundingIncrement value is invalid."); return .None }
+        if min_frac != max_frac { vm_throw_range(mut vm, "roundingIncrement value is out of range."); return .None }
+    }
+    .Some(IntlDigits { integer, min_frac, max_frac, min_sig, max_sig, kind, mode, increment, zeros })
+}
+
+priv fn intl_digits_to_record(mut vm: Vm, d: IntlDigits) -> Option<Slot> needs { Js } {
+    js_new(mut vm, CLASS_INTL_DIGITS, false, [
+        val_int(d.integer.to_i32()), val_int(d.min_frac.to_i32()), val_int(d.max_frac.to_i32()),
+        val_int(d.min_sig.to_i32()), val_int(d.max_sig.to_i32()),
+        js_text(mut vm, d.kind), js_text(mut vm, d.mode), val_int(d.increment.to_i32()), js_text(mut vm, d.zeros),
+    ])
+}
+
+priv fn intl_digits_from_slot(vm: Vm, slot: Slot) -> IntlDigits {
+    let at = vm.heap.objs[val_as_id(slot)].payload.to_u64()
+    IntlDigits {
+        integer: val_as_int_i32(js_field(vm, at, DIG_INT)).to_i64(),
+        min_frac: val_as_int_i32(js_field(vm, at, DIG_MIN_FRAC)).to_i64(),
+        max_frac: val_as_int_i32(js_field(vm, at, DIG_MAX_FRAC)).to_i64(),
+        min_sig: val_as_int_i32(js_field(vm, at, DIG_MIN_SIG)).to_i64(),
+        max_sig: val_as_int_i32(js_field(vm, at, DIG_MAX_SIG)).to_i64(),
+        kind: intl_slot_str(vm, js_field(vm, at, DIG_KIND)),
+        mode: intl_slot_str(vm, js_field(vm, at, DIG_MODE)),
+        increment: val_as_int_i32(js_field(vm, at, DIG_INC)).to_i64(),
+        zeros: intl_slot_str(vm, js_field(vm, at, DIG_ZEROS)),
+    }
+}
+
+priv fn intl_digits_places(d: IntlDigits, value: IntlDecimal) -> (i64, bool) {
+    let by_sig = d.max_sig - intl_magnitude(value) - 1
+    let use_sig = d.kind == "significant" || (d.kind == "more" && by_sig >= d.max_frac) || (d.kind == "less" && by_sig < d.max_frac)
+    if use_sig { (by_sig, true) } else { (d.max_frac, false) }
+}
+
+priv fn intl_digits_round(d: IntlDigits, value: IntlDecimal) -> IntlDecimal {
+    let (places, _) = intl_digits_places(d, value)
+    intl_round_decimal(value, places, d.increment, d.mode)
+}
+
+priv fn intl_digits_show(d: IntlDigits, value: IntlDecimal, from: IntlDecimal) -> IntlShown {
+    let dg = value.digits
+    let scale = value.scale
+    let whole = if scale <= 0 {
+        if dg.is_empty() { "" } else { intl_str_pad_right(dg, dg.len() + (-scale).to_u64(), '0') }
+    } else {
+        let cut = dg.len().to_i64() - scale
+        if cut <= 0 { "" } else { dg[0..cut.to_u64()].clone() }
+    }
+    let decimals = if scale <= 0 { "" } else {
+        let cut = dg.len().to_i64() - scale
+        let raw = if cut <= 0 { dg.clone() } else { dg[cut.to_u64()..dg.len()].clone() }
+        intl_str_pad_left(raw, scale.to_u64(), '0')
+    }
+    let end = decimals.len()
+    while end > 0 && decimals.byte(end - 1) == '0' { end -= 1 }
+    if end < decimals.len() { decimals = decimals[0..end].clone() }
+    let (_, use_sig) = intl_digits_places(d, from)
+    let least = if use_sig { d.min_sig - (if dg.is_empty() { 1 } else { intl_magnitude(value) + 1 }) } else { d.min_frac }
+    if least > 0 && decimals.len().to_i64() < least {
+        decimals = intl_str_pad_right(decimals, least.to_u64(), '0')
+    }
+    if d.zeros == "stripIfInteger" && intl_all_zero(decimals, 0) { decimals = "" }
+    whole = intl_str_pad_left(whole, d.integer.to_u64(), '0')
+    IntlShown { whole, decimals }
+}
+
+priv fn intl_digits_put_shown(mut vm: Vm, out: u32, d: IntlDigits) {
+    lib_put(mut vm, out, "minimumIntegerDigits", val_int(d.integer.to_i32()))
+    if d.kind != "significant" {
+        lib_put(mut vm, out, "minimumFractionDigits", val_int(d.min_frac.to_i32()))
+        lib_put(mut vm, out, "maximumFractionDigits", val_int(d.max_frac.to_i32()))
+    }
+    if d.kind != "fraction" {
+        lib_put(mut vm, out, "minimumSignificantDigits", val_int(d.min_sig.to_i32()))
+        lib_put(mut vm, out, "maximumSignificantDigits", val_int(d.max_sig.to_i32()))
+    }
+}
+
+priv fn intl_digits_put_rounding(mut vm: Vm, out: u32, d: IntlDigits) {
+    lib_put(mut vm, out, "roundingIncrement", val_int(d.increment.to_i32()))
+    lib_put(mut vm, out, "roundingMode", js_text(mut vm, d.mode))
+    let prio = if d.kind == "more" { "morePrecision" } else if d.kind == "less" { "lessPrecision" } else { "auto" }
+    lib_put(mut vm, out, "roundingPriority", js_text(mut vm, prio))
+    lib_put(mut vm, out, "trailingZeroDisplay", js_text(mut vm, d.zeros))
+}

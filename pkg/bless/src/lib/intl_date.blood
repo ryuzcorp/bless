@@ -1,0 +1,975 @@
+/// `Intl.DateTimeFormat` and time zone offset decoding.
+namespace ps
+
+priv const DF_LOCALE: u64 = 0
+priv const DF_NAME: u64 = 1
+priv const DF_DATA: u64 = 2
+priv const DF_CALENDAR: u64 = 3
+priv const DF_NUMBERING: u64 = 4
+priv const DF_ZONE_NAME: u64 = 5
+priv const DF_ZONE_FIXED: u64 = 6
+priv const DF_CYCLE: u64 = 7
+priv const DF_DATE_STYLE: u64 = 8
+priv const DF_TIME_STYLE: u64 = 9
+priv const DF_ZONE_DISP: u64 = 10
+priv const DF_FRACTION: u64 = 11
+priv const DF_SHAPE: u64 = 12
+priv const DF_PATTERN: u64 = 13
+priv const DF_ASKED: u64 = 14
+priv const DF_FORMAT_FN: u64 = 15
+
+priv const INTL_DF_STYLES: [str; 4] = ["full", "long", "medium", "short"]
+priv const INTL_DF_WIDTHS: [str; 3] = ["narrow", "short", "long"]
+priv const INTL_DF_TWO: [str; 2] = ["2-digit", "numeric"]
+priv const INTL_DF_MONTHS: [str; 5] = ["2-digit", "numeric", "narrow", "short", "long"]
+priv const INTL_DF_ZONES: [str; 6] = ["short", "long", "shortOffset", "longOffset", "shortGeneric", "longGeneric"]
+priv const INTL_DF_LIKE_STYLES: [str; 12] = ["lnln", "-nln", "-nsn", "-n2n", "-nin", "-2in", "-2i2", "-22n", "-222", "snsn", "-ni2", "-n22"]
+
+// ---------------------------------------------------------------------------
+// Time zone offsets (ported from js/intl/offsets.ts)
+// ---------------------------------------------------------------------------
+
+priv const INTL_DAY_SEC: i64 = 86400
+
+priv fn intl_days(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let of_era = y - era * 400
+    let m = month + (if month > 2 { -3 } else { 9 })
+    let of_year = (153 * m + 2) / 5 + day - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+priv fn intl_tz_seconds(text: str) -> i64 {
+    if text.is_empty() { return 0 }
+    let i: u64 = 0
+    let neg = false
+    if text.byte(0) == '-' { neg = true; i = 1 } else if text.byte(0) == '+' { i = 1 }
+    let parts = intl_split(text[i..text.len()], ':')
+    let h = if parts.len() > 0 { intl_parse_int(parts[0]) } else { 0 }
+    let m = if parts.len() > 1 { intl_parse_int(parts[1]) } else { 0 }
+    let s = if parts.len() > 2 { intl_parse_int(parts[2]) } else { 0 }
+    let total = h * 3600 + m * 60 + s
+    if neg { -total } else { total }
+}
+
+priv fn intl_tz_moment(text: str, year: i64) -> i64 {
+    let slash = intl_find_byte(text, '/')
+    let date = if slash >= 0 { text[0..slash.to_u64()] } else { text }
+    let time = if slash >= 0 { text[slash.to_u64() + 1..text.len()] } else { "2" }
+    let at = intl_tz_seconds(time)
+    if date.starts_with("M") {
+        let p = intl_split(date[1..date.len()], '.')
+        let month = intl_parse_int(p[0])
+        let week = intl_parse_int(p[1])
+        let weekday = intl_parse_int(p[2])
+        let first = intl_days(year, month, 1)
+        let dow = ((first + 4) % 7 + 7) % 7
+        let day = first + ((weekday - dow) % 7 + 7) % 7 + (week - 1) * 7
+        let next = if month == 12 { intl_days(year + 1, 1, 1) } else { intl_days(year, month + 1, 1) }
+        while day >= next { day -= 7 }
+        return day * INTL_DAY_SEC + at
+    }
+    if date.starts_with("J") {
+        let n = intl_parse_int(date[1..date.len()])
+        let leap = intl_days(year, 3, 1) - intl_days(year, 1, 1) == 60
+        return (intl_days(year, 1, 1) + n - 1 + (if n >= 60 && leap { 1 } else { 0 })) * INTL_DAY_SEC + at
+    }
+    (intl_days(year, 1, 1) + intl_parse_int(date)) * INTL_DAY_SEC + at
+}
+
+/// Parses `offsets|changes|rule` into a cached JS array `[times, offsets, ruleStd, ruleDst, ruleStart, ruleEnd]`.
+priv fn intl_read_zone(mut vm: Vm, text: str) -> Slot {
+    let parts = intl_split(text, '|')
+    let off_strs = if parts.len() > 0 && !parts[0].is_empty() { intl_split(parts[0], ' ') } else { [] }
+    let known: Vec<i64> = []
+    for s in off_strs { known.push(intl_parse_b36(s)) }
+    let times: Vec<Slot> = []
+    let offsets: Vec<Slot> = [val_num((if known.len() > 0 { known[0] } else { 0 }).to_f64())]
+    let at: i64 = 0
+    if parts.len() > 1 && !parts[1].is_empty() {
+        for ch in intl_split(parts[1], ' ') {
+            if ch.len() < 2 { continue }
+            at += intl_parse_b36(ch[1..ch.len()])
+            let kidx = intl_parse_b36(ch[0..1]).to_u64()
+            times.push(val_num(at.to_f64()))
+            offsets.push(val_num((if kidx < known.len() { known[kidx] } else { 0 }).to_f64()))
+        }
+    }
+    let rtext = if parts.len() > 2 { parts[2].clone() } else { "" }
+    let rparts = intl_split(rtext, ',')
+    if rparts.len() < 3 {
+        return js_array(mut vm, [js_array(mut vm, times), js_array(mut vm, offsets)])
+    }
+    let zones = rparts[0]
+    let pos: u64 = 0
+    if pos < zones.len() && zones.byte(pos) == '<' {
+        while pos < zones.len() && zones.byte(pos) != '>' { pos += 1 }
+        if pos < zones.len() { pos += 1 }
+    } else {
+        while pos < zones.len() && intl_is_alpha(zones.byte(pos)) { pos += 1 }
+    }
+    let std_start = pos
+    while pos < zones.len() && (intl_is_digit(zones.byte(pos)) || zones.byte(pos) == '+' || zones.byte(pos) == '-' || zones.byte(pos) == ':') { pos += 1 }
+    let base = -intl_tz_seconds(zones[std_start..pos])
+    if pos < zones.len() && zones.byte(pos) == '<' {
+        while pos < zones.len() && zones.byte(pos) != '>' { pos += 1 }
+        if pos < zones.len() { pos += 1 }
+    } else {
+        while pos < zones.len() && intl_is_alpha(zones.byte(pos)) { pos += 1 }
+    }
+    let dst = if pos < zones.len() { -intl_tz_seconds(zones[pos..zones.len()]) } else { base + 3600 }
+    js_array(mut vm, [
+        js_array(mut vm, times), js_array(mut vm, offsets),
+        val_num(base.to_f64()), val_num(dst.to_f64()),
+        js_text(mut vm, rparts[1]), js_text(mut vm, rparts[2]),
+    ])
+}
+
+priv fn intl_find_zone(mut vm: Vm, text: str) -> Option<(str, Slot)> needs { Js } {
+    if (text.len() == 3 || text.len() == 5 || text.len() == 6) && (text.byte(0) == '+' || text.byte(0) == '-') {
+        if intl_is_digit(text.byte(1)) && intl_is_digit(text.byte(2)) {
+            let h = intl_parse_int(text[1..3])
+            let m: i64 = 0
+            let ok = true
+            if text.len() == 5 && intl_is_digit(text.byte(3)) && intl_is_digit(text.byte(4)) {
+                m = intl_parse_int(text[3..5])
+            } else if text.len() == 6 && text.byte(3) == ':' && intl_is_digit(text.byte(4)) && intl_is_digit(text.byte(5)) {
+                m = intl_parse_int(text[4..6])
+            } else if text.len() != 3 {
+                ok = false
+            }
+            if ok && h < 24 && m < 60 {
+                let secs = (h * 60 + m) * 60
+                let sign = if secs == 0 { "+" } else { text[0..1] }
+                let mstr = if text.len() == 3 { "00" } else if text.len() == 5 { text[3..5] } else { text[4..6] }
+                let fixed = if text.byte(0) == '-' { -secs } else { secs }
+                return .Some(("${sign}${text[1..3]}:${mstr}", val_num(fixed.to_f64())))
+            }
+        }
+    }
+    if text.starts_with("=") {
+        vm_throw_range(mut vm, "Invalid time zone specified: ${text}")
+        return .None
+    }
+    let name_slot = intl_kept(mut vm, "=zones", intl_to_lower(text)) ?? return .None
+    if val_is_null(name_slot) {
+        vm_throw_range(mut vm, "Invalid time zone specified: ${text}")
+        return .None
+    }
+    .Some((intl_slot_str(vm, name_slot), SLOT_UNDEF))
+}
+
+priv fn intl_zone_offset(mut vm: Vm, name: str, fixed: Slot, at_ms: f64) -> Option<i64> needs { Js } {
+    if !val_is_undef(fixed) { return .Some(val_as_num_f64(fixed).to_i64()) }
+    let map_idx = intl_map_kept(mut vm, "intl zones")
+    let ckey = js_text(mut vm, name)
+    let zone: Slot = if omap_heap_get(vm.heap, map_idx, vm.strs, ckey) is .Some(found) {
+        found
+    } else {
+        let raw = intl_table(mut vm, "=zones", "=${name}") ?? return .None
+        let parsed = intl_read_zone(mut vm, intl_slot_str(vm, raw))
+        let map_idx2 = intl_map_kept(mut vm, "intl zones")
+        omap_heap_set(mut vm.heap, map_idx2, vm.strs, ckey, parsed)
+        parsed
+    }
+    let at = (at_ms / 1000.0).floor().to_i64()
+    let times = intl_arr_at(vm, zone, 0)
+    let offsets = intl_arr_at(vm, zone, 1)
+    let tlen = intl_arr_len(vm, times)
+    let has_rule = intl_arr_len(vm, zone) >= 6
+    if has_rule && (tlen == 0 || at >= val_as_num_f64(intl_arr_at(vm, times, tlen - 1)).to_i64()) {
+        let rstd = val_as_num_f64(intl_arr_at(vm, zone, 2)).to_i64()
+        let rdst = val_as_num_f64(intl_arr_at(vm, zone, 3)).to_i64()
+        let rstart = intl_slot_str(vm, intl_arr_at(vm, zone, 4))
+        let rend = intl_slot_str(vm, intl_arr_at(vm, zone, 5))
+        let year = bi_date_fields(((at + rstd) * 1000).to_f64()).year
+        let start = intl_tz_moment(rstart, year) - rstd
+        let end = intl_tz_moment(rend, year) - rdst
+        let is_dst = if start < end { at >= start && at < end } else { !(at >= end && at < start) }
+        return .Some(if is_dst { rdst } else { rstd })
+    }
+    let lo: u64 = 0
+    let hi = tlen
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if val_as_num_f64(intl_arr_at(vm, times, mid)).to_i64() <= at { lo = mid + 1 } else { hi = mid }
+    }
+    .Some(val_as_num_f64(intl_arr_at(vm, offsets, lo)).to_i64())
+}
+
+// ---------------------------------------------------------------------------
+// Date fields and pattern tokens
+// ---------------------------------------------------------------------------
+
+priv struct IntlDateFields { era: i64, y: i64, m_idx: i64, d: i64, w: i64, h: i64, min: i64, s: i64, f: i64, at: f64 }
+
+priv fn intl_date_fields_of(at: f64, offset_sec: i64) -> IntlDateFields {
+    let local = at + (offset_sec * 1000).to_f64()
+    let day_ms: f64 = 86400000.0
+    let day = (local / day_ms).floor().to_i64()
+    let rest = (local - day.to_f64() * day_ms).to_i64()
+    let z = day + 719468
+    let cycle = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let of = z - cycle * 146097
+    let year = (of - of / 1460 + of / 36524 - of / 146096) / 365
+    let year_day = of - (365 * year + year / 4 - year / 100)
+    let m = (5 * year_day + 2) / 153
+    let m_idx = if m < 10 { m + 2 } else { m - 10 }
+    let y = year + cycle * 400 + (if m_idx <= 1 { 1 } else { 0 })
+    let d = year_day - (153 * m + 2) / 5 + 1
+    let w = ((day + 4) % 7 + 7) % 7
+    IntlDateFields {
+        era: if y > 0 { 1 } else { 0 }, y, m_idx, d, w,
+        h: rest / 3600000, min: (rest / 60000) % 60, s: (rest / 1000) % 60, f: rest % 1000, at,
+    }
+}
+
+priv fn intl_df_width_key(w: str) -> str {
+    if w == "long" { "l" } else if w == "short" { "s" } else if w == "narrow" { "n" } else { "-" }
+}
+
+priv fn intl_df_two_key(v: str) -> str {
+    if v == "2-digit" { "2" } else if v == "numeric" { "n" } else { "-" }
+}
+
+priv fn intl_df_month_key(v: str) -> str {
+    if v == "2-digit" { "2" } else if v == "numeric" { "i" }
+    else if v == "narrow" { "n" } else if v == "short" { "s" }
+    else if v == "long" { "l" } else { "-" }
+}
+
+priv fn intl_df_type(field: str) -> str {
+    match field {
+        "y" => "year", "yy" => "year", "M" => "month", "MM" => "month",
+        "d" => "day", "dd" => "day", "h" => "hour", "hh" => "hour",
+        "m" => "minute", "mm" => "minute", "s" => "second", "ss" => "second",
+        "f" => "fractionalSecond", "a" => "dayPeriod", "z" => "timeZoneName", "zz" => "timeZoneName",
+        _ => {
+            if field.is_empty() { "" } else {
+                match field.byte(0) {
+                    'G' => "era", 'W' => "weekday", 'V' => "weekday",
+                    'N' => "month", 'M' => "month", 'B' => "dayPeriod", _ => "literal"
+                }
+            }
+        }
+    }
+}
+
+priv fn intl_df_length(key: str) -> u64 {
+    if key.len() < 3 { return 3 }
+    let c2 = key.byte(2)
+    if c2 == 'l' { if key.byte(0) == '-' { 1 } else { 0 } }
+    else if c2 == 's' { 2 }
+    else { 3 }
+}
+
+priv fn intl_df_ending(pattern: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(pattern.len() + 8)
+    let i: u64 = 0
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if b == '{' {
+            out.push_byte('{')
+            i += 1
+            while i < pattern.len() && pattern.byte(i) != '}' {
+                out.push_byte(pattern.byte(i))
+                i += 1
+            }
+            out.push_byte('\'')
+            if i < pattern.len() { out.push_byte('}'); i += 1 }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn intl_df_replace_seconds(pattern: str, frac_pat: str) -> str {
+    let i: u64 = 0
+    while i < pattern.len() {
+        if intl_match_at(pattern, i, "{ss}") {
+            return "${pattern[0..i]}${intl_replace_first(frac_pat, "{s}", "{ss}")}${pattern[i + 4..pattern.len()]}"
+        }
+        if intl_match_at(pattern, i, "{s}") {
+            return "${pattern[0..i]}${intl_replace_first(frac_pat, "{s}", "{s}")}${pattern[i + 3..pattern.len()]}"
+        }
+        i += 1
+    }
+    pattern.clone()
+}
+
+priv fn intl_df_replace_z_with_zz(pattern: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(pattern.len() + 4)
+    let i: u64 = 0
+    while i < pattern.len() {
+        if intl_match_at(pattern, i, "{z}") { out.push_str("{zz}"); i += 3 }
+        else if intl_match_at(pattern, i, "{z'}") { out.push_str("{zz'}"); i += 4 }
+        else { out.push_byte(pattern.byte(i)); i += 1 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Tokenizes `pattern` into a JS array of `[isLit, textOrField, isEnd]`.
+priv fn intl_df_tokenize(mut vm: Vm, pattern: str) -> Slot {
+    let out: Vec<Slot> = []
+    let i: u64 = 0
+    let n = pattern.len()
+    while i < n {
+        if pattern.byte(i) == '{' {
+            let j = i + 1
+            while j < n && pattern.byte(j) != '}' { j += 1 }
+            if j < n {
+                let inner = pattern[i + 1..j]
+                let is_end = inner.ends_with("'")
+                let field = if is_end { inner[0..inner.len() - 1] } else { inner }
+                out.push(js_array(mut vm, [SLOT_FALSE, js_text(mut vm, field), val_bool(is_end)]))
+                i = j + 1
+                continue
+            }
+        }
+        let j = i
+        while j < n && pattern.byte(j) != '{' { j += 1 }
+        out.push(js_array(mut vm, [SLOT_TRUE, js_text(mut vm, pattern[i..j]), SLOT_FALSE]))
+        i = j
+    }
+    js_array(mut vm, out)
+}
+
+priv fn intl_df_whole(date: str, time: str, join: str) -> str {
+    if date.is_empty() { return time.clone() }
+    if time.is_empty() { return date.clone() }
+    intl_replace_first(intl_replace_first(join, "{1}", date), "{0}", time)
+}
+
+// ---------------------------------------------------------------------------
+// DateTimeFormat construction and formatting
+// ---------------------------------------------------------------------------
+
+priv fn intl_make_date_class(mut vm: Vm) -> Slot {
+    let (ctor, proto) = intl_class(mut vm, "DateTimeFormat", CLASS_INTL_DATE_TIME_FORMAT, intl_data(INTL_NEW_DATE, 0), 0u8, true)
+    js_accessor(mut vm, proto, "format", intl_data(INTL_DATE_FORMAT_GET, 0), 0, false)
+    js_method(mut vm, proto, "formatToParts", intl_data(INTL_DATE_METHOD, 0), 1u8, false)
+    js_method(mut vm, proto, "formatRange", intl_data(INTL_DATE_METHOD, 1), 2u8, false)
+    js_method(mut vm, proto, "formatRangeToParts", intl_data(INTL_DATE_METHOD, 2), 2u8, false)
+    js_method(mut vm, proto, "resolvedOptions", intl_data(INTL_DATE_METHOD, 3), 0u8, false)
+    ctor
+}
+
+priv fn intl_is_known_calendar(c: str) -> bool { c == "gregory" || c == "buddhist" || c == "iso8601" }
+priv fn intl_is_cycle(c: str) -> bool { c == "h11" || c == "h12" || c == "h23" || c == "h24" }
+
+// Asked array indices: 0=weekday 1=era 2=year 3=month 4=day 5=dayPeriod 6=hour 7=minute 8=second 9=fraction 10=zone
+priv fn intl_date_make(mut vm: Vm, locales: Slot, options: Slot, mode: i64, is_new: bool) -> Option<Slot> needs { Js } {
+    let own = intl_as_options(mut vm, options) ?? return .None
+    let res = intl_resolve_locale(mut vm, locales, ["ca", "hc", "nu"]) ?? return .None
+    let _ = intl_option_req(mut vm, own, "localeMatcher", ["lookup", "best fit"], "best fit") ?? return .None
+    let opt_ca = intl_type_option(mut vm, own, "calendar") ?? return .None
+    let kw_ca = intl_resolved_kw(res, "ca")
+    let used_ca = ""
+    let calendar = if opt_ca is .Some(c) && intl_is_known_calendar(c) { c }
+        else if kw_ca is .Some(c) && intl_is_known_calendar(c) { used_ca = c.clone(); c }
+        else { "" }
+    let base_data = intl_kept(mut vm, res.name, "date") ?? return .None
+    if calendar.is_empty() { calendar = intl_prop_str(mut vm, base_data, "calendar", "gregory") }
+    let name = if calendar == "buddhist" && (res.name == "th" || res.name.starts_with("th-")) { "=th-buddhist" } else { res.name.clone() }
+    let data = if name == res.name { base_data } else { intl_kept(mut vm, name, "date") ?? return .None }
+    let num_data = intl_kept(mut vm, res.name, "number") ?? return .None
+    let opt_nu = intl_type_option(mut vm, own, "numberingSystem") ?? return .None
+    let kw_nu = intl_resolved_kw(res, "nu")
+    let used_nu = ""
+    let numbering = if opt_nu is .Some(n) && intl_is_numbering(n) { n }
+        else if kw_nu is .Some(n) && intl_is_numbering(n) { used_nu = n.clone(); n }
+        else { intl_prop_str(mut vm, num_data, "numbering", "latn") }
+    let hour12 = intl_bool_option(mut vm, own, "hour12") ?? return .None
+    let opt_hc = intl_option_opt(mut vm, own, "hourCycle", INTL_HOUR_CYCLES) ?? return .None
+    let kw_hc = intl_resolved_kw(res, "hc")
+    let tz_raw = js_get(mut vm, own, "timeZone") ?? return .None
+    let zone_name = "UTC"
+    let zone_fixed = SLOT_UNDEF
+    if !val_is_undef(tz_raw) {
+        let tzs = js_to_text(mut vm, tz_raw) ?? return .None
+        let (zn, zf) = intl_find_zone(mut vm, tzs) ?? return .None
+        zone_name = zn; zone_fixed = zf
+    }
+    let weekday = (intl_option_opt(mut vm, own, "weekday", INTL_DF_WIDTHS) ?? return .None) ?? ""
+    let era = (intl_option_opt(mut vm, own, "era", INTL_DF_WIDTHS) ?? return .None) ?? ""
+    let year = (intl_option_opt(mut vm, own, "year", INTL_DF_TWO) ?? return .None) ?? ""
+    let month = (intl_option_opt(mut vm, own, "month", INTL_DF_MONTHS) ?? return .None) ?? ""
+    let day = (intl_option_opt(mut vm, own, "day", INTL_DF_TWO) ?? return .None) ?? ""
+    let day_period = (intl_option_opt(mut vm, own, "dayPeriod", INTL_DF_WIDTHS) ?? return .None) ?? ""
+    let hour = (intl_option_opt(mut vm, own, "hour", INTL_DF_TWO) ?? return .None) ?? ""
+    let minute = (intl_option_opt(mut vm, own, "minute", INTL_DF_TWO) ?? return .None) ?? ""
+    let second = (intl_option_opt(mut vm, own, "second", INTL_DF_TWO) ?? return .None) ?? ""
+    let frac_raw = js_get(mut vm, own, "fractionalSecondDigits") ?? return .None
+    let frac_opt = intl_number_option(mut vm, frac_raw, "fractionalSecondDigits", 1.0, 3.0) ?? return .None
+    let zone_disp = (intl_option_opt(mut vm, own, "timeZoneName", INTL_DF_ZONES) ?? return .None) ?? ""
+    let _ = intl_option_req(mut vm, own, "formatMatcher", ["basic", "best fit"], "best fit") ?? return .None
+    let date_style = (intl_option_opt(mut vm, own, "dateStyle", INTL_DF_STYLES) ?? return .None) ?? ""
+    let time_style = (intl_option_opt(mut vm, own, "timeStyle", INTL_DF_STYLES) ?? return .None) ?? ""
+    let styled = !date_style.is_empty() || !time_style.is_empty()
+    if styled {
+        let pairs: [(str, bool); 11] = [
+            ("weekday", !weekday.is_empty()), ("era", !era.is_empty()), ("year", !year.is_empty()),
+            ("month", !month.is_empty()), ("day", !day.is_empty()), ("dayPeriod", !day_period.is_empty()),
+            ("hour", !hour.is_empty()), ("minute", !minute.is_empty()), ("second", !second.is_empty()),
+            ("fractionalSecondDigits", frac_opt is .Some(_)), ("timeZoneName", !zone_disp.is_empty()),
+        ]
+        for (pname, present) in pairs {
+            if present {
+                let which = if !date_style.is_empty() { "dateStyle" } else { "timeStyle" }
+                vm_throw_type(mut vm, "Can't set option ${pname} when ${which} is used")
+                return .None
+            }
+        }
+        if mode == 1 && !time_style.is_empty() { vm_throw_type(mut vm, "Invalid option : timeStyle"); return .None }
+        if mode == 2 && !date_style.is_empty() { vm_throw_type(mut vm, "Invalid option : dateStyle"); return .None }
+    } else {
+        let has_date = !weekday.is_empty() || !year.is_empty() || !month.is_empty() || !day.is_empty()
+        let has_time = !day_period.is_empty() || !hour.is_empty() || !minute.is_empty() || !second.is_empty() || frac_opt is .Some(_)
+        if frac_opt is .Some(_) && !minute.is_empty() && second.is_empty() { second = "numeric" }
+        let req_ok = (mode != 2 && has_date) || (mode != 1 && has_time)
+        if !req_ok {
+            if mode != 2 { year = "numeric"; month = "numeric"; day = "numeric" }
+            if mode == 0 || mode == 2 { hour = "numeric"; minute = "numeric"; second = "numeric" }
+        }
+    }
+    let has_hour = !hour.is_empty() || !time_style.is_empty()
+    let data_cycle = intl_prop_str(mut vm, data, "cycle", "h23")
+    let own12 = if data_cycle == "h23" || data_cycle == "h24" { "h12" } else { data_cycle.clone() }
+    let key_hc = match kw_hc { .Some(k) => if intl_is_cycle(k) { k } else { "" }, .None => "" }
+    let cycle = if !has_hour { "" }
+        else if hour12 is .Some(true) { own12 }
+        else if hour12 is .Some(false) { "h23" }
+        else if opt_hc is .Some(c) { c }
+        else if !key_hc.is_empty() { key_hc.clone() }
+        else { data_cycle }
+    let used_hc = if hour12 is .None && !key_hc.is_empty() && has_hour && (opt_hc is .None || opt_hc == .Some(key_hc.clone())) { key_hc } else { "" }
+    let locale = intl_with_keywords(res.name, ["ca", "nu", "hc"], [used_ca, used_nu, used_hc])
+    let asked_vec: Vec<Slot> = [
+        js_text(mut vm, weekday), js_text(mut vm, era), js_text(mut vm, year), js_text(mut vm, month), js_text(mut vm, day),
+        js_text(mut vm, day_period), js_text(mut vm, hour), js_text(mut vm, minute), js_text(mut vm, second),
+        match frac_opt { .Some(n) => val_int(n.to_i32()), .None => SLOT_UNDEF }, js_text(mut vm, zone_disp),
+    ]
+    let asked_slot = js_array(mut vm, asked_vec)
+    let half = cycle == "h12" || cycle == "h11"
+    let (shape, eff_zdisp) = if styled {
+        intl_df_styled_shape(mut vm, name, data, date_style, time_style, half, zone_disp) ?? return .None
+    } else {
+        (intl_df_from_fields(mut vm, name, data, asked_slot, half) ?? return .None, zone_disp)
+    }
+    let whole = intl_df_whole(intl_slot_str(vm, intl_arr_at(vm, shape, 0)), intl_slot_str(vm, intl_arr_at(vm, shape, 1)), intl_slot_str(vm, intl_arr_at(vm, shape, 2)))
+    let pattern = intl_df_tokenize(mut vm, whole)
+    let frac_slot = match frac_opt { .Some(n) => val_int(n.to_i32()), .None => SLOT_UNDEF }
+    js_new(mut vm, CLASS_INTL_DATE_TIME_FORMAT, is_new, [
+        js_text(mut vm, locale), js_text(mut vm, name), data, js_text(mut vm, calendar), js_text(mut vm, numbering),
+        js_text(mut vm, zone_name), zone_fixed, js_text(mut vm, cycle), js_text(mut vm, date_style), js_text(mut vm, time_style),
+        js_text(mut vm, eff_zdisp), frac_slot, shape, pattern, asked_slot, SLOT_UNDEF,
+    ])
+}
+
+priv fn intl_df_style_idx(s: str) -> i64 {
+    if s == "full" { 0 } else if s == "long" { 1 } else if s == "medium" { 2 } else if s == "short" { 3 } else { -1 }
+}
+
+priv fn intl_df_styled_shape(mut vm: Vm, name: str, data: Slot, date_style: str, time_style: str, half: bool, zdisp: str) -> Option<(Slot, str)> needs { Js } {
+    let di = intl_df_style_idx(date_style)
+    let ti = intl_df_style_idx(time_style)
+    let eff_z = if ti == 0 { "long" } else if ti == 1 { "short" } else { zdisp.clone() }
+    let dstyles = js_own(mut vm, data, "dateStyle") ?? SLOT_UNDEF
+    let tstyles = js_own(mut vm, data, "timeStyle") ?? SLOT_UNDEF
+    let jstyles = js_own(mut vm, data, "joinStyle") ?? SLOT_UNDEF
+    let jshours = js_own(mut vm, data, "joinStyleHours") ?? SLOT_UNDEF
+    let joins = js_own(mut vm, data, "join") ?? SLOT_UNDEF
+    let date = if di >= 0 { intl_slot_str(vm, intl_arr_at(vm, dstyles, di.to_u64())) } else { "" }
+    let tbucket = intl_arr_at(vm, tstyles, if half { 1 } else { 0 })
+    let time = if ti >= 0 { intl_slot_str(vm, intl_arr_at(vm, tbucket, ti.to_u64())) } else { "" }
+    let join = if di >= 0 && di.to_u64() < intl_arr_len(vm, jstyles) { intl_slot_str(vm, intl_arr_at(vm, jstyles, di.to_u64())) }
+        else { intl_slot_str(vm, intl_arr_at(vm, joins, 3)) }
+    let hraw = if di >= 0 && di.to_u64() < intl_arr_len(vm, jshours) { intl_slot_str(vm, intl_arr_at(vm, jshours, di.to_u64())) } else { "{0}" }
+    let hours = intl_replace_first(hraw, "{1}", date)
+    let date_key = ""
+    for key in INTL_DF_LIKE_STYLES {
+        let p = intl_kept(mut vm, name, "pattern/${key}") ?? return .None
+        if val_is_str(p) && intl_slot_str(vm, p) == date { date_key = key.clone(); break }
+    }
+    let time_key = if ti == 3 { if half { "nn-a" } else { "nn-" } } else { "" }
+    .Some((js_array(mut vm, [js_text(mut vm, date), js_text(mut vm, time), js_text(mut vm, join), js_text(mut vm, hours), js_text(mut vm, date_key), js_text(mut vm, time_key)]), eff_z))
+}
+
+priv fn intl_df_from_fields(mut vm: Vm, name: str, data: Slot, asked: Slot, half: bool) -> Option<Slot> needs { Js } {
+    let wd = intl_slot_str(vm, intl_arr_at(vm, asked, 0))
+    let era = intl_slot_str(vm, intl_arr_at(vm, asked, 1))
+    let yr = intl_slot_str(vm, intl_arr_at(vm, asked, 2))
+    let mo = intl_slot_str(vm, intl_arr_at(vm, asked, 3))
+    let dy = intl_slot_str(vm, intl_arr_at(vm, asked, 4))
+    let dp = intl_slot_str(vm, intl_arr_at(vm, asked, 5))
+    let hr = intl_slot_str(vm, intl_arr_at(vm, asked, 6))
+    let mn = intl_slot_str(vm, intl_arr_at(vm, asked, 7))
+    let sc = intl_slot_str(vm, intl_arr_at(vm, asked, 8))
+    let frac = intl_arr_at(vm, asked, 9)
+    let zn = intl_slot_str(vm, intl_arr_at(vm, asked, 10))
+    let has_frac = !val_is_undef(frac)
+    let date_key = "${intl_df_width_key(wd)}${intl_df_two_key(yr)}${intl_df_month_key(mo)}${intl_df_two_key(dy)}"
+    let date = ""
+    if date_key != "----" {
+        let p = intl_kept(mut vm, name, "pattern/${date_key}${if era.is_empty() { "" } else { "s" }}") ?? return .None
+        date = intl_slot_str(vm, p)
+    } else {
+        date_key = ""
+        if !era.is_empty() { date = "{Gs}" }
+    }
+    if !era.is_empty() {
+        date = intl_replace_first(date, "{Gs}", "{G${intl_df_width_key(era)}}")
+        date_key = ""
+    }
+    let clock = "${intl_df_two_key(hr)}${intl_df_two_key(mn)}${intl_df_two_key(sc)}"
+    let time_key = if clock == "---" { "" } else { "${clock}${if !hr.is_empty() && half { "a" } else { "" }}" }
+    let time = ""
+    if !time_key.is_empty() {
+        let suffix = if time_key.ends_with("a") && !dp.is_empty() { intl_df_width_key(dp) } else { "" }
+        let p = intl_kept(mut vm, name, "pattern/${time_key}${suffix}") ?? return .None
+        time = intl_slot_str(vm, p)
+        if has_frac {
+            time = if sc.is_empty() { "${time} {f}" } else { intl_df_replace_seconds(time, intl_prop_str(mut vm, data, "fraction", "{s}.{f}")) }
+        }
+        if has_frac || !dp.is_empty() { time_key = "" }
+    } else if has_frac {
+        time = "{f}"
+    } else if !dp.is_empty() {
+        time = "{B${intl_df_width_key(dp)}}"
+    }
+    if !zn.is_empty() {
+        if time.is_empty() {
+            time = "{z}"
+        } else {
+            let zpat: Slot = if !time_key.is_empty() && !zn.ends_with("Offset") {
+                intl_kept(mut vm, name, "zoned/${time_key}") ?? return .None
+            } else { SLOT_NULL }
+            time = if val_is_str(zpat) { intl_slot_str(vm, zpat) } else { intl_replace_first(intl_prop_str(mut vm, data, "zone", "{0} {z}"), "{0}", time) }
+        }
+    }
+    let joins = js_own(mut vm, data, "join") ?? SLOT_UNDEF
+    let jhours = js_own(mut vm, data, "joinHours") ?? SLOT_UNDEF
+    let len = intl_df_length(date_key)
+    let hpat: Slot = if !date_key.is_empty() { intl_kept(mut vm, name, "hours/${date_key}") ?? return .None } else { SLOT_NULL }
+    let hours = if date.is_empty() { "{0}" }
+        else if val_is_str(hpat) { intl_slot_str(vm, hpat) }
+        else { intl_replace_first(intl_slot_str(vm, intl_arr_at(vm, jhours, len)), "{1}", date) }
+    let join = intl_slot_str(vm, intl_arr_at(vm, joins, len))
+    .Some(js_array(mut vm, [js_text(mut vm, date), js_text(mut vm, time), js_text(mut vm, join), js_text(mut vm, hours), js_text(mut vm, date_key), js_text(mut vm, time_key)]))
+}
+
+priv fn intl_df_parse_time(mut vm: Vm, arg: Slot) -> Option<f64> needs { Js } {
+    let at = if val_is_undef(arg) {
+        vm_now_ms().to_f64()
+    } else if val_is_obj(arg) && vm_obj_kind(vm, val_as_id(arg)) == KIND_DATE {
+        vm.heap.dates[vm.heap.objs[val_as_id(arg)].payload.to_u64()]
+    } else {
+        ops_to_number(mut vm, arg) ?? return .None
+    }
+    if !(at >= -8.64e15 && at <= 8.64e15) {
+        vm_throw_range(mut vm, "Invalid time value")
+        return .None
+    }
+    .Some(at.trunc())
+}
+
+priv fn intl_df_field_text(mut vm: Vm, at: u64, field: str, f: IntlDateFields) -> Option<str> needs { Js } {
+    let name = intl_slot_str(vm, js_field(vm, at, DF_NAME))
+    let cal = intl_slot_str(vm, js_field(vm, at, DF_CALENDAR))
+    let numbering = intl_slot_str(vm, js_field(vm, at, DF_NUMBERING))
+    let cycle = intl_slot_str(vm, js_field(vm, at, DF_CYCLE))
+    let pad2 = field.len() == 2
+    let yr = if cal == "buddhist" { f.y + 543 } else if cal == "iso8601" { f.y } else if f.y > 0 { f.y } else { 1 - f.y }
+    if field == "y" || field == "yy" {
+        let v = if pad2 { ((yr % 100) + 100) % 100 } else { yr }
+        let s = if pad2 { intl_str_pad_left("${v}", 2, '0') } else { "${v}" }
+        return .Some(intl_digits(s, numbering))
+    }
+    if field == "M" || field == "MM" || field == "d" || field == "dd" || field == "h" || field == "hh" || field == "m" || field == "mm" || field == "s" || field == "ss" {
+        let v = if field == "M" || field == "MM" { f.m_idx + 1 }
+            else if field == "d" || field == "dd" { f.d }
+            else if field == "m" || field == "mm" { f.min }
+            else if field == "s" || field == "ss" { f.s }
+            else if cycle == "h12" { (f.h + 11) % 12 + 1 }
+            else if cycle == "h11" { f.h % 12 }
+            else if cycle == "h24" { (f.h + 23) % 24 + 1 }
+            else { f.h }
+        let s = if pad2 { intl_str_pad_left("${v}", 2, '0') } else { "${v}" }
+        return .Some(intl_digits(s, numbering))
+    }
+    if field == "f" {
+        let frac = val_as_int_i32(js_field(vm, at, DF_FRACTION)).to_u64()
+        let ms = intl_str_pad_left("${f.f}", 3, '0')
+        return .Some(intl_digits(ms[0..frac].clone(), numbering))
+    }
+    if field == "z" || field == "zz" {
+        let zdisp = intl_slot_str(vm, js_field(vm, at, DF_ZONE_DISP))
+        let kind = if field == "zz" { if zdisp.ends_with("Generic") { "shortGeneric" } else { "short" } } else { zdisp }
+        return intl_df_zone_text(mut vm, at, f.at, kind)
+    }
+    let table_names = intl_kept(mut vm, name, "name/${field}") ?? return .None
+    let idx: u64 = if field == "a" { if f.h < 12 { 0 } else { 1 } }
+        else if field.starts_with("G") { f.era.to_u64() }
+        else if field.starts_with("W") || field.starts_with("V") { f.w.to_u64() }
+        else if field.starts_with("B") { (if f.min != 0 && (f.h % 12) == 0 { if f.h == 12 { 24i64 } else { 25i64 } } else { f.h }).to_u64() }
+        else { f.m_idx.to_u64() }
+    .Some(intl_slot_str(vm, intl_arr_at(vm, table_names, idx)))
+}
+
+priv fn intl_df_zone_text(mut vm: Vm, at: u64, ms: f64, kind: str) -> Option<str> needs { Js } {
+    let zname = intl_slot_str(vm, js_field(vm, at, DF_ZONE_NAME))
+    let zfixed = js_field(vm, at, DF_ZONE_FIXED)
+    let name = intl_slot_str(vm, js_field(vm, at, DF_NAME))
+    let data = js_field(vm, at, DF_DATA)
+    let numbering = intl_slot_str(vm, js_field(vm, at, DF_NUMBERING))
+    let secs = intl_zone_offset(mut vm, zname, zfixed, ms) ?? return .None
+    if !kind.ends_with("Offset") && val_is_undef(zfixed) {
+        let names = intl_table(mut vm, name, "zone/${zname}") ?? return .None
+        if val_is_str(names) {
+            names = intl_table(mut vm, name, "zone/${intl_slot_str(vm, names)}") ?? return .None
+        }
+        if val_is_obj(names) {
+            let kidx: u64 = if kind == "short" { 0 } else if kind == "long" { 1 } else if kind == "shortGeneric" { 2 } else { 3 }
+            let own = intl_arr_at(vm, names, kidx)
+            if val_is_str(own) { return .Some(intl_slot_str(vm, own)) }
+            if val_is_obj(own) {
+                let year = bi_date_fields(ms).year
+                let jan = intl_zone_offset(mut vm, zname, zfixed, bi_date_make_date(bi_date_make_day(year.to_f64(), 0.0, 15.0), 0.0)) ?? return .None
+                let jul = intl_zone_offset(mut vm, zname, zfixed, bi_date_make_date(bi_date_make_day(year.to_f64(), 6.0, 15.0), 0.0)) ?? return .None
+                let ref_jan = intl_zone_offset(mut vm, zname, zfixed, bi_date_make_date(bi_date_make_day(2026.0, 0.0, 15.0), 0.0)) ?? return .None
+                let pick: u64 = if jan == jul { if ref_jan == secs { 0 } else { 1 } } else { if secs == jan { 0 } else { 1 } }
+                return .Some(intl_slot_str(vm, intl_arr_at(vm, own, pick)))
+            }
+        }
+    }
+    let offset = js_own(mut vm, data, "offset") ?? SLOT_UNDEF
+    let is_long = kind.starts_with("long")
+    if secs == 0 { return .Some(intl_slot_str(vm, intl_arr_at(vm, offset, if is_long { 4 } else { 3 }))) }
+    let size = if secs < 0 { -secs } else { secs }
+    let h = size / 3600
+    let m = (size / 60) % 60
+    let s = size % 60
+    let sample = intl_slot_str(vm, intl_arr_at(vm, offset, if is_long { 1 } else { 0 }))
+    let neg_sample = intl_slot_str(vm, intl_arr_at(vm, offset, 2))
+    let p: u64 = 0
+    while p < sample.len() { let (cp, nx) = intl_utf8_next(sample, p); if cp >= '0' && cp <= '9' { break }; p = nx }
+    let east = sample[0..p]
+    let h_start = p
+    while p < sample.len() { let (cp, nx) = intl_utf8_next(sample, p); if !(cp >= '0' && cp <= '9') { break }; p = nx }
+    let hour_len = p - h_start
+    let col_start = p
+    while p < sample.len() { let (cp, nx) = intl_utf8_next(sample, p); if cp >= '0' && cp <= '9' { break }; p = nx }
+    let colon = sample[col_start..p]
+    while p < sample.len() { let (cp, nx) = intl_utf8_next(sample, p); if !(cp >= '0' && cp <= '9') { break }; p = nx }
+    let after = sample[p..sample.len()]
+    let np: u64 = 0
+    while np < neg_sample.len() { let (cp, nx) = intl_utf8_next(neg_sample, np); if cp >= '0' && cp <= '9' { break }; np = nx }
+    let before = if secs > 0 { east } else { neg_sample[0..np] }
+    let htext = if is_long || hour_len == 2 { intl_str_pad_left("${h}", 2, '0') } else { "${h}" }
+    let mtext = if m != 0 || s != 0 || is_long { "${colon}${intl_str_pad_left("${m}", 2, '0')}" } else { "" }
+    let stext = if s != 0 { "${colon}${intl_str_pad_left("${s}", 2, '0')}" } else { "" }
+    .Some("${before}${intl_digits("${htext}${mtext}${stext}", numbering)}${after}")
+}
+
+priv fn intl_df_write(mut vm: Vm, at: u64, tokens: Slot, from: IntlDateFields, to: IntlDateFields, collect: bool) -> Option<NumSink> needs { Js } {
+    let s = intl_sink_new(collect)
+    let n = intl_arr_len(vm, tokens)
+    for i in 0..n {
+        let tok = intl_arr_at(vm, tokens, i)
+        if intl_arr_at(vm, tok, 0) == SLOT_TRUE {
+            let txt = intl_slot_str(vm, intl_arr_at(vm, tok, 1))
+            intl_sink_push(mut s, mut vm, "literal", txt)
+        } else {
+            let field = intl_slot_str(vm, intl_arr_at(vm, tok, 1))
+            let is_end = intl_arr_at(vm, tok, 2) == SLOT_TRUE
+            let txt = intl_df_field_text(mut vm, at, field, if is_end { to } else { from }) ?? return .None
+            intl_sink_push(mut s, mut vm, intl_df_type(field), txt)
+        }
+    }
+    .Some(s)
+}
+
+priv fn intl_date_format_time(mut vm: Vm, at: u64, t: f64) -> Slot needs { Js } {
+    let zname = intl_slot_str(vm, js_field(vm, at, DF_ZONE_NAME))
+    let zfixed = js_field(vm, at, DF_ZONE_FIXED)
+    let off = intl_zone_offset(mut vm, zname, zfixed, t) ?? return SLOT_UNDEF
+    let f = intl_date_fields_of(t, off)
+    let sink = intl_df_write(mut vm, at, js_field(vm, at, DF_PATTERN), f, f, false) ?? return SLOT_UNDEF
+    js_text(mut vm, std.text.from_utf8_lossy(sink.buf.view_of()))
+}
+
+priv fn intl_df_kind_of(field: str) -> str {
+    if field.is_empty() { return "" }
+    match field.byte(0) {
+        'W' => "d", 'V' => "d", 'N' => "M", 'G' => "y", 'B' => "a", _ => field[0..1].clone()
+    }
+}
+
+priv fn intl_df_range(mut vm: Vm, at: u64, start: Slot, end: Slot) -> Option<Vec<Slot>> needs { Js } {
+    if val_is_undef(start) || val_is_undef(end) {
+        vm_throw_type(mut vm, "startDate or endDate cannot be undefined")
+        return .None
+    }
+    let st = intl_df_parse_time(mut vm, start) ?? return .None
+    let et = intl_df_parse_time(mut vm, end) ?? return .None
+    let zname = intl_slot_str(vm, js_field(vm, at, DF_ZONE_NAME))
+    let zfixed = js_field(vm, at, DF_ZONE_FIXED)
+    let from = intl_date_fields_of(st, intl_zone_offset(mut vm, zname, zfixed, st) ?? return .None)
+    let to = intl_date_fields_of(et, intl_zone_offset(mut vm, zname, zfixed, et) ?? return .None)
+    let differs = if from.y != to.y { "y" } else if from.m_idx != to.m_idx { "M" } else if from.d != to.d { "d" }
+        else if (from.h < 12) != (to.h < 12) { "a" } else if from.h != to.h { "h" } else if from.min != to.min { "m" }
+        else if from.s != to.s { "s" } else if from.f != to.f { "f" } else { "" }
+    let order = "yMdahmsf"
+    let di = if differs.is_empty() { -1 } else { intl_find_byte(order, differs.byte(0)) }
+    let smaller = if di >= 0 { order[di.to_u64()..order.len()] } else { "" }
+    let pat = js_field(vm, at, DF_PATTERN)
+    let has_diff = false
+    if !differs.is_empty() {
+        for i in 0..intl_arr_len(vm, pat) {
+            let tok = intl_arr_at(vm, pat, i)
+            if intl_arr_at(vm, tok, 0) == SLOT_FALSE {
+                let k = intl_df_kind_of(intl_slot_str(vm, intl_arr_at(vm, tok, 1)))
+                if !k.is_empty() && intl_find_byte(smaller, k.byte(0)) >= 0 { has_diff = true; break }
+            }
+        }
+    }
+    if !has_diff {
+        let same = (intl_df_write(mut vm, at, pat, from, from, true) ?? return .None).parts
+        return .Some(intl_clone_parts(mut vm, same, "shared", ""))
+    }
+    let rpat = intl_df_range_pattern(mut vm, at, differs) ?? return .None
+    let tokens = intl_df_tokenize(mut vm, rpat)
+    let tn = intl_arr_len(vm, tokens)
+    let second_kinds: Vec<str> = []
+    for i in 0..tn {
+        let tok = intl_arr_at(vm, tokens, i)
+        if intl_arr_at(vm, tok, 0) == SLOT_FALSE && intl_arr_at(vm, tok, 2) == SLOT_TRUE {
+            second_kinds.push(intl_df_kind_of(intl_slot_str(vm, intl_arr_at(vm, tok, 1))))
+        }
+    }
+    let sources: Vec<str> = []
+    for i in 0..tn {
+        let tok = intl_arr_at(vm, tokens, i)
+        if intl_arr_at(vm, tok, 0) == SLOT_TRUE {
+            sources.push("")
+        } else if intl_arr_at(vm, tok, 2) == SLOT_TRUE {
+            sources.push("endRange")
+        } else {
+            let k = intl_df_kind_of(intl_slot_str(vm, intl_arr_at(vm, tok, 1)))
+            let in_sec = false
+            for sk in second_kinds { if sk == k { in_sec = true; break } }
+            sources.push(if in_sec { "startRange" } else { "shared" })
+        }
+    }
+    let raw_parts = (intl_df_write(mut vm, at, tokens, from, to, true) ?? return .None).parts
+    let out: Vec<Slot> = []
+    for i in 0..raw_parts.len() {
+        let src = sources[i].clone()
+        if src.is_empty() {
+            let before = ""
+            let bi = i
+            while bi > 0 { bi -= 1; if !sources[bi].is_empty() { before = sources[bi].clone(); break } }
+            let after = ""
+            let ai = i + 1
+            while ai < sources.len() { if !sources[ai].is_empty() { after = sources[ai].clone(); break }; ai += 1 }
+            src = if !before.is_empty() && before == after { before } else { "shared" }
+        }
+        let id = js_object(mut vm)
+        if js_own(mut vm, raw_parts[i], "type") is .Some(tv) { lib_put(mut vm, id, "type", tv) }
+        if js_own(mut vm, raw_parts[i], "value") is .Some(vv) { lib_put(mut vm, id, "value", vv) }
+        lib_put(mut vm, id, "source", js_text(mut vm, src))
+        out.push(val_obj(id))
+    }
+    .Some(out)
+}
+
+priv fn intl_df_range_pattern(mut vm: Vm, at: u64, differs: str) -> Option<str> needs { Js } {
+    let name = intl_slot_str(vm, js_field(vm, at, DF_NAME))
+    let data = js_field(vm, at, DF_DATA)
+    let shape = js_field(vm, at, DF_SHAPE)
+    let s_date = intl_slot_str(vm, intl_arr_at(vm, shape, 0))
+    let s_time = intl_slot_str(vm, intl_arr_at(vm, shape, 1))
+    let s_join = intl_slot_str(vm, intl_arr_at(vm, shape, 2))
+    let s_hours = intl_slot_str(vm, intl_arr_at(vm, shape, 3))
+    let date_key = intl_slot_str(vm, intl_arr_at(vm, shape, 4))
+    let time_key = intl_slot_str(vm, intl_arr_at(vm, shape, 5))
+    let between = intl_prop_str(mut vm, data, "between", "–")
+    let cycle = intl_slot_str(vm, js_field(vm, at, DF_CYCLE))
+    let half = cycle == "h12" || cycle == "h11"
+    let dstyle = intl_slot_str(vm, js_field(vm, at, DF_DATE_STYLE))
+    let tstyle = intl_slot_str(vm, js_field(vm, at, DF_TIME_STYLE))
+    let zdisp = intl_slot_str(vm, js_field(vm, at, DF_ZONE_DISP))
+    let asked = js_field(vm, at, DF_ASKED)
+    if differs == "y" || differs == "M" || differs == "d" {
+        if s_time.is_empty() && !date_key.is_empty() {
+            let row = intl_kept(mut vm, name, "range/${date_key}") ?? return .None
+            let idx = intl_find_byte("dMy", differs.byte(0))
+            if val_is_obj(row) && idx >= 0 {
+                let p = intl_slot_str(vm, intl_arr_at(vm, row, idx.to_u64()))
+                if p.contains("'}") { return .Some(p) }
+            }
+        }
+        let wshape = shape
+        if dstyle.is_empty() && !s_time.is_empty() && (!tstyle.is_empty() || !intl_slot_str(vm, intl_arr_at(vm, asked, 6)).is_empty()) {
+            let want_yr = differs == "y" || s_date.is_empty()
+            let want_mo = want_yr || differs == "M"
+            let w_asked: Vec<Slot> = []
+            for i in 0..11 { w_asked.push(intl_arr_at(vm, asked, i)) }
+            if intl_slot_str(vm, w_asked[2]).is_empty() && want_yr { w_asked[2] = js_text(mut vm, "numeric") }
+            if intl_slot_str(vm, w_asked[3]).is_empty() && want_mo { w_asked[3] = js_text(mut vm, "numeric") }
+            if intl_slot_str(vm, w_asked[4]).is_empty() { w_asked[4] = js_text(mut vm, "numeric") }
+            if !intl_slot_str(vm, w_asked[6]).is_empty() { w_asked[6] = js_text(mut vm, "numeric") }
+            wshape = intl_df_from_fields(mut vm, name, data, js_array(mut vm, w_asked), half) ?? return .None
+        }
+        let wd = intl_slot_str(vm, intl_arr_at(vm, wshape, 0))
+        let wt = if tstyle.is_empty() { intl_slot_str(vm, intl_arr_at(vm, wshape, 1)) } else { s_time }
+        let wj = intl_slot_str(vm, intl_arr_at(vm, wshape, 2))
+        let wh = intl_df_whole(wd, wt, wj)
+        return .Some("${wh}${between}${intl_df_ending(wh)}")
+    }
+    let own = ""
+    if !time_key.is_empty() {
+        let idx = intl_find_byte("mha", differs.byte(0))
+        if idx >= 0 {
+            let row = intl_kept(mut vm, name, "range/${time_key}") ?? return .None
+            if val_is_obj(row) {
+                let p = intl_slot_str(vm, intl_arr_at(vm, row, idx.to_u64()))
+                if p.contains("'}") { own = p }
+            }
+        }
+    }
+    let zone = if zdisp.ends_with("Offset") { "" } else { zdisp }
+    let hshape = shape
+    if dstyle.is_empty() && tstyle.is_empty() {
+        let h_asked: Vec<Slot> = []
+        for i in 0..11 { h_asked.push(intl_arr_at(vm, asked, i)) }
+        if !intl_slot_str(vm, h_asked[4]).is_empty() { h_asked[4] = js_text(mut vm, "numeric") }
+        if !intl_slot_str(vm, h_asked[6]).is_empty() { h_asked[6] = js_text(mut vm, "numeric") }
+        h_asked[10] = js_text(mut vm, zone)
+        hshape = intl_df_from_fields(mut vm, name, data, js_array(mut vm, h_asked), half) ?? return .None
+    }
+    let h_time = intl_slot_str(vm, intl_arr_at(vm, hshape, 1))
+    let tpat = if h_time.is_empty() { s_time } else { h_time }
+    let both = if own.is_empty() { "${tpat}${between}${intl_df_ending(tpat)}" }
+        else if zone.is_empty() { own.clone() }
+        else { intl_replace_first(intl_prop_str(mut vm, data, "zone", "{0} {z}"), "{0}", own) }
+    let span = intl_df_replace_z_with_zz(both)
+    if s_date.is_empty() { return .Some(span) }
+    let htpl = if own.is_empty() { intl_slot_str(vm, intl_arr_at(vm, hshape, 3)) } else { s_hours }
+    .Some(intl_replace_first(htpl, "{0}", span))
+}
+
+priv fn intl_df_described(field: str) -> Option<(str, str)> {
+    if field == "a" || field == "z" || field == "f" || field == "zz" || field.is_empty() { return .None }
+    let c0 = field.byte(0)
+    if (c0 == 'M' || c0 == 'N' || c0 == 'W' || c0 == 'V' || c0 == 'G' || c0 == 'B') && field.len() == 2 {
+        let w = match field.byte(1) { 'l' => "long", 's' => "short", 'n' => "narrow", _ => "" }
+        if !w.is_empty() {
+            let k = match c0 { 'M' => "month", 'N' => "month", 'W' => "weekday", 'V' => "weekday", 'G' => "era", 'B' => "dayPeriod", _ => "" }
+            return .Some((k, w))
+        }
+    }
+    .Some((intl_df_type(field), if field.len() == 2 { "2-digit" } else { "numeric" }))
+}
+
+priv fn intl_date_dispatch(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if op == INTL_NEW_DATE {
+        let nt = if is_new { ops_take_new_target(mut vm) } else { SLOT_UNDEF }
+        let made = intl_date_make(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1), 3, false) ?? return SLOT_UNDEF
+        return if is_new { ops_over_target(mut vm, nt, made) } else { made }
+    }
+    if op == INTL_DATE_FORMAT_CALL {
+        let df = bi_core_arg(args, 0)
+        let at = js_record(vm, df, CLASS_INTL_DATE_TIME_FORMAT) ?? return SLOT_UNDEF
+        let t = intl_df_parse_time(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF
+        return intl_date_format_time(mut vm, at, t)
+    }
+    let at = intl_this(mut vm, this_val, CLASS_INTL_DATE_TIME_FORMAT) ?? return SLOT_UNDEF
+    if op == INTL_DATE_FORMAT_GET {
+        let existing = js_field(vm, at, DF_FORMAT_FN)
+        if js_is_function(vm, existing) { return existing }
+        let f = js_closure(mut vm, "", intl_data(INTL_DATE_FORMAT_CALL, 0), [this_val], 1u8)
+        js_set_field(mut vm, at, DF_FORMAT_FN, f)
+        return f
+    }
+    if detail == 0 {
+        let t = intl_df_parse_time(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
+        let zname = intl_slot_str(vm, js_field(vm, at, DF_ZONE_NAME))
+        let zfixed = js_field(vm, at, DF_ZONE_FIXED)
+        let f = intl_date_fields_of(t, intl_zone_offset(mut vm, zname, zfixed, t) ?? return SLOT_UNDEF)
+        let sink = intl_df_write(mut vm, at, js_field(vm, at, DF_PATTERN), f, f, true) ?? return SLOT_UNDEF
+        return js_array(mut vm, sink.parts)
+    }
+    if detail == 1 {
+        let parts = intl_df_range(mut vm, at, bi_core_arg(args, 0), bi_core_arg(args, 1)) ?? return SLOT_UNDEF
+        return intl_joined(mut vm, parts)
+    }
+    if detail == 2 {
+        let parts = intl_df_range(mut vm, at, bi_core_arg(args, 0), bi_core_arg(args, 1)) ?? return SLOT_UNDEF
+        return js_array(mut vm, parts)
+    }
+    intl_df_resolved(mut vm, at) ?? SLOT_UNDEF
+}
+
+priv fn intl_df_resolved(mut vm: Vm, at: u64) -> Option<Slot> needs { Js } {
+    let out = js_object(mut vm)
+    let name = intl_slot_str(vm, js_field(vm, at, DF_NAME))
+    let cycle = intl_slot_str(vm, js_field(vm, at, DF_CYCLE))
+    let dstyle = intl_slot_str(vm, js_field(vm, at, DF_DATE_STYLE))
+    let tstyle = intl_slot_str(vm, js_field(vm, at, DF_TIME_STYLE))
+    let zdisp = intl_slot_str(vm, js_field(vm, at, DF_ZONE_DISP))
+    let frac = js_field(vm, at, DF_FRACTION)
+    let asked = js_field(vm, at, DF_ASKED)
+    lib_put(mut vm, out, "locale", js_field(vm, at, DF_LOCALE))
+    lib_put(mut vm, out, "calendar", js_field(vm, at, DF_CALENDAR))
+    lib_put(mut vm, out, "numberingSystem", js_field(vm, at, DF_NUMBERING))
+    lib_put(mut vm, out, "timeZone", js_field(vm, at, DF_ZONE_NAME))
+    if !cycle.is_empty() {
+        lib_put(mut vm, out, "hourCycle", js_text(mut vm, cycle))
+        lib_put(mut vm, out, "hour12", val_bool(cycle == "h12" || cycle == "h11"))
+    }
+    if dstyle.is_empty() && tstyle.is_empty() {
+        let pat = js_field(vm, at, DF_PATTERN)
+        let fkeys: Vec<str> = []
+        let fvals: Vec<str> = []
+        for i in 0..intl_arr_len(vm, pat) {
+            let tok = intl_arr_at(vm, pat, i)
+            if intl_arr_at(vm, tok, 0) == SLOT_FALSE {
+                if intl_df_described(intl_slot_str(vm, intl_arr_at(vm, tok, 1))) is .Some((k, v)) {
+                    let found = false
+                    for j in 0..fkeys.len() { if fkeys[j] == k { fvals[j] = v.clone(); found = true; break } }
+                    if !found { fkeys.push(k); fvals.push(v) }
+                }
+            }
+        }
+        let order: [str; 9] = ["weekday", "era", "year", "month", "day", "dayPeriod", "hour", "minute", "second"]
+        for k in order {
+            let idx: i64 = -1
+            for j in 0..fkeys.len() { if fkeys[j] == k { idx = j.to_i64(); break } }
+            if idx < 0 { continue }
+            if k == "era" && intl_slot_str(vm, intl_arr_at(vm, asked, 1)).is_empty() { continue }
+            let val = fvals[idx.to_u64()].clone()
+            let ask_i: i64 = if k == "month" { 3 } else if k == "weekday" { 0 } else if k == "era" { 1 } else { -1 }
+            if ask_i >= 0 {
+                let ask_v = intl_slot_str(vm, intl_arr_at(vm, asked, ask_i.to_u64()))
+                let ak = intl_df_width_key(ask_v)
+                let fk = intl_df_width_key(val)
+                if ak != "-" && fk != "-" && ak != fk {
+                    let pref = if k == "month" { "M" } else if k == "weekday" { "W" } else { "G" }
+                    let n1 = intl_kept(mut vm, name, "name/${pref}${ak}") ?? return .None
+                    let n2 = intl_kept(mut vm, name, "name/${pref}${fk}") ?? return .None
+                    if intl_js_to_str_vec(vm, n1) == intl_js_to_str_vec(vm, n2) { val = ask_v }
+                }
+            }
+            lib_put(mut vm, out, k, js_text(mut vm, val))
+        }
+        if !val_is_undef(frac) { lib_put(mut vm, out, "fractionalSecondDigits", frac) }
+        if !zdisp.is_empty() { lib_put(mut vm, out, "timeZoneName", js_text(mut vm, zdisp)) }
+    }
+    if !dstyle.is_empty() { lib_put(mut vm, out, "dateStyle", js_text(mut vm, dstyle)) }
+    if !tstyle.is_empty() { lib_put(mut vm, out, "timeStyle", js_text(mut vm, tstyle)) }
+    .Some(val_obj(out))
+}
