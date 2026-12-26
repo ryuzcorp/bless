@@ -17,10 +17,19 @@ interface Native {
   normalizeEncoding: (name: unknown) => string | undefined;
   validateString: Check; validateNumber: Check; validateInteger: Check; validateInt32: Check; validateUint32: Check; validateBoolean: Check; validateFunction: Check;
   validateObject: Check; validateArray: Check; validateOneOf: Check; validateBuffer: Check; validateAbortSignal: Check;
+  notImplemented: (name: string) => NodeError;
+  abortError: (reason: unknown) => Error;
+  invalidArgType: (name: string, expected: string, actual: unknown) => NodeError;
+  missingArgs: (...names: string[]) => NodeError;
+  invalidArgValue: (name: string, value: unknown, reason?: string) => NodeError;
+  outOfRange: (name: string, range: string, value: unknown) => NodeError;
+  unknownEncoding: (encoding: unknown) => NodeError;
+  validateObjectAny: (value: unknown, name: string) => void;
 }
 export const {
   errorClass, fail, coded, determineSpecificType, AbortError, ErrnoException, convertToValidSignal, isInt32, isUint32, normalizeEncoding, validateString, validateNumber,
   validateInteger, validateInt32, validateUint32, validateBoolean, validateFunction, validateObject, validateArray, validateOneOf, validateBuffer, validateAbortSignal,
+  notImplemented, abortError, invalidArgType, missingArgs, invalidArgValue, outOfRange, unknownEncoding, validateObjectAny,
 }: Native = __ps_lib("errors") as Native;
 
 /// Every error that something here throws, by its code: a function that makes one, of the class that the code has.

@@ -1,0 +1,520 @@
+/// Adapters between Node streams (`Readable`/`Writable`/`Duplex`) and Web Streams (`ReadableStream`/`WritableStream`).
+namespace ps
+
+priv const NSW_WEB_READABLE: i64 = 0
+priv const NSW_WEB_WRITABLE: i64 = 1
+priv const NSW_WEB_DUPLEX: i64 = 2
+priv const NSW_READABLE_TO_WEB: i64 = 3
+priv const NSW_WRITABLE_TO_WEB: i64 = 4
+priv const NSW_DUPLEX_TO_WEB: i64 = 5
+priv const NSW_CLOSED_OK: i64 = 7
+priv const NSW_CLOSED_ERR: i64 = 8
+priv const NSW_READ_SRC: i64 = 9
+priv const NSW_READ_PUSH: i64 = 10
+priv const NSW_READ_END: i64 = 11
+priv const NSW_WRITE_GO: i64 = 12
+priv const NSW_WRITE_DO: i64 = 13
+priv const NSW_WRITEV_GO: i64 = 14
+priv const NSW_WRITEV_DO: i64 = 15
+priv const NSW_WRITE_FINAL: i64 = 16
+priv const NSW_WRITE_END: i64 = 17
+priv const NSW_SETTLE_OK: i64 = 18
+priv const NSW_SETTLE_ERR: i64 = 19
+priv const NSW_DESTROY_ONE: i64 = 20
+priv const NSW_DESTROY_BOTH: i64 = 21
+priv const NSW_ON_END_CB: i64 = 22
+priv const NSW_R2W_DATA: i64 = 23
+priv const NSW_R2W_FINISH: i64 = 24
+priv const NSW_R2W_START: i64 = 25
+priv const NSW_R2W_PULL: i64 = 26
+priv const NSW_R2W_CANCEL: i64 = 27
+priv const NSW_W2W_FINISH: i64 = 28
+priv const NSW_W2W_DRAIN: i64 = 29
+priv const NSW_W2W_START: i64 = 30
+priv const NSW_W2W_WRITE: i64 = 31
+priv const NSW_W2W_CLEAR_ROOM: i64 = 32
+priv const NSW_W2W_ABORT: i64 = 33
+priv const NSW_W2W_CLOSE: i64 = 34
+priv const NSW_DESTROY_ERR: i64 = 35
+priv const NSW_NOOP_DUPLEX: i64 = 36
+
+priv fn nsw_data(op: i64, detail: i64) -> i64 { lib_data(LIB_NODE_STREAM_WEB, op, detail) }
+
+priv fn nsw_validate_object(mut vm: Vm, val: Slot, name: str) -> bool needs { Js } {
+    let _ = error_check(mut vm, "validateObject", [val, js_text(mut vm, name), val_int(6)])
+    !vm.has_exception && !vm.has_fatal
+}
+
+priv fn nsw_promise_resolve(mut vm: Vm) -> Slot needs { Js } {
+    js_resolved(mut vm, SLOT_UNDEF)
+}
+
+priv fn nsw_promise_all(mut vm: Vm, items: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let p_ctor = vm_global_prop(mut vm, js_key(mut vm, "Promise")) ?? return .None
+    js_call_method(mut vm, p_ctor, "all", [js_array(mut vm, items)])
+}
+
+priv fn nsw_new_empty_rs(mut vm: Vm) -> Option<Slot> needs { Js } {
+    let ctor = vm_global_prop(mut vm, js_key(mut vm, "ReadableStream")) ?? return .None
+    let rs = js_construct(mut vm, ctor, [])?
+    let _ = js_call_method(mut vm, rs, "cancel", [])
+    .Some(rs)
+}
+
+priv fn nsw_new_empty_ws(mut vm: Vm) -> Option<Slot> needs { Js } {
+    let ctor = vm_global_prop(mut vm, js_key(mut vm, "WritableStream")) ?? return .None
+    let ws = js_construct(mut vm, ctor, [])?
+    let _ = js_call_method(mut vm, ws, "close", [])
+    .Some(ws)
+}
+
+priv fn nsw_strategy(mut vm: Vm, object_mode: bool, hwm: Slot) -> Option<Slot> needs { Js } {
+    let opts = js_object(mut vm)
+    lib_put(mut vm, opts, "highWaterMark", hwm)
+    if object_mode {
+        let ctor = vm_global_prop(mut vm, js_key(mut vm, "CountQueuingStrategy")) ?? return .None
+        return js_construct(mut vm, ctor, [val_obj(opts)])
+    }
+    .Some(val_obj(opts))
+}
+
+priv fn nsw_cause_abort(mut vm: Vm, err: Slot) -> Slot needs { Js } {
+    let code = if val_is_obj(err) { js_get(mut vm, err, "code") ?? SLOT_UNDEF } else { SLOT_UNDEF }
+    if val_is_str(code) && lib_text(vm, code) == "ERR_STREAM_PREMATURE_CLOSE" {
+        ns_new_abort_error(mut vm, err)
+    } else {
+        err
+    }
+}
+
+priv fn nsw_settle(mut vm: Vm, work: Slot, cb: Slot) -> bool needs { Js } {
+    let ok = js_closure(mut vm, "", nsw_data(NSW_SETTLE_OK, 0), [cb], 0u8)
+    let bad = js_closure(mut vm, "", nsw_data(NSW_SETTLE_ERR, 0), [cb], 1u8)
+    let _ = js_then(mut vm, work, ok, bad)
+    !vm.has_exception && !vm.has_fatal
+}
+
+priv fn nsw_on_end(mut vm: Vm, work: Slot, err: Slot, cb: Slot) needs { Js } {
+    let done = js_closure(mut vm, "", nsw_data(NSW_ON_END_CB, 0), [cb, err], 0u8)
+    let _ = js_then(mut vm, work, done, done)
+}
+
+priv fn nsw_reading(mut vm: Vm, from: Slot, holder: Slot) -> Option<(Slot, Slot)> needs { Js } {
+    let reader = js_call_method(mut vm, from, "getReader", [])?
+    let st = js_object(mut vm)
+    lib_put(mut vm, st, "closed", SLOT_FALSE)
+    let closed_p = js_get(mut vm, reader, "closed")?
+    let on_ok = js_closure(mut vm, "", nsw_data(NSW_CLOSED_OK, 0), [val_obj(st)], 0u8)
+    let on_err = js_closure(mut vm, "", nsw_data(NSW_CLOSED_ERR, 0), [val_obj(st), holder], 1u8)
+    let _ = js_then(mut vm, closed_p, on_ok, on_err)
+    let read_fn = js_closure(mut vm, "read", nsw_data(NSW_READ_SRC, 0), [reader, holder], 0u8)
+    let end_fn = js_closure(mut vm, "end", nsw_data(NSW_READ_END, 0), [val_obj(st), reader], 1u8)
+    .Some((read_fn, end_fn))
+}
+
+priv fn nsw_writing(mut vm: Vm, to: Slot, holder: Slot) -> Option<(Slot, Slot, Slot, Slot)> needs { Js } {
+    let writer = js_call_method(mut vm, to, "getWriter", [])?
+    let st = js_object(mut vm)
+    lib_put(mut vm, st, "closed", SLOT_FALSE)
+    let closed_p = js_get(mut vm, writer, "closed")?
+    let on_ok = js_closure(mut vm, "", nsw_data(NSW_CLOSED_OK, 0), [val_obj(st)], 0u8)
+    let on_err = js_closure(mut vm, "", nsw_data(NSW_CLOSED_ERR, 0), [val_obj(st), holder], 1u8)
+    let _ = js_then(mut vm, closed_p, on_ok, on_err)
+    let w_fn = js_closure(mut vm, "write", nsw_data(NSW_WRITE_GO, 0), [writer], 3u8)
+    let wv_fn = js_closure(mut vm, "writev", nsw_data(NSW_WRITEV_GO, 0), [writer], 2u8)
+    let f_fn = js_closure(mut vm, "final", nsw_data(NSW_WRITE_FINAL, 0), [val_obj(st), writer], 1u8)
+    let e_fn = js_closure(mut vm, "end", nsw_data(NSW_WRITE_END, 0), [val_obj(st), writer], 1u8)
+    .Some((w_fn, wv_fn, f_fn, e_fn))
+}
+
+priv fn nsw_web_readable(mut vm: Vm, from: Slot, opts_in: Slot) -> Slot needs { Js } {
+    if !ns_is_readable_web(mut vm, from) {
+        return ns_throw_invalid_arg_type(mut vm, "readableStream", "an instance of ReadableStream", from)
+    }
+    let opts = if val_is_undef(opts_in) { val_obj(js_object(mut vm)) } else { opts_in }
+    if !nsw_validate_object(mut vm, opts, "options") { return SLOT_UNDEF }
+    let hwm = js_get(mut vm, opts, "highWaterMark") ?? return SLOT_UNDEF
+    let enc = js_get(mut vm, opts, "encoding") ?? return SLOT_UNDEF
+    let om_raw = js_get(mut vm, opts, "objectMode") ?? return SLOT_UNDEF
+    let om = if val_is_undef(om_raw) { SLOT_FALSE } else { om_raw }
+    let sig = js_get(mut vm, opts, "signal") ?? return SLOT_UNDEF
+    let holder = val_obj(js_object(mut vm))
+    let (read_fn, end_fn) = nsw_reading(mut vm, from, holder) ?? return SLOT_UNDEF
+    let destroy_fn = js_closure(mut vm, "destroy", nsw_data(NSW_DESTROY_ONE, 0), [end_fn], 2u8)
+    let cfg = js_object(mut vm)
+    for (k, v) in [("objectMode", om), ("highWaterMark", hwm), ("encoding", enc), ("signal", sig), ("read", read_fn), ("destroy", destroy_fn)] {
+        lib_put(mut vm, cfg, k, v)
+    }
+    let ctor = js_kept(mut vm, "ns:readableCtor")
+    let stream = js_construct(mut vm, ctor, [val_obj(cfg)]) ?? return SLOT_UNDEF
+    let _ = js_set(mut vm, holder, "stream", stream)
+    stream
+}
+
+priv fn nsw_web_writable(mut vm: Vm, to: Slot, opts_in: Slot) -> Slot needs { Js } {
+    if !ns_is_writable_web(mut vm, to) {
+        return ns_throw_invalid_arg_type(mut vm, "writableStream", "an instance of WritableStream", to)
+    }
+    let opts = if val_is_undef(opts_in) { val_obj(js_object(mut vm)) } else { opts_in }
+    if !nsw_validate_object(mut vm, opts, "options") { return SLOT_UNDEF }
+    let hwm = js_get(mut vm, opts, "highWaterMark") ?? return SLOT_UNDEF
+    let ds_raw = js_get(mut vm, opts, "decodeStrings") ?? return SLOT_UNDEF
+    let ds = if val_is_undef(ds_raw) { SLOT_TRUE } else { ds_raw }
+    let om_raw = js_get(mut vm, opts, "objectMode") ?? return SLOT_UNDEF
+    let om = if val_is_undef(om_raw) { SLOT_FALSE } else { om_raw }
+    let sig = js_get(mut vm, opts, "signal") ?? return SLOT_UNDEF
+    let holder = val_obj(js_object(mut vm))
+    let (w_fn, wv_fn, f_fn, e_fn) = nsw_writing(mut vm, to, holder) ?? return SLOT_UNDEF
+    let destroy_fn = js_closure(mut vm, "destroy", nsw_data(NSW_DESTROY_ONE, 0), [e_fn], 2u8)
+    let cfg = js_object(mut vm)
+    for (k, v) in [("highWaterMark", hwm), ("objectMode", om), ("decodeStrings", ds), ("signal", sig), ("write", w_fn), ("writev", wv_fn), ("final", f_fn), ("destroy", destroy_fn)] {
+        lib_put(mut vm, cfg, k, v)
+    }
+    let ctor = js_kept(mut vm, "ns:writableCtor")
+    let stream = js_construct(mut vm, ctor, [val_obj(cfg)]) ?? return SLOT_UNDEF
+    let _ = js_set(mut vm, holder, "stream", stream)
+    stream
+}
+
+priv fn nsw_web_duplex(mut vm: Vm, pair: Slot, opts_in: Slot) -> Slot needs { Js } {
+    let opts = if val_is_undef(opts_in) { val_obj(js_object(mut vm)) } else { opts_in }
+    if !nsw_validate_object(mut vm, pair, "pair") || !nsw_validate_object(mut vm, opts, "options") { return SLOT_UNDEF }
+    let pr = js_get(mut vm, pair, "readable") ?? return SLOT_UNDEF
+    let pw = js_get(mut vm, pair, "writable") ?? return SLOT_UNDEF
+    if !ns_is_readable_web(mut vm, pr) {
+        return ns_throw_invalid_arg_type(mut vm, "pair.readable", "an instance of ReadableStream", pr)
+    }
+    if !ns_is_writable_web(mut vm, pw) {
+        return ns_throw_invalid_arg_type(mut vm, "pair.writable", "an instance of WritableStream", pw)
+    }
+    let aho_raw = js_get(mut vm, opts, "allowHalfOpen") ?? return SLOT_UNDEF
+    let aho = if val_is_undef(aho_raw) { SLOT_FALSE } else { aho_raw }
+    let om_raw = js_get(mut vm, opts, "objectMode") ?? return SLOT_UNDEF
+    let om = if val_is_undef(om_raw) { SLOT_FALSE } else { om_raw }
+    let enc = js_get(mut vm, opts, "encoding") ?? return SLOT_UNDEF
+    let ds_raw = js_get(mut vm, opts, "decodeStrings") ?? return SLOT_UNDEF
+    let ds = if val_is_undef(ds_raw) { SLOT_TRUE } else { ds_raw }
+    let hwm = js_get(mut vm, opts, "highWaterMark") ?? return SLOT_UNDEF
+    let sig = js_get(mut vm, opts, "signal") ?? return SLOT_UNDEF
+    let holder = val_obj(js_object(mut vm))
+    let (read_fn, end_r) = nsw_reading(mut vm, pr, holder) ?? return SLOT_UNDEF
+    let (w_fn, wv_fn, f_fn, end_w) = nsw_writing(mut vm, pw, holder) ?? return SLOT_UNDEF
+    let destroy_fn = js_closure(mut vm, "destroy", nsw_data(NSW_DESTROY_BOTH, 0), [end_r, end_w], 2u8)
+    let cfg = js_object(mut vm)
+    for (k, v) in [
+        ("allowHalfOpen", aho), ("highWaterMark", hwm), ("objectMode", om), ("encoding", enc),
+        ("decodeStrings", ds), ("signal", sig), ("read", read_fn), ("write", w_fn),
+        ("writev", wv_fn), ("final", f_fn), ("destroy", destroy_fn),
+    ] { lib_put(mut vm, cfg, k, v) }
+    let ctor = js_kept(mut vm, "ns:duplexCtor")
+    let stream = js_construct(mut vm, ctor, [val_obj(cfg)]) ?? return SLOT_UNDEF
+    let _ = js_set(mut vm, holder, "stream", stream)
+    stream
+}
+
+priv fn nsw_has_state_obj(mut vm: Vm, stream: Slot, prop: str) -> Option<bool> needs { Js } {
+    if val_is_nullish(stream) { return .Some(false) }
+    let st = js_get(mut vm, stream, prop)?
+    .Some(val_is_obj(st) || val_is_null(st))
+}
+
+priv fn nsw_readable_to_web(mut vm: Vm, stream: Slot, opts_in: Slot) -> Slot needs { Js } {
+    if !(nsw_has_state_obj(mut vm, stream, "_readableState") ?? return SLOT_UNDEF) {
+        return ns_throw_invalid_arg_type(mut vm, "streamReadable", "an instance of stream.Readable", stream)
+    }
+    let opts = if val_is_undef(opts_in) { val_obj(js_object(mut vm)) } else { opts_in }
+    if !nsw_validate_object(mut vm, opts, "options") { return SLOT_UNDEF }
+    if ns_is_destroyed(mut vm, stream) == SLOT_TRUE || ns_is_readable(mut vm, stream) != SLOT_TRUE {
+        return nsw_new_empty_rs(mut vm) ?? SLOT_UNDEF
+    }
+    let om = (js_get(mut vm, stream, "readableObjectMode") ?? return SLOT_UNDEF) == SLOT_TRUE
+    let hwm_raw = js_get(mut vm, stream, "readableHighWaterMark") ?? return SLOT_UNDEF
+    let hwm = if val_is_nullish(hwm_raw) { val_int(0) } else { hwm_raw }
+    let strat_raw = js_get(mut vm, opts, "strategy") ?? return SLOT_UNDEF
+    let strategy = if val_is_nullish(strat_raw) { nsw_strategy(mut vm, om, hwm) ?? return SLOT_UNDEF } else { strat_raw }
+    let holder = val_obj(js_object(mut vm))
+    lib_put(mut vm, val_as_id(holder), "controller", SLOT_NULL)
+    let on_data = js_closure(mut vm, "", nsw_data(NSW_R2W_DATA, 0), [holder, stream, val_bool(om)], 1u8)
+    let _ = js_call_method(mut vm, stream, "pause", []) ?? return SLOT_UNDEF
+    let on_fin = js_closure(mut vm, "", nsw_data(NSW_R2W_FINISH, 0), [holder, stream], 1u8)
+    let cleanup = nf_finished(mut vm, stream, SLOT_UNDEF, on_fin)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    lib_put(mut vm, val_as_id(holder), "cleanup", cleanup)
+    let _ = js_call_method(mut vm, stream, "on", [js_text(mut vm, "data"), on_data]) ?? return SLOT_UNDEF
+    let src = js_object(mut vm)
+    lib_put(mut vm, src, "start", js_closure(mut vm, "start", nsw_data(NSW_R2W_START, 0), [holder], 1u8))
+    lib_put(mut vm, src, "pull", js_closure(mut vm, "pull", nsw_data(NSW_R2W_PULL, 0), [stream], 0u8))
+    lib_put(mut vm, src, "cancel", js_closure(mut vm, "cancel", nsw_data(NSW_R2W_CANCEL, 0), [stream], 1u8))
+    let ctor = vm_global_prop(mut vm, js_key(mut vm, "ReadableStream")) ?? return SLOT_UNDEF
+    js_construct(mut vm, ctor, [val_obj(src), strategy]) ?? SLOT_UNDEF
+}
+
+priv fn nsw_writable_to_web(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+    if !(nsw_has_state_obj(mut vm, stream, "_writableState") ?? return SLOT_UNDEF) {
+        return ns_throw_invalid_arg_type(mut vm, "streamWritable", "an instance of stream.Writable", stream)
+    }
+    if ns_is_destroyed(mut vm, stream) == SLOT_TRUE || ns_is_writable(mut vm, stream) != SLOT_TRUE {
+        return nsw_new_empty_ws(mut vm) ?? SLOT_UNDEF
+    }
+    let hwm_raw = js_get(mut vm, stream, "writableHighWaterMark") ?? return SLOT_UNDEF
+    let hwm = if val_is_nullish(hwm_raw) { val_int(0) } else { hwm_raw }
+    let om = ops_truthy(vm, js_get(mut vm, stream, "writableObjectMode") ?? return SLOT_UNDEF)
+    let strategy = nsw_strategy(mut vm, om, hwm) ?? return SLOT_UNDEF
+    let holder = val_obj(js_object(mut vm))
+    let hid = val_as_id(holder)
+    lib_put(mut vm, hid, "controller", SLOT_NULL)
+    lib_put(mut vm, hid, "room", SLOT_NULL)
+    lib_put(mut vm, hid, "ended", SLOT_NULL)
+    let on_fin = js_closure(mut vm, "", nsw_data(NSW_W2W_FINISH, 0), [holder, stream], 1u8)
+    let cleanup = nf_finished(mut vm, stream, SLOT_UNDEF, on_fin)
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    lib_put(mut vm, hid, "cleanup", cleanup)
+    let on_drain = js_closure(mut vm, "", nsw_data(NSW_W2W_DRAIN, 0), [holder], 0u8)
+    let _ = js_call_method(mut vm, stream, "on", [js_text(mut vm, "drain"), on_drain]) ?? return SLOT_UNDEF
+    let sink = js_object(mut vm)
+    lib_put(mut vm, sink, "start", js_closure(mut vm, "start", nsw_data(NSW_W2W_START, 0), [holder], 1u8))
+    lib_put(mut vm, sink, "write", js_closure(mut vm, "write", nsw_data(NSW_W2W_WRITE, 0), [holder, stream], 1u8))
+    lib_put(mut vm, sink, "abort", js_closure(mut vm, "abort", nsw_data(NSW_W2W_ABORT, 0), [stream], 1u8))
+    lib_put(mut vm, sink, "close", js_closure(mut vm, "close", nsw_data(NSW_W2W_CLOSE, 0), [holder, stream], 0u8))
+    let ctor = vm_global_prop(mut vm, js_key(mut vm, "WritableStream")) ?? return SLOT_UNDEF
+    js_construct(mut vm, ctor, [val_obj(sink), strategy]) ?? SLOT_UNDEF
+}
+
+priv fn nsw_duplex_to_web(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+    let has_w = nsw_has_state_obj(mut vm, stream, "_writableState") ?? return SLOT_UNDEF
+    let has_r = nsw_has_state_obj(mut vm, stream, "_readableState") ?? return SLOT_UNDEF
+    if !has_w || !has_r {
+        return ns_throw_invalid_arg_type(mut vm, "duplex", "an instance of stream.Duplex", stream)
+    }
+    let out = js_object(mut vm)
+    if ns_is_destroyed(mut vm, stream) == SLOT_TRUE {
+        lib_put(mut vm, out, "readable", nsw_new_empty_rs(mut vm) ?? return SLOT_UNDEF)
+        lib_put(mut vm, out, "writable", nsw_new_empty_ws(mut vm) ?? return SLOT_UNDEF)
+        return val_obj(out)
+    }
+    let writable = if ns_is_writable(mut vm, stream) == SLOT_TRUE {
+        nsw_writable_to_web(mut vm, stream)
+    } else {
+        nsw_new_empty_ws(mut vm) ?? return SLOT_UNDEF
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    let readable = if ns_is_readable(mut vm, stream) == SLOT_TRUE {
+        nsw_readable_to_web(mut vm, stream, SLOT_UNDEF)
+    } else {
+        nsw_new_empty_rs(mut vm) ?? return SLOT_UNDEF
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    lib_put(mut vm, out, "writable", writable)
+    lib_put(mut vm, out, "readable", readable)
+    val_obj(out)
+}
+
+priv fn nsw_with_resolvers(mut vm: Vm) -> Option<(Slot, Slot, Slot, Slot)> needs { Js } {
+    let p_ctor = vm_global_prop(mut vm, js_key(mut vm, "Promise")) ?? return .None
+    let obj = js_call_method(mut vm, p_ctor, "withResolvers", [])?
+    let p = js_get(mut vm, obj, "promise")?
+    let res = js_get(mut vm, obj, "resolve")?
+    let rej = js_get(mut vm, obj, "reject")?
+    .Some((obj, p, res, rej))
+}
+
+priv fn lib_node_stream_web_open(mut vm: Vm) -> Slot {
+    let out = js_object(mut vm)
+    for (name, op, len) in [
+        ("webReadable", NSW_WEB_READABLE, 1u8), ("webWritable", NSW_WEB_WRITABLE, 1u8),
+        ("webDuplex", NSW_WEB_DUPLEX, 1u8), ("readableToWeb", NSW_READABLE_TO_WEB, 1u8),
+        ("writableToWeb", NSW_WRITABLE_TO_WEB, 1u8), ("duplexToWeb", NSW_DUPLEX_TO_WEB, 1u8),
+        ("setDuplex", NSW_NOOP_DUPLEX, 1u8),
+    ] { lib_put_function(mut vm, out, name, nsw_data(op, 0), len) }
+    val_obj(out)
+}
+
+priv fn lib_node_stream_web(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    let a0 = bi_core_arg(args, 0)
+    let a1 = bi_core_arg(args, 1)
+    let a2 = bi_core_arg(args, 2)
+    match op {
+        NSW_WEB_READABLE => nsw_web_readable(mut vm, a0, a1)
+        NSW_WEB_WRITABLE => nsw_web_writable(mut vm, a0, a1)
+        NSW_WEB_DUPLEX => nsw_web_duplex(mut vm, a0, a1)
+        NSW_READABLE_TO_WEB => nsw_readable_to_web(mut vm, a0, a1)
+        NSW_WRITABLE_TO_WEB => nsw_writable_to_web(mut vm, a0)
+        NSW_DUPLEX_TO_WEB => nsw_duplex_to_web(mut vm, a0)
+        NSW_CLOSED_OK => { let _ = js_set(mut vm, a0, "closed", SLOT_TRUE); SLOT_UNDEF }
+        NSW_CLOSED_ERR => {
+            let _ = js_set(mut vm, a0, "closed", SLOT_TRUE)
+            let stream = js_get(mut vm, a1, "stream") ?? return SLOT_UNDEF
+            ns_destroyer(mut vm, stream, a2)
+            SLOT_UNDEF
+        }
+        NSW_READ_SRC => {
+            let p = js_call_method(mut vm, a0, "read", []) ?? return SLOT_UNDEF
+            let ok = js_closure(mut vm, "", nsw_data(NSW_READ_PUSH, 0), [a1], 1u8)
+            let bad = js_closure(mut vm, "", nsw_data(NSW_DESTROY_ERR, 0), [a1], 1u8)
+            let _ = js_then(mut vm, p, ok, bad)
+            SLOT_UNDEF
+        }
+        NSW_READ_PUSH => {
+            let stream = js_get(mut vm, a0, "stream") ?? return SLOT_UNDEF
+            let done = ops_truthy(vm, js_get(mut vm, a1, "done") ?? return SLOT_UNDEF)
+            let val = if done { SLOT_NULL } else { js_get(mut vm, a1, "value") ?? return SLOT_UNDEF }
+            let _ = js_call_method(mut vm, stream, "push", [val])
+            SLOT_UNDEF
+        }
+        NSW_DESTROY_ERR => {
+            let stream = js_get(mut vm, a0, "stream") ?? return SLOT_UNDEF
+            ns_destroyer(mut vm, stream, a1)
+            SLOT_UNDEF
+        }
+        NSW_READ_END => {
+            if js_get(mut vm, a0, "closed") == .Some(SLOT_TRUE) { return nsw_promise_resolve(mut vm) }
+            js_call_method(mut vm, a1, "cancel", [a2]) ?? SLOT_UNDEF
+        }
+        NSW_WRITE_GO => {
+            let ready = js_get(mut vm, a0, "ready") ?? return SLOT_UNDEF
+            let go = js_closure(mut vm, "", nsw_data(NSW_WRITE_DO, 0), [a0, a1], 0u8)
+            let work = js_then(mut vm, ready, go, SLOT_UNDEF)
+            let _ = nsw_settle(mut vm, work, bi_core_arg(args, 3))
+            SLOT_UNDEF
+        }
+        NSW_WRITE_DO => js_call_method(mut vm, a0, "write", [a1]) ?? SLOT_UNDEF
+        NSW_WRITEV_GO => {
+            let ready = js_get(mut vm, a0, "ready") ?? return SLOT_UNDEF
+            let go = js_closure(mut vm, "", nsw_data(NSW_WRITEV_DO, 0), [a0, a1], 0u8)
+            let work = js_then(mut vm, ready, go, SLOT_UNDEF)
+            let _ = nsw_settle(mut vm, work, a2)
+            SLOT_UNDEF
+        }
+        NSW_WRITEV_DO => {
+            let items = js_list(mut vm, a1) ?? return SLOT_UNDEF
+            let ps: Vec<Slot> = []
+            for entry in items {
+                let chunk = js_get(mut vm, entry, "chunk") ?? return SLOT_UNDEF
+                ps.push(js_call_method(mut vm, a0, "write", [chunk]) ?? return SLOT_UNDEF)
+            }
+            nsw_promise_all(mut vm, ps) ?? SLOT_UNDEF
+        }
+        NSW_WRITE_FINAL => {
+            let work = if js_get(mut vm, a0, "closed") == .Some(SLOT_TRUE) {
+                nsw_promise_resolve(mut vm)
+            } else {
+                js_call_method(mut vm, a1, "close", []) ?? return SLOT_UNDEF
+            }
+            let _ = nsw_settle(mut vm, work, a2)
+            SLOT_UNDEF
+        }
+        NSW_WRITE_END => {
+            if js_get(mut vm, a0, "closed") == .Some(SLOT_TRUE) { return nsw_promise_resolve(mut vm) }
+            if !val_is_null(a2) { js_call_method(mut vm, a1, "abort", [a2]) ?? SLOT_UNDEF }
+            else { js_call_method(mut vm, a1, "close", []) ?? SLOT_UNDEF }
+        }
+        NSW_SETTLE_OK => { let _ = ns_next_tick(mut vm, a0, []); SLOT_UNDEF }
+        NSW_SETTLE_ERR => { let _ = ns_next_tick(mut vm, a0, [a1]); SLOT_UNDEF }
+        NSW_DESTROY_ONE => {
+            let work = js_call(mut vm, a0, SLOT_UNDEF, [a1]) ?? return SLOT_UNDEF
+            nsw_on_end(mut vm, work, a1, a2)
+            SLOT_UNDEF
+        }
+        NSW_DESTROY_BOTH => {
+            let w1 = js_call(mut vm, a0, SLOT_UNDEF, [a2]) ?? return SLOT_UNDEF
+            let w2 = js_call(mut vm, a1, SLOT_UNDEF, [a2]) ?? return SLOT_UNDEF
+            let all = nsw_promise_all(mut vm, [w1, w2]) ?? return SLOT_UNDEF
+            nsw_on_end(mut vm, all, a2, bi_core_arg(args, 3))
+            SLOT_UNDEF
+        }
+        NSW_ON_END_CB => { let _ = ns_next_tick(mut vm, a0, [a1]); SLOT_UNDEF }
+        NSW_R2W_DATA => {
+            let ctrl = js_get(mut vm, a0, "controller") ?? return SLOT_UNDEF
+            let om = a2 == SLOT_TRUE
+            let chunk = bi_core_arg(args, 3)
+            let buf_ctor = js_kept(mut vm, "ns:Buffer")
+            let is_buf = !om && val_is_obj(chunk) && val_is_obj(buf_ctor) && (ops_instanceof(mut vm, chunk, buf_ctor) ?? false)
+            let out = if is_buf {
+                let u8_ctor = vm_global_prop(mut vm, js_key(mut vm, "Uint8Array")) ?? return SLOT_UNDEF
+                js_construct(mut vm, u8_ctor, [chunk]) ?? return SLOT_UNDEF
+            } else { chunk }
+            let _ = js_call_method(mut vm, ctrl, "enqueue", [out]) ?? return SLOT_UNDEF
+            let desired = js_get(mut vm, ctrl, "desiredSize") ?? return SLOT_UNDEF
+            if val_is_num(desired) && val_as_num(desired) <= 0.0 {
+                let _ = js_call_method(mut vm, a1, "pause", [])
+            }
+            SLOT_UNDEF
+        }
+        NSW_R2W_FINISH => {
+            let cleanup = js_get(mut vm, a0, "cleanup") ?? return SLOT_UNDEF
+            let _ = js_call(mut vm, cleanup, SLOT_UNDEF, [])
+            let _ = js_call_method(mut vm, a1, "on", [js_text(mut vm, "error"), js_kept(mut vm, "ns:nop")])
+            let ctrl = js_get(mut vm, a0, "controller") ?? return SLOT_UNDEF
+            let _ = js_set(mut vm, a0, "controller", SLOT_NULL)
+            if ops_truthy(vm, a2) {
+                let why = nsw_cause_abort(mut vm, a2)
+                let _ = js_call_method(mut vm, ctrl, "error", [why])
+            } else {
+                let _ = js_call_method(mut vm, ctrl, "close", [])
+            }
+            SLOT_UNDEF
+        }
+        NSW_R2W_START => { let _ = js_set(mut vm, a0, "controller", a1); SLOT_UNDEF }
+        NSW_R2W_PULL => { let _ = js_call_method(mut vm, a0, "resume", []); SLOT_UNDEF }
+        NSW_R2W_CANCEL => { ns_destroyer(mut vm, a0, a1); SLOT_UNDEF }
+        NSW_W2W_FINISH => {
+            let cleanup = js_get(mut vm, a0, "cleanup") ?? return SLOT_UNDEF
+            let _ = js_call(mut vm, cleanup, SLOT_UNDEF, [])
+            let _ = js_call_method(mut vm, a1, "on", [js_text(mut vm, "error"), js_kept(mut vm, "ns:nop")])
+            let ctrl = js_get(mut vm, a0, "controller") ?? return SLOT_UNDEF
+            let room = js_get(mut vm, a0, "room") ?? return SLOT_UNDEF
+            let ended = js_get(mut vm, a0, "ended") ?? return SLOT_UNDEF
+            if ops_truthy(vm, a2) {
+                let why = nsw_cause_abort(mut vm, a2)
+                if val_is_obj(room) { let _ = js_call_method(mut vm, room, "reject", [why]) }
+                if !val_is_null(ended) {
+                    let _ = js_call_method(mut vm, ended, "reject", [why])
+                    let _ = js_set(mut vm, a0, "ended", SLOT_NULL)
+                }
+                let _ = js_call_method(mut vm, ctrl, "error", [why])
+            } else if !val_is_null(ended) {
+                let _ = js_call_method(mut vm, ended, "resolve", [])
+                let _ = js_set(mut vm, a0, "ended", SLOT_NULL)
+            } else {
+                let err = ns_new_abort_error(mut vm, SLOT_UNDEF)
+                let _ = js_call_method(mut vm, ctrl, "error", [err])
+            }
+            let _ = js_set(mut vm, a0, "controller", SLOT_NULL)
+            SLOT_UNDEF
+        }
+        NSW_W2W_DRAIN => {
+            let room = js_get(mut vm, a0, "room") ?? return SLOT_UNDEF
+            if val_is_obj(room) { let _ = js_call_method(mut vm, room, "resolve", []) }
+            SLOT_UNDEF
+        }
+        NSW_W2W_START => { let _ = js_set(mut vm, a0, "controller", a1); SLOT_UNDEF }
+        NSW_W2W_WRITE => {
+            let ab_ctor = vm_global_prop(mut vm, js_key(mut vm, "ArrayBuffer")) ?? return SLOT_UNDEF
+            let is_ab = val_is_obj(a2) && val_is_obj(ab_ctor) && (ops_instanceof(mut vm, a2, ab_ctor) ?? false)
+            let chunk = if is_ab {
+                let u8_ctor = vm_global_prop(mut vm, js_key(mut vm, "Uint8Array")) ?? return SLOT_UNDEF
+                js_construct(mut vm, u8_ctor, [a2]) ?? return SLOT_UNDEF
+            } else { a2 }
+            let need = ops_truthy(vm, js_get(mut vm, a1, "writableNeedDrain") ?? return SLOT_UNDEF)
+            let ok = if need { false } else { ops_truthy(vm, js_call_method(mut vm, a1, "write", [chunk]) ?? return SLOT_UNDEF) }
+            if !ok {
+                let (obj, p, _, _) = nsw_with_resolvers(mut vm) ?? return SLOT_UNDEF
+                let _ = js_set(mut vm, a0, "room", obj)
+                let clear = js_closure(mut vm, "", nsw_data(NSW_W2W_CLEAR_ROOM, 0), [a0], 0u8)
+                return js_call_method(mut vm, p, "finally", [clear]) ?? SLOT_UNDEF
+            }
+            SLOT_UNDEF
+        }
+        NSW_W2W_CLEAR_ROOM => { let _ = js_set(mut vm, a0, "room", SLOT_NULL); SLOT_UNDEF }
+        NSW_W2W_ABORT => { ns_destroyer(mut vm, a0, a1); SLOT_UNDEF }
+        NSW_W2W_CLOSE => {
+            let ended = js_get(mut vm, a0, "ended") ?? return SLOT_UNDEF
+            if val_is_null(ended) && ns_is_writable(mut vm, a1) != SLOT_TRUE { return nsw_promise_resolve(mut vm) }
+            let (obj, p, _, _) = nsw_with_resolvers(mut vm) ?? return SLOT_UNDEF
+            let _ = js_set(mut vm, a0, "ended", obj)
+            let _ = js_call_method(mut vm, a1, "end", [])
+            p
+        }
+        _ => SLOT_UNDEF
+    }
+}

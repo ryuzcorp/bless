@@ -1,7 +1,6 @@
 // Node's stream runtime lives in Blood: pkg/bless/src/lib/node_*.blood.
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
-import { type AnyFn } from "node:internal/errors";
 import { nextTick } from "node:internal/next_tick";
 import { StringDecoder } from "node:string_decoder";
 
@@ -132,41 +131,15 @@ export interface StreamOptions {
 void EventEmitter;
 export const nativeStreams = __ps_lib("node_streams", undefined, { nextTick, Buffer, StringDecoder }) as Record<string, unknown>;
 
-export const nop = nativeStreams.nop as () => void;
 export const AbortError = nativeStreams.AbortError as new (message?: string, options?: ErrorOptions) => Error & { code: string };
-export const prematureClose = nativeStreams.prematureClose as () => Error;
-export const streamDestroyed = nativeStreams.streamDestroyed as (what: string) => Error;
-export const multipleCallback = nativeStreams.multipleCallback as () => Error;
-export const nullValues = nativeStreams.nullValues as () => Error;
-export const invalidReturn = nativeStreams.invalidReturn as (expected: string, name: string) => Error;
-export const bothErrors = nativeStreams.bothErrors as (inner: unknown, outer: unknown) => Error;
-export const onlyOnce = nativeStreams.onlyOnce as (fn: AnyFn) => AnyFn;
-export const isReadableNode = nativeStreams.isReadableNode as (value: unknown, strict?: boolean) => value is NodeStream;
-export const isWritableNode = nativeStreams.isWritableNode as (value: unknown) => value is NodeStream;
-export const isDuplexNode = nativeStreams.isDuplexNode as (value: unknown) => value is NodeStream;
-export const isNodeStream = nativeStreams.isNodeStream as (value: unknown) => value is NodeStream;
-export const isReadableStream = nativeStreams.isReadableStream as (value: unknown) => value is ReadableStream;
-export const isWritableStream = nativeStreams.isWritableStream as (value: unknown) => value is WritableStream;
-export const isTransformStream = nativeStreams.isTransformStream as (value: unknown) => value is TransformStream;
-export const isWebStream = nativeStreams.isWebStream as (value: unknown) => boolean;
-export const isIterable = nativeStreams.isIterable as (value: unknown, kind?: "async" | "sync") => boolean;
 export const isDestroyed = nativeStreams.isDestroyed as (stream: unknown) => boolean | null;
-export const isReadableFinished = nativeStreams.isReadableFinished as (stream: unknown, strict?: boolean) => boolean | null;
-export const isWritableFinished = nativeStreams.isWritableFinished as (stream: unknown, strict?: boolean) => boolean | null;
 export const isReadable = nativeStreams.isReadable as (stream: unknown) => boolean | null;
 export const isWritable = nativeStreams.isWritable as (stream: unknown) => boolean | null;
-export const isClosed = nativeStreams.isClosed as (stream: NodeStream) => boolean | null;
-export const willEmitClose = nativeStreams.willEmitClose as (stream: NodeStream) => boolean;
-export const erroredWith = nativeStreams.erroredWith as (stream: NodeStream) => Error | null;
 export const isDisturbed = nativeStreams.isDisturbed as (stream: unknown) => boolean;
 export const isErrored = nativeStreams.isErrored as (stream: unknown) => boolean;
 export const getDefaultHighWaterMark = nativeStreams.getDefaultHighWaterMark as (objectMode?: boolean) => number;
 export const setDefaultHighWaterMark = nativeStreams.setDefaultHighWaterMark as (objectMode: boolean, value: unknown) => void;
-export const highWaterMarkOf = nativeStreams.highWaterMarkOf as (objectMode: boolean, options: StreamOptions | undefined, name: string, isDuplex: boolean) => number;
 export const destroy = nativeStreams.destroy as (this: NodeStream, error?: unknown, callback?: Done) => NodeStream;
-export const undestroy = nativeStreams.undestroy as (this: NodeStream) => void;
-export const errorOrDestroy = nativeStreams.errorOrDestroy as (stream: NodeStream, error: unknown, sync?: boolean) => void;
-export const construct = nativeStreams.construct as (stream: NodeStream, then: AnyFn) => void;
+export const construct = nativeStreams.construct as (stream: NodeStream, then: unknown) => void;
 export const destroyer = nativeStreams.destroyer as (stream: unknown, error?: unknown) => void;
-export const setWebConverters = nativeStreams.setWebConverters as (converters: Record<string, unknown>) => void;
 export const validateSignal = nativeStreams.validateSignal as (signal: unknown, name: string) => void;

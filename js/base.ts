@@ -4,59 +4,14 @@ let _compatDate = "";
 
 // Console, randomness and timers: the globals that need the cell process.
 
-const _show = (v: unknown): string => {
-  if (typeof v === "string") return v;
-  if (v instanceof Error) return v.stack || String(v);
-  try { return JSON.stringify(v) ?? String(v); } catch { return String(v); }
-};
-const _print = (level: string) => (...args: unknown[]): void => { __bless_log(level, args.map(_show).join(" ")); };
-const _consoleCounts = new Map<string, number>();
-const _consoleTimers = new Map<string, number>();
-const _noop = (): void => {};
-const console = {
-  log: _print("log"),
-  info: _print("info"),
-  debug: _print("debug"),
-  warn: _print("warn"),
-  error: _print("error"),
-  assert(condition?: unknown, ...args: unknown[]): void {
-    if (!condition) _print("error")("Assertion failed:", ...args);
-  },
-  clear: _noop,
-  count(label?: unknown): void {
-    const k = label === undefined ? "default" : String(label);
-    const n = (_consoleCounts.get(k) ?? 0) + 1;
-    _consoleCounts.set(k, n);
-    _print("log")(`${k}: ${n}`);
-  },
-  countReset(label?: unknown): void {
-    const k = label === undefined ? "default" : String(label);
-    _consoleCounts.delete(k);
-  },
-  dir: _print("log"),
-  dirxml: _print("log"),
-  group: _print("log"),
-  groupCollapsed: _print("log"),
-  groupEnd: _noop,
-  table: _print("log"),
-  time(label?: unknown): void {
-    const k = label === undefined ? "default" : String(label);
-    _consoleTimers.set(k, Date.now());
-  },
-  timeEnd(label?: unknown): void {
-    const k = label === undefined ? "default" : String(label);
-    const start = _consoleTimers.get(k);
-    if (start !== undefined) {
-      _consoleTimers.delete(k);
-      _print("log")(`${k}: ${Date.now() - start}ms`);
-    }
-  },
-  timeLog(label?: unknown, ...args: unknown[]): void {
-    const k = label === undefined ? "default" : String(label);
-    const start = _consoleTimers.get(k);
-    if (start !== undefined) _print("log")(`${k}: ${Date.now() - start}ms`, ...args);
-  },
-  trace: _print("log"),
+const console = __ps_lib("base/console") as {
+  log(...args: unknown[]): void; info(...args: unknown[]): void; debug(...args: unknown[]): void;
+  warn(...args: unknown[]): void; error(...args: unknown[]): void; assert(condition?: unknown, ...args: unknown[]): void;
+  clear(): void; count(label?: unknown): void; countReset(label?: unknown): void;
+  dir(...args: unknown[]): void; dirxml(...args: unknown[]): void; group(...args: unknown[]): void;
+  groupCollapsed(...args: unknown[]): void; groupEnd(): void; table(...args: unknown[]): void;
+  time(label?: unknown): void; timeEnd(label?: unknown): void; timeLog(label?: unknown, ...args: unknown[]): void;
+  trace(...args: unknown[]): void;
 };
 const reportError = (error: unknown): void => { console.error(error); };
 
