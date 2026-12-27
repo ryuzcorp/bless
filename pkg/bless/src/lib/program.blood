@@ -14,6 +14,8 @@ Runs a program with the modules of Node that Bless has.
   --import MODULE        the same with import
   -C, --conditions NAME  also use this condition of a package's "exports"
   --input-type TYPE      what CODE is: "module", which it is anyway, or "commonjs"
+  --watch                run FILE again when it changes, or a file that it loads
+  --watch-path PATH      the same for what is in PATH
   -v, --version          print the version
   -h, --help             print this
 """
@@ -362,6 +364,10 @@ priv struct PrgOptions {
     input_type: str
     preloads: Vec<str>
     imports: Vec<str>
+    /// Whether to run it again after a change, the directories to look at instead of what it loads, and whether what it printed stays.
+    is_watched: bool
+    watch_paths: Vec<str>
+    keeps_output: bool
     own: Vec<str>
     rest: Vec<str>
 }
@@ -369,7 +375,7 @@ priv struct PrgOptions {
 priv fn prg_needs_value(name: str) -> bool {
     name == "-e" || name == "--eval" || name == "-p" || name == "--print" || name == "-pe" ||
     name == "-r" || name == "--require" || name == "--import" || name == "-C" || name == "--conditions" ||
-    name == "--input-type"
+    name == "--input-type" || name == "--watch-path"
 }
 
 priv fn prg_apply_option(mut vm: Vm, mut opts: PrgOptions, wanted_id: u32, name: str, val: str, is_node: bool, from_env: bool) -> Option<bool> needs { Js } {
@@ -392,6 +398,9 @@ priv fn prg_apply_option(mut vm: Vm, mut opts: PrgOptions, wanted_id: u32, name:
         let conds = js_kept(mut vm, "loader user_conditions")
         if val_is_obj(conds) { array_push(mut vm, conds, js_text(mut vm, val)) }
     } else if name == "--input-type" { opts.input_type = val.clone() }
+    else if name == "--watch" { opts.is_watched = true }
+    else if name == "--watch-path" { opts.is_watched = true; opts.watch_paths.push(val.clone()) }
+    else if name == "--watch-preserve-output" { opts.keeps_output = true }
     else if name == "--no-warnings" { lib_put(mut vm, wanted_id, "noWarnings", SLOT_TRUE) }
     else if name == "--no-deprecation" { lib_put(mut vm, wanted_id, "noDeprecation", SLOT_TRUE) }
     else if name == "--trace-warnings" { lib_put(mut vm, wanted_id, "traceWarnings", SLOT_TRUE) }
@@ -404,7 +413,7 @@ priv fn prg_apply_option(mut vm: Vm, mut opts: PrgOptions, wanted_id: u32, name:
 }
 
 priv fn prg_options_of(mut vm: Vm, args: Vec<str>, is_node: bool, from_env: bool) -> Option<PrgOptions> needs { Js } {
-    let opts = PrgOptions { has_code: false, code: "", is_printed: false, input_type: "", preloads: [], imports: [], own: [], rest: args.clone() }
+    let opts = PrgOptions { has_code: false, code: "", is_printed: false, input_type: "", preloads: [], imports: [], is_watched: false, watch_paths: [], keeps_output: false, own: [], rest: args.clone() }
     let wanted = js_kept(mut vm, "prg wanted")
     let wanted_id = if val_is_obj(wanted) { val_as_id(wanted) } else {
         let obj = js_object(mut vm)
@@ -726,6 +735,36 @@ priv fn prg_setup_main_and_preload(mut vm: Vm, opts: PrgOptions, proc: Slot, env
     .Some(())
 }
 
+/// `--watch`: the program runs in another process, with the options that are not about watching.
+priv fn prg_watch(mut vm: Vm, opts: PrgOptions, file: str) -> Option<()> needs { Js } {
+    let args: Vec<Slot> = []
+    let is_value = false
+    for own in opts.own {
+        if is_value { is_value = false; continue }
+        if own.starts_with("--watch") {
+            is_value = own == "--watch-path"
+            continue
+        }
+        args.push(js_text(mut vm, own))
+    }
+    for given in opts.rest { args.push(js_text(mut vm, given)) }
+    let paths: Vec<Slot> = []
+    for path in opts.watch_paths { paths.push(js_text(mut vm, path)) }
+    let watcher = ldr_builtin_exports(mut vm, "internal/watch")?
+    let _ = js_call_method(mut vm, watcher, "watchProgram", [js_array(mut vm, args), js_text(mut vm, file), js_array(mut vm, paths), val_bool(opts.keeps_output)])?
+    .Some(())
+}
+
+/// Tells the process that watches this one of a file that it loads.
+priv fn prg_report_file(mut vm: Vm, file: str) needs { Js } {
+    if js_kept(mut vm, "prg reports") != SLOT_TRUE { return }
+    let message = js_object(mut vm)
+    lib_put(mut vm, message, "watch:import", js_array(mut vm, [js_text(mut vm, file)]))
+    let process = js_kept(mut vm, "prg process")
+    // It may have disconnected.
+    if js_call_method(mut vm, process, "send", [val_obj(message)]) is .None { let _ = js_catch(mut vm) }
+}
+
 priv fn prg_start_inner(mut vm: Vm, started: Slot) -> Option<()> needs { Js } {
     let cwd = js_to_text(mut vm, js_get(mut vm, started, "cwd")?)?
     js_keep(mut vm, "prg cwd", js_text(mut vm, cwd))
@@ -761,6 +800,8 @@ priv fn prg_start_inner(mut vm: Vm, started: Slot) -> Option<()> needs { Js } {
         let _ = prg_system_call(mut vm, "exit", [val_int(9)])
         return .None
     }
+    if opts.is_watched && !opts.has_code { return prg_watch(mut vm, opts, file) }
+    js_keep(mut vm, "prg reports", val_bool(val_is_str(js_get(mut vm, proc_env, "WATCH_REPORT_DEPENDENCIES")?) && !val_is_undef(chan_fd)))
     prg_setup_main_and_preload(mut vm, opts, proc, env, exec_path, file, chan_fd, chan_mode)?
     let main_p = if opts.imports.len() > 0 {
         prg_run_imports(mut vm, opts.imports, 0, opts.has_code, opts.code, opts.is_printed, opts.input_type, file)

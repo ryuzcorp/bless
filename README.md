@@ -38,12 +38,16 @@ It runs TypeScript and JSX as they are, enums and namespaces too, and checks no 
 follows `jsx` and what belongs to it, `experimentalDecorators`, `emitDecoratorMetadata` and `verbatimModuleSyntax`. The
 newer decorators, which are to become part of JavaScript, do not work yet.
 
-Under the name `node` it answers as Node 22, whose rules for CommonJS it follows then, for tools that look for one:
+## With Nub
 
-```sh
-mkdir -p ~/bin && ln -s "$PWD/bin/bless" ~/bin/node
-PATH=~/bin:$PATH nub app.ts
+Name it as the Node of a project in its `nub.jsonc`, or of all of them in `~/.config/nub/nub.jsonc`:
+
+```jsonc
+{ "nodeExecutable": "/path/to/bless" }
 ```
+
+Files, scripts, `nub watch`, and what they start as `node` run on Bless then. To a program it is Node 22, whose rules for
+CommonJS it follows under that name. Tools with native addons, such as Vite, need Node: `NODE_EXECUTABLE=$(which node) nub run build`.
 
 ## Where it goes
 
