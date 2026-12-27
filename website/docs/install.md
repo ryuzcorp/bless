@@ -1,17 +1,23 @@
 ---
 title: Install
-description: Build Bless, and run a program.
+description: Install Bless with mise or a script, and run a program.
 ---
 
-There is no release yet. Build it with [Blood](https://blood-lang.org) 0.0.22, clang and git, on Linux on x86-64 or
-arm64:
+Linux on x86-64 or arm64. With [mise](https://mise.jdx.dev):
 
 ```sh
-git clone https://github.com/ryuzcorp/bless
-cd bless
-./scripts/build.sh                  # bin/bless, one file that needs nothing else
-cp bin/bless ~/.local/bin/
+mise use -g 'github:ryuzcorp/bless[prerelease=true]'
 ```
+
+Or into `/usr/local/bin` or `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ryuzcorp/bless/main/scripts/install.sh | sh -s -- --beta
+```
+
+Both check the download against the release's `SHA256SUMS`. `gh attestation verify FILE --repo ryuzcorp/bless` shows that a
+file was built here. There are only betas so far; both commands ask for the newest. mise takes a release a day after it
+came out, unless you name it: `'github:ryuzcorp/bless[prerelease=true]@0.1.0-beta.1'`.
 
 ## Run a program
 

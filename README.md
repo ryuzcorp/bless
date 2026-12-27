@@ -18,12 +18,14 @@ It has two halves:
 Nub](https://ryuzcorp.com/bless/nub), [what works](https://ryuzcorp.com/bless/compatibility), [in a browser or a
 worker](https://ryuzcorp.com/bless/embedding)
 
-## Running a program
+## Install and run
 
 ```sh
-./scripts/build.sh      # bin/bless, one file that needs nothing else
-bin/bless app.ts
+mise use -g 'github:ryuzcorp/bless[prerelease=true]'     # one file that needs nothing else
+bless app.ts
 ```
+
+[Install](https://ryuzcorp.com/bless/install) has a script for those without mise. `./scripts/build.sh` makes `bin/bless` from here.
 
 It runs JavaScript, TypeScript and JSX, with most modules of Node, and starts in about 4 ms. It compiles nothing to machine code, so
 work that keeps the processor busy is many times slower than in Node. Hono, Express, Fastify, Koa, Socket.IO and Axios run as they are.

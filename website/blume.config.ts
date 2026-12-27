@@ -1,4 +1,5 @@
 import { defineConfig } from "blume";
+import { filesystem, githubReleases } from "blume/sources";
 
 export default defineConfig({
   title: "Bless",
@@ -6,6 +7,9 @@ export default defineConfig({
   logo: "/logo.png",
   deployment: { site: "https://ryuzcorp.com", base: "/bless" },
   github: { owner: "ryuzcorp", repo: "bless", dir: "website" },
+  content: {
+    sources: [filesystem({ root: "docs" }), githubReleases({ prefix: "changelog", owner: "ryuzcorp", repo: "bless", prereleases: true })],
+  },
   navigation: {
     repo: "https://github.com/ryuzcorp/bless",
     actions: [
@@ -15,7 +19,7 @@ export default defineConfig({
     sidebar: [
       { label: "Start", icon: "rocket", items: ["/", "/install", "/nub"] },
       { label: "Reference", icon: "book-open", items: ["/compatibility", "/embedding"] },
-      { label: "Project", icon: "file-text", items: ["/contributing"] },
+      { label: "Project", icon: "file-text", items: ["/contributing", "/changelog"] },
     ],
   },
   seo: { robots: true, sitemap: true },

@@ -40,6 +40,8 @@ npm ci && npm run check     # types of js/
 with counts of what the programs in `tests/training` run. It needs clang, lld and llvm 23. A program that embeds Bless is built the
 same way: `TRAIN=./train.sh scripts/release.sh [--target TRIPLE] PACKAGE.main OUT`, where `./train.sh BINARY` puts it to work.
 
+To release, set `PRG_VERSION` in `pkg/bless/src/lib/program.blood`, land it on `main` and push the tag `vVERSION`.
+
 ## Where it comes from
 
 The engine started as the Blood engine of [PsychoScript](https://github.com/anomalyco/psychoscript), which is made for
