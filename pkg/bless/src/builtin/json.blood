@@ -321,9 +321,9 @@ priv fn bi_json_parse_object(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot
         let parsed: Option<Slot> = bi_json_parse_value(mut vm, mut p)
         let v: Slot = match parsed { .Some(x) => x, .None => { vm.stack.truncate(root_mark); return .None } }
         vm.stack.truncate(root_mark + 1u64)
-        let before_n: u64 = vm.heap.objs[oid.to_u64()].props.len()
+        let before_n: u64 = heap_props(vm.heap, oid.to_u64()).len()
         obj_define_prop(mut vm.heap, oid, key, false, v, PROP_DEFAULT)
-        if vm.limits.has_max_heap_bytes && vm.heap.objs[oid.to_u64()].props.len() > before_n {
+        if vm.limits.has_max_heap_bytes && heap_props(vm.heap, oid.to_u64()).len() > before_n {
             gc_meter_charge(mut vm.meter, HEAP_PROPERTY_BYTES)
         }
         bi_json_skip_ws(mut p)
@@ -1315,7 +1315,7 @@ priv fn bi_json_a_parse_object(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<Sl
     p.pos = p.pos + 1u64
     let proto: i32 = vm.protos.object_proto.to_i32()
     let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
-    vm.heap.objs[oid.to_u64()].props.reserve(4u64)
+    vm.heap.props[heap_own(mut vm.heap, oid.to_u64())].reserve(4u64)
     if p.pos < p.bytes.len() && p.bytes.byte(p.pos) <= 0x20u8 { p.pos = perf_json_skip_ws(p.bytes.view_of(), p.pos, p.bytes.len()) }
     if p.pos < p.bytes.len() && p.bytes.byte(p.pos) == 0x7du8 {
         p.pos = p.pos + 1u64
@@ -1346,19 +1346,19 @@ priv fn bi_json_a_parse_object(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<Sl
         // first position, and `__proto__` stays an own data property with default attributes.
         // A full list goes through obj_define_prop so `prop_idx` stays exact past the limit.
         let oidn: u64 = oid.to_u64()
-        let plen: u64 = vm.heap.objs[oidn].props.len()
+        let plen: u64 = heap_props(vm.heap, oidn).len()
         let kbit: u64 = 1u64 << (key & 63u32).to_u64()
         if plen < OBJ_PROP_LINEAR_MAX {
             if (seen_mask & kbit) == 0u64 {
                 seen_mask = seen_mask | kbit
-                vm.heap.objs[oidn].props.push(Prop { key: key, is_sym: false, flags: PROP_DEFAULT, val: v })
+                vm.heap.props[heap_own(mut vm.heap, oidn)].push(Prop { key: key, is_sym: false, flags: PROP_DEFAULT, val: v })
                 heap_drop_shape(mut vm.heap, oidn)
             } else {
                 let found: bool = false
                 let at: u64 = 0u64
                 let ki: u64 = 0u64
                 while ki < plen {
-                    let q: Prop = vm.heap.objs[oidn].props[ki]
+                    let q: Prop = heap_props(vm.heap, oidn)[ki]
                     if !q.is_sym && q.key == key {
                         found = true
                         at = ki
@@ -1367,9 +1367,9 @@ priv fn bi_json_a_parse_object(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<Sl
                     ki = ki + 1u64
                 }
                 if found {
-                    vm.heap.objs[oidn].props[at].val = v
+                    vm.heap.props[heap_own(mut vm.heap, oidn)][at].val = v
                 } else {
-                    vm.heap.objs[oidn].props.push(Prop { key: key, is_sym: false, flags: PROP_DEFAULT, val: v })
+                    vm.heap.props[heap_own(mut vm.heap, oidn)].push(Prop { key: key, is_sym: false, flags: PROP_DEFAULT, val: v })
                     heap_drop_shape(mut vm.heap, oidn)
                 }
             }
@@ -1989,10 +1989,10 @@ priv fn bi_json_note_user_call(mut st: BiJsonEmitState) {
 priv fn bi_json_resume_after(vm: Vm, id: u32, key: u32, from: u64) -> u64 {
     let at: u64 = id.to_u64()
     if at >= vm.heap.objs.len() { return from }
-    let n: u64 = vm.heap.objs[at].props.len()
+    let n: u64 = heap_props(vm.heap, at).len()
     let i: u64 = 0u64
     while i < n {
-        if vm.heap.objs[at].props[i].key == key { return i + 1u64 }
+        if heap_props(vm.heap, at)[i].key == key { return i + 1u64 }
         i = i + 1u64
     }
     if from < n { from } else { n }
@@ -2341,10 +2341,10 @@ priv fn bi_json_prepare_value(mut vm: Vm, mut st: BiJsonEmitState, holder: Slot,
 /// can walk the property list directly instead of materialising a canonical key list. Any symbol
 /// key, accessor or array-index key (which canonical order would sort first) falls back.
 priv fn bi_json_obj_plain_direct(vm: Vm, id: u32) -> bool {
-    let nprops: u64 = vm.heap.objs[id.to_u64()].props.len()
+    let nprops: u64 = heap_props(vm.heap, id.to_u64()).len()
     let i: u64 = 0u64
     while i < nprops {
-        let p: Prop = vm.heap.objs[id.to_u64()].props[i]
+        let p: Prop = heap_props(vm.heap, id.to_u64())[i]
         if p.is_sym { return false }
         if (p.flags & PROP_ACCESSOR) != 0u8 { return false }
         if p.key == ATOM_TO_JSON { return false }
@@ -2537,13 +2537,13 @@ priv fn bi_json_write_inner(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, de
     if direct {
         st.out.push_byte(0x7bu8)
         let first: bool = true
-        let nprops: u64 = vm.heap.objs[id.to_u64()].props.len()
+        let nprops: u64 = heap_props(vm.heap, id.to_u64()).len()
         let pi: u64 = 0u64
         while pi < nprops {
             // A child's `toJSON` can delete a property under the walk, so the live list length is
             // re-read before every index.
-            if pi >= vm.heap.objs[id.to_u64()].props.len() { break }
-            let p: Prop = vm.heap.objs[id.to_u64()].props[pi]
+            if pi >= heap_props(vm.heap, id.to_u64()).len() { break }
+            let p: Prop = heap_props(vm.heap, id.to_u64())[pi]
             pi = pi + 1u64
             if (p.flags & PROP_ENUM) == 0u8 { continue }
             if p.is_sym { continue }
@@ -2606,11 +2606,11 @@ priv fn bi_json_write_inner(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, de
 /// needs neither the `toJSON` comparison (`ATOM_TO_JSON` is never cached) nor the string-table
 /// walk: the whole check is one integer compare.
 priv fn bi_json_fast_obj_clean(vm: Vm, id: u32, clean_keys: Vec<u32>) -> bool {
-    let nprops: u64 = vm.heap.objs[id.to_u64()].props.len()
+    let nprops: u64 = heap_props(vm.heap, id.to_u64()).len()
     let cached: bool = clean_keys.len() == BI_JSON_CLEAN_KEY_SLOTS
     let i: u64 = 0u64
     while i < nprops {
-        let p: Prop = vm.heap.objs[id.to_u64()].props[i]
+        let p: Prop = heap_props(vm.heap, id.to_u64())[i]
         if cached && !p.is_sym && (p.flags & PROP_ACCESSOR) == 0u8
             && clean_keys[(p.key & BI_JSON_CLEAN_KEY_MASK).to_u64()] == p.key {
             i = i + 1u64
@@ -2745,7 +2745,7 @@ priv fn bi_json_write_fast_inner(mut vm: Vm, mut st: BiJsonEmitState, value: Slo
         let dense: bool = st.plain_arr_no_tojson
             && vm.heap.objs[at].proto == vm.protos.array_proto.to_i32()
             && (vm.heap.objs[at].flags & OBJ_SPARSE) == 0u8
-            && vm.heap.objs[at].props.len() == 0u64
+            && heap_props(vm.heap, at).len() == 0u64
             && !bi_json_own_to_json(vm, id)
         if dense {
             if bi_json_ancestor_has(st.ancestors, id) {
@@ -2808,15 +2808,15 @@ priv fn bi_json_write_fast_inner(mut vm: Vm, mut st: BiJsonEmitState, value: Slo
         }
         st.ancestors.push(id)
         let last: u64 = st.ancestors.len()
-        let nprops: u64 = vm.heap.objs[at].props.len()
+        let nprops: u64 = heap_props(vm.heap, at).len()
         st.out.push_byte(0x7bu8)
         let emitted: u64 = 0u64
         let pi: u64 = 0u64
         while pi < nprops {
             // A child's `toJSON` can delete a property under the walk, so the live list length is
             // re-read before every index; the count taken above only bounds the visit.
-            if pi >= vm.heap.objs[at].props.len() { break }
-            let p: Prop = vm.heap.objs[at].props[pi]
+            if pi >= heap_props(vm.heap, at).len() { break }
+            let p: Prop = heap_props(vm.heap, at)[pi]
             pi = pi + 1u64
             if (p.flags & PROP_ENUM) == 0u8 { continue }
             if p.is_sym { continue }

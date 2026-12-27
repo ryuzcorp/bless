@@ -59,11 +59,16 @@ priv const GC_FLOOR: u64 = 8192u64
 /// a walk; skipping a doubling hides real growth.
 priv const GC_METER_MIN_GROWTH: u64 = 4096u64
 
+/// After so many quick collections in a row one looks at everything again.
+priv const GC_MOST_QUICK: u64 = 15u64
+
 /// After so many collections during calls one follows between them: only that frees accessors, BigInts and coroutines.
 priv const GC_MOST_RESTLESS: u64 = 8u64
 
 /// Objects and strings a program under a limit makes before the first collection.
 priv const GC_COLLECT_GROWTH: u64 = 16384u64
+/// The same for a fork, which can collect quickly: rarely, and it would make the program wait for long.
+priv const GC_FORK_GROWTH: u64 = 4096u64
 
 /// The same growth step for an *unbounded* heap. A program with no `max_heap_bytes` is in no danger,
 /// so collecting it every few thousand allocations only buys mark-sweep time; 128 KiB is twice the
@@ -99,6 +104,15 @@ priv struct GcState {
     at_rest: bool
     /// How many collections in a row were not.
     restless: u64
+    /// Whether this collection takes the program that a fork shares with others for granted, see `gc_mark_program`.
+    quick: bool
+    /// The live objects that this collection looks at: a quick one leaves out those that `heap_is_shared`.
+    walk: Vec<u32>
+    /// Whether dead objects have kept room since the last collection that was not quick.
+    lazy: bool
+    /// How many in a row were quick, and what the last that was not left behind.
+    quicks: u64
+    left: u64
     /// The coroutines that a reaction resumes, as they are found, and which of them are marked. Only `at_rest`.
     waiting: Vec<u32>
     coro_marked: Vec<u8>
@@ -151,6 +165,11 @@ priv fn gc_new() -> GcState {
         sweep_names: false
         at_rest: false
         restless: 0u64
+        quick: false
+        walk: []
+        lazy: false
+        quicks: 0u64
+        left: 0u64
         waiting: []
         coro_marked: []
         weak: []
@@ -185,6 +204,7 @@ priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: V
     let big_marks: Vec<u8> = gc_zeroes(big_count)
     let grey: Vec<u32> = []
     gc_mark_builtins(mut gc, heap, mut grey, strs)
+    if gc.quick { gc_mark_program(mut gc, heap, mut grey, cells, big_count, mut big_marks) }
     for r in roots {
         gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, r)
     }
@@ -213,15 +233,16 @@ priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: V
     let stores: Vec<u32> = gc_live_stores(gc, heap)
     gc_weak_sweep(mut heap, gc)
     let freed: u64 = gc_sweep_objs(mut gc, mut heap, stores)
-    heap_find_free_slots(mut heap, stores)
+    if !gc.quick { heap_find_free_slots(mut heap, stores) }
     // Before names are marked that nothing but the table of names holds.
     if gc.counts_bytes { gc.bytes = gc_marked_bytes(gc, heap, strs) }
     gc_sweep_strs(mut gc, mut strs)
-    if gc.at_rest && heap.made_accessors { gc_sweep_accessors(mut heap) }
+    if gc.at_rest && heap.made_accessors { gc_sweep_accessors(mut heap, gc) }
     let live: u64 = gc.live_objs
     if live > gc.peak_objs { gc.peak_objs = live }
     gc.collections += 1u64
     let growth: u64 = if live > GC_FLOOR { live } else { GC_FLOOR }
+    gc.walk = []
     gc.trigger = live + growth
     freed
 }
@@ -258,12 +279,13 @@ priv fn gc_sweep_bigints(mut heap: Heap, marks: Vec<u8>) {
 }
 
 /// Frees the accessors that are no property of an object any more.
-priv fn gc_sweep_accessors(mut heap: Heap) {
+priv fn gc_sweep_accessors(mut heap: Heap, gc: GcState) {
     let n: u64 = heap.accessors.len()
     let marks: Vec<u8> = gc_zeroes(n)
-    for i in 0..heap.objs.len() {
-        if !heap.objs[i].alive { continue }
-        for prop in heap.objs[i].props {
+    if gc.quick { for at in 0..std.num.min(n, heap.native_base.accessors) { marks[at] = 1u8 } }
+    for id in gc.walk {
+        if !heap.objs[id.to_u64()].alive { continue }
+        for prop in heap_props(heap, id.to_u64()).view_of() {
             if (prop.flags & PROP_ACCESSOR) != 0u8 && val_as_id(prop.val).to_u64() < n { marks[val_as_id(prop.val).to_u64()] = 1u8 }
         }
     }
@@ -349,16 +371,16 @@ priv fn gc_marked_bytes(marks: GcState, heap: Heap, strs: StrTable) -> u64 {
     // Built-ins count zero whether they are below the watermark or pinned above it, so the cheap
     // index compare comes first and the arena reads are left to the user objects behind it.
     let wm: u64 = heap.builtin_watermark.to_u64()
-    let n: u64 = heap.objs.len()
-    for oid in 0..n {
+    if marks.quick { total += heap.native_base.bytes }
+    for id in marks.walk {
+        let oid: u64 = id.to_u64()
         if oid < wm { continue }
-        if !heap.objs[oid].alive { continue }
         let color: u8 = marks.colors[oid]
         if color != GC_GREY && color != GC_BLACK { continue }
         let flags: u8 = heap.objs[oid].flags
         if (flags & OBJ_BUILTIN) != 0u8 { continue }
         total += HEAP_OBJECT_BYTES
-        total += heap.objs[oid].props.len() * HEAP_PROPERTY_BYTES
+        total += heap_props(heap, oid).len() * HEAP_PROPERTY_BYTES
         let kind: u8 = heap.objs[oid].kind
         let payload: u64 = heap.objs[oid].payload.to_u64()
         total += gc_kind_bytes(heap, kind, payload, mut counted)
@@ -449,21 +471,36 @@ priv fn gc_meter_record(mut m: HeapMeter, measured: u64, heap_len: u64, str_len:
 /// starts `GC_FREE` so a stale `Slot` cannot resurrect reclaimed memory; a cell has no liveness of
 /// its own and always starts `GC_WHITE`.
 priv fn gc_reset_marks(mut gc: GcState, heap: Heap, strs: StrTable, cells: Vec<Slot>) {
-    gc_fit(mut gc.colors, heap.objs.len(), GC_WHITE)
+    gc_find_objs(mut gc, heap)
     gc_fit(mut gc.str_marked, str_own_len(strs), GC_WHITE)
     gc.str_base_len = strs.base_len
     gc.weak.clear()
     gc.weak_read = 0u64
     gc.undecided.clear()
     gc_fit(mut gc.cell_marked, cells.len(), GC_WHITE)
-    for i in 0..heap.objs.len() {
-        if heap.objs[i].alive { gc.colors[i] = GC_WHITE } else { gc.colors[i] = GC_FREE }
-    }
     for i in 0..str_own_len(strs) {
         if str_own_alive(strs, i) { gc.str_marked[i] = GC_WHITE } else { gc.str_marked[i] = GC_FREE }
     }
     for i in 0..cells.len() {
         gc.cell_marked[i] = GC_WHITE
+    }
+}
+
+/// Finds the objects to look at. One that is dead starts `GC_FREE`, one that a quick collection takes for granted `GC_BLACK`.
+priv fn gc_find_objs(mut gc: GcState, heap: Heap) {
+    gc_fit(mut gc.colors, heap.objs.len(), GC_WHITE)
+    gc.walk = Vec.with_capacity<u32>(if gc.quick { heap.objs.len() } else { heap.objs.len() })
+    let shared: u64 = heap.moved.len()
+    for id in 0..shared {
+        if !heap.objs[id].alive { gc.colors[id] = GC_FREE; continue }
+        if gc.quick && heap_is_shared(heap, id) { gc.colors[id] = GC_BLACK; continue }
+        gc.colors[id] = GC_WHITE
+        gc.walk.push(id.to_u32())
+    }
+    for id in shared..heap.objs.len() {
+        if !heap.objs[id].alive { gc.colors[id] = GC_FREE; continue }
+        gc.colors[id] = GC_WHITE
+        gc.walk.push(id.to_u32())
     }
 }
 
@@ -475,13 +512,18 @@ priv fn gc_reset_marks(mut gc: GcState, heap: Heap, strs: StrTable, cells: Vec<S
 /// reclaimed, `GC_WHITE` for a cell — and skipping the second pass matters because
 /// `gc_measure_bytes` runs at the end of every iteration.
 priv fn gc_marks_for(heap: Heap, strs: StrTable, cells: Vec<Slot>) -> GcState {
-    GcState {
-        colors: gc_obj_marks(heap)
+    let gc: GcState = GcState {
+        colors: []
         str_marked: gc_str_marks(strs)
         str_base_len: strs.base_len
         sweep_names: false
         at_rest: false
         restless: 0u64
+        quick: false
+        walk: []
+        lazy: false
+        quicks: 0u64
+        left: 0u64
         waiting: []
         coro_marked: []
         weak: []
@@ -496,22 +538,11 @@ priv fn gc_marks_for(heap: Heap, strs: StrTable, cells: Vec<Slot>) -> GcState {
         collections: 0u64
         trigger: GC_INITIAL_TRIGGER
     }
+    gc_find_objs(mut gc, heap)
+    gc
 }
 
-/// The colour vector a measurement starts from: one entry per object id, `GC_WHITE` when the id is
-/// live and `GC_FREE` when the heap already reclaimed it, so a stale `Slot` cannot resurrect
-/// memory the collector handed back.
-priv fn gc_obj_marks(heap: Heap) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let n: u64 = heap.objs.len()
-    for i in 0..n {
-        let c: u8 = if heap.objs[i].alive { GC_WHITE } else { GC_FREE }
-        out.push(c)
-    }
-    out
-}
-
-/// The string mark vector a measurement starts from, by the same rule as `gc_obj_marks`.
+/// The string mark vector a measurement starts from, by the same rule as `gc_find_objs`.
 priv fn gc_str_marks(strs: StrTable) -> Vec<u8> {
     let out: Vec<u8> = []
     let n: u64 = str_own_len(strs)
@@ -541,22 +572,28 @@ priv fn gc_fit(mut marks: Vec<u8>, want: u64, fill: u8) {
 /// Reading the flag is therefore what keeps such an object alive; only an index compare can be
 /// hoisted out of the loop.
 priv fn gc_mark_builtins(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, strs: StrTable) {
-    let wm: u64 = heap.builtin_watermark.to_u64()
-    let n: u64 = heap.objs.len()
-    for i in 0..n {
-        if !heap.objs[i].alive { continue }
-        if i < wm {
-            gc_mark_obj(mut gc, mut grey, i.to_u32())
-            continue
-        }
-        if (heap.objs[i].flags & OBJ_BUILTIN) != 0u8 {
-            gc_mark_obj(mut gc, mut grey, i.to_u32())
-        }
+    for id in gc.walk {
+        if id < heap.builtin_watermark || (heap.objs[id.to_u64()].flags & OBJ_BUILTIN) != 0u8 { grey.push(id) }
     }
+    for id in grey { gc.colors[id] = GC_GREY }
     let base: u64 = str_base_atoms_len(strs)
     for i in 0..base {
         if i < gc.str_marked.len() { gc.str_marked[i] = GC_BLACK }
     }
+}
+
+/// Marks what a fork has from its program. An object that is as the program made it can name nothing but that, so none of
+/// them is read, whether something still reaches it or not. What the fork let go of waits for a collection that is not quick.
+priv fn gc_mark_program(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, cells: Vec<Slot>, big_count: u64, mut big_marks: Vec<u8>) {
+    for id in 0..heap.moved.len() {
+        if gc.colors[id] == GC_WHITE { gc_mark_obj(mut gc, mut grey, id.to_u32()) }
+    }
+    for id in heap.native_base.loose {
+        if gc.colors[id] == GC_BLACK { gc.colors[id] = GC_GREY; grey.push(id) }
+    }
+    for at in 0..heap.native_base.cells { gc_mark_cell(mut gc, mut grey, mut big_marks, big_count, cells, at.to_u32()) }
+    for at in 0..heap.native_base.accessors { gc_mark_accessor(mut gc, heap, mut grey, mut big_marks, big_count, val_obj(at.to_u32())) }
+    for at in 0..std.num.min(big_count, heap.native_base.bigints) { big_marks[at] = 1u8 }
 }
 
 /// Move one object from white to grey and queue it. An id outside the mark set, or one already
@@ -694,9 +731,9 @@ priv fn gc_trace_obj(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_ma
     gc.colors[at] = GC_BLACK
     let proto: i32 = heap.objs[at].proto
     if proto >= 0i32 { gc_mark_obj(mut gc, mut grey, proto.to_u32()) }
-    let nprops: u64 = heap.objs[at].props.len()
+    let nprops: u64 = heap_props(heap, at).len()
     for k in 0..nprops {
-        let prop: Prop = heap.objs[at].props[k]
+        let prop: Prop = heap_props(heap, at)[k]
         // A symbol key names its backing object, which must stay alive exactly like a value the
         // property holds; a well-known id is not an object and marks nothing.
         if prop.is_sym {
@@ -1240,17 +1277,19 @@ priv fn gc_live_stores(gc: GcState, heap: Heap) -> Vec<u32> {
     // Without a typed-array view arena there is no buffer a swept storage could still feed, so the
     // object scan would find nothing.
     if heap.typed_views.len() == 0u64 { return out }
-    for oid in 0..heap.objs.len() {
-        if !heap.objs[oid].alive { continue }
-        if heap.objs[oid].kind != KIND_TYPED_VIEW { continue }
-        let color: u8 = gc.colors[oid]
-        if color != GC_GREY && color != GC_BLACK { continue }
-        let p: u64 = heap.objs[oid].payload.to_u64()
-        if p >= heap.typed_views.len() { continue }
-        let store: u32 = heap.typed_views[p].store_id
-        if !out.contains(store) { out.push(store) }
-    }
+    for id in gc.walk { gc_note_store(gc, heap, id, mut out) }
+    if gc.quick { for id in heap.native_base.loose { gc_note_store(gc, heap, id, mut out) } }
     out
+}
+
+@inline
+priv fn gc_note_store(gc: GcState, heap: Heap, id: u32, mut out: Vec<u32>) {
+    let obj = heap.objs[id.to_u64()]
+    if obj.kind != KIND_TYPED_VIEW || (gc.colors[id] != GC_GREY && gc.colors[id] != GC_BLACK) { return }
+    let p: u64 = obj.payload.to_u64()
+    if p >= heap.typed_views.len() { return }
+    let store: u32 = heap.typed_views[p].store_id
+    if !out.contains(store) { out.push(store) }
 }
 
 /// Reclaim every unreachable user object: mark it dead, drop its properties and index, clear its side
@@ -1261,31 +1300,37 @@ priv fn gc_live_stores(gc: GcState, heap: Heap) -> Vec<u32> {
 /// every id: a collection that freed nothing would otherwise walk the whole arena twice.
 priv fn gc_sweep_objs(mut gc: GcState, mut heap: Heap, stores: Vec<u32>) -> u64 {
     let freed: u64 = 0
-    let alive: u64 = 0
-    let n: u64 = heap.objs.len()
-    let wm: u64 = heap.builtin_watermark.to_u64()
-    for oid in 0..n {
-        if !heap.objs[oid].alive {
-            gc.colors[oid] = GC_FREE
-            continue
-        }
-        alive += 1u64
-        if oid < wm { continue }
-        if (heap.objs[oid].flags & OBJ_BUILTIN) != 0u8 { continue }
-        if gc.colors[oid] != GC_WHITE { continue }
+    let shared: u64 = heap.moved.len()
+    let walk: Vec<u32> = std.mem.replace(mut gc.walk, [])
+    for id in walk {
+        // Built-ins are marked before anything else.
+        if gc.colors[id] != GC_WHITE { continue }
+        let oid: u64 = id.to_u64()
         let kind: u8 = heap.objs[oid].kind
         let payload: u64 = heap.objs[oid].payload.to_u64()
-        heap.objs[oid].alive = false
-        heap.objs[oid].props = Vec.new<Prop>()
         heap_drop_shape(mut heap, oid)
-        heap.objs[oid].is_proto = false
         heap_drop_prop_idx(mut heap, oid)
+        heap.objs[oid].is_proto = false
+        heap.objs[oid].alive = false
+        // A small object leaves the room for its properties to the next one with its id.
+        let own: u64 = heap_own(mut heap, oid)
+        if !gc.quick || oid < shared || heap.props[own].cap() > OBJ_PROP_LINEAR_MAX { heap.props[own] = [] }
         gc_release_kind(mut heap, kind, payload, stores)
-        heap.free_objs.push(oid.to_u32())
+        if gc.quick { heap_free_slot(mut heap, kind, payload) }
+        // Quick collections take for granted what has the id of an object of the program, so no other gets one.
+        if oid >= shared { heap.free_objs.push(id) }
         gc.colors[oid] = GC_FREE
         freed += 1u64
     }
-    gc.live_objs = alive - freed
+    gc.live_objs = walk.len() - freed
+    if gc.quick {
+        gc.live_objs += shared
+        if freed != 0u64 { heap.weak_ids.retain(|id| gc.colors[id] != GC_FREE) }
+    } else if gc.lazy {
+        for id in heap.free_objs { heap.props[id.to_u64() - shared] = [] }
+    }
+    gc.lazy = gc.quick
+    gc.walk = move walk
     freed
 }
 
@@ -1588,9 +1633,9 @@ priv fn gc_meter_over(m: HeapMeter) -> bool {
 
 /// Whether a collection is due, with `live` objects and strings that may be garbage by now: once
 /// half as many were made as survived the last one.
-priv fn gc_meter_needs_collection(m: HeapMeter, live: u64) -> bool {
+priv fn gc_meter_needs_collection(m: HeapMeter, live: u64, fork: bool = false) -> bool {
     let made: u64 = if live > m.survivors { live - m.survivors } else { 0u64 }
-    let least: u64 = if m.has_limit { GC_COLLECT_GROWTH } else { GC_UNBOUNDED_GROWTH }
+    let least: u64 = if m.has_limit && fork { GC_FORK_GROWTH } else if m.has_limit { GC_COLLECT_GROWTH } else { GC_UNBOUNDED_GROWTH }
     made >= (if m.survivors / 2u64 > least { m.survivors / 2u64 } else { least }) || m.unswept >= gc_meter_slack(m)
 }
 

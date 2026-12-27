@@ -231,6 +231,7 @@ priv struct WasmInstanceObj {
 /// A heap object: what every value of `TAG_OBJ` shares. `proto` is `-1` for a null prototype.
 /// `meta` holds either `shape` (when `meta < OBJ_META_PROP_IDX_BIT`) or `prop_idx | OBJ_META_PROP_IDX_BIT`,
 /// keeping `Obj` at 40 bytes.
+@derive(Copy)
 priv struct Obj {
     proto: i32,
     flags: u8,
@@ -239,18 +240,28 @@ priv struct Obj {
     alive: bool,
     payload: u32,
     meta: u32,
-    props: Vec<Prop>,
 }
 
-/// Immutable records of functions, frozen from a started program and shared across its forks.
+/// Immutable records of a started program, frozen and shared across its forks.
 priv struct NativeBase {
     entries: Vec<NativeObj>,
     /// The functions written in JavaScript, the program's and the runtime's. A payload below their number is one of these.
     closures: Vec<ClosureObj>,
+    /// The objects of the program as they were, and their properties. A fork copies a list of these when it first changes it.
+    objs: Vec<Obj>,
+    props: Vec<Vec<Prop>>,
+    /// The objects whose contents can change without the object: arrays, maps, promises and the like.
+    loose: Vec<u32>,
+    /// How many of these there were. A fork that changed what holds one still has it in its place.
+    cells: u64,
+    accessors: u64,
+    bigints: u64,
+    /// What `maxHeapBytes` counts of the objects.
+    bytes: u64,
 }
 
 priv fn native_base_empty() -> NativeBase {
-    NativeBase { entries: [], closures: [] }
+    NativeBase { entries: [], closures: [], objs: [], props: [], loose: [], cells: 0u64, accessors: 0u64, bigints: 0u64, bytes: 0u64 }
 }
 
 /// Immutable property hash indices frozen from a started program and shared across its forks.
@@ -557,6 +568,11 @@ priv struct LabeledVal {
 /// just this value serialized.
 priv struct Heap {
     objs: Vec<Obj>,
+    /// The properties of the objects with ids from `moved.len()`, and the heap's copies of lists of the base. Read one with
+    /// `heap_props`, change it at the place that `heap_own` gives. The id that belongs to the place of a copy names nothing.
+    props: Vec<Vec<Prop>>,
+    /// For each object of the base: 0 while its properties are as there, or 1 + the place of the copy in `props`.
+    moved: Vec<u32>,
     free_objs: Vec<u32>,
     arrays: Vec<Vec<Slot>>,
     closures: Vec<ClosureObj>,
@@ -655,6 +671,8 @@ priv struct Heap {
 priv fn heap_new() -> Heap {
     Heap {
         objs: [],
+        props: [],
+        moved: [],
         free_objs: [],
         arrays: [],
         closures: [],
@@ -738,6 +756,116 @@ priv fn obj_set_prop_idx(mut obj: Obj, px: u32) {
     obj.meta = if px == OBJ_NO_PROP_IDX { 0u32 } else { px | OBJ_META_PROP_IDX_BIT }
 }
 
+/// The properties of the object `id`, to read.
+@inline(always) @overflow(wrap)
+priv fn heap_props(heap: Heap, id: u64) -> view Vec<Prop> from heap {
+    // An id of the base is out of range here.
+    let at: u64 = id - heap.moved.len()
+    if at < heap.props.len() { heap.props[at] } else { heap_shared_props(heap, id) }
+}
+
+@inline(never)
+priv fn heap_shared_props(heap: Heap, id: u64) -> view Vec<Prop> from heap {
+    let own: u32 = heap.moved[id]
+    if own == 0u32 { heap.native_base.props[id] } else { heap.props[(own - 1u32).to_u64()] }
+}
+
+/// Whether `id` names an object of the kind `kind`.
+@inline(always)
+priv fn heap_is(heap: Heap, id: u64, kind: u8) -> bool { id < heap.objs.len() && heap.objs[id].alive && heap.objs[id].kind == kind }
+
+/// Where in `heap.props` the properties of the object `id` are, once they are the heap's own and may change.
+@inline(always) @overflow(wrap)
+priv fn heap_own(mut heap: Heap, id: u64) -> u64 {
+    let at: u64 = id - heap.moved.len()
+    if at < heap.props.len() { at } else { heap_own_shared(mut heap, id) }
+}
+
+@inline(never)
+priv fn heap_own_shared(mut heap: Heap, id: u64) -> u64 {
+    if heap.moved[id] == 0u32 {
+        let copy: Vec<Prop> = heap.native_base.props[id].clone()
+        heap.moved[id] = heap_add_copy(mut heap, move copy)
+    }
+    (heap.moved[id] - 1u32).to_u64()
+}
+
+priv fn heap_add_copy(mut heap: Heap, move props: Vec<Prop>) -> u32 {
+    heap_push_obj(mut heap, heap_obj_dead(), move props)
+    heap.props.len().to_u32()
+}
+
+@inline(always)
+priv fn heap_push_obj(mut heap: Heap, obj: Obj, move props: Vec<Prop>) {
+    heap_make_room(mut heap.objs)
+    heap_make_room(mut heap.props)
+    heap.objs.push(obj)
+    heap.props.push(move props)
+}
+
+/// Whether a fork still has the object `id` as its program made it.
+@inline
+priv fn heap_is_shared(heap: Heap, id: u64) -> bool {
+    heap.moved[id] == 0u32 && heap.objs[id].proto == heap.native_base.objs[id].proto && heap.objs[id].payload == heap.native_base.objs[id].payload
+}
+
+/// Makes the objects of a started program the base of its forks.
+priv fn heap_freeze_objs(mut heap: Heap, cells: u64) {
+    heap_fit(mut heap.objs)
+    heap_fit(mut heap.props)
+    let bytes: u64 = 0u64
+    let stores: Vec<u32> = []
+    let loose: Vec<u32> = []
+    for id in 0..heap.objs.len() {
+        let obj: Obj = heap.objs[id]
+        if !obj.alive { continue }
+        if obj.kind != KIND_ORDINARY && obj.kind != KIND_NATIVE && obj.kind != KIND_CLOSURE { loose.push(id.to_u32()) }
+        if id >= heap.builtin_watermark.to_u64() {
+            bytes += HEAP_OBJECT_BYTES + heap.props[id].len() * HEAP_PROPERTY_BYTES + gc_kind_bytes(heap, obj.kind, obj.payload.to_u64(), mut stores)
+        }
+    }
+    heap.moved = std.Vec.filled<u32>(heap.objs.len(), 0u32)
+    heap.native_base.objs = heap.objs.clone()
+    heap.native_base.props = std.mem.replace(mut heap.props, [])
+    heap.native_base.loose = move loose
+    heap.native_base.bytes = bytes
+    heap.native_base.cells = cells
+    heap.native_base.accessors = heap.accessors.len()
+    heap.native_base.bigints = heap.bigints.len()
+    heap.free_objs = []
+}
+
+/// Gives a restored heap the properties of the base that it has not changed.
+priv fn heap_share_objs(mut heap: Heap) {
+    let shared: u64 = heap.native_base.objs.len()
+    if shared == 0u64 || heap.objs.len() < shared { return }
+    let all: Vec<Vec<Prop>> = std.mem.replace(mut heap.props, [])
+    let changed: Vec<(u64, Vec<Prop>)> = []
+    let id: u64 = 0u64
+    for props in move all {
+        if id >= shared {
+            heap.props.push(move props)
+        } else if heap.objs[id].alive && !heap_same_props(props, heap.native_base.props[id]) {
+            changed.push((id, move props))
+        }
+        id += 1u64
+    }
+    heap.moved = std.Vec.filled<u32>(shared, 0u32)
+    for (at, props) in move changed { heap.moved[at] = heap_add_copy(mut heap, move props) }
+    heap_fit(mut heap.objs)
+    heap_fit(mut heap.props)
+}
+
+priv fn heap_same_props(a: Vec<Prop>, b: Vec<Prop>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let p: Prop = a[i]
+        let q: Prop = b[i]
+        if p.key != q.key || p.is_sym != q.is_sym || p.flags != q.flags || p.val.raw != q.val.raw { return false }
+    }
+    true
+}
+
 /// Total number of `NativeObj` records across the immutable base and this VM's own records.
 @inline(always)
 priv fn heap_natives_len(heap: Heap) -> u64 {
@@ -785,7 +913,7 @@ priv fn heap_native_set_data(mut heap: Heap, idx: u64, data: i64) {
 /// Sets `data` on the native function object `obj_id`, copying a frozen base record into own storage first.
 priv fn heap_native_cow_data(mut heap: Heap, obj_id: u32, data: i64) {
     let oid: u64 = obj_id.to_u64()
-    if oid >= heap.objs.len() || !heap.objs[oid].alive || heap.objs[oid].kind != KIND_NATIVE { return }
+    if !heap_is(heap, oid, KIND_NATIVE) { return }
     let idx: u64 = heap.objs[oid].payload.to_u64()
     let blen: u64 = heap.native_base_len.to_u64()
     if idx < blen {
@@ -822,14 +950,14 @@ priv fn heap_materialize_native_props(mut heap: Heap, id: u32) {
     let flags: u8 = heap.objs[oid].flags
     if (flags & OBJ_VIRTUAL_NL) == 0u8 || heap.objs[oid].kind != KIND_NATIVE { return }
     heap.objs[oid].flags = flags & (~OBJ_VIRTUAL_NL)
-    if heap.objs[oid].props.is_empty() {
+    if heap_props(heap, oid).is_empty() {
         let p: u64 = heap.objs[oid].payload.to_u64()
         if p < heap_natives_len(heap) {
             let nat: NativeObj = heap_native_get(heap, p)
             let props: Vec<Prop> = Vec.with_capacity<Prop>(2u64)
             props.push(Prop { key: ATOM_LENGTH, is_sym: false, flags: 0u8, val: val_u32(nat.length.to_u32()) })
             props.push(Prop { key: ATOM_NAME, is_sym: false, flags: 0u8, val: val_str(nat.name) })
-            heap.objs[oid].props = props
+            heap.props[heap_own(mut heap, oid)] = props
         }
     }
     heap_drop_shape(mut heap, oid)
@@ -847,12 +975,14 @@ priv fn heap_clear_shapes(mut heap: Heap) {
     }
 }
 
-/// Freezes `natives` and `prop_idxs` into immutable bases shared by forks, and clears empty capacity.
-priv fn heap_freeze_base(mut heap: Heap) {
+/// Freezes objects, functions and property indices into immutable bases shared by forks, and clears empty capacity.
+/// `cells` is how many captured variables the program has.
+priv fn heap_freeze_base(mut heap: Heap, cells: u64) {
     if heap.native_base_len == 0u32 && !heap.natives.is_empty() {
         let nats: Vec<NativeObj> = std.mem.replace(mut heap.natives, [])
         heap.native_base_len = nats.len().to_u32()
-        heap.native_base = NativeBase { entries: move nats, closures: std.mem.replace(mut heap.closures, []) }
+        heap.native_base.entries = move nats
+        heap.native_base.closures = std.mem.replace(mut heap.closures, [])
         if heap.free_slots.len() > KIND_NATIVE.to_u64() {
             heap.free_slots[KIND_NATIVE.to_u64()] = []
             heap.free_slots[KIND_CLOSURE.to_u64()] = []
@@ -872,10 +1002,10 @@ priv fn heap_freeze_base(mut heap: Heap) {
                         std.mem.replace(mut heap.prop_idxs[pxi], Map.new<u64, u32>())
                     } else {
                         let rebuilt: Map<u64, u32> = Map.new<u64, u32>()
-                        let pn: u64 = heap.objs[oid].props.len()
+                        let pn: u64 = heap_props(heap, oid).len()
                         let j: u64 = 0u64
                         while j < pn {
-                            let p: Prop = heap.objs[oid].props[j]
+                            let p: Prop = heap_props(heap, oid)[j]
                             rebuilt.insert(obj_prop_key_u64(p.key, p.is_sym), j.to_u32())
                             j += 1u64
                         }
@@ -909,10 +1039,11 @@ priv fn heap_freeze_base(mut heap: Heap) {
     if !any_free { heap.free_slots = [] }
     // Drop reserved capacity on empty `props` vectors.
     for oid in 0u64..heap.objs.len() {
-        if heap.objs[oid].props.is_empty() {
-            heap.objs[oid].props = []
+        if heap_props(heap, oid).is_empty() {
+            heap.props[heap_own(mut heap, oid)] = []
         }
     }
+    if heap.native_base.objs.is_empty() { heap_freeze_objs(mut heap, cells) }
 }
 
 /// Attaches a frozen `NativeBase` after `vm_init_builtins`, verifying built-in payloads fit inside it.
@@ -944,29 +1075,29 @@ priv fn heap_attach_prop_idx_base(mut heap: Heap, move base: PropIdxBase, base_l
 /// properties that it had in the started program, in the same places, and one of its own otherwise.
 priv fn heap_settle_restored(mut heap: Heap) {
     heap.unindexed = false
-    let objs: u64 = heap.objs.len()
-    if objs < heap.objs.cap() { heap_resize(mut heap.objs, objs) }
-    let closures: u64 = heap.closures.len()
-    if closures < heap.closures.cap() { heap_resize(mut heap.closures, closures) }
+    heap_fit(mut heap.objs)
+    heap_fit(mut heap.props)
+    heap_fit(mut heap.closures)
     for k in 0..heap.prop_idx_base.objs.len() {
         let oid: u64 = heap.prop_idx_base.objs[k].to_u64()
-        if oid < heap.objs.len() && heap.objs[oid].alive && heap_idx_fits(heap.objs[oid], heap.prop_idx_base.entries[k]) {
+        if oid < heap.objs.len() && heap.objs[oid].alive && heap_idx_fits(heap_props(heap, oid), heap.prop_idx_base.entries[k]) {
             obj_set_prop_idx(mut heap.objs[oid], k.to_u32())
         }
     }
     for oid in 0..heap.objs.len() {
-        if heap.objs[oid].alive && heap.objs[oid].props.len() > OBJ_PROP_LINEAR_MAX && obj_prop_idx_of(heap.objs[oid]) == OBJ_NO_PROP_IDX {
+        if heap.objs[oid].alive && heap_props(heap, oid).len() > OBJ_PROP_LINEAR_MAX && obj_prop_idx_of(heap.objs[oid]) == OBJ_NO_PROP_IDX {
             heap_rebuild_prop_idx(mut heap, oid.to_u32())
         }
     }
+    heap_share_objs(mut heap)
 }
 
-/// Whether `index` names the place of every property of `obj`, and nothing else.
-priv fn heap_idx_fits(obj: Obj, index: Map<u64, u32>) -> bool {
-    let n: u64 = obj.props.len()
+/// Whether `index` names the place of every one of `props`, and nothing else.
+priv fn heap_idx_fits(props: Vec<Prop>, index: Map<u64, u32>) -> bool {
+    let n: u64 = props.len()
     if n <= OBJ_PROP_LINEAR_MAX || index.len() != n { return false }
     for i in 0..n {
-        let p: Prop = obj.props[i]
+        let p: Prop = props[i]
         match index.lookup(obj_prop_key_u64(p.key, p.is_sym)) {
             .Some(at) => if at.to_u64() != i { return false },
             .None => return false,
@@ -1039,9 +1170,10 @@ priv fn heap_obj_new(kind: u8, proto: i32, payload: u32) -> Obj {
         alive: true,
         payload: payload,
         meta: 0u32,
-        props: [],
     }
 }
+
+priv fn heap_obj_dead() -> Obj { Obj { proto: -1i32, flags: 0u8, kind: KIND_ORDINARY, is_proto: false, alive: false, payload: 0u32, meta: 0u32 } }
 
 /// A blank saved frame; `vm_run` fills it when it suspends a generator.
 priv fn heap_saved_frame_blank() -> SavedFrame {
@@ -1168,6 +1300,17 @@ priv fn heap_find_free_slots(mut heap: Heap, stores: Vec<u32>) {
     }
 }
 
+/// Gives back the slot of an object that has just died, of the kinds that a program makes and drops all the time. The others
+/// wait for `heap_find_free_slots`.
+priv fn heap_free_slot(mut heap: Heap, kind: u8, payload: u64) {
+    let arena: u8 = heap_arena(kind)
+    if arena != KIND_ARRAY && arena != KIND_CLOSURE && arena != KIND_MAP && arena != KIND_TYPED_VIEW && arena != KIND_ITER && arena != KIND_GENERATOR { return }
+    let base: u64 = if arena == KIND_CLOSURE { heap.native_base.closures.len() } else { 0u64 }
+    if payload < base || payload - base >= heap_arena_len(heap, arena) { return }
+    if heap.free_slots.is_empty() { heap.free_slots = heap_no_free_slots() }
+    heap.free_slots[arena.to_u64()].push((payload - base).to_u32())
+}
+
 /// Puts `value` in a free slot of the arena of `kind`, or in a new one, and returns which.
 priv fn heap_place<T: std.Storable>(mut arena: Vec<T>, mut free_slots: Vec<Vec<u32>>, kind: u8, move value: T) -> u32 {
     if !free_slots.is_empty() {
@@ -1189,6 +1332,11 @@ priv fn heap_make_room<T: std.Storable>(mut table: Vec<T>) {
     if n >= 256u64 && n == table.cap() { heap_resize(mut table, n + n / 4u64) }
 }
 
+/// Gives back the room that `table` does not use.
+priv fn heap_fit<T: std.Storable>(mut table: Vec<T>) {
+    if table.len() < table.cap() { heap_resize(mut table, table.len()) }
+}
+
 /// Moves `table` to a block for `cap` items, which `reserve` would round up.
 priv fn heap_resize<T: std.Storable>(mut table: Vec<T>, cap: u64) {
     let next: Vec<T> = Vec.with_capacity(cap)
@@ -1206,22 +1354,15 @@ priv fn heap_alloc_obj(mut heap: Heap, kind: u8, proto: i32, payload: u32) -> u3
     if free_n > 0u64 {
         let id: u32 = heap.free_objs[free_n - 1u64]
         heap.free_objs.truncate(free_n - 1u64)
-        let at: u64 = id.to_u64()
-        heap.objs[at].proto = proto
-        heap.objs[at].flags = 0u8
-        heap.objs[at].kind = kind
-        heap.objs[at].is_proto = false
-        heap.objs[at].payload = payload
-        heap.objs[at].alive = true
-        heap.objs[at].props.clear()
-        heap_drop_prop_idx(mut heap, at)
-        heap.objs[at].meta = 0u32
+        // Never one of the base.
+        heap.props[id.to_u64() - heap.moved.len()].clear()
+        heap_drop_prop_idx(mut heap, id.to_u64())
+        heap.objs[id] = heap_obj_new(kind, proto, payload)
         heap.held.push(id)
         return id
     }
     let id: u32 = heap.objs.len().to_u32()
-    heap_make_room(mut heap.objs)
-    heap.objs.push(heap_obj_new(kind, proto, payload))
+    heap_push_obj(mut heap, heap_obj_new(kind, proto, payload), [])
     heap.held.push(id)
     id
 }
@@ -1238,11 +1379,12 @@ priv fn heap_free_obj(mut heap: Heap, id: u32) {
         return
     }
     heap.objs[at].alive = false
-    heap.objs[at].props.clear()
+    heap.props[heap_own(mut heap, at)].clear()
     heap_drop_shape(mut heap, at)
     heap.objs[at].is_proto = false
     heap_drop_prop_idx(mut heap, at)
-    heap.free_objs.push(id)
+    // The base keeps its ids, see `gc_collect`.
+    if at >= heap.moved.len() { heap.free_objs.push(id) }
 }
 
 /// An array whose element list (in `heap.arrays`) is empty.
@@ -1747,7 +1889,7 @@ priv fn heap_alloc_iter_result(mut heap: Heap, proto: u32, key_value: u32, val: 
         val: val_bool(done),
     })
     let id: u32 = heap_alloc_obj(mut heap, KIND_ORDINARY, proto.to_i32(), 0u32)
-    heap.objs[id.to_u64()].props = props
+    heap.props[heap_own(mut heap, id.to_u64())] = props
     id
 }
 
@@ -1830,10 +1972,15 @@ priv fn obj_prop_key_u64(key: u32, is_sym: bool) -> u64 {
 /// object, through `prop_idx` once the object holds more than `OBJ_PROP_LINEAR_MAX` properties.
 @inline
 priv fn obj_find_prop(heap: Heap, id: u32, key: u32, is_sym: bool) -> i64 {
-    let oid: u64 = id.to_u64()
-    let n: u64 = heap.objs[oid].props.len()
+    obj_find_prop_in(heap, heap_props(heap, id.to_u64()), id, key, is_sym)
+}
+
+/// The same for the object `id` whose properties are `props`.
+@inline
+priv fn obj_find_prop_in(heap: Heap, props: Vec<Prop>, id: u32, key: u32, is_sym: bool) -> i64 {
+    let n: u64 = props.len()
     if n > OBJ_PROP_LINEAR_MAX {
-        let px: u32 = obj_prop_idx_of(heap.objs[oid])
+        let px: u32 = obj_prop_idx_of(heap.objs[id])
         if px != OBJ_NO_PROP_IDX {
             let pxi: u64 = px.to_u64()
             let blen: u64 = heap.prop_idx_base_len.to_u64()
@@ -1858,7 +2005,7 @@ priv fn obj_find_prop(heap: Heap, id: u32, key: u32, is_sym: bool) -> i64 {
     }
     let i: u64 = 0
     while i < n {
-        let p: Prop = heap.objs[oid].props[i]
+        let p: Prop = props[i]
         if p.key == key && p.is_sym == is_sym {
             return i.to_i64()
         }
@@ -1871,10 +2018,10 @@ priv fn obj_find_prop(heap: Heap, id: u32, key: u32, is_sym: bool) -> i64 {
 priv fn obj_find_moved(heap: Heap, id: u32, key: u32, is_sym: bool, from: u64, deletes: u64) -> i64 {
     let oid: u64 = id.to_u64()
     let lowest: u64 = from.saturating_sub(deletes)
-    let at: u64 = std.num.min(from + 1u64, heap.objs[oid].props.len())
+    let at: u64 = std.num.min(from + 1u64, heap_props(heap, oid).len())
     while at > lowest {
         at -= 1u64
-        let p: Prop = heap.objs[oid].props[at]
+        let p: Prop = heap_props(heap, oid)[at]
         if p.key == key && p.is_sym == is_sym { return at.to_i64() }
     }
     -1i64
@@ -1888,8 +2035,8 @@ priv fn obj_find_moved(heap: Heap, id: u32, key: u32, is_sym: bool, from: u64, d
 priv fn obj_find_prop_hint(heap: Heap, id: u32, key: u32, is_sym: bool, hint: u32) -> i64 {
     let oid: u64 = id.to_u64()
     let at: u64 = hint.to_u64()
-    if at < heap.objs[oid].props.len() {
-        let p: Prop = heap.objs[oid].props[at]
+    if at < heap_props(heap, oid).len() {
+        let p: Prop = heap_props(heap, oid)[at]
         if p.key == key && p.is_sym == is_sym {
             return at.to_i64()
         }
@@ -1901,7 +2048,7 @@ priv fn obj_find_prop_hint(heap: Heap, id: u32, key: u32, is_sym: bool, hint: u3
 /// properties, and the properties.
 priv fn heap_print(heap: Heap, at: u64) -> u64 {
     let h: u64 = omap_mix((heap.objs[at].proto.to_i64() + 1i64).to_u64() << 8u64 | (heap.objs[at].flags & (OBJ_NON_EXTENSIBLE | OBJ_FROZEN | OBJ_SEALED)).to_u64())
-    for p in heap.objs[at].props {
+    for p in heap_props(heap, at).view_of() {
         h = omap_mix(h ^ (p.key.to_u64() << 16u64 | (if p.is_sym { 256u64 } else { 0u64 }) | p.flags.to_u64()))
         h = omap_mix(h ^ p.val.raw)
     }
@@ -1917,7 +2064,7 @@ priv fn heap_builtin_changed(heap: Heap, at: u64) -> bool { heap_print(heap, at)
 priv fn heap_rebuild_prop_idx(mut heap: Heap, id: u32) {
     if heap.unindexed { return }
     let oid: u64 = id.to_u64()
-    let n: u64 = heap.objs[oid].props.len()
+    let n: u64 = heap_props(heap, oid).len()
     if n <= OBJ_PROP_LINEAR_MAX {
         heap_drop_prop_idx(mut heap, oid)
         return
@@ -1946,7 +2093,7 @@ priv fn heap_rebuild_prop_idx(mut heap: Heap, id: u32) {
     heap.prop_idx_deletes[own] = 0u32
     let i: u64 = 0
     while i < n {
-        let p: Prop = heap.objs[oid].props[i]
+        let p: Prop = heap_props(heap, oid)[i]
         heap.prop_idxs[own].insert(obj_prop_key_u64(p.key, p.is_sym), i.to_u32())
         i += 1u64
     }
@@ -1959,9 +2106,10 @@ priv fn obj_get_own(heap: Heap, id: u32, key: u32, is_sym: bool) -> Option<Prop>
     if !is_sym && (heap.objs[oid].flags & OBJ_VIRTUAL_NL) != 0u8 && heap.objs[oid].kind == KIND_NATIVE {
         return obj_native_virtual_prop(heap, id, key)
     }
-    let idx: i64 = obj_find_prop(heap, id, key, is_sym)
+    let props = heap_props(heap, oid)
+    let idx: i64 = obj_find_prop_in(heap, props, id, key, is_sym)
     if idx >= 0i64 {
-        return .Some(heap.objs[oid].props[idx.to_u64()])
+        return .Some(props[idx.to_u64()])
     }
     .None
 }
@@ -1979,8 +2127,8 @@ priv fn obj_define_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Sl
     }
     let idx: i64 = obj_find_prop(heap, id, key, is_sym)
     if idx >= 0i64 {
-        let old_flags: u8 = heap.objs[oid].props[idx.to_u64()].flags
-        heap.objs[oid].props[idx.to_u64()] = Prop {
+        let old_flags: u8 = heap_props(heap, oid)[idx.to_u64()].flags
+        heap.props[heap_own(mut heap, oid)][idx.to_u64()] = Prop {
             key: key,
             is_sym: is_sym,
             flags: flags,
@@ -1991,14 +2139,14 @@ priv fn obj_define_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Sl
         }
         return
     }
-    heap.objs[oid].props.push(Prop {
+    heap.props[heap_own(mut heap, oid)].push(Prop {
         key: key,
         is_sym: is_sym,
         flags: flags,
         val: val,
     })
     heap_drop_shape(mut heap, oid)
-    let n: u64 = heap.objs[oid].props.len()
+    let n: u64 = heap_props(heap, oid).len()
     if n > OBJ_PROP_LINEAR_MAX {
         let blen: u32 = heap.prop_idx_base_len
         let px: u32 = obj_prop_idx_of(heap.objs[oid])
@@ -2029,14 +2177,14 @@ priv fn obj_set_prop_val(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: S
         return 0i32
     }
     let at: u64 = idx.to_u64()
-    let p: Prop = heap.objs[oid].props[at]
+    let p: Prop = heap_props(heap, oid)[at]
     if (p.flags & PROP_ACCESSOR) != 0u8 {
         return -2i32
     }
     if (p.flags & PROP_WRIT) == 0u8 {
         return -1i32
     }
-    heap.objs[oid].props[at].val = val
+    heap.props[heap_own(mut heap, oid)][at].val = val
     1i32
 }
 
@@ -2053,14 +2201,14 @@ priv fn obj_set_prop_at(mut heap: Heap, id: u32, at: u64, val: Slot) -> bool {
     if oid >= heap.objs.len() {
         return false
     }
-    if at >= heap.objs[oid].props.len() {
+    if at >= heap_props(heap, oid).len() {
         return false
     }
-    let p: Prop = heap.objs[oid].props[at]
+    let p: Prop = heap_props(heap, oid)[at]
     if (p.flags & (PROP_WRIT | PROP_ACCESSOR)) != PROP_WRIT {
         return false
     }
-    heap.objs[oid].props[at].val = val
+    heap.props[heap_own(mut heap, oid)][at].val = val
     true
 }
 
@@ -2080,18 +2228,18 @@ priv fn obj_delete_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool) -> i32 
         return 0i32
     }
     let at: u64 = idx.to_u64()
-    let p: Prop = heap.objs[oid].props[at]
+    let p: Prop = heap_props(heap, oid)[at]
     if (p.flags & PROP_FIXED) != 0u8 {
         return -1i32
     }
-    let n: u64 = heap.objs[oid].props.len()
+    let n: u64 = heap_props(heap, oid).len()
     let j: u64 = at
     while j + 1u64 < n {
-        let moved: Prop = heap.objs[oid].props[j + 1u64]
-        heap.objs[oid].props[j] = moved
+        let moved: Prop = heap_props(heap, oid)[j + 1u64]
+        heap.props[heap_own(mut heap, oid)][j] = moved
         j += 1u64
     }
-    heap.objs[oid].props.truncate(n - 1u64)
+    heap.props[heap_own(mut heap, oid)].truncate(n - 1u64)
     heap_drop_shape(mut heap, oid)
     let blen: u32 = heap.prop_idx_base_len
     let px: u32 = obj_prop_idx_of(heap.objs[oid])
@@ -2128,9 +2276,9 @@ priv fn obj_own_keys(heap: Heap, id: u32, include_non_enum: bool, include_syms: 
         out.push(PropKey { key: ATOM_NAME, is_sym: false })
     }
     let i: u64 = 0
-    let n: u64 = heap.objs[oid].props.len()
+    let n: u64 = heap_props(heap, oid).len()
     while i < n {
-        let p: Prop = heap.objs[oid].props[i]
+        let p: Prop = heap_props(heap, oid)[i]
         let enumerable: bool = (p.flags & PROP_ENUM) != 0u8
         if (include_non_enum || enumerable) && (include_syms || !p.is_sym) && !(p.is_sym && heap_is_private(heap, p.key)) {
             out.push(PropKey {

@@ -27,7 +27,7 @@ const freezeFn = () => { const f = Math.abs; Object.freeze(f); return [Object.is
             map_id = val_as_id(p.val)
         }
         assert (rt.active_vm.heap.objs[map_id.to_u64()].flags & OBJ_VIRTUAL_NL) != 0u8
-        assert rt.active_vm.heap.objs[map_id.to_u64()].props.is_empty()
+        assert heap_props(rt.active_vm.heap, map_id.to_u64()).is_empty()
 
         // Reading descriptors, ownKeys, Object.keys, hasOwn, in, spread keeps props empty.
         assert rt_session_call(mut rt, "descName", "[]").value_json == "{\"value\":\"map\",\"writable\":false,\"enumerable\":false,\"configurable\":true}"
@@ -38,7 +38,7 @@ const freezeFn = () => { const f = Math.abs; Object.freeze(f); return [Object.is
         assert rt_session_call(mut rt, "ownNames", "[]").value_json == "[\"length\",\"name\"]"
         assert rt_session_call(mut rt, "spread", "[]").value_json == "{}"
         assert (rt.active_vm.heap.objs[map_id.to_u64()].flags & OBJ_VIRTUAL_NL) != 0u8
-        assert rt.active_vm.heap.objs[map_id.to_u64()].props.is_empty()
+        assert heap_props(rt.active_vm.heap, map_id.to_u64()).is_empty()
 
         // Mutating materializes `[length, name]` and preserves key order.
         assert rt_session_call(mut rt, "defineName", "[\"custom\"]").value_json == "\"custom\""
@@ -267,5 +267,119 @@ let dropped = () => n;
         assert rt_session_call(mut woken, "one", "[]").value_json == "[7,8,null]"
         assert rt_session_call(mut woken, "sub", "[]").value_json == "[\"sub of base\",10]"
         assert woken.active_vm.heap.closures.len() < shared
+    }
+}
+
+/// Whether every free slot is named once and by no live object.
+priv fn slots_are_free(heap: Heap) -> bool {
+    let named: Set<u64> = Set.new()
+    for id in 0..heap.objs.len() {
+        if !heap.objs[id].alive { continue }
+        let obj = heap.objs[id]
+        let at: u64 = obj.payload.to_u64()
+        let base: u64 = if obj.kind == KIND_CLOSURE { heap.native_base.closures.len() } else { 0u64 }
+        if at >= base { named.insert(heap_arena(obj.kind).to_u64() << 32u64 | (at - base)) }
+    }
+    for arena in 0..heap.free_slots.len() {
+        for slot in heap.free_slots[arena] { if !named.insert(arena << 32u64 | slot.to_u64()) { return false } }
+    }
+    true
+}
+
+test "fork_base: a fork copies only the objects that it changes, and collects without looking at the others" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt = started("""
+const made = { list: [1], map: new Map([["a", { n: 1 }]]), get big() { return big; }, sym: Symbol("s"), late: {} };
+let big = 10n ** 30n, cache = new Map(), total = 0;
+const weak = new WeakMap([[made, { kept: true }]]);
+const waiting = Promise.withResolvers();
+const churn = (n) => { let last; for (let i = 0; i < n; i++) last = [{ i }, () => i, new Map([[i, String(i)]]), [i].map((x) => x + 1)]; return last[1](); };
+({
+  read: () => [made.list.length, made.map.get("a").n, String(made.big), weak.get(made).kept, made.sym.description, total],
+  churn: (n) => { churn(n); return 0; },
+  write() {
+    made.late.deep = { er: [1, { x: 2 }] }; made.list.push({ in: "list" }); made.map.set("b", { n: 2 }); made.map.get("a").n = 7;
+    big += 1n; total = { is: ["held", { by: "a variable" }] }; waiting.resolve({ of: "a promise" });
+    Object.defineProperty(made, "own", { get: () => made.list.at(-1), configurable: true });
+  },
+  check: async () => [made.late, made.list, [...made.map], String(made.big), total, await waiting.promise, made.own],
+  fill() { for (let i = 0; i < 3000; i++) cache.set(i, { i, more: [i] }); return cache.size; },
+  empty() { cache = new Map(); return cache.size; },
+})
+""")
+        rt.limits = tvm_heap_limits(1_000_000_000, 64_000_000)
+        rt.active_vm.limits = tvm_heap_limits(1_000_000_000, 64_000_000)
+        rt.active_vm.meter.has_limit = true
+        rt.active_vm.meter.limit = rt.active_vm.limits.max_heap_bytes
+        let fork = rt_fork(rt, 1)
+        assert fork.active_vm.heap.props.is_empty()
+        rt_give_program(mut fork, rt_take_program(mut rt))
+        let before = rt_session_call(mut fork, "read", "[]").value_json
+        assert before == "[1,1,\"1000000000000000000000000000000\",true,\"s\",0]"
+        let copied = fork.active_vm.heap.moved.len()
+        for at in fork.active_vm.heap.moved { if at == 0u32 { copied -= 1 } }
+        assert copied * 20 < fork.active_vm.heap.moved.len()
+        let _ = rt_session_call(mut fork, "write", "[]")
+        let quick = false
+        for _ in 0..40 {
+            let collected = fork.active_vm.collections
+            assert rt_session_call(mut fork, "churn", "[400]").value_json == "0"
+            quick = quick || (fork.active_vm.collections > collected && fork.active_vm.gc.quicks > 1)
+            assert slots_are_free(fork.active_vm.heap)
+        }
+        assert quick
+        assert rt_session_call(mut fork, "check", "[]").value_json == "[{\"deep\":{\"er\":[1,{\"x\":2}]}},[1,{\"in\":\"list\"}],[[\"a\",{\"n\":7}],[\"b\",{\"n\":2}]],\"1000000000000000000000000000001\",{\"is\":[\"held\",{\"by\":\"a variable\"}]},{\"of\":\"a promise\"},{\"in\":\"list\"}]"
+        // What an object of the program held is garbage once the program lets go of the object, if not for the first collection.
+        assert rt_session_call(mut fork, "fill", "[]").value_json == "3000"
+        assert rt_session_call(mut fork, "empty", "[]").value_json == "0"
+        for _ in 0..60 { let _ = rt_session_call(mut fork, "churn", "[400]") }
+        assert vm_live_objs(fork.active_vm) < fork.active_vm.heap.moved.len() + 6000
+        // A copy that takes over what it became has the unchanged objects in common with the program too.
+        let saved = saved_bytes(rt_snapshot_fork_bytes(fork))
+        rt_give_program(mut rt, rt_take_program(mut fork))
+        let woken = rt_fork(rt, 2)
+        rt_give_program(mut woken, rt_take_program(mut rt))
+        assert rt_snapshot_into_fork(mut woken, saved) is .None
+        let own: u64 = 0
+        for id in 0..woken.active_vm.heap.objs.len() {
+            if woken.active_vm.heap.objs[id].alive && (id >= woken.active_vm.heap.moved.len() || woken.active_vm.heap.moved[id] != 0u32) { own += 1 }
+        }
+        assert own * 10 < woken.active_vm.heap.moved.len()
+        assert rt_session_call(mut woken, "read", "[]").value_json == "[2,7,\"1000000000000000000000000000001\",true,\"s\",{\"is\":[\"held\",{\"by\":\"a variable\"}]}]"
+        for _ in 0..40 { let _ = rt_session_call(mut woken, "churn", "[400]") }
+        assert slots_are_free(woken.active_vm.heap)
+        assert rt_session_call(mut woken, "read", "[]").value_json == "[2,7,\"1000000000000000000000000000001\",true,\"s\",{\"is\":[\"held\",{\"by\":\"a variable\"}]}]"
+    }
+}
+
+test "fork_base: a host that says so collects what calls left behind itself" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt = started("""
+const held = [];
+({ litter: (n) => { for (let i = 0; i < n; i++) ({ i, at: [i] }); return n; }, hold: (n) => held.push(...Array.from({ length: n }, (_, i) => "x".repeat(1000) + i)) })
+""")
+        rt.limits = tvm_heap_limits(1_000_000_000, 8_000_000)
+        rt.active_vm.limits = tvm_heap_limits(1_000_000_000, 8_000_000)
+        rt.active_vm.meter.has_limit = true
+        rt.active_vm.meter.limit = rt.active_vm.limits.max_heap_bytes
+        let fork = rt_fork(rt, 1)
+        rt_leave_litter(mut fork)
+        rt_give_program(mut fork, rt_take_program(mut rt))
+        assert rt_litter(fork) is .None
+        let began = fork.active_vm.collections
+        assert rt_session_call(mut fork, "litter", "[1000]").ok
+        assert rt_litter(fork) is .Some && fork.active_vm.collections == began
+        fork.active_vm.meter.unswept = 1048576
+        assert rt_session_call(mut fork, "litter", "[1]").ok
+        assert rt_litter(fork) is .Much && fork.active_vm.collections == began
+        let before = vm_live_objs(fork.active_vm)
+        assert rt_collect(mut fork) is .None
+        assert rt_litter(fork) is .None && fork.active_vm.collections == began + 1 && vm_live_objs(fork.active_vm) + 1900 < before
+        // A limit that the call which exceeded it was too short to notice.
+        assert rt_session_call(mut fork, "hold", "[900]").ok
+        fork.active_vm.limits.max_heap_bytes = 500_000
+        fork.active_vm.meter.limit = 500_000
+        assert rt_collect(mut fork) is .Some(_)
+        assert !rt_session_call(mut fork, "litter", "[1]").ok
     }
 }

@@ -27,6 +27,8 @@ pub struct Runtime {
     priv active_vm: Vm
     priv is_session: bool
     priv last_heap_bytes: u64
+    /// Whether the host says when to collect what calls left behind, see `rt_litter`.
+    priv kept_by_host: bool
     priv closed: bool
     priv session_failed: bool
     priv session_fatal: Diagnostic
@@ -58,6 +60,7 @@ pub fn rt_new() -> Runtime needs { std.sys.Clock } {
         active_vm: vm_new(diag_limits_default(), diag_translate_default())
         is_session: false
         last_heap_bytes: 0u64
+        kept_by_host: false
         closed: false
         session_failed: false
         session_fatal: diag_new(DIAG_EXECUTION_FAILURE, "")
@@ -560,7 +563,11 @@ pub struct Program {
 pub fn rt_freeze_strings(mut rt: Runtime) {
     if !rt.has_active_vm { return }
     str_freeze_base(mut rt.active_vm.strs)
-    heap_freeze_base(mut rt.active_vm.heap)
+    heap_freeze_base(mut rt.active_vm.heap, rt.active_vm.cells.len())
+    // What it starts with is no garbage of a fork.
+    rt.active_vm.meter.survivors = vm_live_objs(rt.active_vm) + vm_live_strs(rt.active_vm)
+    rt.active_vm.meter.unswept = 0u64
+    rt.active_vm.gc.left = rt.active_vm.meter.survivors
     rt.active_vm.gc.colors = []
     rt.active_vm.gc.str_marked = []
     rt.active_vm.gc.cell_marked = []
@@ -1277,6 +1284,7 @@ priv fn rt_finish_session(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Se
     vm_release(mut rt.active_vm, (0u64, 0u64))
     let lim: VmLimits = vm_limits_copy(rt.limits)
     let out: OutcomeData = rt_outcome_for(mut rt.active_vm, lim)
+    if rt.kept_by_host { return rt_store(mut rt, out) }
     if !lim.has_max_heap_bytes {
         if rt.active_vm.gc.restless >= GC_MOST_RESTLESS { let _ = rt_collect_garbage(mut rt.active_vm) }
         rt.last_heap_bytes = rt_estimate_heap_bytes(rt.active_vm)
@@ -1296,15 +1304,43 @@ priv fn rt_finish_session(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Se
 /// bound. Between calls a megabyte of bytes is enough, or half of what is live: the heap of a
 /// session at rest is all there is to walk. Reports whether it did.
 priv fn rt_collect_garbage(mut vm: Vm) -> bool {
-    let half: u64 = vm.meter.measured / 2u64
-    if vm.gc.restless >= GC_MOST_RESTLESS || vm.meter.unswept >= (if half > 1048576u64 { half } else { 1048576u64 }) { vm.meter.unswept = std.u64.MAX }
-    if !gc_meter_needs_collection(vm.meter, vm_live_objs(vm) + vm_live_strs(vm)) { return false }
+    if rt_litter_of(vm) is .Much { rt_collect_now(mut vm); true } else { false }
+}
+
+/// What the calls of a session left behind: `.Much` is worth a collection at once, `.Some` when nothing else is to be done.
+pub enum Litter { None, Some, Much }
+
+/// From here on the calls of `rt` do not collect once their result is there. The host does, with `rt_collect`, when `rt_litter`
+/// says so: after it has passed on the result.
+pub fn rt_leave_litter(mut rt: Runtime) { rt.kept_by_host = true }
+
+pub fn rt_litter(rt: Runtime) -> Litter { if rt.has_active_vm { rt_litter_of(rt.active_vm) } else { .None } }
+
+priv fn rt_litter_of(vm: Vm) -> Litter {
+    let fork: bool = !vm.heap.moved.is_empty()
+    let live: u64 = vm_live_objs(vm) + vm_live_strs(vm)
+    let bytes: u64 = std.num.max(vm.meter.measured / 2u64, 1048576u64)
+    if vm.gc.restless >= GC_MOST_RESTLESS || vm.meter.unswept >= bytes || gc_meter_needs_collection(vm.meter, live, fork) { return .Much }
+    if fork && (vm.meter.unswept >= bytes / 4u64 || live >= vm.meter.survivors + GC_FORK_GROWTH / 4u64) { .Some } else { .None }
+}
+
+/// Collects what is there, and returns why the session ends if its limit of memory is exceeded.
+pub fn rt_collect(mut rt: Runtime) -> Option<str> {
+    if !rt.has_active_vm || rt.active_vm.has_fatal { return .None }
+    rt_collect_now(mut rt.active_vm)
+    rt.last_heap_bytes = rt.active_vm.meter.measured
+    if !rt.active_vm.has_fatal { return .None }
+    rt_session_mark_failed(mut rt, rt.active_vm.fatal.clone())
+    .Some(rt.active_vm.fatal.message.clone())
+}
+
+priv fn rt_collect_now(mut vm: Vm) {
+    vm.meter.unswept = std.u64.MAX
     vm.gc.sweep_names = rt_names_at_rest(vm)
     vm.gc.at_rest = !vm.labels.live
     vm_gc_if_needed(mut vm)
     vm.gc.sweep_names = false
     vm.gc.at_rest = false
-    true
 }
 
 /// Whether a collection between two calls may free names. Code holds the names of a program by their ids, which nobody

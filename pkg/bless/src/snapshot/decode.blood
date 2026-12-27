@@ -1014,9 +1014,9 @@ priv fn snap_has_instance_custom(vm: Vm) -> bool {
     let wm: u64 = vm.heap.builtin_watermark.to_u64()
     for oid in 0u64..n {
         if !vm.heap.objs[oid].alive || (oid < wm && !heap_builtin_changed(vm.heap, oid)) { continue }
-        let pn: u64 = vm.heap.objs[oid].props.len()
+        let pn: u64 = heap_props(vm.heap, oid).len()
         for pi in 0..pn {
-            let p: Prop = vm.heap.objs[oid].props[pi]
+            let p: Prop = heap_props(vm.heap, oid)[pi]
             if p.is_sym && p.key == SYM_HAS_INSTANCE { return true }
         }
     }
@@ -1432,7 +1432,7 @@ priv fn snap_restore_changed_builtins(mut vm: Vm, mut r: SnapReader) {
             vm.heap.objs[id].flags
         }
         vm.heap.objs[id].flags = base_flags | flags
-        vm.heap.objs[id].props = props
+        vm.heap.props[heap_own(mut vm.heap, id)] = props
         heap_drop_shape(mut vm.heap, id)
         vm.heap.objs[id].is_proto = false
         heap_rebuild_prop_idx(mut vm.heap, id.to_u32())
@@ -1467,7 +1467,11 @@ priv fn snap_restore_one_obj(mut vm: Vm, mut r: SnapReader, cap: u64, mut seen: 
     if !snap_r_key(mut r, "alive") {
         return
     }
-    let alive: bool = snap_r_bool(mut r)
+    if !snap_r_bool(mut r) {
+        if !snap_place_obj(mut vm.heap, id, cap, heap_obj_dead(), []) { r.ok = false }
+        let _: bool = snap_r_obj_close(mut r)
+        return
+    }
     if !snap_r_key(mut r, "proto") {
         return
     }
@@ -1488,26 +1492,6 @@ priv fn snap_restore_one_obj(mut vm: Vm, mut r: SnapReader, cap: u64, mut seen: 
         return
     }
     let props: Vec<Prop> = snap_r_props(mut r)
-    if !alive {
-        let placed: bool = snap_place_obj(mut vm.heap, id, cap, Obj {
-            proto: proto
-            flags: flags
-            kind: kind
-            is_proto: false
-            alive: false
-            payload: payload
-            meta: 0u32
-            props: props
-        })
-        if !placed {
-            r.ok = false
-            return
-        }
-        if !snap_r_obj_close(mut r) {
-            return
-        }
-        return
-    }
     snap_restore_obj_payload(mut vm, mut r, kind, payload, cap)
     let placed: bool = snap_place_obj(mut vm.heap, id, cap, Obj {
         proto: proto
@@ -1517,8 +1501,7 @@ priv fn snap_restore_one_obj(mut vm: Vm, mut r: SnapReader, cap: u64, mut seen: 
         alive: true
         payload: payload
         meta: 0u32
-        props: props
-    })
+    }, move props)
     if !placed {
         r.ok = false
         return
@@ -2562,7 +2545,7 @@ priv fn snap_restore_templates(mut vm: Vm, mut r: SnapReader, cap: u64) -> bool 
                 return false
             }
             let at: u64 = val_as_id(s).to_u64()
-            if at >= vm.heap.objs.len() || !vm.heap.objs[at].alive || vm.heap.objs[at].kind != KIND_ARRAY {
+            if !heap_is(vm.heap, at, KIND_ARRAY) {
                 r.ok = false
                 return false
             }
@@ -2879,7 +2862,7 @@ priv fn snap_obj_is_kind(vm: Vm, id: u32, want: u8) -> bool {
 priv fn snap_slot_ok(vm: Vm, s: Slot) -> bool {
     if val_is_lbl(s) {
         let oid: u64 = val_as_id(s).to_u64()
-        return oid < vm.heap.objs.len() && vm.heap.objs[oid].alive && vm.heap.objs[oid].kind == KIND_LABELED
+        return heap_is(vm.heap, oid, KIND_LABELED)
     }
     if val_is_obj(s) {
         let oid: u64 = val_as_id(s).to_u64()
@@ -3795,7 +3778,7 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
     let n: u64 = vm.heap.objs.len()
     let oid: u64 = vm.heap.builtin_watermark.to_u64()
     for at in 0u64..oid {
-        if heap_builtin_changed(vm.heap, at) && (!snap_obj_ref_ok(vm, vm.heap.objs[at].proto) || !snap_props_ok(vm, vm.heap.objs[at].props)) {
+        if heap_builtin_changed(vm.heap, at) && (!snap_obj_ref_ok(vm, vm.heap.objs[at].proto) || !snap_props_ok(vm, heap_props(vm.heap, at))) {
             return .Some(snap_bad_slot())
         }
     }
@@ -3805,7 +3788,7 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
             if !snap_obj_ref_ok(vm, vm.heap.objs[oid].proto) {
                 return .Some(snap_bad_slot())
             }
-            if !snap_props_ok(vm, vm.heap.objs[oid].props) {
+            if !snap_props_ok(vm, heap_props(vm.heap, oid)) {
                 return .Some(snap_bad_slot())
             }
             let kind: u8 = vm.heap.objs[oid].kind
@@ -3835,11 +3818,11 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
 
 /// Rebuilds every free list, or what the program allocates next would all go after the dead slots
 /// it was saved with, and each save would be larger than the last. For objects, every dead slot
-/// above the built-in watermark is available for reuse and nothing below it ever is. One clean pass
+/// above those of the started program is available for reuse and nothing below it ever is. One clean pass
 /// replaces whatever order the payload's dead entries happened to arrive in.
 priv fn snap_rebuild_free_lists(mut vm: Vm) {
     let free: Vec<u32> = []
-    let i: u64 = vm.heap.builtin_watermark.to_u64()
+    let i: u64 = std.num.max(vm.heap.builtin_watermark.to_u64(), vm.heap.native_base.objs.len())
     let n: u64 = vm.heap.objs.len()
     while i < n {
         if !vm.heap.objs[i].alive {
@@ -3879,18 +3862,13 @@ priv fn snap_rebuild_free_lists(mut vm: Vm) {
 // absurd id (or one whose gap would be enormous for its own size) fails the restore instead of
 // filling an arena. A refused placement returns `false`; the caller marks the reader corrupt.
 
-priv fn snap_place_obj(mut heap: Heap, id: u64, cap: u64, move o: Obj) -> bool {
+priv fn snap_place_obj(mut heap: Heap, id: u64, cap: u64, o: Obj, move props: Vec<Prop>) -> bool {
     if id > cap {
         return false
     }
-    while heap.objs.len() < id {
-        heap.objs.push(heap_obj_new(KIND_ORDINARY, -1i32, 0u32))
-    }
-    if id < heap.objs.len() {
-        heap.objs[id] = o
-        return true
-    }
-    heap.objs.push(o)
+    while heap.objs.len() <= id { heap_push_obj(mut heap, heap_obj_new(KIND_ORDINARY, -1i32, 0u32), []) }
+    heap.objs[id] = o
+    heap.props[heap_own(mut heap, id)] = props
     true
 }
 
