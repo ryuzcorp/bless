@@ -440,7 +440,7 @@ priv fn wasm_mem_alloc_obj(mut vm: Vm, initial_pages: u32, max_pages: Option<u32
     }
     let data: Vec<u8> = Vec.filled<u8>(bytes, 0u8)
     let (_sid, ab_oid) = bi_typed_new_buffer(mut vm, move data)
-    if is_shared { vm.heap.objs[ab_oid].proto = shared_proto(mut vm) }
+    if is_shared { vm.heap.objs[ab_oid].proto = shared_proto(mut vm); vm.threads.has_shared = true }
     let (has_max, mp) = match max_pages { .Some(x) => (true, x), .None => (false, 0u32) }
     let p: u32 = heap_place(mut vm.heap.wasm_memories, mut vm.heap.free_slots, KIND_WASM_MEMORY, WasmMemoryObj {
         buffer_obj: ab_oid,
@@ -732,6 +732,14 @@ priv fn bi_wasm_glb_type(vm: Vm, args: Vec<Slot>) -> Slot {
 @derive(Copy)
 priv struct WasmTaken { mem: u64, elems: u64 }
 
+/// The buffer of the memory of an instance, if threads can share it.
+priv fn wasm_shared_buffer(mut vm: Vm, instance: u32) -> Option<u32> {
+    let memory = vm.heap.wasm_instances[vm.heap.objs[instance].payload.to_u64()].mem_obj
+    if memory < 0 { return .None }
+    let buffer = vm.heap.wasm_memories[vm.heap.objs[memory.to_u64()].payload.to_u64()].buffer_obj
+    if wasm_is_shared(mut vm, buffer) { .Some(buffer) } else { .None }
+}
+
 priv fn wasm_sync_in(mut vm: Vm, inst_oid: u32) -> (wasm.State, WasmTaken) {
     let ip: u64 = vm.heap.objs[inst_oid.to_u64()].payload.to_u64()
     let st: wasm.State = std.mem.replace(mut vm.heap.wasm_instances[ip].state, wasm.State {
@@ -891,10 +899,39 @@ priv fn wasm_exec_func(mut vm: Vm, inst_oid: u32, func_idx: u32, raw_args: [u64]
                     vm.native_depth -= 1u32
                     return .None
                 }
+                if vm.threads.is_on && OsAbi.threads_wanted() {
+                    wasm_sync_out(mut vm, inst_oid, move state, taken)
+                    if threads_pause(mut vm, .Turn) is .None {
+                        vm.wasm_run_pool.push(move run)
+                        bi_wasm_pop_stack(mut vm)
+                        vm.native_depth -= 1u32
+                        return .None
+                    }
+                    let (again, now) = wasm_sync_in(mut vm, inst_oid)
+                    state = move again
+                    taken = now
+                }
             },
-            .Notify { .. } => {
-                // Nobody else is there to wait.
-                let _ = try run.resume([0u64])
+            .Notify { addr, count } => {
+                let woken = match wasm_shared_buffer(mut vm, inst_oid) { .Some(buffer) => thread_wake(mut vm, buffer, addr, count), .None => 0 }
+                let _ = try run.resume([woken.to_u64()])
+            },
+            .Wait { addr, timeout_ns } if vm.threads.is_on => {
+                wasm_sync_out(mut vm, inst_oid, move state, taken)
+                let is_woken: Option<bool> = match wasm_shared_buffer(mut vm, inst_oid) {
+                    .Some(buffer) => thread_wait(mut vm, buffer, addr, timeout_ns),
+                    .None => .Some(false),
+                }
+                let .Some(woken) = is_woken else {
+                    vm.wasm_run_pool.push(move run)
+                    bi_wasm_pop_stack(mut vm)
+                    vm.native_depth -= 1u32
+                    return .None
+                }
+                let (again, now) = wasm_sync_in(mut vm, inst_oid)
+                state = move again
+                taken = now
+                let _ = try run.resume([if woken { 0u64 } else { 2 }])
             },
             .Wait { timeout_ns, .. } => {
                 if timeout_ns < 0 {

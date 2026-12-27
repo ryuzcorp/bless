@@ -1,0 +1,141 @@
+/// What programs in several threads have in common. One of them runs at a time, and it has everything of this: when it lets another one
+/// run it puts the bytes and the modules into the bag, and the next one takes them out. So nothing is copied, and nothing is locked twice.
+namespace ps
+
+/// What the thread has that runs, by number. A place is empty for as long as an interpreter uses what belongs there.
+pub struct ThreadBag {
+    memories: Vec<Vec<u8>>
+    modules: Vec<Option<wasm.Module>>
+}
+
+/// What a thread lets the others run for.
+pub enum ThreadPause {
+    /// Their turn.
+    Turn,
+    /// Another one wakes it at this place of a shared memory. Below 0 there is no end to the waiting.
+    Wake { memory: u32, at: u64, timeout_ns: i64 },
+    /// There is something to read.
+    Read { fd: i32 },
+}
+
+@derive(Copy, Eq)
+pub enum ThreadResumed { Woken, TimedOut, Ended }
+
+/// What an interpreter knows of the bag.
+priv struct Threads {
+    /// Whether there are others.
+    is_on: bool = false
+    /// Whether a program has made memory that threads can share, so that its workers have to be threads.
+    has_shared: bool = false
+    /// Whether what is being encoded is for one of them.
+    is_sending: bool = false
+    bag: ThreadBag
+    /// Numbers of the bag, and the buffers and modules here that they are.
+    memories: Vec<(u32, u32)>
+    modules: Vec<(u32, u64)>
+}
+
+pub fn thread_bag_new() -> ThreadBag { ThreadBag { memories: [], modules: [] } }
+
+priv fn threads_new() -> Threads { Threads { bag: thread_bag_new(), memories: [], modules: [] } }
+
+priv fn thread_bytes(mut vm: Vm, buffer: u32, move bytes: Vec<u8>) -> Vec<u8> {
+    let at = vm.heap.objs[buffer].payload.to_u64()
+    std.mem.replace(mut vm.heap.storages[at].data, move bytes)
+}
+
+/// Everything that others share, for one of them to go on with.
+priv fn threads_give(mut vm: Vm) -> ThreadBag {
+    for (number, buffer) in vm.threads.memories.clone() { vm.threads.bag.memories[number] = thread_bytes(mut vm, buffer, []) }
+    for (number, at) in vm.threads.modules { vm.threads.bag.modules[number] = .Some(std.mem.replace(mut vm.wasm_modules[at], wasm.module_empty())) }
+    std.mem.replace(mut vm.threads.bag, thread_bag_new())
+}
+
+priv fn threads_take(mut vm: Vm, move bag: ThreadBag) {
+    vm.threads.bag = bag
+    for (number, buffer) in vm.threads.memories.clone() {
+        let bytes = std.mem.replace(mut vm.threads.bag.memories[number], [])
+        let _ = thread_bytes(mut vm, buffer, bytes)
+    }
+    for (number, at) in vm.threads.modules {
+        if std.mem.replace(mut vm.threads.bag.modules[number], .None) is .Some(module) { vm.wasm_modules[at] = module }
+    }
+}
+
+/// Lets others run. None if this thread has to end, and then it does.
+priv fn threads_pause(mut vm: Vm, pause: ThreadPause) -> Option<bool> needs { ps.OsAbi } {
+    let bag = threads_give(mut vm)
+    let resumed = OsAbi.threads_pause(mut bag, pause)
+    threads_take(mut vm, move bag)
+    if resumed == .Ended { vm_interrupt(mut vm); return .None }
+    .Some(resumed == .Woken)
+}
+
+/// The number of a shared buffer in the bag.
+priv fn thread_memory_number(mut vm: Vm, buffer: u32) -> u32 {
+    for (number, known) in vm.threads.memories { if known == buffer { return number } }
+    let number = vm.threads.bag.memories.len().to_u32()
+    vm.threads.bag.memories.push([])
+    thread_knows(mut vm, number, buffer)
+    number
+}
+
+/// Another thread may have it when nothing here does any more, so the bytes stay.
+priv fn thread_knows(mut vm: Vm, number: u32, buffer: u32) {
+    vm.threads.memories.push((number, buffer))
+    let kept = js_kept(mut vm, "thread memories")
+    if !val_is_obj(kept) { kept = js_array(mut vm, []); js_keep(mut vm, "thread memories", kept) }
+    array_push(mut vm, kept, val_obj(buffer))
+}
+
+/// The buffer with this number, made if this thread has none yet.
+priv fn thread_memory(mut vm: Vm, number: u32) -> Option<u32> {
+    for (known, buffer) in vm.threads.memories { if known == number { return .Some(buffer) } }
+    if number.to_u64() >= vm.threads.bag.memories.len() { return .None }
+    let bytes = std.mem.replace(mut vm.threads.bag.memories[number], [])
+    let (_, buffer) = bi_typed_new_buffer(mut vm, bytes)
+    vm.heap.objs[buffer].proto = shared_proto(mut vm)
+    vm_hold(mut vm, val_obj(buffer))
+    thread_knows(mut vm, number, buffer)
+    .Some(buffer)
+}
+
+priv fn thread_module_number(mut vm: Vm, at: u64) -> u32 {
+    for (number, known) in vm.threads.modules { if known == at { return number } }
+    let number = vm.threads.bag.modules.len().to_u32()
+    vm.threads.bag.modules.push(.None)
+    vm.threads.modules.push((number, at))
+    number
+}
+
+/// Where the module with this number is among those of this interpreter.
+priv fn thread_module(mut vm: Vm, number: u32) -> Option<u64> {
+    for (known, at) in vm.threads.modules { if known == number { return .Some(at) } }
+    if number.to_u64() >= vm.threads.bag.modules.len() { return .None }
+    let module = std.mem.replace(mut vm.threads.bag.modules[number], .None)?
+    vm.wasm_modules.push(module)
+    let at = vm.wasm_modules.len() - 1
+    vm.threads.modules.push((number, at))
+    .Some(at)
+}
+
+/// Waits at a place of a shared buffer: true if another thread woke this one, false if the time is over, None if something threw.
+priv fn thread_wait(mut vm: Vm, buffer: u32, at: u64, timeout_ns: i64) -> Option<bool> needs { ps.OsAbi } {
+    let memory = thread_memory_number(mut vm, buffer)
+    threads_pause(mut vm, .Wake { memory, at, timeout_ns })
+}
+
+priv fn thread_wake(mut vm: Vm, buffer: u32, at: u64, count: u32) -> u32 needs { ps.OsAbi } {
+    if !vm.threads.is_on { return 0 }
+    let memory = thread_memory_number(mut vm, buffer)
+    OsAbi.threads_wake(memory, at, count)
+}
+
+/// For the program around: whether there are other threads, and what they share.
+pub fn rt_threads_on(rt: Runtime) -> bool { rt.active_vm.threads.is_on }
+
+pub fn rt_threads_start(mut rt: Runtime) { rt.active_vm.threads.is_on = true }
+
+pub fn rt_threads_give(mut rt: Runtime) -> ThreadBag { threads_give(mut rt.active_vm) }
+
+pub fn rt_threads_take(mut rt: Runtime, move bag: ThreadBag) { threads_take(mut rt.active_vm, move bag) }

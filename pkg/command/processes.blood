@@ -15,7 +15,13 @@ pub enum Event {
 }
 
 @derive(Copy)
-priv struct Child { pid: i32, watch: i32, awaited: bool }
+priv struct Child {
+    pid: i32
+    watch: i32
+    awaited: bool
+    /// Our end of the link to a thread: it is no process, and says its code on `watch`.
+    link: Option<i32>
+}
 
 /// A descriptor that the program waits for. `polled` is false for one that is always ready, as a file is.
 @derive(Copy)
@@ -66,6 +72,8 @@ priv fn Processes.gather(mut p: Processes, until_ns: Option<u64>) needs { World 
     }
     for child in p.children { if child.watch < 0 { wait = .Some(std.num.min(wait ?? LOOK_NS, LOOK_NS)) } }
     if p.poller.is_empty() {
+        // Nothing can happen any more, and Node does not end for that either.
+        if wait is .None { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 }) }
         if wait is .Some(ns) && ns > 0 { std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() }) }
         return
     }
@@ -88,11 +96,24 @@ priv fn Processes.gather(mut p: Processes, until_ns: Option<u64>) needs { World 
 priv fn Processes.reap(mut p: Processes) needs { World } {
     let left: Vec<Child> = []
     for child in p.children {
-        let .Some((code, signal)) = ended(child.pid, std.sys.WNOHANG) else { left.push(child); continue }
+        let .Some((code, signal)) = child.ended() else { left.push(child); continue }
         p.events.push(.Ended { pid: child.pid, code, signal })
         if child.watch >= 0 { p.forget(child.watch) }
     }
     p.children = left
+}
+
+priv fn Child.ended(child: Child) -> Option<(i32, i32)> needs { World } {
+    if child.link is .None { return ended(child.pid, std.sys.WNOHANG) }
+    let code: [u8; 1] = [0; 1]
+    let got = System.read(child.watch, mut code) ?? return .None
+    .Some((if got == 1 { code[0].to_i32() } else { 1 }, 0))
+}
+
+/// Our end of the link to a thread.
+pub fn Processes.link_of(p: Processes, number: i32) -> Option<i32> {
+    for child in p.children { if child.pid == number { return child.link } }
+    .None
 }
 
 /// How a child ended: its code, or the number of the signal.
@@ -124,9 +145,9 @@ priv fn Processes.poll(mut p: Processes, fd: i32, readable: bool, writable: bool
 }
 
 /// `args` are those of the call behind the bytes and the operation.
-pub fn Processes.run(mut p: Processes, op: str, args: [std.json.Value], lent: [u8]) -> Reply needs { World } fails { Refused } {
+pub fn Processes.run(mut p: Processes, op: str, args: [std.json.Value], lent: [u8], threads: std.sync.Shared<Threads>, is_thread: bool) -> Reply needs { World } fails { Refused } {
     try {
-        if op == "spawn" { return p.spawn(args[0])? }
+        if op == "spawn" { return p.spawn(args[0], threads)? }
         let fd = (arg_number(args, 0) ?? 0).to_i32()
         if op == "read" {
             let into: Vec<u8> = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(arg_number(args, 1) ?? 65536))
@@ -153,8 +174,13 @@ pub fn Processes.run(mut p: Processes, op: str, args: [std.json.Value], lent: [u
             return .Json { text: "[${code},${signal}]" }
         }
         if op == "blocking" { set_blocking(fd, args[1].as_bool() ?? true)?; return done() }
-        if op == "endWithParent" { let _ = System.set_process(PR_SET_PDEATHSIG, std.sys.SIGKILL.to_u64(), 0, 0, 0)?; return done() }
-        if op == "signals" { p.listen(arg_list(args, 0)); return done() }
+        if op == "endWithParent" {
+            if is_thread { return done() }
+            let _ = System.set_process(PR_SET_PDEATHSIG, std.sys.SIGKILL.to_u64(), 0, 0, 0)?
+            return done()
+        }
+        // They are the first thread's, as in Node.
+        if op == "signals" { if !is_thread { p.listen(arg_list(args, 0)) }; return done() }
         fail Refused { code: "EINVAL" }
     } catch {
         std.os.Errno { code } => fail Refused { code: number_name(code) },
@@ -225,7 +251,7 @@ priv fn wait_for(wanted: std.json.Value, pid: i32, most_ms: Option<u64>) -> Repl
 
 /// `{ file, args, env, cwd, detached, stdio }`, where `stdio` has for each descriptor of the child "ignore", "pipe",
 /// "duplex", or the number of a file. The answer is `[pid, ours]`, with our end of each pipe.
-priv fn Processes.spawn(mut p: Processes, how: std.json.Value) -> Reply needs { World } fails { Refused, std.os.Errno, std.sys.IoError } {
+priv fn Processes.spawn(mut p: Processes, how: std.json.Value, threads: std.sync.Shared<Threads>) -> Reply needs { World } fails { Refused, std.os.Errno, std.sys.IoError } {
     let env = texts(how, "env")
     let cwd = text(how, "cwd")
     let program = find_program(text(how, "file"), cwd, env)?
@@ -265,6 +291,7 @@ priv fn Processes.spawn(mut p: Processes, how: std.json.Value) -> Reply needs { 
             ours.push(mine)
         }
     } catch { std.os.Errno { code } => { failure = .Some(code) } }
+    if failure is .None && ((how.get("isThread") ?? std.json.Value.Null).as_bool() ?? false) { return p.spawn_thread(how, theirs, ours, threads)? }
     let pid = std.sys.SpawnPid { value: 0 }
     if failure is .None {
         let actions = std.sys.SpawnActions { words: [0; 12] }
@@ -295,8 +322,20 @@ priv fn Processes.spawn(mut p: Processes, how: std.json.Value) -> Reply needs { 
     }
     let watch = (System.watch_process(PIDFD_OPEN, pid.value.to_i64(), 0) ?? -1).to_i32()
     if watch >= 0 && !p.poll(watch, true, false) { let _ = try System.close(watch); watch = -1 }
-    p.children.push(Child { pid: pid.value, watch, awaited: true })
+    p.children.push(Child { pid: pid.value, watch, awaited: true, link: .None })
     .Json { text: "[${pid.value},${std.json.encode<Vec<i32>>(ours)}]" }
+}
+
+/// Like `spawn`, for a thread that shares the memory of this one. The descriptors in `theirs` are the thread's to close.
+priv fn Processes.spawn_thread(mut p: Processes, how: std.json.Value, theirs: Vec<i32>, ours: Vec<i32>, threads: std.sync.Shared<Threads>) -> Reply needs { World } fails { std.os.Errno } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut ends, std.os.O_CLOEXEC | std.os.O_NONBLOCK)?
+    let env: Vec<str> = []
+    for entry in texts(how, "env") { env.push(if entry.starts_with("BLESS_WORKER=") { "BLESS_WORKER=${theirs[3]}" } else { entry.clone() }) }
+    let _ = p.poll(ends.read, true, false)
+    let number = threads.with { t => t.launch(texts(how, "args"), env.clone(), theirs.clone(), ends.write) }
+    p.children.push(Child { pid: number, watch: ends.read, awaited: true, link: .Some(ours[3]) })
+    .Json { text: "[${number},${std.json.encode<Vec<i32>>(ours)}]" }
 }
 
 priv fn text(v: std.json.Value, key: str) -> str { (v.get(key) ?? std.json.Value.Null).as_str() ?? "" }

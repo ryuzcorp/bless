@@ -64,6 +64,8 @@ priv const LK_AWAITED: u64 = 8
 priv const LK_WATCHED: u64 = 9
 priv const LK_READY_CB: u64 = 10
 priv const LK_FLUSH_CB: u64 = 11
+/// Whether the other end is a thread of this process, which has the same shared memory.
+priv const LK_IS_NEAR: u64 = 12
 
 // BroadcastChannel fields (after TARGET_LISTENERS = 0).
 priv const BC_NAME: u64 = 1
@@ -107,17 +109,34 @@ priv fn thr_count(mut vm: Vm, port: Slot, delta_l: i32, set_ref: i32) needs { Js
         let cur = val_as_num(js_own(mut vm, known, "listeners") ?? val_int(0)).to_i32() + delta_l
         let _ = js_set(mut vm, known, "listeners", val_int(if cur < 0 { 0 } else { cur }))
     }
-    if set_ref >= 0 { let _ = js_set(mut vm, known, "isRef", val_bool(set_ref == 1)) }
+    if set_ref >= 0 {
+        let _ = js_set(mut vm, known, "isRef", val_bool(set_ref == 1))
+        // It counts without a listener too, when a program asks for it.
+        let _ = js_set(mut vm, known, "isAsked", val_bool(set_ref == 1))
+    }
     let state = port_state(mut vm, port) ?? return
+    let is_held = thr_is_held(mut vm, known)
     let peer = js_own(mut vm, state, "peer") ?? SLOT_NULL
     if val_is_obj(peer) {
         let link = thr_wm_get(mut vm, "thr links", peer)
         if val_is_obj(link) {
-            let is_ref = js_own(mut vm, known, "isRef") == .Some(SLOT_TRUE)
-            let cnt = val_as_num(js_own(mut vm, known, "listeners") ?? val_int(0)).to_i32()
-            lk_hold(mut vm, link, peer, is_ref && cnt > 0)
+            lk_hold(mut vm, link, peer, is_held)
+            return
         }
     }
+    thr_hold(mut vm, known, is_held && val_is_obj(peer))
+}
+
+priv fn thr_is_held(mut vm: Vm, known: Slot) -> bool {
+    let has_listeners = val_as_num(js_own(mut vm, known, "listeners") ?? val_int(0)) > 0.0
+    js_own(mut vm, known, "isRef") == .Some(SLOT_TRUE) && (has_listeners || js_own(mut vm, known, "isAsked") == .Some(SLOT_TRUE))
+}
+
+/// Whether the program goes on for a port that has its other end in this program too.
+priv fn thr_hold(mut vm: Vm, known: Slot, is_held: bool) needs { Js } {
+    if (js_own(mut vm, known, "holds") == .Some(SLOT_TRUE)) == is_held { return }
+    lib_put(mut vm, val_as_id(known), "holds", val_bool(is_held))
+    let _ = proc_sys_call(mut vm, "hold", [val_bool(is_held)])
 }
 
 priv fn thr_wrapped_of(mut vm: Vm, port: Slot, name: str) -> Slot {
@@ -258,13 +277,13 @@ priv fn lib_threads_open(mut vm: Vm, host: Slot) -> Slot needs { Js } {
 // `Link`: multiplexes any number of MessagePorts over one pipe/socketpair
 // ---------------------------------------------------------------------------
 
-priv fn lk_new(mut vm: Vm, fd: Slot, is_worker: bool) -> Slot needs { Js } {
+priv fn lk_new(mut vm: Vm, fd: Slot, is_worker: bool, is_near: bool) -> Slot needs { Js } {
     let bridges = val_obj(heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32()))
     let held = val_obj(heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32()))
     let waiting = js_array(mut vm, [])
     let fields: Vec<Slot> = [
         fd, val_int(if is_worker { 3 } else { 2 }), bridges, held, waiting, SLOT_UNDEF,
-        SLOT_FALSE, SLOT_FALSE, SLOT_FALSE, val_int(0), SLOT_UNDEF, SLOT_UNDEF,
+        SLOT_FALSE, SLOT_FALSE, SLOT_FALSE, val_int(0), SLOT_UNDEF, SLOT_UNDEF, val_bool(is_near),
     ]
     let made = js_new(mut vm, CLASS_THREAD_LINK, false, fields) ?? return SLOT_UNDEF
     let at = listener_at(vm, made)
@@ -348,7 +367,9 @@ priv fn lk_send(mut vm: Vm, link: Slot, id: f64, msg: Slot) -> bool needs { Js }
         }
     }
     let special = if port_ids.is_empty() { SLOT_UNDEF } else { js_closure(mut vm, "", thr_data(THR_LINK_ENC_PORT, 0), [ids_map], 1u8) }
+    let was_sending = std.mem.replace(mut vm.threads.is_sending, js_field(mut vm, listener_at(vm, link), LK_IS_NEAR) == SLOT_TRUE)
     let text = clone_encode(mut vm, data, special)
+    vm.threads.is_sending = was_sending
     if vm.has_exception { return false }
     let prefix = "${id.to_i64()} "
     let bytes: Vec<u8> = []
@@ -707,6 +728,8 @@ priv fn thr_port_wrap_op(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot needs
 priv fn thr_port_close_ev_op(mut vm: Vm, first: Slot) -> Slot needs { Js } {
     let port = js_own(mut vm, first, "port") ?? SLOT_NULL
     if val_is_obj(port) {
+        let known = thr_awaited_of(mut vm, port)
+        thr_hold(mut vm, known, false)
         let ev = event_simple(mut vm, "close")
         if js_record(vm, ev, CLASS_EVENT) is .Some(eat) { let _ = target_dispatch(mut vm, port, ev, eat) }
     }
@@ -770,9 +793,15 @@ priv fn thr_bc_close_op(mut vm: Vm, this_val: Slot) -> Slot {
     SLOT_UNDEF
 }
 
+/// Waits until there is something to read. What is to come may come from a thread, which can only send it when it runs.
+priv fn lk_wait(mut vm: Vm, fd: i32) -> bool needs { Js } {
+    if vm.threads.is_on { return threads_pause(mut vm, .Read { fd }) is .Some(_) }
+    host_ask(mut vm, "process", SLOT_NULL, "waitFor", [js_array(mut vm, [js_array(mut vm, [val_int(fd), SLOT_FALSE])]), val_int(0)]) is .Some(_)
+}
+
 priv fn thr_begin_op(mut vm: Vm, first: Slot) -> Slot needs { Js } {
     let _ = host_ask(mut vm, "process", SLOT_NULL, "endWithParent", [])
-    let link = lk_new(mut vm, first, true)
+    let link = lk_new(mut vm, first, true, vm.threads.is_on)
     let port = lk_port(mut vm, link, 1.0)
     let holder = js_object(mut vm)
     lib_put(mut vm, holder, "beginning", SLOT_UNDEF)
@@ -780,7 +809,7 @@ priv fn thr_begin_op(mut vm: Vm, first: Slot) -> Slot needs { Js } {
     let _ = js_set(mut vm, link, "onend", bi_core_new_native(mut vm, "", BI_LIB, thr_data(THR_BEGIN_END, 0), 0u8, false))
     while val_is_undef(js_own(mut vm, val_obj(holder), "beginning") ?? SLOT_UNDEF) {
         let fd = val_as_num(js_field(mut vm, listener_at(vm, link), LK_FD)).to_i32()
-        let _ = host_ask(mut vm, "process", SLOT_NULL, "waitFor", [js_array(mut vm, [js_array(mut vm, [val_int(fd), SLOT_FALSE])]), val_int(0)])
+        if !lk_wait(mut vm, fd) { return SLOT_UNDEF }
         if !lk_pump(mut vm, link) { break }
     }
     let beg = js_own(mut vm, val_obj(holder), "beginning") ?? SLOT_UNDEF
@@ -817,7 +846,7 @@ priv fn thr_fail_op(mut vm: Vm, first: Slot) -> Slot needs { Js } {
 
 priv fn thr_link_wait_op(mut vm: Vm, this_val: Slot) -> Slot needs { Js } {
     let fd = val_as_num(js_field(mut vm, listener_at(vm, this_val), LK_FD)).to_i32()
-    let _ = host_ask(mut vm, "process", SLOT_NULL, "waitFor", [js_array(mut vm, [js_array(mut vm, [val_int(fd), SLOT_FALSE])]), val_int(0)])
+    if !lk_wait(mut vm, fd) { return SLOT_UNDEF }
     let _ = lk_pump(mut vm, this_val)
     SLOT_UNDEF
 }
@@ -832,7 +861,7 @@ priv fn thr_begin_said_op(mut vm: Vm, holder: Slot, link: Slot, said: Slot) -> S
 priv fn thr_link_dispatch(mut vm: Vm, op: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
     let (first, second) = (bi_core_arg(args, 0), bi_core_arg(args, 1))
     match op {
-        THR_LINK_NEW => lk_new(mut vm, if val_is_num(first) { first } else { js_get(mut vm, first, "fd") ?? val_int(-1) }, ops_truthy(vm, second))
+        THR_LINK_NEW => lk_new(mut vm, if val_is_num(first) { first } else { js_get(mut vm, first, "fd") ?? val_int(-1) }, ops_truthy(vm, second), false)
         THR_LINK_START => { js_set_field(mut vm, js_this(mut vm, this_val, CLASS_THREAD_LINK) ?? return SLOT_UNDEF, LK_READS, SLOT_TRUE); lk_update(mut vm, this_val); SLOT_UNDEF }
         THR_LINK_PUMP => val_bool(lk_pump(mut vm, this_val))
         THR_LINK_SAY => thr_link_say_op(mut vm, this_val, first, second)
@@ -873,7 +902,7 @@ priv fn lib_threads(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<
         THR_PORT_NAMES => js_array(mut vm, thr_port_names_vec(mut vm, this_val))
         THR_PORT_REF => { thr_count(mut vm, this_val, 0, 1); SLOT_UNDEF }
         THR_PORT_UNREF => { thr_count(mut vm, this_val, 0, 0); SLOT_UNDEF }
-        THR_PORT_HAS_REF => { let k = thr_awaited_of(mut vm, this_val); val_bool(js_own(mut vm, k, "isRef") == .Some(SLOT_TRUE) && val_as_num(js_own(mut vm, k, "listeners") ?? val_int(0)) > 0.0) }
+        THR_PORT_HAS_REF => { let known = thr_awaited_of(mut vm, this_val); val_bool(thr_is_held(mut vm, known)) }
         THR_PORT_WRAP => thr_port_wrap_op(mut vm, detail, args)
         THR_PORT_CLOSE_EV => thr_port_close_ev_op(mut vm, first)
         THR_BC_NEW => bc_new(mut vm, args, is_new)

@@ -1,4 +1,4 @@
-/// `SharedArrayBuffer` and `Atomics`. There is one thread, so a buffer that is shared is an ordinary one, and everything is atomic.
+/// `SharedArrayBuffer` and `Atomics`. One thread runs at a time (`threads.blood`), so a buffer that is shared is an ordinary one, and everything is atomic.
 namespace ps
 
 priv const SHARED_NEW: i64 = 0
@@ -59,6 +59,7 @@ priv fn lib_shared(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<S
         SHARED_NEW => {
             if !js_is_new(mut vm, is_new, "SharedArrayBuffer") { return SLOT_UNDEF }
             let made = bi_typed_ab_construct(mut vm, args, true)
+            vm.threads.has_shared = true
             // A class that extends this one has put its own prototype there.
             if val_is_obj(made) && vm.heap.objs[val_as_id(made)].proto == vm.protos.array_buffer_proto.to_i32() { vm.heap.objs[val_as_id(made)].proto = shared_proto(mut vm) }
             made
@@ -169,13 +170,22 @@ priv fn atomic_do(mut vm: Vm, which: i64, args: Vec<Slot>) -> Slot needs { Js } 
 priv fn atomic_wait(mut vm: Vm, is_wait: bool, args: Vec<Slot>) -> Slot needs { Js } {
     let (view, index) = atomic_at(mut vm, args, true) ?? return SLOT_UNDEF
     if !is_wait {
-        if !val_is_undef(bi_core_arg(args, 2)) { let _ = ops_to_number(mut vm, bi_core_arg(args, 2)) }
-        return val_int(0)
+        let given = bi_core_arg(args, 2)
+        let count = if val_is_undef(given) { 1e10 } else { val_to_integer_or_inf(ops_to_number(mut vm, given) ?? return SLOT_UNDEF) }
+        if vm.heap.objs[view.buffer_obj.to_u64()].proto != shared_proto(mut vm) { return val_int(0) }
+        let most = std.num.clamp(count, 0.0, 4294967295.0).to_u32()
+        return val_num(thread_wake(mut vm, view.buffer_obj.to_u32(), bi_typed_byte_index(view, index), most).to_f64())
     }
     if vm.heap.objs[view.buffer_obj.to_u64()].proto != shared_proto(mut vm) { vm_throw_type(mut vm, "${ops_describe(vm, bi_core_arg(args, 0))} is not a shared typed array."); return SLOT_UNDEF }
     let (_, wanted) = atomic_value(mut vm, view.elem_kind, bi_core_arg(args, 2)) ?? return SLOT_UNDEF
     let given = ops_to_number(mut vm, bi_core_arg(args, 3)) ?? return SLOT_UNDEF
     if bi_typed_elem_bits(vm, view.store_id.to_u64(), bi_typed_byte_index(view, index), view.elem_kind) != wanted { return js_text(mut vm, "not-equal") }
+    if vm.threads.is_on {
+        let is_endless = given.is_nan() || given > 9e12
+        let timeout_ns = if is_endless { -1i64 } else { (std.num.max(given, 0.0) * 1e6).to_i64() }
+        let is_woken = thread_wait(mut vm, view.buffer_obj.to_u32(), bi_typed_byte_index(view, index), timeout_ns) ?? return SLOT_UNDEF
+        return js_text(mut vm, if is_woken { "ok" } else { "timed-out" })
+    }
     if given.is_nan() || given > 1e300 { vm_throw_err(mut vm, "Error", "Atomics.wait would wait forever: there is no other thread"); return SLOT_UNDEF }
     let _ = js_call(mut vm, js_kept(mut vm, "sleep"), SLOT_UNDEF, [val_num(if given < 0.0 { 0.0 } else { given })]) ?? return SLOT_UNDEF
     js_text(mut vm, "timed-out")

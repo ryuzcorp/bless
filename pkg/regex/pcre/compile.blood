@@ -34,6 +34,8 @@ priv struct PcreCompiler {
     priv loop_slots: u64,
     priv atom_slots: u64,
     priv text_len: u64,
+    /// Whether the code matches from the end of the pattern to its start.
+    priv is_behind: bool,
 }
 
 priv fn pcre_emit(mut cc: PcreCompiler, op: PcreOp) -> u32 fails { Refused } {
@@ -70,6 +72,8 @@ priv fn pcre_lower(
     match ast.nodes.get(node_id) {
         .Nothing => (),
         .Sym { set } => {
+            // What is before it is read forwards too, so that a set means the same.
+            if cc.is_behind { let _ = pcre_emit(mut cc, .StepBack)? }
             match literal_scalar(p.sets.get(set)) {
                 .Some(c) => {
                     if c < 128 {
@@ -86,6 +90,7 @@ priv fn pcre_lower(
                     }
                 },
             }
+            if cc.is_behind { let _ = pcre_emit(mut cc, .StepBack)? }
         },
         .AtStart => { let _ = pcre_emit(mut cc, .Anchor(.StartText))? },
         .AtEnd => { let _ = pcre_emit(mut cc, .Anchor(.EndText))? },
@@ -103,6 +108,9 @@ priv fn pcre_lower(
         .WordBound { set, kind } => {
             let negate = kind is .NotBoundary
             let _ = pcre_emit(mut cc, .WordBound { set_id: set.to_u32(), negate })?
+        },
+        .Series { kids } if cc.is_behind => {
+            for i in 0..kids.len() { pcre_lower(mut cc, mut p, u, ast, kids.get(kids.len() - 1 - i), .Any, depth + 1)? }
         },
         .Series { kids } => {
             let n: u64 = kids.len()
@@ -177,14 +185,14 @@ priv fn pcre_lower(
                 let g: u16 = idx.to_u16()
                 let _ = pcre_emit(mut cc, .CapOpen { group: g })?
                 pcre_lower(mut cc, mut p, u, ast, body, follow, depth + 1)?
-                let _ = pcre_emit(mut cc, .CapClose { group: g })?
+                let _ = pcre_emit(mut cc, if cc.is_behind { .CapCloseBehind { group: g } } else { .CapClose { group: g } })?
             } else {
                 pcre_lower(mut cc, mut p, u, ast, body, follow, depth + 1)?
             }
         },
         .Atomic { body } => {
             let exact_b: Vec<u8> = Vec.new()
-            if pcre_try_exact_bytes(ast, p, cc.keep_cap.view_of(), body, depth + 1, mut exact_b) {
+            if !cc.is_behind && pcre_try_exact_bytes(ast, p, cc.keep_cap.view_of(), body, depth + 1, mut exact_b) {
                 if exact_b.len() == 1 {
                     let _ = pcre_emit(mut cc, .Byte { b: exact_b[0] })?
                 } else if exact_b.len() >= 2 {
@@ -207,7 +215,8 @@ priv fn pcre_lower(
             pcre_lower_repeat(mut cc, mut p, u, ast, body, min, max, lazy, possessive, follow, depth + 1)?
         },
         .Backref { idx, icase, unicode } => {
-            let _ = pcre_emit(mut cc, .Backref { group: idx.to_u16(), icase, unicode, unset_ok: ast.unset_refs_match })?
+            let (group, unset_ok) = (idx.to_u16(), ast.unset_refs_match)
+            let _ = pcre_emit(mut cc, if cc.is_behind { .BackrefBehind { group, icase, unicode, unset_ok } } else { .Backref { group, icase, unicode, unset_ok } })?
         },
         .ResetStart => {
             let _ = pcre_emit(mut cc, .Save { slot: 0u16 })?
@@ -221,7 +230,7 @@ priv fn pcre_lower(
             let min_w: u64 = 0
             let max_w: u64 = 0
             let byte_units: bool = false
-            if kind is .PosBehind | .NegBehind {
+            if (kind is .PosBehind | .NegBehind) && !ast.matches_behind {
                 let wb: WidthBounds = pcre_width(ast, p.sets, body, .Scalars, 0, depth + 1)
                 if !wb.bounded || wb.max > PCRE_MAX_LOOKBEHIND {
                     fail Refused {
@@ -286,8 +295,10 @@ priv fn pcre_lower(
             if sub_idx >= 65535 {
                 fail Refused { from: 0, to: cc.text_len, why: "too many lookarounds in pattern" }
             }
+            // What matches backwards runs like what looks ahead: from here, to wherever it ends.
+            let runs_as: PcreLookKind = if !ast.matches_behind { kind } else if kind is .PosBehind { .PosAhead } else if kind is .NegBehind { .NegAhead } else { kind }
             cc.subs.push(PcreSub {
-                kind, entry: 0u32, min_width: min_w, max_width: max_w, arms_off: 0u32, arms_len: 0u16, byte_units,
+                kind: runs_as, entry: 0u32, min_width: min_w, max_width: max_w, arms_off: 0u32, arms_len: 0u16, byte_units,
             })
             cc.pending.push(PendingSub { sub_idx: sub_idx.to_u16(), kind, body })
             let _ = pcre_emit(mut cc, .Look { sub_idx: sub_idx.to_u16() })?
@@ -350,7 +361,7 @@ priv fn pcre_lower_repeat(
     depth: u64,
 ) fails { Refused } {
     if min == 0 && max == 0 { return }
-    if min == max && min <= 64 {
+    if !cc.is_behind && min == max && min <= 64 {
         let fixed_b: Vec<u8> = Vec.new()
         if pcre_try_exact_bytes(ast, p, cc.keep_cap.view_of(), body, depth + 1, mut fixed_b) {
             if fixed_b.len() == 0 { return }
@@ -370,7 +381,7 @@ priv fn pcre_lower_repeat(
         }
     }
     let eff_lazy: bool = lazy && min != max
-    if min <= 65535 && (max == std.u64.MAX || max <= 65535) {
+    if !cc.is_behind && min <= 65535 && (max == std.u64.MAX || max <= 65535) {
         if !eff_lazy {
             if pcre_unwrap_sym(ast, cc.keep_cap.view_of(), body, depth + 1) is .Some(set) {
                 let auto_poss: bool = possessive || min == max || pcre_follow_disjoint(mut p, u, set, follow)?
@@ -552,6 +563,7 @@ priv fn pcre_compile_ast(mut p: Parser, u: Unicode, move ast: PcreAst, root: u64
         keep_cap: move keep_cap,
         subs: Vec.new(),
         pending: Vec.new(),
+        is_behind: false,
         loop_slots: 0,
         atom_slots: 0,
         text_len: p.text.len,
@@ -565,6 +577,7 @@ priv fn pcre_compile_ast(mut p: Parser, u: Unicode, move ast: PcreAst, root: u64
         qi += 1
         let prev: PcreSub = cc.subs[sub.sub_idx.to_u64()]
         let handled_multi: bool = false
+        cc.is_behind = ast.matches_behind && (sub.kind is .PosBehind | .NegBehind)
         if (sub.kind is .PosBehind | .NegBehind) && prev.min_width != prev.max_width && pcre_is_look_top_alt(ast, sub.body) {
             if ast.nodes.get(sub.body) is .Choice { kids } {
                 if kids.len() >= 2 && look_arms.len() + kids.len() <= 65535 {
@@ -608,7 +621,7 @@ priv fn pcre_compile_ast(mut p: Parser, u: Unicode, move ast: PcreAst, root: u64
                 byte_units: prev.byte_units,
             }
             pcre_lower(mut cc, mut p, u, ast, sub.body, .Any, 0)?
-            if sub.kind is .PosBehind | .NegBehind {
+            if (sub.kind is .PosBehind | .NegBehind) && !cc.is_behind {
                 let _ = pcre_emit(mut cc, .MatchAtTarget)?
             } else {
                 let _ = pcre_emit(mut cc, .Match)?

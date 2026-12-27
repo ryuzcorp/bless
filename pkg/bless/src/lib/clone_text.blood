@@ -212,6 +212,7 @@ priv fn clone_write_content(mut vm: Vm, mut w: CloneWriter, value: Slot) -> bool
         w.out.push_str("]}")
         return true
     }
+    if vm.threads.is_sending && clone_write_shared(mut vm, mut w, id) { return true }
     if js_has_bytes(vm, value) {
         let range = buf_range(mut vm, value) ?? return false
         let name = if bi_typed_view_of(vm, id) is .Some(view) { if view.elem_kind == ELEM_DATA_VIEW { "DataView" } else { bi_typed_kind_name(view.elem_kind) } } else { "ArrayBuffer" }
@@ -243,6 +244,60 @@ priv fn clone_write_content(mut vm: Vm, mut w: CloneWriter, value: Slot) -> bool
     if !clone_write_members(mut vm, mut w, value, keys) { return false }
     if is_wrapped { w.out.push_str("}") }
     true
+}
+
+/// What a thread of this process gets itself and no copy of: shared memory, views of it, and modules of WebAssembly. False if it is none.
+priv fn clone_write_shared(mut vm: Vm, mut w: CloneWriter, id: u32) -> bool {
+    let (kind, payload) = (vm_obj_kind(vm, id), vm.heap.objs[id].payload.to_u64())
+    let content = if kind == KIND_WASM_MODULE { "Module\",${thread_module_number(mut vm, vm.heap.wasm_modules[payload].mod_idx.to_u64())}" }
+    else if kind == KIND_WASM_MEMORY {
+        let memory = vm.heap.wasm_memories[payload]
+        if !wasm_is_shared(mut vm, memory.buffer_obj) { return false }
+        "Memory\",${thread_memory_number(mut vm, memory.buffer_obj)},${memory.max_pages}"
+    } else if kind == KIND_STORAGE {
+        if !wasm_is_shared(mut vm, id) { return false }
+        "SharedArrayBuffer\",${thread_memory_number(mut vm, id)}"
+    } else {
+        let .Some(view) = bi_typed_view_of(vm, id) else { return false }
+        if !wasm_is_shared(mut vm, view.buffer_obj.to_u32()) { return false }
+        let (name, length) = if view.elem_kind == ELEM_DATA_VIEW { ("DataView", view.byte_len) } else { (bi_typed_kind_name(view.elem_kind), view.elem_len) }
+        "${name}\",${thread_memory_number(mut vm, view.buffer_obj.to_u32())},${view.byte_offset},${length}"
+    }
+    clone_node(mut w, "shared")
+    w.out.push_str("[\"${content}]}")
+    true
+}
+
+/// What `clone_write_shared` wrote.
+priv fn clone_make_shared(mut vm: Vm, node: Slot) -> Option<Slot> needs { Js } {
+    let name = js_to_text(mut vm, array_item(mut vm, node, 0))?
+    let numbers: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 { let one = array_item(mut vm, node, i + 1); if val_is_num(one) { numbers[i] = val_as_num(one) } }
+    let number = numbers[0].to_u32()
+    if name == "Module" {
+        let at = thread_module(mut vm, number)?
+        let proto = clone_wasm_proto(mut vm, name)?
+        let place = heap_place(mut vm.heap.wasm_modules, mut vm.heap.free_slots, KIND_WASM_MODULE, WasmModuleObj { mod_idx: at.to_u32() })
+        return .Some(val_obj(heap_alloc_obj(mut vm.heap, KIND_WASM_MODULE, proto, place)))
+    }
+    let buffer = thread_memory(mut vm, number)?
+    if name == "SharedArrayBuffer" { return .Some(val_obj(buffer)) }
+    if name == "Memory" {
+        let proto = clone_wasm_proto(mut vm, name)?
+        let place = heap_place(mut vm.heap.wasm_memories, mut vm.heap.free_slots, KIND_WASM_MEMORY, WasmMemoryObj { buffer_obj: buffer, has_max: true, max_pages: numbers[1].to_u32() })
+        return .Some(val_obj(heap_alloc_obj(mut vm.heap, KIND_WASM_MEMORY, proto, place)))
+    }
+    let args: Vec<Slot> = [val_obj(buffer), val_num(numbers[1]), val_num(numbers[2])]
+    let made = if name == "DataView" { bi_typed_dv_construct(mut vm, args, true) } else { bi_typed_ta_construct(mut vm, clone_elem_kind(name)?, args, true) }
+    if vm.has_exception { .None } else { .Some(made) }
+}
+
+/// The prototype of a class of `WebAssembly`.
+priv fn clone_wasm_proto(mut vm: Vm, name: str) -> Option<i32> needs { Js } {
+    let space = vm_global_prop(mut vm, js_key(mut vm, "WebAssembly"))?
+    let class = js_get(mut vm, space, name)?
+    let proto = js_get(mut vm, class, "prototype")?
+    if val_is_obj(proto) { .Some(val_as_id(proto).to_i32()) } else { .None }
 }
 
 priv fn clone_write_members(mut vm: Vm, mut w: CloneWriter, value: Slot, keys: Vec<u32>) -> bool needs { Js } {
@@ -410,6 +465,10 @@ priv fn clone_make(mut vm: Vm, kind: str, node: Slot, value: Slot, special: Slot
             let made = if elem is .Some(one) { bi_typed_ta_construct(mut vm, one, [val_obj(buffer)], true) } else if kind == "DataView" { bi_typed_dv_construct(mut vm, [val_obj(buffer)], true) } else { val_obj(buffer) }
             return if vm.has_exception { .None } else { .Some(made) }
         }
+    }
+    if kind == "shared" && is_list && vm.threads.is_on {
+        if clone_make_shared(mut vm, value) is .Some(made) { return .Some(made) }
+        return clone_malformed(mut vm)
     }
     if js_is_function(vm, special) {
         let made = js_call(mut vm, special, SLOT_UNDEF, [node])?

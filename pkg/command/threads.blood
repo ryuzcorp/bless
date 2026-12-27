@@ -1,0 +1,238 @@
+/// Workers that are threads of this process, because they share memory with the program that made them. One of all threads runs at a time: it
+/// has the bag (pkg/bless/src/threads.blood). It lets others run while it waits for something, and when it has run for a while.
+namespace command
+
+/// Above every number that the system gives to a process.
+pub const FIRST_THREAD: i32 = 0x4000_0000
+
+/// How long a thread runs while others want to.
+priv const TURN_NS: u64 = 2_000_000
+
+/// What a thread needs to begin. `stdio` are the ends that are its input, output, errors, and the link to the program that made it; it says
+/// its exit code on `over`.
+pub struct Launch { number: i32, args: Vec<str>, env: Vec<str>, stdio: Vec<i32>, over: i32 }
+
+@derive(Copy)
+priv struct Place { memory: u32, at: u64, ticket: u64 }
+
+/// Where a thread waits: to be woken, and for its turn.
+pub struct Seat { number: i32, wake: std.sync.Semaphore, turn: std.sync.Semaphore }
+
+priv linear struct Member { number: i32, seat: std.sync.Shared<Seat>, waits_at: Option<Place>, is_ending: bool }
+
+priv linear struct Board {
+    bag: ps.ThreadBag
+    members: Vec<Member>
+    /// Who runs, and who wants to, in the order of asking.
+    holder: Option<i32>
+    queue: Vec<i32>
+    tickets: u64
+}
+
+pub struct Threads {
+    priv board: std.sync.Mutex<Board>
+    /// For whoever starts threads, that there is one to start, and for the thread, how.
+    priv calls: std.sync.Channel<bool>
+    priv launches: std.sync.Channel<Launch>
+    priv wanting: std.sync.Atomic<u64>
+    priv since: std.sync.Atomic<u64>
+    priv made: std.sync.Atomic<i32>
+}
+
+pub fn Threads.new() -> Threads {
+    let board = Board { bag: ps.thread_bag_new(), members: Vec.new_linear<Member>(), holder: .None, queue: [], tickets: 0 }
+    Threads {
+        board: std.sync.Mutex.new<Board>(move board), calls: std.sync.Channel.new<bool>(0), launches: std.sync.Channel.new<Launch>(0), wanting: std.sync.Atomic.new<u64>(0),
+        since: std.sync.Atomic.new<u64>(0), made: std.sync.Atomic.new<i32>(FIRST_THREAD),
+    }
+}
+
+priv fn seat_new(number: i32) -> std.sync.Shared<Seat> {
+    std.sync.Shared.new<Seat>(Seat { number, wake: std.sync.Semaphore.new(0), turn: std.sync.Semaphore.new(0) })
+}
+
+/// Every thread has a share, and the last one to give it back takes the rest down.
+pub fn threads_release(move shared: std.sync.Shared<Threads>) {
+    std.sync.Shared.release_with<Threads>(move shared) { move t =>
+        let Threads { board, calls, launches, .. } = move t
+        std.sync.Channel.release(move calls)
+        std.sync.Channel.release(move launches)
+        let Board { members, .. } = std.sync.Mutex.into_inner(move board)
+        std.Vec.drain_with<Member>(move members) { move member =>
+            let Member { seat, .. } = move member
+            std.sync.Shared.release(move seat)
+        }
+    }
+}
+
+/// Has a thread take part from now on. It has no turn yet.
+pub fn Threads.join(t: Threads, seat: std.sync.Shared<Seat>) {
+    t.board.with { mut b => b.members.push_linear(Member { number: seat.with { s => s.number }, seat: seat.share(), waits_at: .None, is_ending: false }) }
+}
+
+/// Lets the next one run, which finds `bag`. Then waits for what `pause` says and for the turn, and has the bag again.
+pub fn Threads.pause(t: Threads, seat: std.sync.Shared<Seat>, mut bag: ps.ThreadBag, pause: ps.ThreadPause) -> ps.ThreadResumed needs { World } {
+    let given = std.mem.replace(mut bag, ps.thread_bag_new())
+    let number = seat.with { s => s.number }
+    let is_ending = t.board.with { mut b =>
+        b.bag = given
+        b.tickets += 1
+        let ticket = b.tickets
+        let is_ending = false
+        for i in 0..b.members.len() {
+            if b.members[i].number != number { continue }
+            is_ending = b.members[i].is_ending
+            if pause is .Wake { memory, at, .. } && !is_ending { b.members[i].waits_at = .Some(Place { memory, at, ticket }) }
+        }
+        is_ending
+    }
+    t.pass_on()
+    if !is_ending { t.wait(seat, pause) }
+    t.enter(seat, mut bag)
+}
+
+priv fn Threads.wait(t: Threads, seat: std.sync.Shared<Seat>, pause: ps.ThreadPause) needs { World } {
+    match pause {
+        .Turn => (),
+        .Wake { timeout_ns, .. } => {
+            if timeout_ns < 0 { seat.with { s => s.wake.acquire(1) }; return }
+            let is_awake = seat.with { s => s.wake.acquire_timeout(1, std.time.Duration { ns: timeout_ns }) }
+            if is_awake { return }
+            // Someone may have woken it just when the time was over: then that is to be had.
+            let number = seat.with { s => s.number }
+            let is_woken = t.board.with { mut b =>
+                let was_waiting = false
+                for member in b.members { if member.number == number { was_waiting = member.waits_at is .Some(_) } }
+                !was_waiting
+            }
+            if is_woken { seat.with { s => s.wake.acquire(1) } }
+        },
+        .Read { fd } => {
+            let poller = std.sys.Poll.open() ?? return
+            let _ = try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+            let seen: Vec<std.sys.PollEvent> = []
+            let _ = try std.sys.Poll.wait(mut poller, mut seen, .None)
+            let _ = try std.sys.Poll.close(mut poller)
+        },
+    }
+}
+
+/// Waits for the turn, and takes the bag.
+pub fn Threads.enter(t: Threads, seat: std.sync.Shared<Seat>, mut bag: ps.ThreadBag) -> ps.ThreadResumed needs { std.sys.Clock } {
+    let number = seat.with { s => s.number }
+    let is_free = t.board.with { mut b =>
+        let is_free = b.holder is .None
+        if is_free { b.holder = .Some(number) } else { b.queue.push(number); let _ = t.wanting.fetch_add(1, .Relaxed) }
+        is_free
+    }
+    if !is_free { seat.with { s => s.turn.acquire(1) } }
+    t.since.store(std.sys.Clock.now(), .Relaxed)
+    let resumed: ps.ThreadResumed = .Woken
+    bag = t.board.with { mut b =>
+        for i in 0..b.members.len() {
+            if b.members[i].number != number { continue }
+            if b.members[i].waits_at is .Some(_) { b.members[i].waits_at = .None; resumed = .TimedOut }
+            if b.members[i].is_ending { resumed = .Ended }
+        }
+        std.mem.replace(mut b.bag, ps.thread_bag_new())
+    }
+    resumed
+}
+
+/// Gives `bag` back without wanting it again.
+pub fn Threads.leave(t: Threads, move bag: ps.ThreadBag) {
+    t.board.with { mut b => b.bag = bag }
+    t.pass_on()
+}
+
+/// The turn is over: the one that has waited longest has the next one.
+priv fn Threads.pass_on(t: Threads) {
+    t.board.with { mut b =>
+        b.holder = .None
+        if b.queue.is_empty() { return }
+        let next = b.queue[0]
+        let _ = try b.queue.remove(0)
+        let _ = t.wanting.fetch_sub(1, .Relaxed)
+        b.holder = .Some(next)
+        for member in b.members { if member.number == next { member.seat.with { s => s.turn.release(1) } } }
+    }
+}
+
+pub fn Threads.is_wanted(t: Threads) -> bool needs { std.sys.Clock } {
+    t.wanting.load(.Relaxed) > 0 && std.sys.Clock.now() - t.since.load(.Relaxed) >= TURN_NS
+}
+
+/// Wakes those that wait at a place, the first ones first.
+pub fn Threads.wake(t: Threads, memory: u32, at: u64, count: u32) -> u32 {
+    t.board.with { mut b =>
+        let woken = 0u32
+        while woken < count {
+            let first: Option<(u64, u64)> = .None
+            for i in 0..b.members.len() {
+                let .Some(place) = b.members[i].waits_at else { continue }
+                if place.memory != memory || place.at != at { continue }
+                if first is .Some((_, ticket)) && ticket < place.ticket { continue }
+                first = .Some((i, place.ticket))
+            }
+            let .Some((i, _)) = first else { break }
+            b.members[i].waits_at = .None
+            b.members[i].seat.with { s => s.wake.release(1) }
+            woken += 1
+        }
+        woken
+    }
+}
+
+/// Has a thread end when it runs next. It sleeps no longer; whoever calls this closes the link, which it may be reading from.
+pub fn Threads.end(t: Threads, number: i32) -> bool {
+    t.board.with { mut b =>
+        for i in 0..b.members.len() {
+            if b.members[i].number != number { continue }
+            b.members[i].is_ending = true
+            if b.members[i].waits_at is .Some(_) { b.members[i].waits_at = .None; b.members[i].seat.with { s => s.wake.release(1) } }
+            return true
+        }
+        false
+    }
+}
+
+pub fn Threads.is_ending(t: Threads, seat: std.sync.Shared<Seat>) -> bool {
+    let number = seat.with { s => s.number }
+    t.board.with { b =>
+        for member in b.members { if member.number == number { return member.is_ending } }
+        false
+    }
+}
+
+/// Nobody finds this thread any more.
+pub fn Threads.part(t: Threads, number: i32) {
+    t.board.with { mut b =>
+        for i in 0..b.members.len() {
+            if b.members[i].number != number { continue }
+            if (try b.members.swap_remove(i)) is .Ok(member) {
+                let Member { seat, .. } = move member
+                std.sync.Shared.release(move seat)
+            }
+            return
+        }
+    }
+}
+
+pub fn Threads.launch(t: Threads, move args: Vec<str>, move env: Vec<str>, move stdio: Vec<i32>, over: i32) -> i32 {
+    let number = t.made.fetch_add(1, .Relaxed) + 1
+    let _ = t.launches.send(Launch { number, args, env, stdio, over })
+    let _ = t.calls.send(true)
+    number
+}
+
+/// Whether there are threads besides the first one.
+pub fn Threads.has_others(t: Threads) -> bool { t.board.with { b => b.members.len() > 1 } }
+
+/// There will be no more threads.
+pub fn Threads.close(t: Threads) { std.sync.Channel.close(t.calls) }
+
+/// Waits until there is a thread to start. False when there will be no more.
+pub fn Threads.is_called(t: Threads) -> bool { (try t.calls.recv()).is_ok() }
+
+/// How it begins.
+pub fn Threads.launched(t: Threads) -> Option<Launch> { match move (try t.launches.recv()) { .Ok(launch) => .Some(launch), .Err(_) => .None } }
