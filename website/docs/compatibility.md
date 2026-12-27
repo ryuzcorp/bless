@@ -15,7 +15,7 @@ codes and messages. Hono, Express, Fastify, Koa, Socket.IO and Axios run as they
 
 `assert`, `async_hooks`, `buffer`, `child_process`, `console`, `constants`, `crypto`, `diagnostics_channel`, `dns`, `events`,
 `fs`, `http`, `https`, `module`, `net`, `os`, `path`, `perf_hooks`, `process`, `punycode`, `querystring`, `readline`, `stream`,
-`string_decoder`, `timers`, `tls`, `tty`, `url`, `util`, `worker_threads` and `zlib`.
+`string_decoder`, `timers`, `tls`, `tty`, `url`, `util`, `wasi`, `worker_threads` and `zlib`.
 
 ## What is left out
 

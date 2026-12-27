@@ -1,0 +1,132 @@
+/// The threads proposal (`0xFE` prefix). Only one thread runs at a time, so what others would see half done is done at once here:
+/// an atomic access is an access that must be aligned. The host gives the memory from thread to thread, see `Outcome.Wait`.
+namespace wasm
+
+// The numbers of the proposal, in `Inst.imm`.
+priv const ATOMIC_NOTIFY: u32 = 0x00
+priv const ATOMIC_WAIT32: u32 = 0x01
+priv const ATOMIC_WAIT64: u32 = 0x02
+priv const ATOMIC_FENCE: u32 = 0x03
+priv const ATOMIC_LOADS: u32 = 0x10
+priv const ATOMIC_STORES: u32 = 0x17
+priv const ATOMIC_CHANGES: u32 = 0x1e
+priv const ATOMIC_COMPARES: u32 = 0x48
+priv const ATOMIC_END: u32 = 0x4f
+
+priv const UNALIGNED: str = "unaligned atomic"
+
+/// Loads, stores and each kind of change come in seven forms: the type of the value, and log2 of the bytes that are accessed.
+priv fn atomic_form(sub: u32) -> (ValType, u32) {
+    match (sub - ATOMIC_LOADS) % 7 {
+        0 => (.I32, 2),
+        1 => (.I64, 3),
+        2 => (.I32, 0),
+        3 => (.I32, 1),
+        4 => (.I64, 0),
+        5 => (.I64, 1),
+        _ => (.I64, 2),
+    }
+}
+
+priv fn validate_atomic(bytes: [u8], mut r: Reader, sub: u32, ctx: ModuleCtx, mut fb: FuncBuilder, mut code: Vec<Inst>) fails { Invalid } {
+    if sub == ATOMIC_FENCE {
+        if read_u8(bytes, mut r)? != 0 { fail Invalid { why: "zero byte expected" } }
+        return
+    }
+    if (sub > ATOMIC_FENCE && sub < ATOMIC_LOADS) || sub >= ATOMIC_END { fail Invalid { why: "illegal opcode" } }
+    let (kind, power): (ValType, u32) = if sub <= ATOMIC_WAIT32 { (.I32, 2) } else if sub == ATOMIC_WAIT64 { (.I64, 3) } else { atomic_form(sub) }
+    let (align, offset) = read_atomic_memarg(bytes, mut r, ctx)?
+    if align != power { fail Invalid { why: "atomic alignment must be natural" } }
+    let gives: Option<ValType> = .Some(kind)
+    if sub == ATOMIC_WAIT32 || sub == ATOMIC_WAIT64 {
+        pop_expect(mut fb, .I64)?
+        gives = .Some(.I32)
+    }
+    if sub < ATOMIC_LOADS || sub >= ATOMIC_STORES { pop_expect(mut fb, kind)? }
+    if sub >= ATOMIC_COMPARES { pop_expect(mut fb, kind)? }
+    if sub >= ATOMIC_STORES && sub < ATOMIC_CHANGES { gives = .None }
+    pop_expect(mut fb, .I32)?
+    if gives is .Some(given) { push_sv(mut fb, .Val(given)) }
+    emit_if_live(mut fb, mut code, Inst { op: OP_ATOMIC, aux: offset, imm: sub.to_u64() })?
+}
+
+priv fn read_atomic_memarg(bytes: [u8], mut r: Reader, ctx: ModuleCtx) -> (u32, u32) fails { Invalid } {
+    if ctx.memories.is_empty() { fail Invalid { why: "unknown memory" } }
+    let align = read_leb_u32(bytes, mut r)?
+    (align, read_leb_u32(bytes, mut r)?)
+}
+
+priv enum Atomic {
+    /// The height of the stack afterwards.
+    Next(u64)
+    Trap(str)
+    Pause(Outcome)
+}
+
+/// `sp` is the height of the stack with the operands.
+@overflow(wrap)
+priv fn exec_atomic(mut state: State, mut st: [u64], sp: u64, ins: Inst) -> Atomic {
+    let sub = (ins.imm & 0xffff_ffff).to_u32()
+    let (_, power): (ValType, u32) = if sub <= ATOMIC_WAIT32 { (.I32, 2) } else if sub == ATOMIC_WAIT64 { (.I64, 3) } else { atomic_form(sub) }
+    let operands: u64 = if sub == ATOMIC_NOTIFY { 1 } else if sub <= ATOMIC_WAIT64 { 2 } else if sub < ATOMIC_STORES { 0 } else if sub < ATOMIC_COMPARES { 1 } else { 2 }
+    let base = sp - operands - 1
+    let at = (st[base] & 0xffff_ffff) + ins.aux.to_u64()
+    let size: u64 = 1u64 << power.to_u64()
+    if at + size > state.memory.len() { return .Trap(MEM_OOB) }
+    if at % size != 0 { return .Trap(UNALIGNED) }
+    if sub == ATOMIC_NOTIFY { return if state.shared { .Pause(.Notify { addr: at, count: st[sp - 1].to_u32() }) } else { st[base] = 0; .Next(base + 1) } }
+    let old = atomic_load(state, at, power)
+    if sub <= ATOMIC_WAIT64 {
+        if !state.shared { return .Trap("expected shared memory") }
+        let expected = if sub == ATOMIC_WAIT32 { st[sp - 2] & 0xffff_ffff } else { st[sp - 2] }
+        if old != expected {
+            st[base] = 1
+            return .Next(base + 1)
+        }
+        return .Pause(.Wait { addr: at, timeout_ns: st[sp - 1].to_i64() })
+    }
+    if sub < ATOMIC_STORES {
+        st[base] = old
+        return .Next(base + 1)
+    }
+    let value = st[base + 1]
+    if sub < ATOMIC_CHANGES {
+        atomic_store(mut state, at, power, value)
+        return .Next(base)
+    }
+    if sub >= ATOMIC_COMPARES {
+        // Only the bytes that are accessed count of what is expected.
+        let expected = if power == 3 { value } else { value & ((1u64 << (8 * size)) - 1) }
+        if old == expected { atomic_store(mut state, at, power, st[base + 2]) }
+    } else {
+        atomic_store(mut state, at, power, match (sub - ATOMIC_CHANGES) / 7 {
+            0 => old + value,
+            1 => old - value,
+            2 => old & value,
+            3 => old | value,
+            4 => old ^ value,
+            _ => value,
+        })
+    }
+    st[base] = old
+    .Next(base + 1)
+}
+
+priv fn atomic_load(state: State, at: u64, power: u32) -> u64 {
+    match power {
+        0 => state.memory[at].to_u64(),
+        1 => std.bytes.load_u16_le(state.memory.view_of(), at).to_u64(),
+        2 => std.bytes.load_u32_le(state.memory.view_of(), at).to_u64(),
+        _ => std.bytes.load_u64_le(state.memory.view_of(), at),
+    }
+}
+
+@overflow(wrap)
+priv fn atomic_store(mut state: State, at: u64, power: u32, value: u64) {
+    match power {
+        0 => { state.memory[at] = value.to_u8() },
+        1 => std.bytes.store_u16_le(mut state.memory.items, at, value.to_u16()),
+        2 => std.bytes.store_u32_le(mut state.memory.items, at, value.to_u32()),
+        _ => std.bytes.store_u64_le(mut state.memory.items, at, value),
+    }
+}

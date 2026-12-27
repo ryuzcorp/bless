@@ -1,0 +1,491 @@
+/// `node:wasi`: the first preview of the WebAssembly System Interface, over `node:fs`. As in Node it keeps honest programs inside the
+/// directories that they were given, and is no jail.
+namespace ps
+
+priv const WASI_NEW: i64 = 0
+/// `initialize`, or `start` for a detail of 1.
+priv const WASI_BEGIN: i64 = 1
+priv const WASI_IMPORTS: i64 = 2
+/// A function that a module imports: which one is the detail, its first argument is the state.
+priv const WASI_CALL: i64 = 3
+
+/// The functions, and how many arguments each has.
+priv const WASI_FUNCTIONS: [(str, u8); 46] = [
+    ("args_get", 2u8), ("args_sizes_get", 2u8), ("environ_get", 2u8), ("environ_sizes_get", 2u8), ("clock_res_get", 2u8), ("clock_time_get", 3u8),
+    ("fd_advise", 4u8), ("fd_allocate", 3u8), ("fd_close", 1u8), ("fd_datasync", 1u8), ("fd_fdstat_get", 2u8), ("fd_fdstat_set_flags", 2u8),
+    ("fd_fdstat_set_rights", 3u8), ("fd_filestat_get", 2u8), ("fd_filestat_set_size", 2u8), ("fd_filestat_set_times", 4u8), ("fd_pread", 5u8),
+    ("fd_prestat_get", 2u8), ("fd_prestat_dir_name", 3u8), ("fd_pwrite", 5u8), ("fd_read", 4u8), ("fd_readdir", 5u8), ("fd_renumber", 2u8), ("fd_seek", 4u8),
+    ("fd_sync", 1u8), ("fd_tell", 2u8), ("fd_write", 4u8), ("path_create_directory", 3u8), ("path_filestat_get", 5u8), ("path_filestat_set_times", 7u8),
+    ("path_link", 7u8), ("path_open", 9u8), ("path_readlink", 6u8), ("path_remove_directory", 3u8), ("path_rename", 6u8), ("path_symlink", 5u8),
+    ("path_unlink_file", 3u8), ("poll_oneoff", 4u8), ("proc_exit", 1u8), ("proc_raise", 1u8), ("random_get", 2u8), ("sched_yield", 0u8),
+    ("sock_accept", 3u8), ("sock_recv", 6u8), ("sock_send", 5u8), ("sock_shutdown", 2u8),
+]
+
+priv const WASI_BADF: i32 = 8
+priv const WASI_INVAL: i32 = 28
+priv const WASI_IO: i32 = 29
+priv const WASI_NOSYS: i32 = 52
+priv const WASI_NOTCAPABLE: i32 = 76
+
+priv fn wasi_errno(code: str) -> i32 {
+    match code {
+        "EACCES" => 2, "EAGAIN" => 6, "EBADF" => 8, "EBUSY" => 10, "EEXIST" => 20, "EFBIG" => 22, "EINTR" => 27, "EINVAL" => 28, "EISDIR" => 31, "ELOOP" => 32,
+        "EMFILE" => 33, "ENAMETOOLONG" => 37, "ENFILE" => 41, "ENOENT" => 44, "ENOMEM" => 48, "ENOSPC" => 51, "ENOTDIR" => 54, "ENOTEMPTY" => 55,
+        "EPERM" => 63, "EPIPE" => 64, "EROFS" => 69, "ESPIPE" => 70, "ETXTBSY" => 74, "EXDEV" => 75,
+        _ => WASI_IO,
+    }
+}
+
+priv fn wasi_data(op: i64, detail: i64) -> i64 { lib_data(LIB_WASI, op, detail) }
+
+priv fn lib_wasi_open(mut vm: Vm) -> Slot {
+    let out = js_object(mut vm)
+    let class = bi_core_new_native(mut vm, "WASI", BI_LIB, wasi_data(WASI_NEW, 0), 0u8, true)
+    lib_put(mut vm, out, "WASI", class)
+    let proto = js_object(mut vm)
+    obj_define_prop(mut vm.heap, val_as_id(class), ATOM_PROTOTYPE, false, val_obj(proto), PROP_FIXED)
+    lib_put(mut vm, proto, "constructor", class)
+    js_method(mut vm, proto, "initialize", wasi_data(WASI_BEGIN, 0), 1u8, false)
+    js_method(mut vm, proto, "start", wasi_data(WASI_BEGIN, 1), 1u8, false)
+    js_method(mut vm, proto, "getImportObject", wasi_data(WASI_IMPORTS, 0), 0u8, false)
+    js_keep(mut vm, "WASI", val_obj(proto))
+    val_obj(out)
+}
+
+priv fn lib_wasi(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    match op {
+        WASI_NEW => if js_is_new(mut vm, is_new, "WASI") { wasi_new(mut vm, first) ?? SLOT_UNDEF } else { SLOT_UNDEF }
+        WASI_BEGIN => wasi_begin(mut vm, this_val, first, detail == 1) ?? SLOT_UNDEF
+        WASI_IMPORTS => {
+            let out = js_object(mut vm)
+            let imports = js_get(mut vm, this_val, "wasiImport") ?? return SLOT_UNDEF
+            let state = js_own(mut vm, this_val, " state") ?? SLOT_UNDEF
+            let name = lib_text(vm, js_own(mut vm, state, "module") ?? SLOT_UNDEF)
+            lib_put(mut vm, out, name, imports)
+            val_obj(out)
+        }
+        _ => {
+            let number = wasi_call(mut vm, first, WASI_FUNCTIONS[detail.to_u64()].0, args)
+            if vm.has_exception { return SLOT_UNDEF }
+            val_int(number)
+        }
+    }
+}
+
+/// The state has `memory`, `args`, `env` as `NAME=value`, `exits`, and `files`: for each descriptor `undefined`, or `[number of the system, path, name of the
+/// directory that was given, place of the next read]`.
+priv fn wasi_new(mut vm: Vm, options: Slot) -> Option<Slot> needs { Js } {
+    let state = js_object(mut vm)
+    let version = js_option(mut vm, options, "version")?
+    let text = if val_is_str(version) { lib_text(vm, version) } else { "" }
+    if text != "preview1" && text != "unstable" {
+        vm_throw_type(mut vm, "The property 'options.version' must be 'unstable' or 'preview1'")
+        return .None
+    }
+    let module = js_text(mut vm, if text == "unstable" { "wasi_unstable" } else { "wasi_snapshot_preview1" })
+    lib_put(mut vm, state, "module", module)
+    let given = js_option(mut vm, options, "args")?
+    let words: Vec<Slot> = []
+    if val_is_obj(given) { for word in js_array_items(mut vm, given)? { words.push(js_text(mut vm, js_to_text(mut vm, word)?)) } }
+    lib_put(mut vm, state, "args", js_array(mut vm, words))
+    let env = js_option(mut vm, options, "env")?
+    let pairs: Vec<Slot> = []
+    if val_is_obj(env) {
+        for key in ops_own_keys_full(mut vm, val_as_id(env), false, true)? {
+            let value = js_get_key(mut vm, env, key.key, false)?
+            if val_is_undef(value) { continue }
+            let pair = "${str_get_utf8(vm.strs, key.key)}=${js_to_text(mut vm, value)?}"
+            pairs.push(js_text(mut vm, pair))
+        }
+    }
+    lib_put(mut vm, state, "env", js_array(mut vm, pairs))
+    let returns = js_option(mut vm, options, "returnOnExit")?
+    lib_put(mut vm, state, "returns", val_bool(val_is_undef(returns) || ops_truthy(vm, returns)))
+    let files: Vec<Slot> = []
+    for (i, name) in [(0i32, "stdin"), (1, "stdout"), (2, "stderr")] {
+        let fd = js_option(mut vm, options, name)?
+        files.push(js_array(mut vm, [if val_is_undef(fd) { val_int(i) } else { fd }, SLOT_UNDEF, SLOT_UNDEF, SLOT_NULL]))
+    }
+    let preopens = js_option(mut vm, options, "preopens")?
+    if val_is_obj(preopens) {
+        for key in ops_own_keys_full(mut vm, val_as_id(preopens), false, true)? {
+            let path = js_to_text(mut vm, js_get_key(mut vm, preopens, key.key, false)?)?
+            let whole = if path.starts_with("/") { path } else { "${prg_cwd(mut vm)}/$path" }
+            let real = js_text(mut vm, prc_normalize(mut vm, whole)?)
+            files.push(js_array(mut vm, [val_int(-1), real, val_str(key.key), SLOT_NULL]))
+        }
+    }
+    lib_put(mut vm, state, "files", js_array(mut vm, files))
+    let imports = js_object(mut vm)
+    for i in 0..WASI_FUNCTIONS.len() {
+        let (name, length) = WASI_FUNCTIONS[i]
+        lib_put(mut vm, imports, name, js_closure(mut vm, name, wasi_data(WASI_CALL, i.to_i64()), [val_obj(state)], length))
+    }
+    let made = bi_core_new_object(mut vm, val_as_id(js_kept(mut vm, "WASI")).to_i32())
+    lib_put(mut vm, made, "wasiImport", val_obj(imports))
+    let key = js_key(mut vm, " state")
+    obj_define_prop(mut vm.heap, made, key, false, val_obj(state), 0u8)
+    .Some(val_obj(made))
+}
+
+priv fn wasi_begin(mut vm: Vm, this_val: Slot, instance: Slot, starts: bool) -> Option<Slot> needs { Js } {
+    let state = js_own(mut vm, this_val, " state") ?? SLOT_UNDEF
+    let exports = if val_is_obj(instance) { js_get(mut vm, instance, "exports")? } else { SLOT_UNDEF }
+    if !val_is_obj(state) || !val_is_obj(exports) {
+        vm_throw_type(mut vm, "The \"instance\" argument must be a WebAssembly.Instance")
+        return .None
+    }
+    if val_is_obj(js_own(mut vm, state, "memory") ?? SLOT_UNDEF) {
+        vm_throw_err(mut vm, "Error", "WASI instance has already started")
+        return .None
+    }
+    let memory = js_get(mut vm, exports, "memory")?
+    if !val_is_obj(memory) || vm_obj_kind(vm, val_as_id(memory)) != KIND_WASM_MEMORY {
+        vm_throw_type(mut vm, "The \"instance.exports.memory\" property must be a WebAssembly.Memory")
+        return .None
+    }
+    lib_put(mut vm, val_as_id(state), "memory", memory)
+    let begin = js_get(mut vm, exports, if starts { "_start" } else { "_initialize" })?
+    if !js_is_function(vm, begin) {
+        if !starts { return .Some(SLOT_UNDEF) }
+        vm_throw_type(mut vm, "The \"instance.exports._start\" property must be a function")
+        return .None
+    }
+    if js_call(mut vm, begin, SLOT_UNDEF, []) is .Some(_) { return .Some(if starts { val_int(0) } else { SLOT_UNDEF }) }
+    // `proc_exit` left with the code.
+    let code = js_own(mut vm, state, "code") ?? SLOT_UNDEF
+    if val_is_undef(code) { return .None }
+    let _ = js_catch(mut vm)
+    .Some(code)
+}
+
+/// The bytes of the memory. They stay where they are only until the program runs again.
+priv fn wasi_bytes(mut vm: Vm, state: Slot) -> Option<u64> {
+    let memory = js_own(mut vm, state, "memory")?
+    let at = vm.heap.objs[val_as_id(memory)].payload
+    let buffer = vm.heap.wasm_memories[at].buffer_obj
+    .Some(vm.heap.objs[buffer].payload.to_u64())
+}
+
+priv fn wasi_u32(vm: Vm, bytes: u64, at: u64) -> u64 { if at + 4 <= vm.heap.storages[bytes].data.len() { std.bytes.load_u32_le(vm.heap.storages[bytes].data.view_of(), at).to_u64() } else { 0 } }
+
+/// Writes the lowest `width` bytes of a number.
+priv fn wasi_put(mut vm: Vm, bytes: u64, at: u64, width: u64, value: u64) {
+    if at + width > vm.heap.storages[bytes].data.len() { return }
+    for i in 0..width { vm.heap.storages[bytes].data[at + i] = (value >> (8 * i) & 255).to_u8() }
+}
+
+priv fn wasi_put_bytes(mut vm: Vm, bytes: u64, at: u64, from: [u8]) {
+    if at + from.len() > vm.heap.storages[bytes].data.len() { return }
+    for i in 0..from.len() { vm.heap.storages[bytes].data[at + i] = from[i] }
+}
+
+priv fn wasi_text(vm: Vm, bytes: u64, at: u64, length: u64) -> str {
+    let all = vm.heap.storages[bytes].data.view_of()
+    if at + length > all.len() { return "" }
+    std.text.from_utf8_lossy(all[at..at + length])
+}
+
+priv fn wasi_number(mut vm: Vm, value: Slot) -> u64 needs { Js } { wasm_js_to_val(mut vm, value, if val_is_num(value) { 0u8 } else { 1u8 }) ?? 0 }
+
+/// Calls a function of `node:fs`. The number of the error if it throws one.
+priv fn wasi_fs(mut vm: Vm, name: str, args: Vec<Slot>) -> Result<Slot, i32> needs { Js } {
+    let fs = match ldr_builtin_exports(mut vm, "fs") { .Some(found) => found, .None => return .Err(WASI_NOSYS) }
+    if js_call_method(mut vm, fs, name, args) is .Some(answer) {
+        vm_hold(mut vm, answer)
+        return .Ok(answer)
+    }
+    let error = js_catch(mut vm) ?? SLOT_UNDEF
+    let code = js_own(mut vm, error, "code") ?? SLOT_UNDEF
+    .Err(if val_is_str(code) { wasi_errno(lib_text(vm, code)) } else { WASI_IO })
+}
+
+priv fn wasi_done(result: Result<Slot, i32>) -> i32 { match result { .Ok(_) => 0, .Err(number) => number } }
+
+priv fn wasi_file(mut vm: Vm, state: Slot, fd: u64) -> Option<Slot> {
+    let file = array_item(mut vm, js_own(mut vm, state, "files")?, fd)
+    if val_is_obj(file) { .Some(file) } else { .None }
+}
+
+/// The path that a program means, which has to be below the directory of the descriptor.
+priv fn wasi_path(mut vm: Vm, state: Slot, fd: u64, bytes: u64, at: u64, length: u64) -> Result<str, i32> needs { Js } {
+    let .Some(file) = wasi_file(mut vm, state, fd) else { return .Err(WASI_BADF) }
+    let base = array_item(mut vm, file, 1)
+    if !val_is_str(base) { return .Err(54) }
+    let below = lib_text(vm, base)
+    let path = wasi_text(vm, bytes, at, length)
+    let whole = prc_normalize(mut vm, "$below/$path") ?? return .Err(WASI_INVAL)
+    if below == "/" || whole == below || whole.starts_with("$below/") { .Ok(whole) } else { .Err(WASI_NOTCAPABLE) }
+}
+
+priv fn wasi_kind(mode: u64) -> u64 { match mode & 61440 { 32768 => 4, 16384 => 3, 40960 => 7, 8192 => 2, 24576 => 1, 49152 => 6, _ => 0 } }
+
+/// What `fs.statSync` with `bigint` told, as the 64 bytes of a `filestat`.
+priv fn wasi_put_status(mut vm: Vm, bytes: u64, at: u64, status: Slot) needs { Js } {
+    let mode: u64 = 0
+    for (name, place) in [("dev", 0u64), ("ino", 8), ("mode", 16), ("nlink", 24), ("size", 32), ("atimeNs", 40), ("mtimeNs", 48), ("ctimeNs", 56)] {
+        let given = js_get(mut vm, status, name) ?? return
+        let value = wasi_number(mut vm, given)
+        wasi_put(mut vm, bytes, at + place, 8, if name == "mode" { wasi_kind(value) } else { value })
+    }
+}
+
+priv fn wasi_big(mut vm: Vm) -> Slot {
+    let options = js_object(mut vm)
+    lib_put(mut vm, options, "bigint", SLOT_TRUE)
+    val_obj(options)
+}
+
+/// Words after each other, each with a zero at its end, and where each is.
+priv fn wasi_words(mut vm: Vm, bytes: u64, words: Slot, places: u64, at: u64) {
+    let next = at
+    for i in 0..array_length(vm, words) {
+        let text = lib_text(vm, array_item(mut vm, words, i))
+        wasi_put(mut vm, bytes, places + 4 * i, 4, next)
+        wasi_put_bytes(mut vm, bytes, next, std.bytes.of_str(text).view_of())
+        wasi_put(mut vm, bytes, next + text.len(), 1, 0)
+        next += text.len() + 1
+    }
+}
+
+priv fn wasi_words_size(mut vm: Vm, bytes: u64, words: Slot, count: u64, size: u64) {
+    let all: u64 = 0
+    for i in 0..array_length(vm, words) { all += lib_text(vm, array_item(mut vm, words, i)).len() + 1 }
+    wasi_put(mut vm, bytes, count, 4, array_length(vm, words))
+    wasi_put(mut vm, bytes, size, 4, all)
+}
+
+/// Reads or writes the parts of the memory that a list names. How many bytes that were goes to `told`.
+priv fn wasi_move(mut vm: Vm, bytes: u64, file: Slot, list: u64, count: u64, position: Option<u64>, told: u64, writes: bool) -> i32 needs { Js } {
+    let fd = array_item(mut vm, file, 0)
+    let moved: u64 = 0
+    for i in 0..count {
+        let (at, length) = (wasi_u32(vm, bytes, list + 8 * i), wasi_u32(vm, bytes, list + 8 * i + 4))
+        if length == 0 { continue }
+        if at + length > vm.heap.storages[bytes].data.len() { return 21 }
+        let part: Vec<u8> = if writes { vm.heap.storages[bytes].data.view_of()[at..at + length].to_vec() } else { Vec.filled<u8>(length, 0u8) }
+        let buffer = bytes_made(mut vm, move part)
+        vm_hold(mut vm, buffer)
+        let place = match position { .Some(from) => val_num((from + moved).to_f64()), .None => SLOT_NULL }
+        let done = match wasi_fs(mut vm, if writes { "writeSync" } else { "readSync" }, [fd, buffer, val_int(0), val_num(length.to_f64()), place]) { .Ok(n) => wasi_number(mut vm, n), .Err(number) => return number }
+        if !writes {
+            let got = crypto_bytes_of(mut vm, buffer) ?? return WASI_IO
+            wasi_put_bytes(mut vm, bytes, at, got[0..done])
+        }
+        moved += done
+        if done < length { break }
+    }
+    wasi_put(mut vm, bytes, told, 4, moved)
+    0
+}
+
+priv fn wasi_open(mut vm: Vm, state: Slot, bytes: u64, args: Vec<Slot>, n: Vec<u64>) -> i32 needs { Js } {
+    // Arguments: directory, how to look up, path, its length, how to open, rights, inherited rights, flags, where to tell the descriptor.
+    let path = match wasi_path(mut vm, state, n[0], bytes, n[2], n[3]) { .Ok(path) => path, .Err(number) => return number }
+    let (reads, writes) = (n[5] & 2 != 0, n[5] & 64 != 0 && n[4] & 2 == 0)
+    let flags = (if writes { if reads { 2 } else { 1 } } else { 0 }) | (if n[4] & 1 != 0 { 64 } else { 0 }) | (if n[4] & 2 != 0 { 65536 } else { 0 }) |
+        (if n[4] & 4 != 0 { 128 } else { 0 }) | (if n[4] & 8 != 0 { 512 } else { 0 }) | (if n[7] & 1 != 0 { 1024 } else { 0 }) | (if n[1] & 1 == 0 { 131072 } else { 0 })
+    let fd = match wasi_fs(mut vm, "openSync", [js_text(mut vm, path), val_int(flags), val_int(438)]) { .Ok(fd) => fd, .Err(number) => return number }
+    let file = js_array(mut vm, [fd, js_text(mut vm, path), SLOT_UNDEF, if n[7] & 1 != 0 { SLOT_NULL } else { val_int(0) }])
+    let files = js_own(mut vm, state, "files") ?? return WASI_IO
+    let at = array_length(vm, files)
+    for i in 3..at { if val_is_undef(array_item(mut vm, files, i)) { at = i; break } }
+    if at == array_length(vm, files) { array_push(mut vm, files, file) } else { array_put(mut vm, files, at, file) }
+    wasi_put(mut vm, bytes, n[8], 4, at)
+    0
+}
+
+priv fn wasi_list(mut vm: Vm, bytes: u64, file: Slot, n: Vec<u64>) -> i32 needs { Js } {
+    // Arguments: descriptor, buffer, its length, which entry comes next, where to tell how much was written.
+    let options = js_object(mut vm)
+    lib_put(mut vm, options, "withFileTypes", SLOT_TRUE)
+    let entries = match wasi_fs(mut vm, "readdirSync", [array_item(mut vm, file, 1), val_obj(options)]) { .Ok(entries) => entries, .Err(number) => return number }
+    let used: u64 = 0
+    for i in n[3]..std.num.max(n[3], array_length(vm, entries)) {
+        let entry = array_item(mut vm, entries, i)
+        let name = lib_text(vm, js_get(mut vm, entry, "name") ?? return WASI_IO)
+        let kind: u64 = 0
+        for (asks, number) in [("isFile", 4u64), ("isDirectory", 3), ("isSymbolicLink", 7), ("isSocket", 6), ("isCharacterDevice", 2)] {
+            if ops_truthy(vm, js_call_method(mut vm, entry, asks, []) ?? return WASI_IO) { kind = number }
+        }
+        let head: Vec<u8> = Vec.filled<u8>(24, 0u8)
+        std.bytes.store_u64_le(mut head.items, 0, i + 1)
+        std.bytes.store_u32_le(mut head.items, 16, name.len().to_u32())
+        head[20] = kind.to_u8()
+        for byte in std.bytes.of_str(name) { head.push(byte) }
+        let fits = std.num.min(head.len(), n[2] - used)
+        wasi_put_bytes(mut vm, bytes, n[1] + used, head.view_of()[0..fits])
+        used += fits
+        if used == n[2] { break }
+    }
+    wasi_put(mut vm, bytes, n[4], 4, used)
+    0
+}
+
+/// Waits for the first of some times. A descriptor counts as ready, as a file always is.
+priv fn wasi_poll(mut vm: Vm, bytes: u64, n: Vec<u64>) -> i32 needs { Js } {
+    let (wait, is_ready): (Option<u64>, bool) = (.None, false)
+    for i in 0..n[2] {
+        let at = n[0] + 48 * i
+        if wasi_u32(vm, bytes, at + 8) & 255 != 0 { is_ready = true; continue }
+        let time = wasi_u32(vm, bytes, at + 24) | wasi_u32(vm, bytes, at + 28) << 32
+        if wasi_u32(vm, bytes, at + 40) & 1 != 0 {
+            let now = wasi_now(wasi_u32(vm, bytes, at + 16))
+            time = if time > now { time - now } else { 0 }
+        }
+        if wait is .Some(least) { if time < least { wait = .Some(time) } } else { wait = .Some(time) }
+    }
+    if !is_ready { if wait is .Some(time) { let _ = js_call(mut vm, js_kept(mut vm, "sleep"), SLOT_UNDEF, [val_num(time.to_f64() / 1000000.0)]) } }
+    let told: u64 = 0
+    for i in 0..n[2] {
+        let at = n[0] + 48 * i
+        let kind = wasi_u32(vm, bytes, at + 8) & 255
+        if is_ready && kind == 0 { continue }
+        let out = n[1] + 32 * told
+        for word in 0..8u64 { wasi_put(mut vm, bytes, out + 4 * word, 4, if word < 2 { wasi_u32(vm, bytes, at + 4 * word) } else { 0 }) }
+        wasi_put(mut vm, bytes, out + 10, 1, kind)
+        told += 1
+    }
+    wasi_put(mut vm, bytes, n[3], 4, told)
+    0
+}
+
+/// Nanoseconds: of the time for clock 0, and since some moment for the others.
+priv fn wasi_now(clock: u64) -> u64 needs { std.sys.Clock } { if clock == 0 { std.sys.Clock.wall().ns.to_u64() } else { std.sys.Clock.now() } }
+
+priv fn wasi_call(mut vm: Vm, state: Slot, name: str, args: Vec<Slot>) -> i32 needs { Js } {
+    let .Some(bytes) = wasi_bytes(mut vm, state) else {
+        vm_throw_err(mut vm, "Error", "wasi.start() has not been called")
+        return 0
+    }
+    let n: Vec<u64> = []
+    for i in 1..std.num.max(args.len(), 1) { n.push(wasi_number(mut vm, args[i])) }
+    while n.len() < 9 { n.push(0) }
+    match name {
+        "args_get" => { let words = js_own(mut vm, state, "args") ?? SLOT_UNDEF; wasi_words(mut vm, bytes, words, n[0], n[1]); return 0 }
+        "args_sizes_get" => { let words = js_own(mut vm, state, "args") ?? SLOT_UNDEF; wasi_words_size(mut vm, bytes, words, n[0], n[1]); return 0 }
+        "environ_get" => { let words = js_own(mut vm, state, "env") ?? SLOT_UNDEF; wasi_words(mut vm, bytes, words, n[0], n[1]); return 0 }
+        "environ_sizes_get" => { let words = js_own(mut vm, state, "env") ?? SLOT_UNDEF; wasi_words_size(mut vm, bytes, words, n[0], n[1]); return 0 }
+        "clock_res_get" => { wasi_put(mut vm, bytes, n[1], 8, if n[0] == 0 { 1000000 } else { 1 }); return 0 }
+        "clock_time_get" => { let now = wasi_now(n[0]); wasi_put(mut vm, bytes, n[2], 8, now); return 0 }
+        "sched_yield" | "fd_advise" | "fd_fdstat_set_flags" | "fd_fdstat_set_rights" => return 0
+        "poll_oneoff" => return wasi_poll(mut vm, bytes, n)
+        "random_get" => {
+            if n[0] + n[1] > vm.heap.storages[bytes].data.len() { return 21 }
+            let crypto = match ldr_builtin_exports(mut vm, "crypto") { .Some(found) => found, .None => return WASI_NOSYS }
+            let made = js_call_method(mut vm, crypto, "randomBytes", [val_num(n[1].to_f64())]) ?? return WASI_IO
+            let random = crypto_bytes_of(mut vm, made) ?? return WASI_IO
+            wasi_put_bytes(mut vm, bytes, n[0], random.view_of())
+            return 0
+        }
+        "proc_exit" => {
+            if js_own(mut vm, state, "returns") == .Some(SLOT_TRUE) {
+                lib_put(mut vm, val_as_id(state), "code", val_int(n[0].to_i32()))
+                vm_throw_err(mut vm, "Error", "WASI program ended with code ${n[0]}")
+            } else {
+                let _ = js_call_method(mut vm, js_kept(mut vm, "prg process"), "exit", [val_int(n[0].to_i32())])
+            }
+            return 0
+        }
+        "path_open" => return wasi_open(mut vm, state, bytes, args, n)
+        "path_create_directory" | "path_remove_directory" | "path_unlink_file" => {
+            let path = match wasi_path(mut vm, state, n[0], bytes, n[1], n[2]) { .Ok(path) => js_text(mut vm, path), .Err(number) => return number }
+            return wasi_done(wasi_fs(mut vm, if name == "path_create_directory" { "mkdirSync" } else if name == "path_unlink_file" { "unlinkSync" } else { "rmdirSync" }, [path]))
+        }
+        "path_filestat_get" => {
+            let path = match wasi_path(mut vm, state, n[0], bytes, n[2], n[3]) { .Ok(path) => js_text(mut vm, path), .Err(number) => return number }
+            let status = match wasi_fs(mut vm, if n[1] & 1 != 0 { "statSync" } else { "lstatSync" }, [path, wasi_big(mut vm)]) { .Ok(status) => status, .Err(number) => return number }
+            wasi_put_status(mut vm, bytes, n[4], status)
+            return 0
+        }
+        "path_readlink" => {
+            let path = match wasi_path(mut vm, state, n[0], bytes, n[1], n[2]) { .Ok(path) => js_text(mut vm, path), .Err(number) => return number }
+            let target = match wasi_fs(mut vm, "readlinkSync", [path]) { .Ok(target) => lib_text(vm, target), .Err(number) => return number }
+            let fits = std.num.min(target.len(), n[4])
+            wasi_put_bytes(mut vm, bytes, n[3], std.bytes.of_str(target).view_of()[0..fits])
+            wasi_put(mut vm, bytes, n[5], 4, fits)
+            return 0
+        }
+        "path_rename" => {
+            let from = match wasi_path(mut vm, state, n[0], bytes, n[1], n[2]) { .Ok(path) => js_text(mut vm, path), .Err(number) => return number }
+            let to = match wasi_path(mut vm, state, n[3], bytes, n[4], n[5]) { .Ok(path) => js_text(mut vm, path), .Err(number) => return number }
+            return wasi_done(wasi_fs(mut vm, "renameSync", [from, to]))
+        }
+        "path_link" => {
+            let from = match wasi_path(mut vm, state, n[0], bytes, n[2], n[3]) { .Ok(path) => js_text(mut vm, path), .Err(number) => return number }
+            let to = match wasi_path(mut vm, state, n[4], bytes, n[5], n[6]) { .Ok(path) => js_text(mut vm, path), .Err(number) => return number }
+            return wasi_done(wasi_fs(mut vm, "linkSync", [from, to]))
+        }
+        "path_symlink" => {
+            let target = js_text(mut vm, wasi_text(vm, bytes, n[0], n[1]))
+            let path = match wasi_path(mut vm, state, n[2], bytes, n[3], n[4]) { .Ok(path) => js_text(mut vm, path), .Err(number) => return number }
+            return wasi_done(wasi_fs(mut vm, "symlinkSync", [target, path]))
+        }
+        _ => {}
+    }
+    if !name.starts_with("fd_") { return WASI_NOSYS }
+    let .Some(file) = wasi_file(mut vm, state, n[0]) else { return WASI_BADF }
+    let (fd, path, given) = (array_item(mut vm, file, 0), array_item(mut vm, file, 1), array_item(mut vm, file, 2))
+    // One of the directories that were given is not open.
+    let is_given = val_is_str(given)
+    match name {
+        "fd_prestat_get" => {
+            if !is_given { return WASI_BADF }
+            wasi_put(mut vm, bytes, n[1], 4, 0)
+            wasi_put(mut vm, bytes, n[1] + 4, 4, lib_text(vm, given).len())
+            0
+        }
+        "fd_prestat_dir_name" => {
+            if !is_given { return WASI_BADF }
+            let shown = lib_text(vm, given)
+            wasi_put_bytes(mut vm, bytes, n[1], std.bytes.of_str(shown).view_of()[0..std.num.min(shown.len(), n[2])])
+            0
+        }
+        "fd_fdstat_get" | "fd_filestat_get" => {
+            let status = match wasi_fs(mut vm, if is_given { "statSync" } else { "fstatSync" }, [if is_given { path } else { fd }, wasi_big(mut vm)]) { .Ok(status) => status, .Err(number) => return number }
+            if name == "fd_filestat_get" { wasi_put_status(mut vm, bytes, n[1], status); return 0 }
+            let mode = js_get(mut vm, status, "mode") ?? return WASI_IO
+            let kind = wasi_kind(wasi_number(mut vm, mode))
+            wasi_put(mut vm, bytes, n[1], 8, kind)
+            // Whoever finds that it may seek in a terminal takes it for a file.
+            let rights: u64 = if kind == 2 { 0x1fff_ffff & ~36u64 } else { 0x1fff_ffff }
+            wasi_put(mut vm, bytes, n[1] + 8, 8, rights)
+            wasi_put(mut vm, bytes, n[1] + 16, 8, 0x1fff_ffff)
+            0
+        }
+        "fd_readdir" => wasi_list(mut vm, bytes, file, n)
+        "fd_close" => {
+            let files = js_own(mut vm, state, "files") ?? return WASI_IO
+            array_put(mut vm, files, n[0], SLOT_UNDEF)
+            if is_given { 0 } else { wasi_done(wasi_fs(mut vm, "closeSync", [fd])) }
+        }
+        "fd_sync" => wasi_done(wasi_fs(mut vm, "fsyncSync", [fd]))
+        "fd_datasync" => wasi_done(wasi_fs(mut vm, "fdatasyncSync", [fd]))
+        "fd_filestat_set_size" => wasi_done(wasi_fs(mut vm, "ftruncateSync", [fd, val_num(n[1].to_f64())]))
+        "fd_read" | "fd_write" => {
+            // The place is kept here, because Node has no `lseek`. A terminal has none, nor what is only appended to.
+            let place = array_item(mut vm, file, 3)
+            let from: Option<u64> = if val_is_null(place) { .None } else { .Some(wasi_number(mut vm, place)) }
+            let number = wasi_move(mut vm, bytes, file, n[1], n[2], from, n[3], name == "fd_write")
+            if from is .Some(start) { if number == 0 { array_put(mut vm, file, 3, val_num((start + wasi_u32(vm, bytes, n[3])).to_f64())) } }
+            number
+        }
+        "fd_pread" | "fd_pwrite" => wasi_move(mut vm, bytes, file, n[1], n[2], .Some(n[3]), n[4], name == "fd_pwrite")
+        "fd_seek" | "fd_tell" => {
+            let (offset, whence, told) = if name == "fd_seek" { (n[1].to_i64(), n[2], n[3]) } else { (0i64, 1u64, n[1]) }
+            let place = array_item(mut vm, file, 3)
+            let start: i64 = if whence == 0 { 0 } else if whence == 1 { if val_is_null(place) { 0 } else { wasi_number(mut vm, place).to_i64() } } else {
+                let status = match wasi_fs(mut vm, "fstatSync", [fd]) { .Ok(status) => status, .Err(number) => return number }
+                let size = js_get(mut vm, status, "size") ?? return WASI_IO
+                (val_as_num(size)).to_i64()
+            }
+            if start + offset < 0 { return WASI_INVAL }
+            let next = (start + offset).to_u64()
+            array_put(mut vm, file, 3, val_num(next.to_f64()))
+            wasi_put(mut vm, bytes, told, 8, next)
+            0
+        }
+        _ => WASI_NOSYS
+    }
+}

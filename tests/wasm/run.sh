@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 spec=fffc6e12fa454e475455a7b58d3b5dc343980c10
+threads=cc535ada1aa21cfaa3cabf3ac73b89acef78a0a0
 suite=tests/wasm/.suite
 if [[ ! -d $suite ]]; then
     work=$(mktemp -d)
@@ -11,6 +12,7 @@ if [[ ! -d $suite ]]; then
     git init -q "$work/spec"
     git -C "$work/spec" fetch -q --depth 1 https://github.com/WebAssembly/spec "$spec"
     git -C "$work/spec" checkout -q FETCH_HEAD
+    curl -fsSL -o "$work/spec/test/core/atomic.wast" "https://raw.githubusercontent.com/WebAssembly/threads/$threads/test/core/threads/atomic.wast"
     case $(uname -m) in
         x86_64) tools=wasm-tools-1.264.0-x86_64-linux sha256=cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1 ;;
         aarch64) tools=wasm-tools-1.264.0-aarch64-linux sha256=1646cc35fb7c740c466595608588ee82e98b09f46b3976c6c79340c942df5bda ;;

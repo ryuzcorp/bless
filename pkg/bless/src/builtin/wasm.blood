@@ -422,7 +422,17 @@ priv fn wasm_count_bytes(mut vm: Vm, bytes: u64) {
     let _ = gc_meter_charge(mut vm.meter, bytes)
 }
 
-priv fn wasm_mem_alloc_obj(mut vm: Vm, initial_pages: u32, max_pages: Option<u32>, proto: i32) -> Option<u32> {
+/// Whether the buffer of a memory is a SharedArrayBuffer: then it stays the same one when the memory grows.
+priv fn wasm_is_shared(mut vm: Vm, buffer: u32) -> bool {
+    let shared = js_kept(mut vm, "SharedArrayBuffer")
+    val_is_obj(shared) && vm.heap.objs[buffer].proto == val_as_id(shared).to_i32()
+}
+
+priv fn wasm_mem_alloc_obj(mut vm: Vm, initial_pages: u32, max_pages: Option<u32>, is_shared: bool, proto: i32) -> Option<u32> {
+    if is_shared && (max_pages is .None || !val_is_obj(js_kept(mut vm, "SharedArrayBuffer"))) {
+        vm_throw_type(mut vm, if max_pages is .None { "WebAssembly.Memory(): If shared is true, maximum property should be specified." } else { "WebAssembly.Memory(): There is no shared memory here" })
+        return .None
+    }
     let bytes: u64 = initial_pages.to_u64() * wasm.PAGE_SIZE
     if !wasm_take_room(mut vm, bytes) {
         vm_throw_range(mut vm, "WebAssembly.Memory(): could not allocate memory")
@@ -430,6 +440,7 @@ priv fn wasm_mem_alloc_obj(mut vm: Vm, initial_pages: u32, max_pages: Option<u32
     }
     let data: Vec<u8> = Vec.filled<u8>(bytes, 0u8)
     let (_sid, ab_oid) = bi_typed_new_buffer(mut vm, move data)
+    if is_shared { vm.heap.objs[ab_oid].proto = shared_proto(mut vm) }
     let (has_max, mp) = match max_pages { .Some(x) => (true, x), .None => (false, 0u32) }
     let p: u32 = heap_place(mut vm.heap.wasm_memories, mut vm.heap.free_slots, KIND_WASM_MEMORY, WasmMemoryObj {
         buffer_obj: ab_oid,
@@ -454,8 +465,12 @@ priv fn wasm_mem_grow_obj(mut vm: Vm, mem_oid: u32, delta_pages: u32) -> Option<
     let new_bytes: u64 = new_pages * wasm.PAGE_SIZE
     if !wasm_take_room(mut vm, add_bytes) { return .None }
     let bytes: Vec<u8> = std.mem.replace(mut vm.heap.storages[old_sid].data, [])
-    vm.heap.storages[old_sid].detached = true
     bytes.resize_u8(new_bytes, 0u8)
+    if wasm_is_shared(mut vm, old_ab) {
+        vm.heap.storages[old_sid].data = move bytes
+        return .Some(old_pages.to_u32())
+    }
+    vm.heap.storages[old_sid].detached = true
     let (_new_sid, new_ab) = bi_typed_new_buffer(mut vm, move bytes)
     vm.heap.wasm_memories[mp].buffer_obj = new_ab
     .Some(old_pages.to_u32())
@@ -471,7 +486,7 @@ priv fn bi_wasm_mem_new(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
         .Some(m)
     }
     let proto: i32 = if val_is_obj(proto_s) { val_as_id(proto_s).to_i32() } else { vm.protos.object_proto.to_i32() }
-    match wasm_mem_alloc_obj(mut vm, init_p, max_p, proto) {
+    match wasm_mem_alloc_obj(mut vm, init_p, max_p, ops_truthy(vm, bi_wasm_arg(args, 3u64)), proto) {
         .Some(oid) => val_obj(oid),
         .None => SLOT_UNDEF,
     }
@@ -722,6 +737,7 @@ priv fn wasm_sync_in(mut vm: Vm, inst_oid: u32) -> (wasm.State, WasmTaken) {
     let st: wasm.State = std.mem.replace(mut vm.heap.wasm_instances[ip].state, wasm.State {
         instance: inst_oid,
         memory: [],
+        shared: false,
         mem_max: .None,
         mem_limit: 0u32,
         globals: [],
@@ -739,6 +755,7 @@ priv fn wasm_sync_in(mut vm: Vm, inst_oid: u32) -> (wasm.State, WasmTaken) {
         let bytes = std.mem.replace(mut vm.heap.storages[sp].data, [])
         mem_len = bytes.len()
         st.memory = move bytes
+        st.shared = wasm_is_shared(mut vm, ab)
         // Recompute live page headroom so memory.grow returns -1 cleanly at the 64 MB heap limit.
         let cur_pages: u64 = mem_len / wasm.PAGE_SIZE
         let extra_pages: u64 = wasm_mem_page_limit(vm).to_u64()
@@ -807,7 +824,7 @@ priv fn wasm_sync_out(mut vm: Vm, inst_oid: u32, move st: wasm.State, taken: Was
         let mp: u64 = vm.heap.objs[mem_obj.to_u64()].payload.to_u64()
         let old_ab: u32 = vm.heap.wasm_memories[mp].buffer_obj
         let old_sp: u64 = vm.heap.objs[old_ab.to_u64()].payload.to_u64()
-        if new_len != taken.mem {
+        if new_len != taken.mem && !st.shared {
             // `memory.grow` ran: detach the old ArrayBuffer and install a new one wrapping the moved bytes.
             vm.heap.storages[old_sp].detached = true
             vm.heap.storages[old_sp].data = []
@@ -816,6 +833,7 @@ priv fn wasm_sync_out(mut vm: Vm, inst_oid: u32, move st: wasm.State, taken: Was
             wasm_count_bytes(mut vm, new_len - taken.mem)
         } else {
             vm.heap.storages[old_sp].data = move bytes
+            wasm_count_bytes(mut vm, new_len - taken.mem)
         }
     }
     vm.heap.wasm_instances[ip].state = move st
@@ -873,6 +891,21 @@ priv fn wasm_exec_func(mut vm: Vm, inst_oid: u32, func_idx: u32, raw_args: [u64]
                     vm.native_depth -= 1u32
                     return .None
                 }
+            },
+            .Notify { .. } => {
+                // Nobody else is there to wait.
+                let _ = try run.resume([0u64])
+            },
+            .Wait { timeout_ns, .. } => {
+                if timeout_ns < 0 {
+                    wasm_sync_out(mut vm, inst_oid, move state, taken)
+                    vm.wasm_run_pool.push(move run)
+                    bi_wasm_pop_stack(mut vm)
+                    vm.native_depth -= 1u32
+                    wasm_throw_runtime(mut vm, "memory.atomic.wait would wait forever: there is no other thread")
+                    return .None
+                }
+                let _ = try run.resume([2u64])
             },
             .Call { import, args: cargs } => {
                 wasm_sync_out(mut vm, inst_oid, move state, taken)
@@ -1107,6 +1140,11 @@ priv fn bi_wasm_instantiate(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
                     wasm_throw_link(mut vm, "WebAssembly.Instance(): Import #${i} \"${imp.module}\" \"${imp.name}\": memory import has ${cur_pages} pages which is smaller than the declared initial of ${mt.limits.min}")
                     return SLOT_UNDEF
                 }
+                if wasm_is_shared(mut vm, ab) != mt.shared {
+                    let (has, wants) = if mt.shared { ("unshared", "shared") } else { ("shared", "unshared") }
+                    wasm_throw_link(mut vm, "WebAssembly.Instance(): Import #${i} \"${imp.module}\" \"${imp.name}\": mismatch in shared state of memory, declared = ${wants}, imported = ${has}")
+                    return SLOT_UNDEF
+                }
                 if mt.limits.max is .Some(req_max) {
                     if !vm.heap.wasm_memories[mp].has_max {
                         wasm_throw_link(mut vm, "WebAssembly.Instance(): Import #${i} \"${imp.module}\" \"${imp.name}\": memory import has no maximum limit, expected at most 4294967295")
@@ -1198,6 +1236,7 @@ priv fn bi_wasm_instantiate(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
     let blank_state = wasm.State {
         instance: 0u32,
         memory: [],
+        shared: false,
         mem_max: .None,
         mem_limit: 0u32,
         globals: [],
@@ -1237,7 +1276,7 @@ priv fn bi_wasm_instantiate_body(mut vm: Vm, mi: u64, inst_oid: u32, inst_payloa
     let defined_mem_max: Option<u32> = .None
     if m.mem_imports == 0u32 && m.memories.len() == 1u64 {
         let mt = m.memories[0u64]
-        let mem_oid_opt = wasm_mem_alloc_obj(mut vm, mt.limits.min, mt.limits.max, mem_proto)
+        let mem_oid_opt = wasm_mem_alloc_obj(mut vm, mt.limits.min, mt.limits.max, mt.shared, mem_proto)
         let mem_oid = match mem_oid_opt { .Some(id) => id, .None => return SLOT_UNDEF }
         vm.heap.wasm_instances[inst_payload.to_u64()].mem_obj = mem_oid.to_i32()
         defined_mem_max = mt.limits.max
