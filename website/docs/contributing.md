@@ -45,3 +45,13 @@ same way: `TRAIN=./train.sh scripts/release.sh [--target TRIPLE] PACKAGE.main OU
 The engine started as the Blood engine of [PsychoScript](https://github.com/anomalyco/psychoscript), which is made for
 small programs that call tools. Bless has its history, and merges its fixes. Packages from npm need much that PsychoScript
 leaves out on purpose, such as `Proxy`, private members and WebAssembly, and that is why this is a project of its own.
+
+## The documentation
+
+It is made with [Blume](https://useblume.dev) and [Nub](https://nubjs.com), and deployed from `main`:
+
+```sh
+cd website
+nub install
+nub run dev
+```
