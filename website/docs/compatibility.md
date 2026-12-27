@@ -1,0 +1,35 @@
+---
+title: Compatibility
+description: Modules, frameworks and test suites.
+---
+
+There are Node's timers, streams, events, files, sockets, TLS, DNS, HTTP servers and clients, `fetch`, child processes, exit
+codes and messages. Hono, Express, Fastify, Koa, Socket.IO and Axios run as they are.
+
+- **TypeScript and JSX** run as they are, enums and namespaces too. Types are not checked. Of the nearest `tsconfig.json` it
+  follows `jsx` and what belongs to it, `experimentalDecorators`, `emitDecoratorMetadata` and `verbatimModuleSyntax`.
+- **TLS** is version 1.3 only and always checks certificates.
+- **A worker thread** is a process of its own: messages go between them, and no shared memory.
+
+## Modules of Node
+
+`assert`, `async_hooks`, `buffer`, `child_process`, `console`, `constants`, `crypto`, `diagnostics_channel`, `dns`, `events`,
+`fs`, `http`, `https`, `module`, `net`, `os`, `path`, `perf_hooks`, `process`, `punycode`, `querystring`, `readline`, `stream`,
+`string_decoder`, `timers`, `tls`, `tty`, `url`, `util`, `worker_threads` and `zlib`.
+
+## What is left out
+
+A package manager, bundler and test runner, HTTP/2, UDP sockets, `node:vm`, `node:test`, ciphers and keys of `node:crypto`, the
+newer decorators, `Temporal`, and native addons. What is missing says so when a program calls it.
+
+## Test suites
+
+| | |
+|---|---|
+| [test262](https://github.com/tc39/test262), the language | 38,797 of 42,011 pass; `tests/test262/failing.txt` lists the rest |
+| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), without those of modules that Bless leaves out | 1,415 of 2,683 pass; `tests/node/passing.txt` lists them |
+| [TypeScript's own tests](https://github.com/microsoft/TypeScript/tree/v5.9.3/tests/cases), for its compiler | 11,856 of 12,068 files become what TypeScript makes of them; most of the others are no valid programs |
+| [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |
+
+About 12,000 files of test262 are not run: `Temporal`, shared memory and a few
+proposals. `tests/test262/run.mjs` says which.

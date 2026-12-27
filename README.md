@@ -14,68 +14,25 @@ It has two halves:
 
 **Early.** [BLADE](https://github.com/ryuzcorp/blade), a runtime for Durable Objects, runs on it.
 
+**[Documentation](https://ryuzcorp.com/bless)**: [install](https://ryuzcorp.com/bless/install), [use it with
+Nub](https://ryuzcorp.com/bless/nub), [what works](https://ryuzcorp.com/bless/compatibility), [in a browser or a
+worker](https://ryuzcorp.com/bless/embedding)
+
 ## Running a program
 
 ```sh
 ./scripts/build.sh      # bin/bless, one file that needs nothing else
-bin/bless app.js
+bin/bless app.ts
 ```
 
-`./scripts/release.sh` takes a minute and makes one that needs an eighth less time again: it optimizes the program as a whole,
-with counts of what the programs in `tests/training` run. It needs clang, lld and llvm 23. A program that embeds Bless is built the
-same way: `TRAIN=./train.sh scripts/release.sh [--target TRIPLE] PACKAGE.main OUT`, where `./train.sh BINARY` puts it to work.
+It runs JavaScript, TypeScript and JSX, with most modules of Node, and starts in about 4 ms. It compiles nothing to machine code, so
+work that keeps the processor busy is many times slower than in Node. Hono, Express, Fastify, Koa, Socket.IO and Axios run as they are.
 
-A program is made of ES modules, and needs no `"type": "module"` to say so. CommonJS is for the packages in `node_modules`,
-for files that end with `.cjs`, and for a package.json that asks for it. There are Node's timers, streams, events, files,
-sockets, TLS, DNS, HTTP servers and clients, `fetch`, child processes, exit codes and messages. Hono, Express, Fastify, Koa,
-Socket.IO and Axios run as they are. It starts in about 4 ms.
-
-TLS is version 1.3 only and always checks certificates. A worker thread is a process of its own, so messages go between
-them, and no shared memory. It compiles nothing to machine code, so work that keeps the processor busy is many times slower
-than in Node.
-
-It runs TypeScript and JSX as they are, enums and namespaces too, and checks no types. Of the nearest tsconfig.json it
-follows `jsx` and what belongs to it, `experimentalDecorators`, `emitDecoratorMetadata` and `verbatimModuleSyntax`. The
-newer decorators, which are to become part of JavaScript, do not work yet.
-
-## With Nub
-
-Name it as the Node of a project in its `nub.jsonc`, or of all of them in `~/.config/nub/nub.jsonc`:
+With [Nub](https://nubjs.com), which has the packages and scripts, name it in `nub.jsonc`:
 
 ```jsonc
-{ "nodeExecutable": "/path/to/bless" }
+{ "nodeExecutable": "$(which bless)" }
 ```
-
-Files, scripts, `nub watch`, and what they start as `node` run on Bless then. To a program it is Node 22, whose rules for
-CommonJS it follows under that name. Tools with native addons, such as Vite, need Node: `NODE_EXECUTABLE=$(which node) nub run build`.
-
-## Where it goes
-
-Two uses decide what belongs here:
-
-- **Durable Objects.** Thousands of small programs in one process, each with its own memory, limits on memory and time, and the
-  ability to be saved and to go on later. So what counts is what one costs that waits, how fast it starts, and that none
-  reaches another.
-- **Nub.** Close enough to `node` that Nub can drive it, for scripts, workers and TypeScript. Nub has the scripts and the packages.
-
-What neither needs stays out: a package manager, bundler or test runner, HTTP/2, UDP sockets, `node:vm`, `node:test`, ciphers and
-keys of `node:crypto`, and interfaces of its own that a program could come to depend on. Native addons (`.node`) need foreign
-code; those that also come as WebAssembly can run in its interpreter.
-
-## In a browser, a worker or another engine
-
-`./scripts/wasm.sh` builds Bless as one WebAssembly file (2.9 MB compressed). A program in it reaches only what it is given:
-
-```js
-import { Bless } from './js/guest/bless.mjs';
-
-const bless = await Bless.open(await (await fetch('bless.wasm')).arrayBuffer(), {
-    functions: { greeting: async (name) => `Hello, ${name}` },
-});
-await bless.run('export default await greeting("you")'); // 'Hello, you'
-```
-
-It takes about twice as long for a program as `bin/bless` does.
 
 ## Conformance
 
@@ -91,36 +48,9 @@ proposals. `tests/test262/run.mjs` says which.
 
 ## Working on it
 
-Needs Blood 0.0.22, clang, git and Node 24.
-
-```sh
-./scripts/check.sh          # check and lint every package
-./scripts/test.sh           # their own tests
-npm ci && npm run check     # types of js/
-./tests/command/run.sh      # programs, against what Node prints for them
-./tests/node/run.sh         # Node's own tests; --update rewrites the list of what passes
-./tests/nub/run.sh          # Nub, with Bless in the place of Node
-./tests/typescript/run.sh   # programs and TypeScript's own tests, against its compiler; --update rewrites the list of what differs
-./scripts/wasm.sh           # bin/bless.wasm; needs wasm-ld, which is part of lld
-./tests/guest/run.sh        # programs in that, in Node and in Bless itself
-./tests/wasm/run.sh         # WebAssembly's
-./tests/test262/run.sh      # the language's; --update rewrites the list of what fails
-```
-
-| Path | |
-|---|---|
-| `pkg/bless` | The engine, and in `src/lib` the library: the web's APIs, the `node:` modules and `Intl`. No capabilities: a program reaches only the host functions it is given |
-| `pkg/regex` | Regular expressions, from Blood |
-| `pkg/wasm` | WebAssembly: reads, checks and runs modules |
-| `pkg/intl` | What `Intl` knows, in packed tables, with sort keys and text segmentation |
-| `pkg/crypto`, `pkg/rsa`, `pkg/p521` | The arithmetic of `crypto.subtle` |
-| `pkg/compress` | gzip, deflate and Brotli in pieces |
-| `pkg/codecs` | The search for matches that they share, and Zstandard |
-| `pkg/brotli` | Blood's decoder of Brotli, and streams on its tables |
-| `pkg/command`, `pkg/embed` | `bless`: files, timers, sockets, TLS and the loop. `embed` puts `js/` into it, compiled |
-| `pkg/guest` | The same engine as a WebAssembly library, without files, modules of Node and `Intl` |
-| `js/` | The names of `pkg/bless/src/lib` as modules, with their types. `guest/` belongs to the WebAssembly library, and `host.d.ts` has the functions that whoever embeds Bless provides |
-| `scripts/upstream.sh` | Merges what is new in PsychoScript |
+Needs Blood 0.0.22, clang, git and Node 24. `./scripts/check.sh` checks and lints, `./scripts/test.sh` runs the tests of the
+packages. [Contributing](https://ryuzcorp.com/bless/contributing) has the other suites, release builds, and where things are. The
+documentation is in `website/docs`.
 
 ## Where it comes from
 
