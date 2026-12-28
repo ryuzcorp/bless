@@ -9666,6 +9666,86 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                     vm_throw_tdz(mut vm, b)
                 }
             }
+            192u8 => { // OP_STR_CHARCODE
+                // `local.charCodeAt(local)`: the receiver and the index in one dispatch. Both are
+                // compiled locals of this frame, so the read needs no bounds test of its own: a
+                // short frame leaves the undefined slot, which takes the general path below.
+                let sslot: u64 = base + (a & 0xffffu32).to_u64()
+                let islot: u64 = base + (a >> 16u32).to_u64()
+                let recv: Slot = SLOT_UNDEF
+                let idxv: Slot = SLOT_UNDEF
+                if sslot < vm.stack.len() {
+                    recv = vm.stack[sslot]
+                }
+                if islot < vm.stack.len() {
+                    idxv = vm.stack[islot]
+                }
+                // A string receiver with a numeric index answers here when the method at this
+                // site is still the builtin: the inline cache proves the latter exactly as
+                // `OP_GET_METHOD` does, and the direct read is what `OP_CALL` would have run.
+                if val_is_str(recv) && vm_val_is_num(idxv) {
+                    let hit: Option<Slot> = ops_try_prop_ic(mut vm, recv, ATOM_CHAR_CODE_AT, b)
+                    if hit is .Some(m) {
+                        if val_is_obj(m) {
+                            let mid: u32 = val_as_id(m)
+                            if mid.to_u64() < vm.heap.objs.len() && vm.heap.objs[mid.to_u64()].kind == KIND_NATIVE {
+                                let np: u64 = vm.heap.objs[mid.to_u64()].payload.to_u64()
+                                if np < heap_natives_len(vm.heap) && heap_native_get(vm.heap, np).native_id == BI_STR_ID_CHAR_CODE_AT {
+                                    let out: Option<Slot> = bi_str_char_code_at_direct(vm, recv, idxv)
+                                    if out is .Some(r) {
+                                        vm.stack.push(r)
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Anything else - a patched method, a non-string receiver, a non-numeric index -
+                // is the method load and the call the long form emits, with the caches flushed
+                // for code that can run behind the loop's back.
+                vm.frames[fi].pc = pc.to_u32()
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                if val_is_lbl(recv) {
+                    let op_pair: (Slot, u32) = lbl_unlabel(vm, recv)
+                    let inner: Slot = op_pair.0
+                    let own: bool = val_is_obj(inner) && (obj_get_own(vm.heap, val_as_id(inner), ATOM_CHAR_CODE_AT, false) is .Some(_))
+                    let out: Option<Slot> = ops_get_prop(mut vm, inner, ATOM_CHAR_CODE_AT, false)
+                    if out is .Some(rm) {
+                        let pushed: Slot = if own { lbl_relabel(mut vm, rm, op_pair.1) } else { rm }
+                        let st: (u32, u32) = vm_fuel_settle(mut vm, fuel_batch, fuel)
+                        fuel_batch = st.0
+                        fuel = st.1
+                        let res: Option<Slot> = vm_call(mut vm, pushed, recv, [idxv])
+                        if res is .Some(r) {
+                            vm.stack.push(r)
+                        }
+                        frame_dirty = true
+                        if !vm.has_exception && !vm.has_fatal {
+                            continue
+                        }
+                    }
+                } else {
+                    let out: Option<Slot> = if b.to_u64() < vm.program.ic_count.to_u64() {
+                        ops_get_prop_ic(mut vm, recv, ATOM_CHAR_CODE_AT, false, b)
+                    } else {
+                        ops_get_prop(mut vm, recv, ATOM_CHAR_CODE_AT, false)
+                    }
+                    if out is .Some(rm) {
+                        let st: (u32, u32) = vm_fuel_settle(mut vm, fuel_batch, fuel)
+                        fuel_batch = st.0
+                        fuel = st.1
+                        let res: Option<Slot> = vm_call(mut vm, rm, recv, [idxv])
+                        if res is .Some(r) {
+                            vm.stack.push(r)
+                        }
+                        frame_dirty = true
+                        if !vm.has_exception && !vm.has_fatal {
+                            continue
+                        }
+                    }
+                }
+            }
             // ---------------------------------------------------------------- everything else
             _ => {
                 if vm_quick(mut vm, ins, fi, base, mut pc) { continue }
