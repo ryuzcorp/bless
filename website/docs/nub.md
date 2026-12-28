@@ -43,19 +43,32 @@ nub watch server.ts      # again after each change of a file that it loads
 
 Scripts of `package.json`, and whatever a program starts as `node`, run on Bless too.
 
-## Tools that need Node
+## Build tools
 
-Bless loads no native addons (`.node` files), and many build tools are one. We tried these in December 2026:
-
-| Works on Bless | Needs Node |
-|---|---|
-| TypeScript's `tsc`, ESLint, Prettier, esbuild | Vite, Vitest, Rollup, oxlint, tsx |
-
-Nub runs TypeScript itself, so you don't need tsx. For the others, name Node for that one command. The variable comes before
-`nub.jsonc`:
+Many build tools are native addons (`.node` files), which Bless does not load. Most of those have a WebAssembly build too, and take
+it when it is installed:
 
 ```sh
-NODE_EXECUTABLE=$(which node) nub run build
+nub install --cpu x64,wasm32 --os linux      # arm64,wasm32 on arm64
+```
+
+We tried these in December 2026:
+
+| Works on Bless | With its WebAssembly build | Needs Node |
+|---|---|---|
+| `tsc`, ESLint, Prettier, esbuild, tsx | Vite 8, Vitest, Astro and [Blume](https://useblume.dev), which makes this site | oxlint |
+
+Rollup and Lightning CSS have theirs under another name. In `package.json`:
+
+```json
+{ "overrides": { "rollup": "npm:@rollup/wasm-node", "lightningcss": "npm:lightningcss-wasm" } }
+```
+
+Bless has no compiler for machine code, so builds take longer than on Node: this site takes a minute and a half instead of
+eight seconds. For a tool that needs Node, name it for that one command. The variable comes before `nub.jsonc`:
+
+```sh
+NODE_EXECUTABLE=$(which node) nub run lint
 ```
 
 ## Good to know

@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/ryuzcorp/bless/main/scripts/install
 
 Both check the download against the release's `SHA256SUMS`. `gh attestation verify FILE --repo ryuzcorp/bless` shows that a
 file was built here. There are only betas so far; both commands ask for the newest. mise takes a release a day after it
-came out, unless you name it: `'github:ryuzcorp/bless[prerelease=true]@0.1.0-beta.1'`.
+came out, unless you name it: `'github:ryuzcorp/bless[prerelease=true]@0.1.0-beta.2'`.
 
 ## Run a program
 
