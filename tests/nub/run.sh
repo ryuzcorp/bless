@@ -3,10 +3,7 @@
 # with what they did on Node. `--update` asks the `node` in the path again.
 set -euo pipefail
 cd "$(dirname "$0")"
-nub=$PWD/.nub/node_modules/.bin/nub
-if [[ $("$nub" --version 2>/dev/null) != *0.11.9 ]]; then
-    npm install --silent --no-save --no-package-lock --prefix .nub @nubjs/nub@0.11.9
-fi
+nub=$(command -v nub)
 node=$(command -v node) home=$(mktemp -d)
 trap 'rm -rf "$home"' EXIT
 [[ ${1-} == --update ]] || node=$(realpath ../../bin/bless)

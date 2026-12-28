@@ -3,12 +3,12 @@ title: Contributing
 description: Building, checking and testing Bless, and where things are.
 ---
 
-Needs Blood 0.0.22, clang, git and Node 24.
+Needs Blood 0.0.22, clang, git, Node 24 and [Nub](https://nubjs.com).
 
 ```sh
 ./scripts/check.sh          # check and lint every package
 ./scripts/test.sh           # their own tests
-npm ci && npm run check     # types of js/
+nub ci && nub run check     # types of js/
 ./tests/command/run.sh      # programs, against what Node prints for them
 node tests/shapes/run.mjs   # random programs of what the compiler fuses, against Node
 ./tests/node/run.sh         # Node's own tests; --update rewrites the list of what passes

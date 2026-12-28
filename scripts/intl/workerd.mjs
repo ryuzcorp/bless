@@ -1,14 +1,16 @@
 // Runs a module on the pinned workerd, several at once.
 import { spawn } from "node:child_process";
-import { rmSync } from "node:fs";
+import { realpathSync, rmSync } from "node:fs";
 import { mkdtemp, writeFile, copyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
-const BINARY = new URL("../../node_modules/@cloudflare/workerd-linux-64/bin/workerd", import.meta.url).pathname;
+
+// Beside the package `workerd`, wherever its link leads.
+const installed = () => join(realpathSync(new URL("../../node_modules/workerd", import.meta.url)), "../@cloudflare/workerd-linux-64/bin/workerd");
 
 /// `ask` posts JSON to the module at the URL `file`, and answers what it does.
-export const startWorkerd = async (file, count, firstPort, binary = BINARY) => {
+export const startWorkerd = async (file, count, firstPort, binary = installed()) => {
   const dir = await mkdtemp(join(tmpdir(), "intl-"));
   const name = basename(file.pathname);
   await copyFile(file, join(dir, name));
