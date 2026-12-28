@@ -22,3 +22,6 @@ console.log("web:", [ReadableStreamBYOBReader, ReadableStreamBYOBRequest, Readab
 try { ReadableStreamTee(5); console.log("tee-ok"); } catch (e) { console.log("tee-err:", e.code); }
 const pattern = new URLPattern({ pathname: "/users/:id" });
 console.log("pattern:", pattern.test("https://x.com/users/5"), pattern.test("https://x.com/other"), JSON.stringify(pattern.exec("https://x.com/users/5").pathname.groups));
+
+import { subtle, webcrypto } from "node:crypto";
+console.log(webcrypto === crypto, subtle === crypto.subtle, typeof subtle.digest);
