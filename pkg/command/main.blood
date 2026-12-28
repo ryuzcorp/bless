@@ -123,14 +123,27 @@ pub fn main() -> u8 {
         let threads = std.sync.Shared.new<Threads>(Threads.new())
         let code = 0u8
         scope {
+            // Signals are for the first thread, which hears of those that the program listens for: whoever got one instead would end the
+            // process. Threads begin with what is blocked here.
+            let before = block_signals()
             let workers = fork { provide { std.sys.Env.Snapshot } { serve(threads) } }
+            let now = std.sys.SigSet { words: [0; 16] }
+            let _ = System.mask_signals(SIG_SETMASK, before, mut now)
             code = run_program(threads, .None, native_depth())
-            threads.with { t => t.close() }
+            // Nothing is left to do, not even to wait for the thread that starts others.
+            std.sys.Process.exit(code)
             workers.join_ok()
         }
         threads_release(move threads)
         code
     }
+}
+
+/// Blocks all signals for this thread, and says what was blocked before.
+priv fn block_signals() -> std.sys.SigSet needs { System } {
+    let (all, before) = (std.sys.SigSet { words: [std.u64.MAX; 16] }, std.sys.SigSet { words: [0; 16] })
+    let _ = System.mask_signals(SIG_BLOCK, all, mut before)
+    before
 }
 
 /// Runs the threads that programs make, for as long as there may be more.
@@ -140,6 +153,7 @@ priv fn serve(threads: std.sync.Shared<Threads>) needs { World, std.tasks.Tasks 
         while true {
             if !(threads.with { t => t.is_called() }) { break }
             begun.push_linear(fork {
+                let _ = block_signals()
                 let next = threads.with { t => t.launched() }
                 if next is .Some(launch) {
                     let over = launch.over
