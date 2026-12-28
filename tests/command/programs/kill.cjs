@@ -7,7 +7,7 @@ console.log(attempt(process.pid, 999), attempt(process.pid, "NOPE"), attempt(Str
 // A shell and what it started, in a group of their own.
 const group = spawn("sh", ["-c", "sleep 20 & echo $!; wait"], { detached: true });
 group.stdout.once("data", (line) => {
-  const inner = Number(line); console.log(attempt(-group.pid, 0), attempt(inner, 0), attempt(-group.pid, "SIGINT"), attempt(-group.pid, "SIGKILL"));
+  const inner = Number(line); console.log(attempt(-group.pid, 0), attempt(inner, 0), attempt(-group.pid, "SIGTERM"));
   group.once("close", (...ended) => {
     console.log(ended);
     // Whoever takes care of orphans may need a moment.
