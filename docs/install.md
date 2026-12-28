@@ -1,6 +1,8 @@
 ---
 title: Install
 description: Install Bless with mise or a script, and run a program.
+group: Start
+order: 1
 ---
 
 Linux on x86-64 or arm64. With [mise](https://mise.jdx.dev):
@@ -30,4 +32,4 @@ bless --watch app.ts                # again after each change
 A program is made of ES modules, and needs no `"type": "module"` to say so. CommonJS is for the packages in
 `node_modules`, for files that end with `.cjs`, and for a package.json that asks for it.
 
-Bless installs no packages and runs no `package.json` scripts. [Nub](/nub) does.
+Bless installs no packages and runs no `package.json` scripts. [Nub](nub.md) does.

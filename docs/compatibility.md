@@ -1,6 +1,8 @@
 ---
 title: Compatibility
 description: Modules, frameworks and test suites.
+group: Reference
+order: 3
 ---
 
 There are Node's timers, streams, events, files, sockets, TLS, DNS, HTTP servers and clients, `fetch`, child processes, exit

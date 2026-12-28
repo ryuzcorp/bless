@@ -1,4 +1,4 @@
-<p align="center"><img src="website/public/cover.jpg" alt="BLESS, Blood Lang ECMAScript Substrate: a star in a golden ring of blades and wings, from which a drop falls"></p>
+<p align="center"><img src="docs/cover.jpg" alt="BLESS, Blood Lang ECMAScript Substrate: a star in a golden ring of blades and wings, from which a drop falls"></p>
 <h1 align="center">BLESS</h1>
 <p align="center"><b>B</b>lood <b>L</b>ang <b>E</b>CMA<b>S</b>cript <b>S</b>ubstrate</p>
 
@@ -14,9 +14,8 @@ It has two halves:
 
 **Early.** [BLADE](https://github.com/ryuzcorp/blade), a runtime for Durable Objects, runs on it.
 
-**[Documentation](https://ryuzcorp.com/bless)**: [install](https://ryuzcorp.com/bless/install), [use it with
-Nub](https://ryuzcorp.com/bless/nub), [what works](https://ryuzcorp.com/bless/compatibility), [in a browser or a
-worker](https://ryuzcorp.com/bless/embedding)
+**[Documentation](https://bless.bloodpkgs.org)**: [install](docs/install.md), [use it with Nub](docs/nub.md),
+[what works](docs/compatibility.md), [in a browser or a worker](docs/embedding.md)
 
 ## Install and run
 
@@ -25,7 +24,7 @@ mise use -g 'github:ryuzcorp/bless[prerelease=true]'     # one file that needs n
 bless app.ts
 ```
 
-[Install](https://ryuzcorp.com/bless/install) has a script for those without mise. `./scripts/build.sh` makes `bin/bless` from here.
+[Install](docs/install.md) has a script for those without mise. `./scripts/build.sh` makes `bin/bless` from here.
 
 It runs JavaScript, TypeScript and JSX, with most modules of Node, and starts in about 4 ms. It compiles nothing to machine code, so
 work that keeps the processor busy is many times slower than in Node. Hono, Express, Fastify, Koa, Socket.IO and Axios run as they are.
@@ -37,6 +36,19 @@ With [Nub](https://nubjs.com), which has the packages and scripts, name it in `n
 ```
 
 or for your shell: `export NODE_EXECUTABLE=$(which bless)`.
+
+## What it is for
+
+Two uses decide what belongs here:
+
+- **Durable Objects.** Thousands of small programs in one process, each with its own memory, limits on memory and time, and the
+  ability to be saved and to go on later. So what counts is what one costs that waits, how fast it starts, and that none
+  reaches another.
+- **Nub.** Close enough to `node` that Nub can drive it, for scripts, workers and TypeScript. Nub has the scripts and the packages.
+
+What neither needs stays out: a package manager, bundler or test runner, HTTP/2, UDP sockets, `node:vm`, `node:test`, ciphers and
+keys of `node:crypto`, and interfaces of its own that a program could come to depend on. Native addons (`.node`) need foreign
+code; those that also come as WebAssembly can run in its interpreter.
 
 ## Conformance
 
@@ -53,8 +65,8 @@ proposals. `tests/test262/run.mjs` says which.
 ## Working on it
 
 Needs Blood 0.0.22, clang, git and Node 24. `./scripts/check.sh` checks and lints, `./scripts/test.sh` runs the tests of the
-packages. [Contributing](https://ryuzcorp.com/bless/contributing) has the other suites, release builds, and where things are. The
-documentation is in `website/docs`.
+packages. [Contributing](docs/contributing.md) has the other suites, release builds, and where things are. The
+documentation is in `docs`.
 
 ## Where it comes from
 

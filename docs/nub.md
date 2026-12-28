@@ -1,6 +1,8 @@
 ---
 title: Use it with Nub
 description: Nub brings scripts and packages. One line in nub.jsonc, or one variable, makes it run them on Bless.
+group: Start
+order: 2
 ---
 
 [Nub](https://nubjs.com) installs packages and runs files and scripts on the Node that you have. Its setting
@@ -11,7 +13,9 @@ description: Nub brings scripts and packages. One line in nub.jsonc, or one vari
 
 Put this next to `package.json`:
 
-```jsonc title="nub.jsonc"
+`nub.jsonc`:
+
+```jsonc
 { "nodeExecutable": "$(which bless)" }
 ```
 
@@ -48,7 +52,9 @@ nub -p process.versions.bless      # 0.1.0-beta.3, or undefined on Node
 nub add hono @hono/node-server
 ```
 
-```ts title="server.ts"
+`server.ts`:
+
+```ts
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 
@@ -77,7 +83,7 @@ We tried these in December 2026:
 
 | Works on Bless | With its WebAssembly build | Needs Node |
 |---|---|---|
-| `tsc`, ESLint, Prettier, esbuild, tsx | Vite 8, Vitest, Astro and [Blume](https://useblume.dev), which makes this site | oxlint |
+| `tsc`, ESLint, Prettier, esbuild, tsx | Vite 8, Vitest, Astro and [Blume](https://useblume.dev) | oxlint |
 
 Rollup and Lightning CSS have theirs under another name. In `package.json`:
 
@@ -85,8 +91,8 @@ Rollup and Lightning CSS have theirs under another name. In `package.json`:
 { "overrides": { "rollup": "npm:@rollup/wasm-node", "lightningcss": "npm:lightningcss-wasm" } }
 ```
 
-Bless has no compiler for machine code, so builds take longer than on Node: this site takes a minute and a half instead of
-eight seconds. For a tool that needs Node, name it for that one command:
+Bless has no compiler for machine code, so builds take longer than on Node: a site of ten pages with Blume took a minute and a half
+instead of eight seconds. For a tool that needs Node, name it for that one command:
 
 ```sh
 NODE_EXECUTABLE=$(which node) nub run lint

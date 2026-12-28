@@ -1,6 +1,8 @@
 ---
 title: Contributing
 description: Building, checking and testing Bless, and where things are.
+group: Project
+order: 5
 ---
 
 Needs Blood 0.0.22, clang, git, Node 24 and [Nub](https://nubjs.com).
@@ -51,11 +53,9 @@ leaves out on purpose, such as `Proxy`, private members and WebAssembly, and tha
 
 ## The documentation
 
-It is made with [Blume](https://useblume.dev) and [Nub](https://nubjs.com), and deployed from `main`:
+It is this folder, the README and the comments in the sources, made with [blud](https://blud.bloodpkgs.org) and deployed from `main`.
+The changelog is made of the releases. After `./scripts/prepare.sh`:
 
 ```sh
-cd website
-nub run bless                            # the release of Bless that makes the site
-nub install --cpu wasm32 --os linux
-nub run dev
+blud build        # makes site/, open site/index.html
 ```
