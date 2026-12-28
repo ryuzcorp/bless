@@ -36,6 +36,14 @@ function value(depth) {
         () => `(${v()} ? ${v()} : ${v()})`,
         () => `(${v()} && ${v()})`,
         () => `f(${v()}, ${v()})`,
+        () => `f(${v()})`,
+        () => `f()`,
+        () => `f(${v()}, ${v()}, ${v()})`,
+        () => `g(${v()}, ${v()})`,
+        () => `m.add(${v()}, ${v()})`,
+        () => `m.id(f(${v()}, ${v()}))`,
+        () => `(n += f(${v()}, ${v()}))`,
+        () => `(f(${v()}, ${v()}) ? 1 : 2)`,
         () => `\`\${${v()}}-\${${v()}}\``,
         () => `(h[i++] = ${v()})`,
         () => `(u8[i++] = ${v()})`,
@@ -55,6 +63,7 @@ function statement(depth) {
         () => `t += 'e' + ${pick("i", "j", "n")};`,
         () => `o.p = ${value(2)};`,
         () => `out.push(${value(3)}, ${value(2)});`,
+        () => `try { out.push(g(i, j), m.add(i, n)); } catch (e) { out.push(e.constructor.name); }`,
     )();
 }
 
@@ -63,6 +72,8 @@ const programs = Array.from({ length: COUNT }, (_, at) => {
     return `show(() => {
     const rows = [[1, 2], ["a", 3.5], [null, { z: 1 }], new Uint8Array([9, 8, 300])], u8 = new Uint8Array([5, 6, 7, 8]);
     const f = (a, b) => [b, a], s = "hey", h = [], o = { p: 0 }, out = [];
+    const g = (a, b) => { if (a === 7) throw new RangeError("boom"); return (a ?? 0) - (b ?? 0); };
+    const m = { add(x, y) { return (x ?? 0) + (y ?? 0); }, id(z) { return z; } };
     let i = ${below(4)}, j = ${below(4)}, n = ${below(3)}, t = "";
     ${Array.from({ length: 5 }, () => statement(2)).join("\n    ")}
     return [out, i, j, n, t, h.slice(0, 20), o, rows, u8];
