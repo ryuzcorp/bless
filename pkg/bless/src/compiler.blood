@@ -3630,6 +3630,24 @@ priv fn comp_expr_drop(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -
     false
 }
 
+/// `arr[i++] = value` in statement position, with the array and the index in plain locals:
+/// one fused store-and-bump with the value on the stack. False when the key is not a postfix
+/// increment of a plain local, the value is not orderly, or the value names the index.
+priv fn comp_assign_elem_incr(mut c: Comp, a: AstArena, mut strs: StrTable, mid: u32, arr: u32, val: u32, pos: u32) -> bool {
+    let key_e: u32 = a.exprs[mid].b
+    if key_e == AST_NONE || a.exprs[key_e].kind != EXPR_UPDATE { return false }
+    if a.exprs[key_e].op != TOK_PLUSPLUS || a.exprs[key_e].flag_a { return false }
+    let tgt: u32 = a.exprs[key_e].a
+    if tgt == AST_NONE || a.exprs[tgt].kind != EXPR_IDENT { return false }
+    let idx: u32 = comp_small_local(c, a, mut strs, tgt)
+    if idx == COMP_NONE { return false }
+    if comp_orderly_expr(c, a, val, 0u32) == false { return false }
+    if comp_expr_mentions_ident(a, val, a.exprs[tgt].str_val, 0u32) { return false }
+    comp_expr(mut c, a, mut strs, val)
+    comp_emit(mut c, OP_SET_ELEM_INCR, arr | (idx << 16u32), 0u32, pos)
+    true
+}
+
 /// `arr[key] = value` in statement position, with the array and the index read straight
 /// from their slots: one fused element store, no object, key or `OP_DUP` traffic. The
 /// value is compiled first and must be orderly: neither the array nor the index local
@@ -3641,6 +3659,12 @@ priv fn comp_assign_elem_drop(mut c: Comp, a: AstArena, mut strs: StrTable, mid:
     if a.exprs[mid].flag_a == false { return false }
     if a.exprs[mid].a != AST_NONE && a.exprs[a.exprs[mid].a].kind == EXPR_SUPER { return false }
     let arr: u32 = comp_small_local(c, a, mut strs, a.exprs[mid].a)
+    // `arr[i++] = value` in statement position: the value is compiled first and the index
+    // bump rides in the store, where the long form reads the index, converts it, duplicates
+    // it, increments it, stores it back, then stores the element. The value is orderly and
+    // never names `i`, and neither local is a cell, so evaluating the value before the bump
+    // is unobservable - the same reordering `OP_SET_ELEM_LOCAL_OFF` already makes.
+    if arr != COMP_NONE && comp_assign_elem_incr(mut c, a, mut strs, mid, arr, val, pos) { return true }
     let key: ElemKey = if arr != COMP_NONE { comp_elem_key(c, a, mut strs, a.exprs[mid].b) } else { comp_elem_none() }
     if arr != COMP_NONE && key.kind != COMP_ELEM_NONE && comp_orderly_expr(c, a, val, 0u32) {
         comp_expr(mut c, a, mut strs, val)

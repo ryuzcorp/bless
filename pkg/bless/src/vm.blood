@@ -9729,6 +9729,100 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                     }
                 }
             }
+            193u8 => { // OP_SET_ELEM_INCR
+                // `arr[i++] = v` in statement position: the value sits on top of the stack, the
+                // array and the index are compiled locals of this frame. One dispatch stores the
+                // element and bumps the index, exactly as the long form's index conversion,
+                // duplication, increment and store do.
+                let sn: u64 = vm.stack.len()
+                let value: Slot = SLOT_UNDEF
+                if sn > 0u64 {
+                    value = vm.stack[sn - 1u64]
+                    vm.stack.truncate(sn - 1u64)
+                }
+                let aslot: u64 = base + (a & 0xffffu32).to_u64()
+                let islot: u64 = base + (a >> 16u32).to_u64()
+                let arr: Slot = SLOT_UNDEF
+                let iv: Slot = SLOT_UNDEF
+                if aslot < vm.stack.len() {
+                    arr = vm.stack[aslot]
+                }
+                if islot < vm.stack.len() {
+                    iv = vm.stack[islot]
+                }
+                // The numeric kernel: an integer index stores through the cache - or straight
+                // into a dense array - and bumps by one, with no conversion and no key traffic.
+                // A slot bump first and the general element path second covers every other
+                // numeric shape (an out-of-range index, a non-number value on a typed view, an
+                // exotic receiver): `ToNumeric` is the identity on numbers, so the key is the
+                // index itself and the bump is one more.
+                if vm_val_is_num(iv) {
+                    let x: f64 = vm_val_as_num(iv)
+                    if x >= 0.0f64 && x < 4294967296.0f64 && x.trunc() == x {
+                        let i: u64 = x.to_u64()
+                        if val_is_num(value) && val_is_obj(arr) && val_as_id(arr) == c.oid0 {
+                            vm_tv_store_kind(mut vm, c.st0, c.off0, c.len0, i, value, c.k0)
+                            vm.stack[islot] = vm_val_num(x + 1.0f64)
+                            continue
+                        }
+                        if val_is_obj(arr) {
+                            let aid: u32 = val_as_id(arr)
+                            if heap_is(vm.heap, aid.to_u64(), KIND_ARRAY) && (vm.heap.objs[aid.to_u64()].flags & (OBJ_SPARSE | OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) == 0u8 {
+                                let p: u64 = vm.heap.objs[aid.to_u64()].payload.to_u64()
+                                if p < vm.heap.arrays.len() && i < vm.heap.arrays[p].len() && !val_is_uninit(vm.heap.arrays[p][i]) {
+                                    vm.heap.arrays[p][i] = value
+                                    vm.stack[islot] = vm_val_num(x + 1.0f64)
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                    vm.frames[fi].pc = pc.to_u32()
+                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                    let n_opt: Option<Slot> = ops_update(mut vm, iv, true)
+                    if n_opt is .Some(nv) {
+                        vm.stack[islot] = nv
+                        let _: bool = ops_set_elem(mut vm, arr, iv, value)
+                        if !vm.has_exception && !vm.has_fatal {
+                            continue
+                        }
+                    }
+                }
+                vm.frames[fi].pc = pc.to_u32()
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                // Anything else takes the long form's conversions: the key is the index through
+                // `ToNumeric`, the slot keeps one more, and the general element path stores.
+                let inner: Slot = if val_is_lbl(iv) { lbl_see_through(vm, iv) } else { iv }
+                let pv_opt: Option<Slot> = ops_to_primitive(mut vm, inner, HINT_NUMBER)
+                if pv_opt is .Some(pv) {
+                    if ops_is_opaque(vm, pv) {
+                        vm_throw_invalid_data(mut vm, "'++' requires a data value.")
+                    } else {
+                        let k_opt: Option<Slot> = ops_to_numeric(mut vm, pv)
+                        if k_opt is .Some(k) {
+                            let n_opt: Option<Slot> = ops_update(mut vm, k, true)
+                            if n_opt is .Some(nv) {
+                                let key: Slot = if val_is_lbl(iv) {
+                                    lbl_derived(mut vm, "+", [iv], k, lbl_set_of(vm, iv))
+                                } else {
+                                    k
+                                }
+                                let bumped: Slot = if val_is_lbl(iv) {
+                                    let up: (Slot, u32) = lbl_unlabel(vm, key)
+                                    lbl_derived(mut vm, "++", [key], nv, up.1)
+                                } else {
+                                    nv
+                                }
+                                vm.stack[islot] = bumped
+                                let _: bool = ops_set_elem(mut vm, arr, key, value)
+                                if !vm.has_exception && !vm.has_fatal {
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // ---------------------------------------------------------------- everything else
             _ => {
                 if vm_quick(mut vm, ins, fi, base, mut pc) { continue }
