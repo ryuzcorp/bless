@@ -4,7 +4,9 @@ description: Modules, frameworks and test suites.
 ---
 
 There are Node's timers, streams, events, files, sockets, TLS, DNS, HTTP servers and clients, `fetch`, child processes, exit
-codes and messages. Hono, Express, Fastify, Koa, Socket.IO and Axios run as they are.
+codes and messages. Hono, Express, Fastify, Koa, Socket.IO and Axios run as they are. So do source maps, V8 value
+serialization, file globbing, header validation, UUIDs, URL patterns, and the `navigator`, `Performance` and `Crypto`
+globals.
 
 - **TypeScript and JSX** run as they are, enums and namespaces too. Types are not checked. Of the nearest `tsconfig.json` it
   follows `jsx` and what belongs to it, `experimentalDecorators`, `emitDecoratorMetadata` and `verbatimModuleSyntax`.
