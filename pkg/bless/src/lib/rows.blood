@@ -1,0 +1,90 @@
+/// Rows of a database, as a host hands them over: for `__ps_lib("rows")`.
+namespace ps
+
+/// `cells(row)`: what a program gets for the cells of a row.
+priv const ROWS_CELLS: i64 = 0
+/// `objects(columns, rows, from)`: an object for each row from there on, with the columns as its properties.
+priv const ROWS_OBJECTS: i64 = 1
+
+priv fn lib_rows_open(mut vm: Vm) -> Slot {
+    let out = js_object(mut vm)
+    lib_put_function(mut vm, out, "cells", lib_data(LIB_ROWS, ROWS_CELLS, 0), 1u8)
+    lib_put_function(mut vm, out, "objects", lib_data(LIB_ROWS, ROWS_OBJECTS, 0), 3u8)
+    val_obj(out)
+}
+
+priv fn lib_rows(mut vm: Vm, op: i64, args: Vec<Slot>) -> Slot needs { Js } {
+    match op {
+        ROWS_CELLS => rows_cells(mut vm, bi_core_arg(args, 0)) ?? SLOT_UNDEF
+        _ => rows_objects(mut vm, bi_core_arg(args, 0), bi_core_arg(args, 1), bi_core_arg(args, 2)) ?? SLOT_UNDEF
+    }
+}
+
+/// The heap list behind an array the host made. The array is held, so a collection keeps every
+/// element: callers read them straight from the heap, without holding each one. Nothing here runs
+/// code of the program, so lengths read after this stay true.
+priv fn rows_elems(mut vm: Vm, array: Slot) -> Option<u64> {
+    if !val_is_obj(array) || vm_obj_kind(vm, val_as_id(array)) != KIND_ARRAY { return .None }
+    vm_hold(mut vm, array)
+    .Some(vm.heap.objs[val_as_id(array)].payload.to_u64())
+}
+
+/// A blob comes as `{ b: "its bytes in base64" }`, and becomes an ArrayBuffer. Anything else, a hole
+/// included, is what the program gets as is.
+priv fn rows_cell(mut vm: Vm, cell: Slot) -> Option<Slot> {
+    if !val_is_obj(cell) { return .Some(if val_is_uninit(cell) { SLOT_UNDEF } else { cell }) }
+    let text = match js_own(mut vm, cell, "b") { .Some(t) => t, .None => return .Some(cell) }
+    if !val_is_str(text) { return .Some(cell) }
+    let bytes = bi_typed_b64_parse(mut vm, str_get_utf8(vm.strs, val_as_id(text)), false, 0u32, "blob")?
+    .Some(crypto_as_ab(mut vm, move bytes))
+}
+
+priv fn rows_cells(mut vm: Vm, row: Slot) -> Option<Slot> {
+    let at = match rows_elems(mut vm, row) { .Some(at) => at, .None => return .Some(js_array(mut vm, [])) }
+    let out = js_array(mut vm, [])
+    let n: u64 = vm.heap.arrays[at].len()
+    for i in 0..n {
+        let made = rows_cell(mut vm, vm.heap.arrays[at][i])?
+        array_push(mut vm, out, made)
+    }
+    .Some(out)
+}
+
+priv fn rows_objects(mut vm: Vm, columns: Slot, rows: Slot, from: Slot) -> Option<Slot> needs { Js } {
+    // Where the cursor stands: a number from the caller, anything else through ToNumber.
+    let first = if val_is_num(from) { val_to_length(val_as_num(from)) } else {
+        match ops_to_number(mut vm, from) {
+            .Some(n) => val_to_length(n),
+            .None => return .None,
+        }
+    }
+    let cols_at = match rows_elems(mut vm, columns) { .Some(at) => at, .None => return .Some(js_array(mut vm, [])) }
+    let rows_at = match rows_elems(mut vm, rows) { .Some(at) => at, .None => return .Some(js_array(mut vm, [])) }
+    // The columns are strings from the host. Defining each name keeps the first place of a
+    // duplicate, with the last value, as `value[name] = cell` does; `__proto__` becomes an own
+    // property, where an assignment would move the prototype instead.
+    let count: u64 = vm.heap.arrays[cols_at].len()
+    let names: Vec<u32> = Vec.with_capacity<u32>(count)
+    for i in 0..count { names.push(val_as_id(vm.heap.arrays[cols_at][i])) }
+    let out = js_array(mut vm, [])
+    let total: u64 = vm.heap.arrays[rows_at].len()
+    let at: u64 = first
+    while at < total {
+        let row = vm.heap.arrays[rows_at][at]
+        at += 1u64
+        let (row_at, cells): (u64, u64) = if val_is_obj(row) && vm_obj_kind(vm, val_as_id(row)) == KIND_ARRAY {
+            let a = vm.heap.objs[val_as_id(row)].payload.to_u64()
+            (a, vm.heap.arrays[a].len())
+        } else {
+            (0u64, 0u64)
+        }
+        let made = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+        let _ = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + names.len() * HEAP_PROPERTY_BYTES)
+        for i in 0..std.num.min(names.len(), cells) {
+            let cell = rows_cell(mut vm, vm.heap.arrays[row_at][i])?
+            obj_define_prop(mut vm.heap, made, names[i], false, cell, PROP_DEFAULT)
+        }
+        array_push(mut vm, out, val_obj(made))
+    }
+    .Some(out)
+}
