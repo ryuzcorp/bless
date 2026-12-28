@@ -1,0 +1,95 @@
+// Random programs made of the shapes that the compiler fuses into single instructions, with values around them: what
+// they give has to be what Node gives. `node tests/shapes/run.mjs [BLESS] [SEED]`.
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+
+const [bless = "bin/bless", start = "0"] = process.argv.slice(2);
+const COUNT = 6000;
+
+// A generator of its own (mulberry32), so that a seed stays the same program.
+let state = 0;
+const random = () => {
+    let t = (state += 0x6d2b79f5);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return (t ^ (t >>> 14)) >>> 0;
+};
+const below = (n) => random() % n;
+const pick = (...of) => of[below(of.length)];
+
+function value(depth) {
+    if (depth <= 0) return pick("i", "j", "n", "0", "1", "2", "7", "'q'", "s", "rows", "u8", "o", "h", "null", "undefined");
+    const v = () => value(depth - 1);
+    return pick(
+        () => `rows[i][${below(4)}]`,
+        () => `rows[${pick("i", "j")}][${pick("i", "j", "0", "1", "n", "i+1")}]`,
+        () => `rows[i]?.[${below(3)}]`,
+        () => `u8[${pick("i", "j", "i+1", "i&3", "j*2+1", "n")}]`,
+        () => `s.charCodeAt(${pick("i", "j", "n", "0")})`,
+        () => `[${v()}, ${v()}, ${v()}]`,
+        () => `({ a: ${v()}, b: ${v()} }).a`,
+        () => `(${v()} ${pick("===", "!==", "==", "!=", "<", ">=", "+", "-", "|", ">>", "&")} ${pick("0", "1", "2", v())})`,
+        () => `(${v()} ? ${v()} : ${v()})`,
+        () => `(${v()} && ${v()})`,
+        () => `f(${v()}, ${v()})`,
+        () => `\`\${${v()}}-\${${v()}}\``,
+        () => `(h[i++] = ${v()})`,
+        () => `(u8[i++] = ${v()})`,
+        () => `(rows[i][1] = ${v()})`,
+        () => `(o.p = ${v()})`,
+        () => `(t += 'x' + ${pick("i", "j", "1", "n")})`,
+    )();
+}
+
+function statement(depth) {
+    const inner = () => (depth > 0 ? statement(depth - 1) : "n++;");
+    return pick(
+        () => `if (${value(2)}) { ${inner()} } else { out.push(${value(1)}); }`,
+        () => `for (let k${depth} = 0; k${depth} < 3; k${depth}++) { ${inner()} i = k${depth}; }`,
+        () => `while (n ${pick("===", "!==")} ${below(3)} && j < 5) { j++; out.push(${value(2)}); }`,
+        () => `h[i++] = ${value(2)};`,
+        () => `t += 'e' + ${pick("i", "j", "n")};`,
+        () => `o.p = ${value(2)};`,
+        () => `out.push(${value(3)}, ${value(2)});`,
+    )();
+}
+
+const programs = Array.from({ length: COUNT }, (_, at) => {
+    state = Math.imul(Number(start) + at + 1, 0x9e3779b1);
+    return `show(() => {
+    const rows = [[1, 2], ["a", 3.5], [null, { z: 1 }], new Uint8Array([9, 8, 300])], u8 = new Uint8Array([5, 6, 7, 8]);
+    const f = (a, b) => [b, a], s = "hey", h = [], o = { p: 0 }, out = [];
+    let i = ${below(4)}, j = ${below(4)}, n = ${below(3)}, t = "";
+    ${Array.from({ length: 5 }, () => statement(2)).join("\n    ")}
+    return [out, i, j, n, t, h.slice(0, 20), o, rows, u8];
+});`;
+});
+const show = `function show(program) {
+    const seen = new Set();
+    const plain = (_, v) => {
+        if (typeof v === "object" && v) { if (seen.has(v)) return "#"; seen.add(v); }
+        return v === undefined ? "undefined" : Object.is(v, -0) ? "-0" : v !== v ? "NaN" : v;
+    };
+    let given;
+    try { given = program(); } catch (e) { given = e.constructor.name; }
+    console.log(JSON.stringify(given, plain));
+}
+`;
+const dir = mkdtempSync(join(tmpdir(), "shapes-"));
+try {
+    const file = join(dir, "programs.js");
+    writeFileSync(file, show + programs.join("\n"));
+    const [wanted, got] = [process.execPath, bless].map((it) => {
+        const run = spawnSync(it, [file], { encoding: "utf8", maxBuffer: 1 << 30 });
+        if (run.status !== 0) throw new Error(`${it} ended with ${run.status}: ${run.stderr.slice(0, 500)}`);
+        return run.stdout.split("\n");
+    });
+    const wrong = programs.keys().filter((at) => wanted[at] !== got[at]).toArray().sort((a, b) => programs[a].length - programs[b].length);
+    for (const at of wrong.slice(0, 3)) console.log(`seed ${Number(start) + at}\n${programs[at]}\nNode:  ${wanted[at]}\nBless: ${got[at]}\n`);
+    console.log(`shapes: ${COUNT - wrong.length} of ${COUNT} programs agree`);
+    process.exitCode = wrong.length ? 1 : 0;
+} finally {
+    rmSync(dir, { recursive: true });
+}
