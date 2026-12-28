@@ -5718,6 +5718,35 @@ priv fn comp_expr_mentions_ident(a: AstArena, eid: u32, name: str, depth: u32) -
     true
 }
 
+/// `out += "ab" + i` and `out += i + "ab"` in a sole loop body: one fused append formats the
+/// integer straight into the builder's grow buffer, where the long form allocates a temporary
+/// string per step. False when the value is not a constant string plus a plain local.
+priv fn comp_sole_append_const_int(mut c: Comp, a: AstArena, mut strs: StrTable, val: u32, slot: u32, pos: u32) -> bool {
+    if val == AST_NONE || a.exprs[val].kind != EXPR_BINARY || a.exprs[val].op != TOK_PLUS { return false }
+    let l: u32 = a.exprs[val].a
+    let r: u32 = a.exprs[val].b
+    let ce: u32 = AST_NONE
+    let ie: u32 = AST_NONE
+    let flipped: bool = false
+    if l != AST_NONE && a.exprs[l].kind == EXPR_STR {
+        ce = l
+        ie = r
+    } else if r != AST_NONE && a.exprs[r].kind == EXPR_STR {
+        ce = r
+        ie = l
+        flipped = true
+    } else {
+        return false
+    }
+    let islot: u32 = comp_small_local(c, a, mut strs, ie)
+    if islot == COMP_NONE { return false }
+    let id: u32 = comp_intern_text(mut strs, a.exprs[ce].str_val, a.exprs[ce].utf16_val, a.exprs[ce].flag_b)
+    let ci: u32 = c.prog.const_strs.len().to_u32()
+    c.prog.const_strs.push(id)
+    comp_emit(mut c, if flipped { OP_STR_APPEND_INT_CONST } else { OP_STR_APPEND_CONST_INT }, slot | (islot << 16u32), ci, pos)
+    true
+}
+
 /// Compiles a single-statement fused `for`-loop body of the shape `out += rhs` where `out` is a
 /// non-captured local never read in `rhs`, emitting `OP_STR_APPEND_LOCAL` with `b = 1` so the VM
 /// can grow `out`'s private grow buffer in place without allocating a dead `StrEntry` per step.
@@ -5744,6 +5773,10 @@ priv fn comp_try_sole_append_body(mut c: Comp, a: AstArena, mut strs: StrTable, 
     if !comp_orderly_call_rhs(c, a, val, 0u32) { return false }
     if comp_expr_mentions_ident(a, val, nm_str, 0u32) { return false }
     let pos: u32 = a.exprs[eid].pos
+    if comp_sole_append_const_int(mut c, a, mut strs, val, lv.slot, pos) {
+        c.fns[hit.level].locals[hit.li].num_ok = false
+        return true
+    }
     comp_expr(mut c, a, mut strs, val)
     comp_emit(mut c, OP_STR_APPEND_LOCAL, lv.slot, 1u32, pos)
     c.fns[hit.level].locals[hit.li].num_ok = false

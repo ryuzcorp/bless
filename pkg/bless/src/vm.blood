@@ -1531,6 +1531,8 @@ priv fn vm_merge_module_program(mut vm: Vm, move prog: ProgramData, mod_name: st
                 proto.code[ci].b = proto.code[ci].b + const_base
             } else if op == OP_STR {
                 proto.code[ci].a = proto.code[ci].a + str_base
+            } else if op == OP_STR_APPEND_CONST_INT || op == OP_STR_APPEND_INT_CONST {
+                proto.code[ci].b = proto.code[ci].b + str_base
             } else if op == OP_BIGINT {
                 proto.code[ci].a = proto.code[ci].a + big_base
             } else if op == OP_REGEXP {
@@ -1541,7 +1543,7 @@ priv fn vm_merge_module_program(mut vm: Vm, move prog: ProgramData, mod_name: st
                 proto.code[ci].a = proto.code[ci].a + glob_base
             } else if op == OP_CLOSURE {
                 proto.code[ci].a = proto.code[ci].a + proto_base
-            } else if op == OP_GET_PROP || op == OP_SET_PROP || op == OP_GET_METHOD || op == OP_DEFINE_FIELD {
+            } else if op == OP_GET_PROP || op == OP_SET_PROP || op == OP_GET_METHOD || op == OP_DEFINE_FIELD || op == OP_STR_CHARCODE {
                 proto.code[ci].b = bc_ic_slot(mut next_ic)
             } else if op == OP_GET_PROP_LOCAL {
                 let slot: u32 = proto.code[ci].b & 0xffffu32
@@ -9878,6 +9880,131 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                         let second: Option<Slot> = ops_get_elem(mut vm, e, val_num(b.to_f64()))
                         if second is .Some(f) {
                             vm.stack.push(f)
+                        }
+                    }
+                    if !vm.has_exception && !vm.has_fatal {
+                        continue
+                    }
+                }
+            }
+            195u8 => { // OP_STR_APPEND_CONST_INT
+                // `out += "ab" + i` in a sole loop body: the constant comes from the pool, the
+                // integer from its slot, and both land in the builder's grow buffer in place -
+                // no temporary string per step. Anything else takes the general append, exactly
+                // as the long form's add followed by `OP_STR_APPEND_LOCAL` does.
+                let sslot: u64 = base + (a & 0xffffu32).to_u64()
+                let islot: u64 = base + (a >> 16u32).to_u64()
+                let bld: Slot = SLOT_UNDEF
+                let iv: Slot = SLOT_UNDEF
+                if sslot < vm.stack.len() {
+                    bld = vm.stack[sslot]
+                }
+                if islot < vm.stack.len() {
+                    iv = vm.stack[islot]
+                }
+                let cidx: u64 = b.to_u64()
+                let cid: u32 = if cidx < vm.program.const_strs.len() { vm.program.const_strs[cidx] } else { ATOM_EMPTY }
+                // An integer in i32 range formats exactly, the same gate the general add uses
+                // before its own integer path.
+                if !vm.limits.has_max_strings && val_is_str(bld) && vm_val_is_num(iv) {
+                    let x: f64 = vm_val_as_num(iv)
+                    if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
+                        let nid: u32 = str_builder_append_const_i64(mut vm.strs, val_as_id(bld), cid, x.to_i64(), true)
+                        if nid != STR_NO_GROW {
+                            vm.stack[sslot] = val_str(nid)
+                            if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, str_last_alloc_bytes(vm.strs)) {
+                                vm.frames[fi].pc = pc.to_u32()
+                                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                                vm_gc_if_needed(mut vm)
+                                if vm.has_fatal {
+                                    break
+                                }
+                            }
+                            continue
+                        }
+                    }
+                }
+                vm.frames[fi].pc = pc.to_u32()
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                // The long form's add followed by its grow append: the constant plus the
+                // integer through `ops_add`, then that sum onto the builder through the
+                // sole append, which also names the builder the sole grower for next time.
+                let sum: Option<Slot> = ops_add(mut vm, val_str(cid), iv)
+                if sum is .Some(tmp) {
+                    if val_is_str(bld) && val_is_str(tmp) {
+                        let joined: u32 = str_concat_sole(mut vm.strs, val_as_id(bld), val_as_id(tmp))
+                        vm.stack[sslot] = val_str(joined)
+                    } else {
+                        let full: Option<Slot> = ops_add(mut vm, bld, tmp)
+                        if full is .Some(r) {
+                            vm.stack[sslot] = r
+                        }
+                    }
+                    if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, str_last_alloc_bytes(vm.strs)) {
+                        vm.frames[fi].pc = pc.to_u32()
+                        vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                        vm_gc_if_needed(mut vm)
+                        if vm.has_fatal {
+                            break
+                        }
+                    }
+                    if !vm.has_exception && !vm.has_fatal {
+                        continue
+                    }
+                }
+            }
+            196u8 => { // OP_STR_APPEND_INT_CONST
+                // `out += i + "ab"` in a sole loop body: the integer and the constant in that
+                // order, otherwise exactly as `OP_STR_APPEND_CONST_INT`.
+                let sslot: u64 = base + (a & 0xffffu32).to_u64()
+                let islot: u64 = base + (a >> 16u32).to_u64()
+                let bld: Slot = SLOT_UNDEF
+                let iv: Slot = SLOT_UNDEF
+                if sslot < vm.stack.len() {
+                    bld = vm.stack[sslot]
+                }
+                if islot < vm.stack.len() {
+                    iv = vm.stack[islot]
+                }
+                let cidx: u64 = b.to_u64()
+                let cid: u32 = if cidx < vm.program.const_strs.len() { vm.program.const_strs[cidx] } else { ATOM_EMPTY }
+                if !vm.limits.has_max_strings && val_is_str(bld) && vm_val_is_num(iv) {
+                    let x: f64 = vm_val_as_num(iv)
+                    if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
+                        let nid: u32 = str_builder_append_const_i64(mut vm.strs, val_as_id(bld), cid, x.to_i64(), false)
+                        if nid != STR_NO_GROW {
+                            vm.stack[sslot] = val_str(nid)
+                            if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, str_last_alloc_bytes(vm.strs)) {
+                                vm.frames[fi].pc = pc.to_u32()
+                                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                                vm_gc_if_needed(mut vm)
+                                if vm.has_fatal {
+                                    break
+                                }
+                            }
+                            continue
+                        }
+                    }
+                }
+                vm.frames[fi].pc = pc.to_u32()
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let sum: Option<Slot> = ops_add(mut vm, iv, val_str(cid))
+                if sum is .Some(tmp) {
+                    if val_is_str(bld) && val_is_str(tmp) {
+                        let joined: u32 = str_concat_sole(mut vm.strs, val_as_id(bld), val_as_id(tmp))
+                        vm.stack[sslot] = val_str(joined)
+                    } else {
+                        let full: Option<Slot> = ops_add(mut vm, bld, tmp)
+                        if full is .Some(r) {
+                            vm.stack[sslot] = r
+                        }
+                    }
+                    if vm.limits.has_max_heap_bytes && gc_meter_charge(mut vm.meter, str_last_alloc_bytes(vm.strs)) {
+                        vm.frames[fi].pc = pc.to_u32()
+                        vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                        vm_gc_if_needed(mut vm)
+                        if vm.has_fatal {
+                            break
                         }
                     }
                     if !vm.has_exception && !vm.has_fatal {

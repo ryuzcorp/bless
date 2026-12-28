@@ -945,6 +945,61 @@ priv fn str_concat_sole(mut tbl: StrTable, a: u32, b: u32) -> u32 {
     out
 }
 
+/// The builder `a` with the constant string `cid` and the decimal integer `n` appended: the id
+/// of the combined string, or `STR_NO_GROW` when the general append owns the shape. Either the
+/// builder owns its private ASCII grow tail and grows in place with no new slot (as
+/// `str_concat_sole` does), or it ends its buffer and a new entry names the extended tail with
+/// no copy of the builder (as `str_concat_ascii` does). Anything else - a buffer the builder
+/// does not end, a wide string, an overflow - takes the general append. `const_first` is false
+/// for `out += i + "ab"`, which appends the digits before the constant.
+priv fn str_builder_append_const_i64(mut tbl: StrTable, a: u32, cid: u32, n: i64, const_first: bool) -> u32 {
+    let base: u32 = tbl.base_len
+    if a == STR_NO_GROW || a < base { return STR_NO_GROW }
+    let ai: u64 = (a - base).to_u64()
+    if ai >= tbl.grow_refs.len() || ai >= tbl.entries.len() { return STR_NO_GROW }
+    if !tbl.entries[ai].alive || !tbl.entries[ai].is_ascii { return STR_NO_GROW }
+    if !str_entry_ascii(tbl, cid) { return STR_NO_GROW }
+    let ra: StrGrowRef = tbl.grow_refs[ai]
+    if ra.buf_id == STR_NO_GROW || ra.buf_id == tbl.arena_u16_id { return STR_NO_GROW }
+    let clen: u64 = str_len_utf16(tbl, cid)
+    let dlen: u64 = std.text.i64_len(n)
+    if ra.len.to_u64() + clen + dlen > MAX_STRING_LEN { return STR_NO_GROW }
+    let ga: u64 = ra.buf_id.to_u64()
+    if ga >= tbl.grow_bufs.len() { return STR_NO_GROW }
+    let a_end: u64 = ra.off.to_u64() + ra.len.to_u64()
+    if tbl.grow_bufs[ga].len() != a_end { return STR_NO_GROW }
+    // The sole builder's private buffer grows in place, naming no new slot.
+    if a == tbl.sole_grow_id && ra.buf_id != tbl.arena_id {
+        let old_cap: u64 = tbl.grow_bufs[ga].cap()
+        if const_first {
+            str_grow_append_id(mut tbl, ra.buf_id, cid, clen)
+            str_push_i64_fast(mut tbl.grow_bufs[ga], n)
+        } else {
+            str_push_i64_fast(mut tbl.grow_bufs[ga], n)
+            str_grow_append_id(mut tbl, ra.buf_id, cid, clen)
+        }
+        tbl.grow_refs[ai].len = ra.len + (clen + dlen).to_u32()
+        tbl.entries[ai].hash = 0u64
+        if tbl.re_pos.id == a { tbl.re_pos = str_no_pos() }
+        str_note_append(mut tbl, ga, old_cap, clen + dlen)
+        return a
+    }
+    // Any other tail (the shared arena block included) extends the buffer while a new entry
+    // names the result, so an aliased builder keeps its text and nothing is copied.
+    if ga == tbl.arena_id.to_u64() && ra.len.to_u64() + clen + dlen >= STR_GROW_MIN { return STR_NO_GROW }
+    let old_cap: u64 = tbl.grow_bufs[ga].cap()
+    if const_first {
+        str_grow_append_id(mut tbl, ra.buf_id, cid, clen)
+        str_push_i64_fast(mut tbl.grow_bufs[ga], n)
+    } else {
+        str_push_i64_fast(mut tbl.grow_bufs[ga], n)
+        str_grow_append_id(mut tbl, ra.buf_id, cid, clen)
+    }
+    let total: u64 = ra.len.to_u64() + clen + dlen
+    str_note_append(mut tbl, ga, old_cap, clen + dlen)
+    str_push_grow_fast(mut tbl, ra.buf_id, ra.off, total.to_u32())
+}
+
 priv fn str_concat(mut tbl: StrTable, a: u32, b: u32) -> u32 {
     if b == ATOM_EMPTY && str_entry_ok(tbl, a) {
         tbl.last_alloc_bytes = 0u64
