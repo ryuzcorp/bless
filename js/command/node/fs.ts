@@ -23,6 +23,7 @@ interface Fs extends Record<string, Any> {
   chmodSync: (path: Path, mode: number) => void;
   unlinkSync: (path: Path) => void;
   closeSync: (fd: number) => void;
+  writeFileSync: (to: Path | number, data: string | ArrayBufferView, encoding?: string) => void;
 }
 interface Streams {
   ReadStream: new (path: Path, options?: string | StreamOptions) => ReadStream;
@@ -32,10 +33,27 @@ interface Streams {
 }
 declare const process: { cwd: () => string; arch: string };
 
+type Pieces = AsyncIterable<string | ArrayBufferView>;
+type PourOptions = { encoding?: string; mode?: unknown; flag?: unknown; signal?: AbortSignal };
+/** Writes pieces into a file, or into the open one with that number, as they come. */
+const pour = async (to: Path | number, pieces: Pieces, given: string | PourOptions | undefined, flag: string): Promise<void> => {
+  const options: PourOptions = typeof given === "string" ? { encoding: given } : (given ?? {});
+  const fd = typeof to === "number" ? to : _fs.openSync(to, options.flag ?? flag, options.mode);
+  try {
+    for await (const piece of pieces) {
+      options.signal?.throwIfAborted();
+      _fs.writeFileSync(fd, piece, options.encoding);
+    }
+  } finally {
+    if (typeof to !== "number") _fs.closeSync(fd);
+  }
+};
+
 const _fs = __ps_lib("node/fs", undefined, {
   file: __bless_file, process: __bless_process, watch: loader.events.watch, unwatch: loader.events.unwatch,
   setInterval, clearInterval, later: setImmediate, cwd: () => process.cwd(), bufferPrototype: Buffer.prototype, EventEmitter,
   constants: process.arch === "arm64" ? { O_DIRECTORY: 0o40000, O_NOFOLLOW: 0o100000, O_DIRECT: 0o200000 } : {},
+  pour,
   lines: (file: FileHandle, options?: object) => createInterface({ input: file.createReadStream({ encoding: "utf8", ...options }), crlfDelay: Infinity }),
   webStream: (file: FileHandle, options?: object) => (Readable as unknown as { toWeb: Any }).toWeb(file.createReadStream(options) as never),
 }) as unknown as Fs & Streams & { promises: Record<string, Any>; constants: Record<string, number>; Stats: Any; Dirent: Any; Dir: Any };
@@ -49,6 +67,7 @@ export const {
   statSync, statfs, statfsSync, symlink, symlinkSync, truncate, truncateSync, unlink, unlinkSync, utimes, utimesSync, write, writeSync, writeFile,
   writeFileSync, writev, writevSync, ReadStream, WriteStream, createReadStream, createWriteStream,
 } = _fs;
+export { ReadStream as FileReadStream, WriteStream as FileWriteStream };
 export const { F_OK, R_OK, W_OK, X_OK } = constants;
 
 export default _fs;

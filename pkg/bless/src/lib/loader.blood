@@ -12,6 +12,7 @@ priv const LDR_ABSENT_NONE: i64 = 44
 priv const LDR_ABSENT_GET: i64 = 6
 priv const LDR_ABSENT_FILL: i64 = 7
 priv const LDR_ABSENT_LATE: i64 = 8
+priv const LDR_LEFT_OUT: i64 = 45
 priv const LDR_VALUES_FILL: i64 = 9
 priv const LDR_BUILTIN_FIND: i64 = 10
 priv const LDR_RESOLVE_IMPORT: i64 = 11
@@ -59,6 +60,33 @@ priv const BUILTIN_NAMES: [str; 53] = [
     "querystring", "readline", "readline/promises", "repl", "stream", "stream/consumers", "stream/promises", "stream/web",
     "string_decoder", "sys", "timers", "timers/promises", "tls", "tty", "url", "util", "util/types", "v8", "vm", "wasi",
     "worker_threads", "zlib",
+]
+
+/// What the modules that are here do not have of Node's. A program may import these, and fails when it uses one.
+/// tests/node/exports.mjs holds that nothing else is missing.
+priv const LEFT_OUT: [(str, str); 16] = [
+    ("assert", "CallTracker"), ("assert/strict", "CallTracker"),
+    ("crypto", "argon2 argon2Sync createMac decapsulate encapsulate getMacs parsePKCS12"),
+    ("events", "init"), ("fs", "Utf8Stream _toUnixTimestamp"),
+    ("http", "WebSocket _connectionListener setGlobalProxyFromEnv"),
+    ("module", "_debug"), ("net", "BoundSocket _TransferredBoundSocket _createServerHandle _normalizeArgs"),
+    ("perf_hooks", "createHistogram createSlidingWindowHistogram importHistogram monitorEventLoopDelay"),
+    ("sys", "debounce throttle"), ("util", "debounce throttle"),
+    ("tls", "SecureContext convertALPNProtocols getCACertificates getCertificateCompressionAlgorithms setDefaultCACertificates"),
+    ("v8", "GCProfiler getCppHeapStatistics getHeapCodeStatistics getHeapSnapshot isStringOneByteRepresentation promiseHooks queryObjects setHeapSnapshotNearHeapLimit startCpuProfile startupSnapshot stopCoverage takeCoverage writeHeapSnapshot"),
+    ("vm", "createScript"), ("worker_threads", "locks"),
+    ("process", "_debugEnd _debugProcess _events _eventsCount _exiting _fatalException _getActiveHandles _getActiveRequests _kill _linkedBinding _maxListeners _preload_modules _rawDebug _startProfilerIdleNotifier _stopProfilerIdleNotifier _tickCallback noProcessWarnings"),
+]
+
+/// The modules that are not here, and what Node's export: whoever copies such a module, or looks through it, finds that.
+priv const ABSENT: [(str, str); 8] = [
+    ("cluster", "Worker disconnect fork isMaster isPrimary isWorker SCHED_NONE SCHED_RR schedulingPolicy settings setupMaster setupPrimary workers"),
+    ("dgram", "Socket createSocket"), ("domain", "Domain active create createDomain"),
+    ("http2", "Http2ServerRequest Http2ServerResponse connect constants createSecureServer createServer getDefaultSettings getPackedSettings getUnpackedSettings performServerHandshake sensitiveHeaders"),
+    ("inspector", "DOMStorage Network NetworkResources Session close console open url waitForDebugger"),
+    ("inspector/promises", "DOMStorage Network NetworkResources Session close console open url waitForDebugger"),
+    ("repl", "REPLServer REPL_MODE_SLOPPY REPL_MODE_STRICT Recoverable isValidSyntax start writer"),
+    ("trace_events", "createTracing getEnabledCategories"),
 ]
 
 priv fn ldr_data(op: i64, detail: i64) -> i64 { lib_data(LIB_LOADER, op, detail) }
@@ -423,6 +451,15 @@ priv fn ldr_conditions_with(mut vm: Vm, mode: str) -> Slot {
     js_array(mut vm, items)
 }
 
+/// The conditions given on the command line, which is read before the loader is there.
+priv fn ldr_user_conditions(mut vm: Vm) -> Slot {
+    let kept = js_kept(mut vm, "loader user_conditions")
+    if val_is_obj(kept) { return kept }
+    let made = js_array(mut vm, [])
+    js_keep(mut vm, "loader user_conditions", made)
+    made
+}
+
 priv fn ldr_import_conditions(mut vm: Vm) -> Slot { ldr_conditions_with(mut vm, "import") }
 
 priv fn ldr_attributes(mut vm: Vm, is_json: bool) -> Slot {
@@ -506,16 +543,37 @@ priv fn ldr_import_meta(mut vm: Vm, path: str, url: str) -> Slot {
     val_obj(meta)
 }
 
+/// What stands for `node:MODULE.NAME`. Programs ask about some names to find out where they run, and get an answer.
+priv fn ldr_absent_value(mut vm: Vm, module: str, name: str) -> Slot needs { Js } {
+    if name == "isPrimary" || name == "isMaster" || name == "isWorker" { return val_bool(name != "isWorker") }
+    // Test runners ask where the debugger listens, and that there is none is an answer.
+    if name == "url" { return bi_core_new_native(mut vm, "url", BI_LIB, ldr_data(LDR_ABSENT_NONE, 0), 0u8, false) }
+    let refuse = js_closure(mut vm, "", ldr_data(LDR_ABSENT_REFUSE, 0), [js_text(mut vm, "node:${module}.${name}")], 0u8)
+    // Packages ask whether something is an `instanceof` a class that nothing can make here.
+    let inner = ops_unwrap_bound(vm, refuse)
+    lib_put(mut vm, val_as_id(inner), "prototype", val_obj(js_object(mut vm)))
+    refuse
+}
+
 priv fn ldr_absent_module(mut vm: Vm, name: str) -> Option<Slot> needs { Js } {
     let target = js_closure(mut vm, "", ldr_data(LDR_ABSENT_REFUSE, 0), [js_text(mut vm, "node:${name}")], 0u8)
+    let names: Vec<Slot> = [js_text(mut vm, "default")]
+    for (module, known) in ABSENT {
+        if module != name { continue }
+        for each in known.split(" ") {
+            let value = ldr_absent_value(mut vm, name, each)
+            lib_put(mut vm, val_as_id(target), each, value)
+            names.push(js_text(mut vm, each))
+        }
+    }
     let made = val_obj(js_object(mut vm))
     let handler = js_object(mut vm)
     let holder = js_array(mut vm, [SLOT_UNDEF])
     lib_put(mut vm, handler, "get", js_closure(mut vm, "get", ldr_data(LDR_ABSENT_GET, 0), [js_text(mut vm, name), made, holder], 3u8))
     let whole = val_obj(heap_alloc_proxy(mut vm.heap, vm.protos.object_proto.to_i32(), target, val_obj(handler)))
     array_put(mut vm, holder, 0, whole)
-    let fill = js_closure(mut vm, "", ldr_data(LDR_ABSENT_FILL, 0), [whole], 1u8)
-    let record = ldr_made_module(mut vm, "node:${name}", js_array(mut vm, [js_text(mut vm, "default")]), fill)?
+    let fill = js_closure(mut vm, "", ldr_data(LDR_ABSENT_FILL, 0), [whole, target], 1u8)
+    let record = ldr_made_module(mut vm, "node:${name}", js_array(mut vm, names), fill)?
     let late = js_closure(mut vm, "", ldr_data(LDR_ABSENT_LATE, 0), [whole], 1u8)
     gr_set_late(mut vm, record, late)
     .Some(record)
@@ -720,7 +778,11 @@ priv fn ldr_builtin(mut vm: Vm, name: str) -> Option<Slot> needs { Js } {
         return .Some(rec)
     }
     let find = bi_core_new_native(mut vm, "find", BI_LIB, ldr_data(LDR_BUILTIN_FIND, 0), 1u8, false)
-    ldr_source_module(mut vm, url, text, url, val_obj(js_object(mut vm)), SLOT_UNDEF, find, url)
+    let rec = ldr_source_module(mut vm, url, text, url, val_obj(js_object(mut vm)), SLOT_UNDEF, find, url)?
+    for (module, names) in LEFT_OUT {
+        if module == name { gr_set_late(mut vm, rec, js_closure(mut vm, "", ldr_data(LDR_LEFT_OUT, 0), [js_text(mut vm, name), js_text(mut vm, names)], 2u8)) }
+    }
+    .Some(rec)
 }
 
 priv fn ldr_builtin_exports(mut vm: Vm, name: str) -> Option<Slot> needs { Js } {
@@ -1098,11 +1160,13 @@ priv fn ldr_file_module(mut vm: Vm, path: str, query: str, is_json: bool) -> Opt
     .Some(rec)
 }
 
-priv fn ldr_imported_from(mut vm: Vm, from: str, url: Option<str>, specifier: str, is_json: bool) -> Option<Slot> needs { Js } {
+priv fn ldr_imported_from(mut vm: Vm, from: str, url: Option<str>, specifier: str, attributes: Slot) -> Option<Slot> needs { Js } {
+    // Those of `import()` as they were given, or whether a declaration says that it is JSON.
+    let is_json = attributes == SLOT_TRUE || (val_is_obj(attributes) && lib_text(vm, js_get(mut vm, attributes, "type")?) == "json")
     if ldr_has_resolve_hooks(mut vm) || ldr_has_load_hooks(mut vm) {
         let parent_url = match url { .Some(u) => u, .None => ldr_to_url(mut vm, from)? }
         let ctx = js_object(mut vm)
-        let attrs = ldr_attributes(mut vm, is_json)
+        let attrs = if val_is_obj(attributes) { attributes } else { ldr_attributes(mut vm, is_json) }
         lib_put(mut vm, ctx, "parentURL", js_text(mut vm, parent_url))
         lib_put(mut vm, ctx, "importAttributes", attrs)
         lib_put(mut vm, ctx, "conditions", ldr_import_conditions(mut vm))
@@ -1112,6 +1176,15 @@ priv fn ldr_imported_from(mut vm: Vm, from: str, url: Option<str>, specifier: st
         let res_fmt = js_get(mut vm, found, "format")?
         let res_attrs = js_get(mut vm, found, "importAttributes")?
         return ldr_module_at(mut vm, res_url, if val_is_null(res_fmt) { SLOT_UNDEF } else { res_fmt }, if val_is_nullish(res_attrs) { attrs } else { res_attrs })
+    }
+    if val_is_obj(attributes) {
+        for key in obj_own_keys(vm.heap, val_as_id(attributes), false, false) {
+            let name = str_get_utf8(vm.strs, key.key)
+            let value = lib_text(vm, js_get(mut vm, attributes, name)?)
+            if name == "type" && value == "json" { continue }
+            ldr_throw_coded(mut vm, "TypeError", "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED", "Import attribute \"${name}\" with value \"${value}\" is not supported")
+            return .None
+        }
     }
     if specifier.starts_with("data:") { return ldr_data_module(mut vm, specifier) }
     match ldr_builtin_of(mut vm, specifier) {
@@ -1126,8 +1199,7 @@ priv fn ldr_imported_from(mut vm: Vm, from: str, url: Option<str>, specifier: st
 priv fn lib_loader_open(mut vm: Vm) -> Slot needs { Js } {
     let names: Vec<Slot> = []
     for n in BUILTIN_NAMES { names.push(js_text(mut vm, n)) }
-    let user_conds = js_array(mut vm, [])
-    js_keep(mut vm, "loader user_conditions", user_conds)
+    let user_conds = ldr_user_conditions(mut vm)
     let ctor = cjs_init_module_class(mut vm)
     let out = js_object(mut vm)
     lib_put(mut vm, out, "builtinNames", js_array(mut vm, names))
@@ -1200,22 +1272,18 @@ priv fn ldr_absent_get_op(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
     }
     let existing = js_get(mut vm, made, k) ?? return SLOT_UNDEF
     if !val_is_nullish(existing) { return existing }
-    if name == "inspector" && k == "url" {
-        // Test runners ask where the debugger listens, and that there is none is an answer.
-        let nowhere = bi_core_new_native(mut vm, "url", BI_LIB, ldr_data(LDR_ABSENT_NONE, 0), 0u8, false)
-        let _ = js_set(mut vm, made, k, nowhere)
-        return nowhere
-    }
-    let fn_s = js_closure(mut vm, "", ldr_data(LDR_ABSENT_REFUSE, 0), [js_text(mut vm, "node:${name}.${k}")], 0u8)
-    // Packages ask whether something is an `instanceof` a class that nothing can make here.
-    let inner = ops_unwrap_bound(vm, fn_s)
-    lib_put(mut vm, val_as_id(inner), "prototype", val_obj(js_object(mut vm)))
+    let fn_s = ldr_absent_value(mut vm, name, k)
     let _ = js_set(mut vm, made, k, fn_s)
     fn_s
 }
 
-priv fn ldr_absent_fill_op(mut vm: Vm, first: Slot, set_fn: Slot) -> Slot needs { Js } {
+priv fn ldr_absent_fill_op(mut vm: Vm, first: Slot, target: Slot, set_fn: Slot) -> Slot needs { Js } {
     let _ = js_call(mut vm, set_fn, SLOT_UNDEF, [js_text(mut vm, "default"), first])
+    for key in obj_own_keys(vm.heap, val_as_id(target), false, false) {
+        if key.is_sym { continue }
+        let value = js_get_key(mut vm, target, key.key, false) ?? return SLOT_UNDEF
+        let _ = js_call(mut vm, set_fn, SLOT_UNDEF, [val_str(key.key), value])
+    }
     SLOT_UNDEF
 }
 
@@ -1224,6 +1292,19 @@ priv fn ldr_absent_late_op(mut vm: Vm, whole: Slot, key: Slot) -> Slot needs { J
     let val = js_get_key(mut vm, whole, js_key(mut vm, lib_text(vm, key)), false) ?? return SLOT_UNDEF
     let _ = ldr_cell_set(mut vm, cells, 0, val)
     js_array(mut vm, [cells, val_int(0)])
+}
+
+priv fn ldr_left_out_op(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let name = lib_text(vm, bi_core_arg(args, 2))
+    for known in lib_text(vm, bi_core_arg(args, 1)).split(" ") {
+        if known != name { continue }
+        let full = js_text(mut vm, "node:${lib_text(vm, bi_core_arg(args, 0))}.${name}")
+        let cells = ldr_alloc_cells(mut vm, 1)
+        let refuse = js_closure(mut vm, name, ldr_data(LDR_ABSENT_REFUSE, 0), [full], 0u8)
+        let _ = ldr_cell_set(mut vm, cells, 0, refuse)
+        return js_array(mut vm, [cells, val_int(0)])
+    }
+    SLOT_UNDEF
 }
 
 priv fn ldr_values_fill_op(mut vm: Vm, values: Slot, set_fn: Slot) -> Slot needs { Js } {
@@ -1312,7 +1393,7 @@ priv fn ldr_imported_from_op(mut vm: Vm, detail: i64, args: Vec<Slot>) -> Slot n
     let u_arg = bi_core_arg(args, 1)
     let u: Option<str> = if val_is_str(u_arg) { .Some(str_get_utf8(vm.strs, val_as_id(u_arg))) } else { .None }
     let spec = js_to_text(mut vm, bi_core_arg(args, 2)) ?? return SLOT_UNDEF
-    ldr_imported_from(mut vm, lib_text(vm, first), u, spec, ops_truthy(vm, bi_core_arg(args, 3))) ?? SLOT_UNDEF
+    ldr_imported_from(mut vm, lib_text(vm, first), u, spec, bi_core_arg(args, 3)) ?? SLOT_UNDEF
 }
 
 priv fn ldr_import_into_op(mut vm: Vm, first: Slot, u_arg: Slot) -> Slot needs { Js } {
@@ -1364,8 +1445,9 @@ priv fn lib_loader(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<S
         LDR_ABSENT_REFUSE => ldr_absent_refuse_op(mut vm, first)
         LDR_ABSENT_NONE => SLOT_UNDEF
         LDR_ABSENT_GET => ldr_absent_get_op(mut vm, args)
-        LDR_ABSENT_FILL => ldr_absent_fill_op(mut vm, first, bi_core_arg(args, 1))
+        LDR_ABSENT_FILL => ldr_absent_fill_op(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2))
         LDR_ABSENT_LATE => ldr_absent_late_op(mut vm, first, bi_core_arg(args, 1))
+        LDR_LEFT_OUT => ldr_left_out_op(mut vm, args)
         LDR_VALUES_FILL => ldr_values_fill_op(mut vm, first, bi_core_arg(args, 1))
         LDR_BUILTIN_FIND => ldr_builtin_find_op(mut vm, first)
         LDR_RESOLVE_IMPORT => ldr_resolve_import_op(mut vm, args)

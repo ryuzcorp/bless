@@ -23,6 +23,7 @@ priv const PRC_BUILTIN_GET: i64 = 77
 priv const PRC_BUILTIN_SET: i64 = 78
 /// Bless shows the places of the code that runs, so there is nothing to turn on.
 priv const PRC_SOURCE_MAPS: i64 = 79
+priv const PRC_EXECVE: i64 = 80
 
 priv const PRG_FLAGS: [str; 12] = [
     "--require", "-r", "--import", "--conditions", "-C", "--input-type",
@@ -32,8 +33,9 @@ priv const PRG_FLAGS: [str; 12] = [
 
 priv const PRG_EXTRA_FLAG: str = "--max-old-space-size"
 
-priv const PRG_LAZY_GLOBALS: [(str, str); 12] = [
+priv const PRG_LAZY_GLOBALS: [(str, str); 14] = [
     ("performance", "perf_hooks"), ("PerformanceEntry", "perf_hooks"),
+    ("Performance", "perf_hooks"), ("PerformanceResourceTiming", "perf_hooks"),
     ("PerformanceMark", "perf_hooks"), ("PerformanceMeasure", "perf_hooks"),
     ("PerformanceObserver", "perf_hooks"), ("PerformanceObserverEntryList", "perf_hooks"),
     ("MessageChannel", "internal/threads"), ("MessagePort", "internal/threads"),
@@ -153,7 +155,10 @@ priv fn prc_define_process_methods(mut vm: Vm, pid_obj: u32) {
         ("setUncaughtExceptionCaptureCallback", prc_data(PRC_SET_CAPTURE, 0), 1u8),
         ("hasUncaughtExceptionCaptureCallback", prc_data(PRC_HAS_CAPTURE, 0), 0u8),
         ("setSourceMapsEnabled", prc_data(PRC_SOURCE_MAPS, 0), 1u8),
+        ("execve", prc_data(PRC_EXECVE, 0), 3u8),
     ] { lib_put_function(mut vm, pid_obj, name, data, len) }
+    // Only a process that a `fork` started has these, and programs ask whether they are one by them.
+    for name in ["send", "disconnect", "connected"] { let _ = obj_delete_prop(mut vm.heap, pid_obj, js_key(mut vm, name), false) }
     let hrtime = bi_core_new_native(mut vm, "hrtime", BI_LIB, prc_data(PRC_HRTIME, 0), 1u8, false)
     lib_put_function(mut vm, val_as_id(hrtime), "bigint", prc_data(PRC_HRTIME_BIGINT, 0), 0u8)
     lib_put(mut vm, pid_obj, "hrtime", hrtime)
@@ -223,6 +228,24 @@ priv fn prc_chdir_op(mut vm: Vm, first: Slot) -> Slot needs { Js } {
         return SLOT_UNDEF
     }
     js_keep(mut vm, "prg cwd", ans)
+    SLOT_UNDEF
+}
+
+/// `process.execve(file, args, env)`: another program in place of this one. It comes back only when that is not possible.
+priv fn prc_execve_op(mut vm: Vm, file: Slot, given: Slot, env: Slot) -> Slot needs { Js } {
+    if !util_check(mut vm, "validateString", [file, js_text(mut vm, "execPath")]) { return SLOT_UNDEF }
+    let args: Vec<Slot> = if val_is_undef(given) { [] } else { js_list(mut vm, given) ?? return SLOT_UNDEF }
+    for arg in args { if !util_check(mut vm, "validateString", [arg, js_text(mut vm, "args")]) { return SLOT_UNDEF } }
+    let from = if val_is_undef(env) { js_get(mut vm, js_kept(mut vm, "prg process"), "env") ?? return SLOT_UNDEF } else { env }
+    if !util_check(mut vm, "validateObject", [from, js_text(mut vm, "env")]) { return SLOT_UNDEF }
+    let pairs: Vec<Slot> = []
+    for key in ops_own_keys_full(mut vm, val_as_id(from), false, false) ?? return SLOT_UNDEF {
+        if key.is_sym { continue }
+        let value = js_to_text(mut vm, js_get_key(mut vm, from, key.key, false) ?? return SLOT_UNDEF) ?? return SLOT_UNDEF
+        pairs.push(js_text(mut vm, "${str_get_utf8(vm.strs, key.key)}=${value}"))
+    }
+    let code = prg_system_call(mut vm, "execve", [file, js_array(mut vm, args), js_array(mut vm, pairs)]) ?? return SLOT_UNDEF
+    ldr_throw_coded(mut vm, "Error", lib_text(vm, code), "process.execve failed with error code ${lib_text(vm, code)}")
     SLOT_UNDEF
 }
 
@@ -336,6 +359,7 @@ priv fn lib_process_object(mut vm: Vm, op: i64, _detail: i64, _this_val: Slot, a
             SLOT_UNDEF
         }
         PRC_ABORT => { let _ = prg_system_call(mut vm, "exit", [val_int(134)]); SLOT_UNDEF }
+        PRC_EXECVE => prc_execve_op(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2))
         PRC_KILL => prc_kill_op(mut vm, first, bi_core_arg(args, 1))
         PRC_GET_BUILTIN => prc_get_builtin_op(mut vm, first)
         PRC_HRTIME => prc_hrtime_op(mut vm, first)

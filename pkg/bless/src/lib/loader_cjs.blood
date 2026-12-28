@@ -4,6 +4,8 @@ namespace bless
 priv struct CjsScan {
     exports: Vec<str>
     reexports: Vec<str>
+    /// The variables that hold a required module, and its specifier: `var _a = require("a")`.
+    required: Map<str, str>
 }
 
 priv fn cjs_is_ws(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 }
@@ -35,7 +37,7 @@ priv fn cjs_is_regex_kw(word: str) -> bool {
 }
 
 priv fn cjs_push_unique(mut list: Vec<str>, name: str) {
-    if name == "" || name == "__esModule" || name == "default" { return }
+    if name == "" || name == "default" { return }
     for i in 0..list.len() { if list[i] == name { return } }
     list.push(name.clone())
 }
@@ -443,6 +445,8 @@ priv fn cjs_scan_module_word(src: str, next: u64, mut out: CjsScan) -> (u64, boo
     if !cjs_match_kw(src, p, "exports") { return (next, false) }
     let q = cjs_skip_ws_comments(src, p + 7)
     if cjs_is_assign(src, q) {
+        // The last one counts, as in Node: `if (inBrowser) module.exports = require(...) else ...`.
+        out.reexports = []
         let rhs = cjs_skip_ws_comments(src, q + 1)
         if rhs < n && src.byte(rhs) == 123u8 { return (cjs_scan_obj_literal(src, rhs, mut out), false) }
         if cjs_try_require(src, rhs) is .Some((spec, after)) {
@@ -454,13 +458,54 @@ priv fn cjs_scan_module_word(src: str, next: u64, mut out: CjsScan) -> (u64, boo
     (cjs_scan_exports_member(src, q, mut out), true)
 }
 
+/// What follows if `text` is what comes next, with spaces and comments between its words.
+priv fn cjs_after(src: str, pos: u64, words: [str]) -> Option<u64> {
+    let p = pos
+    for word in words {
+        p = cjs_skip_ws_comments(src, p)
+        if p + word.len() > src.len() { return .None }
+        for i in 0..word.len() { if src.byte(p + i) != word.byte(i) { return .None } }
+        p += word.len()
+    }
+    .Some(cjs_skip_ws_comments(src, p))
+}
+
+/// `NAME = require("x")`, also inside of the helper that Babel puts around it.
+priv fn cjs_scan_required(src: str, name: str, next: u64, mut out: CjsScan) {
+    let p = cjs_skip_ws_comments(src, next)
+    if !cjs_is_assign(src, p) { return }
+    p = cjs_skip_ws_comments(src, p + 1)
+    if cjs_after(src, p, ["_interopRequireWildcard", "("]) is .Some(inner) { p = inner }
+    if cjs_try_require(src, p) is .Some((spec, _)) { let _ = out.required.insert(name.clone(), spec) }
+}
+
+/// `Object.keys(_a).forEach(function (key) { if (key === "default" ...`: how Babel writes `export * from "a"`.
+priv fn cjs_scan_keys(src: str, next: u64, mut out: CjsScan) -> Option<u64> {
+    let (name, after) = cjs_read_ident(src, cjs_after(src, next, [".", "keys", "("])?)?
+    let p = cjs_after(src, after, [")", ".", "forEach", "(", "function", "("])?
+    let (key, after_key) = cjs_read_ident(src, p)?
+    p = cjs_after(src, after_key, [")", "{", "if", "("])?
+    let (tested, after_tested) = cjs_read_ident(src, p)?
+    if tested != key { return .None }
+    p = cjs_after(src, after_tested, ["=="]) ?? cjs_after(src, after_tested, ["!="])?
+    p = cjs_after(src, p, ["="]) ?? p
+    let (word, end) = cjs_read_string(src, p)?
+    if word != "default" { return .None }
+    let spec = out.required.lookup(name)?
+    cjs_push_reexport(mut out.reexports, spec)
+    .Some(end)
+}
+
 priv fn cjs_scan_ident(src: str, pos: u64, was_dot: bool, mut out: CjsScan) -> (u64, bool) {
     let .Some((word, next)) = cjs_read_ident(src, pos) else { return (pos + 1, false) }
+    if !was_dot && word == "Object" && cjs_scan_keys(src, next, mut out) is .Some(end) { return (end, false) }
+    if !was_dot { cjs_scan_required(src, word, next, mut out) }
     if !was_dot && word == "exports" { return (cjs_scan_exports_member(src, next, mut out), true) }
     if !was_dot && word == "module" { return cjs_scan_module_word(src, next, mut out) }
     if word == "defineProperty" { return (cjs_scan_define_property(src, next, mut out), false) }
     if word == "assign" && was_dot { return (cjs_scan_assign(src, next, mut out), false) }
-    if !was_dot && (word == "__export" || word == "__exportStar") {
+    // Also `tslib_1.__exportStar`.
+    if word == "__exportStar" || (!was_dot && word == "__export") {
         return (cjs_scan_reexport_call(src, next, mut out), false)
     }
     (next, cjs_is_regex_kw(word))
@@ -483,7 +528,7 @@ priv fn cjs_skip_preamble(src: str) -> u64 {
 
 /// Scans a CommonJS source file for named exports and re-exported module specifiers.
 priv fn cjs_scan_exports(src: str) -> CjsScan {
-    let out = CjsScan { exports: [], reexports: [] }
+    let out = CjsScan { exports: [], reexports: [], required: Map.new() }
     let n = src.len()
     let pos = cjs_skip_preamble(src)
     let can_regex = true

@@ -19,11 +19,13 @@ interface NodeModule {
   flushCompileCache: () => void;
   findSourceMap: () => undefined;
 }
-const _mod = __ps_lib("node/module") as NodeModule;
+const _mod = __ps_lib("node/module") as NodeModule & Record<string, unknown>;
 export const {
   Module, builtinModules, isBuiltin, createRequire, findPackageJSON,
   stripTypeScriptTypes, wrap, syncBuiltinESMExports, registerHooks,
   register, enableCompileCache, getCompileCacheDir, flushCompileCache, findSourceMap,
   constants, SourceMap, getSourceMapsSupport, setSourceMapsSupport,
+  _cache, _extensions, _findPath, _initPaths, _load, _nodeModulePaths, _pathCache, _preloadModules, _resolveFilename, _resolveLookupPaths,
+  globalPaths, runMain,
 } = _mod;
 export default Module;

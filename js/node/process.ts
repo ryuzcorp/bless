@@ -9,5 +9,8 @@ export const {
   report, config, moduleLoadList, domain, stdout, stderr, stdin, nextTick, hrtime, uptime, memoryUsage,
   resourceUsage, cwd, umask, getuid, getgid, geteuid, getegid, getgroups, emitWarning, getBuiltinModule,
   binding, dlopen, cpuUsage, kill, threadCpuUsage, ref, unref, sourceMapsEnabled,
+  abort, allowedNodeEnvironmentFlags, availableMemory, chdir, constrainedMemory, execve, exit, finalization,
+  getActiveResourcesInfo, hasUncaughtExceptionCaptureCallback, initgroups, loadEnvFile, openStdin, reallyExit,
+  setSourceMapsEnabled, setUncaughtExceptionCaptureCallback, setegid, seteuid, setgid, setgroups, setuid,
 } = _proc;
 export default _proc.default;

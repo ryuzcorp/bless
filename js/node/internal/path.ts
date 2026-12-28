@@ -10,6 +10,7 @@ interface Native {
   join: (...paths: string[]) => string;
   relative: (from: string, to: string) => string;
   toNamespacedPath: (path: string) => string;
+  _makeLong: (path: string) => string;
   dirname: (path: string) => string;
   basename: (path: string, suffix?: string) => string;
   extname: (path: string) => string;
