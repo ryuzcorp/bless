@@ -1,7 +1,9 @@
 // The three standard streams of a process: implemented in Blood (pkg/bless/src/lib/stdio.blood).
-import "node:net";
+//
+// `node:net` is not imported: its sockets load when a program first asks for them, not at every start.
 import { host } from "node:internal/network";
-import { Writable } from "node:stream";
+/// Only `Writable`, not the whole `node:stream`: the rest of the streams loads when a program first asks for them.
+import { Writable } from "node:internal/stream_writable";
 
 interface Native {
   stdin: unknown;

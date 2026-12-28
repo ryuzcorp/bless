@@ -11,7 +11,6 @@ import {
 } from "node:internal/stream_state";
 import { duplexToWeb, readableToWeb, setDuplex, webDuplex, webReadable, webWritable, writableToWeb } from "node:internal/stream_web";
 import { Writable } from "node:internal/stream_writable";
-import { promisify } from "node:util";
 
 const _hide = (target: object, name: string, value: unknown): void => {
   Object.defineProperty(target, name, { value, writable: true, configurable: true, enumerable: false });
@@ -34,7 +33,9 @@ Object.assign(Writable, { fromWeb: webWritable, toWeb: writableToWeb });
 Object.assign(Duplex, { from: duplexFrom, fromWeb: webDuplex, toWeb: duplexToWeb });
 
 export const promises = { finished: finishedPromise, pipeline: pipelinePromise };
-const _custom = (promisify as unknown as { custom: symbol }).custom;
+/// `nodejs.util.promisify.custom`, without loading `node:util` for it: like `inspectCustom` in
+/// `node:internal/errors`, this is the symbol that pkg/bless/src/lib/util.blood puts on `promisify`.
+const _custom = Symbol.for("nodejs.util.promisify.custom");
 Object.defineProperty(pipeline, _custom, { value: pipelinePromise, enumerable: true });
 Object.defineProperty(finished, _custom, { value: finishedPromise, enumerable: true });
 

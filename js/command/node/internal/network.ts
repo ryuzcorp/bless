@@ -1,11 +1,22 @@
 // What the network of pkg/bless/src/lib/ has from the rest: `net.blood`, `tls.blood` and `dns.blood` stand on it.
 import { Buffer } from "node:buffer";
-import { chmodSync, existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { loader } from "node:internal/command";
 import { nextTick } from "node:internal/next_tick";
 import { clearTimeout, setImmediate, setTimeout } from "node:timers";
 
 const { events } = loader;
+
+/// `node:fs`, loaded when a file is first touched: importing it above would load the file system and its streams at
+/// every start, for programs that never touch a file.
+type Files = {
+  existsSync(path: string): boolean;
+  unlinkSync(path: string): void;
+  statSync(path: string): { mode: number };
+  chmodSync(path: string, mode: number): void;
+  readFileSync(path: string, encoding: string): string;
+};
+let files: Files | undefined;
+const fs = (): Files => (files ??= loader.exportsOf("fs") as Files);
 
 export const host: Record<string, unknown> = {
   net: __bless_net,
@@ -24,8 +35,8 @@ export const host: Record<string, unknown> = {
   startTimer: (run: () => void, ms: number) => setTimeout(run, ms).unref(),
   startWait: setTimeout,
   stopTimer: clearTimeout,
-  unlink: (path: string) => { if (existsSync(path)) unlinkSync(path); },
-  allow: (path: string, more: number) => { chmodSync(path, (statSync(path)!.mode & 0o777) | more); },
+  unlink: (path: string) => { if (fs().existsSync(path)) fs().unlinkSync(path); },
+  allow: (path: string, more: number) => { fs().chmodSync(path, (fs().statSync(path).mode & 0o777) | more); },
   /// Nothing of a file that is not there.
-  readText: (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : ""),
+  readText: (path: string) => (fs().existsSync(path) ? fs().readFileSync(path, "utf8") : ""),
 };
