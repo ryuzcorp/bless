@@ -45,9 +45,10 @@ if (process.argv[2] === "child") {
     console.log("parent:", message);
     if (message === "ready") { child.send({ n: [1, null, "ż"] }); child.send("bye"); }
   });
-  child.on("disconnect", () => { console.log("disconnected", child.connected); });
+  // Either of the two may be seen first.
+  let left; child.on("disconnect", () => { left = child.connected; });
   child.on("exit", (code) => { console.log("child exit", code); });
-  const { default: { once } } = await import("events"); await once(child, "close");
+  const { default: { once } } = await import("events"); await once(child, "close"); console.log("disconnected", left);
 
   process.once("SIGUSR2", (name, number) => { console.log(name, number); clearInterval(alive); });
   const alive = setInterval(() => {}, 1000); process.kill(process.pid, "SIGUSR2");

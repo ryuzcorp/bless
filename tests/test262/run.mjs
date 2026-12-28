@@ -41,7 +41,6 @@ const outOfScope = (path, meta, code) => {
   if (meta.flags.has("CanBlockIsTrue")) return "blocking";
   if (path.startsWith("intl402/") || path.startsWith("staging/")) return path.split("/")[0];
   if (meta.features.has("cross-realm") || /\$262\.(createRealm|evalScript|agent|AbstractModuleSource)|\$262\.IsHTMLDDA/.test(code)) return "a second realm";
-  if (path.includes("/eval-code/direct/")) return "eval that sees the names around it";
   for (const f of meta.features) {
     if (proposals.has(f)) return "proposals V8 does not ship";
     if (absent.has(f)) return f;

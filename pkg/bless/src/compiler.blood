@@ -2931,42 +2931,42 @@ priv fn comp_patch_jump(mut c: Comp, handle: u32, target: u32) {
     }
 }
 
-/// Compiles the test `cond` as a jump taken when it is false, and returns its patch
-/// handle. A plain local compared with a small constant, or two plain locals compared
-/// with `<`/`<=`, becomes one fused jump instead of a read, a push, a compare and a jump.
-/// Equality folds the same way: loose `==` answers through the existing kind, strict
-/// `===` through its own, and both agree with the long form on numbers and beyond them.
-priv fn comp_jump_if_false(mut c: Comp, a: AstArena, mut strs: StrTable, cond: u32, pos: u32) -> u32 {
-    if !c.labels_enabled && cond != AST_NONE && a.exprs[cond].kind == EXPR_BINARY {
-        let op: u8 = a.exprs[cond].op
-        if op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE || op == TOK_EQEQ || op == TOK_BANGEQ || op == TOK_EQEQEQ || op == TOK_BANGEQEQ {
-            let l: u32 = a.exprs[cond].a
-            let r: u32 = a.exprs[cond].b
-            let kind: u32 = if op == TOK_EQEQ { BC_CMP_EQ } else if op == TOK_BANGEQ { BC_CMP_NE } else if op == TOK_EQEQEQ { BC_CMP_SEQ } else if op == TOK_BANGEQEQ { BC_CMP_SNE } else { comp_cmp_kind(op) }
-            let slot: u32 = comp_small_local(c, a, mut strs, l)
-            if slot != COMP_NONE {
-                let lit: Option<i32> = comp_int_lit(c, a, mut strs, r)
-                if lit is .Some(k) {
-                    if k >= -128i32 && k <= 127i32 {
-                        let packed: u32 = slot | ((kind & 0xffu32) << 16u32) | ((k.to_u32() & 0xffu32) << 24u32)
-                        let at: u32 = comp_emit_at(mut c, OP_JUMP_UNLESS_LOCAL_I, packed, COMP_NONE, pos)
-                        return at | COMP_PATCH_B
-                    }
-                }
+/// Points every jump in `handles` at `target`.
+priv fn comp_patch_jumps(mut c: Comp, handles: Vec<u32>, target: u32) {
+    for handle in handles { comp_patch_jump(mut c, handle, target) }
+}
+
+/// The jumps taken when `cond` is true: one per `||` arm that can decide it, so a chain
+/// of `===` against constants jumps straight to the body instead of comparing values.
+/// `depth` bounds the recursion; past it the value form runs, which is always correct.
+priv fn comp_jtrue(mut c: Comp, a: AstArena, mut strs: StrTable, cond: u32, pos: u32, depth: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !c.labels_enabled && cond != AST_NONE && depth < 64u32 {
+        let ck: u8 = a.exprs[cond].kind
+        if ck == EXPR_LOGICAL {
+            let lop: u8 = a.exprs[cond].op
+            if lop == TOK_PIPEPIPE {
+                out = comp_jtrue(mut c, a, mut strs, a.exprs[cond].a, pos, depth + 1u32)
+                for jump in comp_jtrue(mut c, a, mut strs, a.exprs[cond].b, pos, depth + 1u32) { out.push(jump) }
+                return out
             }
-            // Two plain locals: `a > b` is `b < a` and `a >= b` is `b <= a`, down to the
-            // order the operands are coerced in, so the fused `<`/`<=` forms cover both.
-            // Equality has no two-local fused form and keeps the long form below.
-            if op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE {
-                let slot1: u32 = comp_small_local(c, a, mut strs, l)
-                let slot2: u32 = comp_small_local(c, a, mut strs, r)
-                if slot1 != COMP_NONE && slot2 != COMP_NONE {
-                    let swapped: bool = kind == BC_CMP_GT || kind == BC_CMP_GE
-                    let first: u32 = if swapped { slot2 } else { slot1 }
-                    let second: u32 = if swapped { slot1 } else { slot2 }
-                    let opf: u8 = if kind == BC_CMP_LE || kind == BC_CMP_GE { OP_JUMP_IF_FALSE_LE_LOCAL } else { OP_JUMP_IF_FALSE_LT_LOCAL }
-                    let at: u32 = comp_emit_at(mut c, opf, first | (second << 16u32), COMP_NONE, pos)
-                    return at | COMP_PATCH_B
+            if lop == TOK_AMPAMP {
+                // `a && b` holds only when both do: a false `a` goes past `b`.
+                let skip: Vec<u32> = comp_jfalse(mut c, a, mut strs, a.exprs[cond].a, pos, depth + 1u32)
+                out = comp_jtrue(mut c, a, mut strs, a.exprs[cond].b, pos, depth + 1u32)
+                comp_patch_jumps(mut c, skip, comp_here(c))
+                return out
+            }
+        } else if ck == EXPR_UNARY && a.exprs[cond].op == TOK_BANG {
+            return comp_jfalse(mut c, a, mut strs, a.exprs[cond].a, pos, depth + 1u32)
+        } else if ck == EXPR_BINARY {
+            let op: u8 = a.exprs[cond].op
+            if op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE || op == TOK_EQEQ || op == TOK_BANGEQ || op == TOK_EQEQEQ || op == TOK_BANGEQEQ {
+                let l: u32 = a.exprs[cond].a
+                let r: u32 = a.exprs[cond].b
+                let kind: u32 = if op == TOK_EQEQ { BC_CMP_EQ } else if op == TOK_BANGEQ { BC_CMP_NE } else if op == TOK_EQEQEQ { BC_CMP_SEQ } else if op == TOK_BANGEQEQ { BC_CMP_SNE } else { comp_cmp_kind(op) }
+                if comp_jtrue_fused(mut c, a, mut strs, l, r, kind, pos, mut out) {
+                    return out
                 }
             }
         }
@@ -2979,7 +2979,144 @@ priv fn comp_jump_if_false(mut c: Comp, a: AstArena, mut strs: StrTable, cond: u
         }
     }
     comp_expr(mut c, a, mut strs, cond)
-    comp_jump(mut c, OP_JUMP_IF_FALSE, jump_pos)
+    out.push(comp_jump(mut c, OP_JUMP_IF_TRUE, jump_pos))
+    out
+}
+
+/// The true arm of one comparison: a fused compare-and-skip over the unconditional jump
+/// to the body, instead of a value compare plus a conditional jump. True when it emitted.
+priv fn comp_jtrue_fused(mut c: Comp, a: AstArena, mut strs: StrTable, l: u32, r: u32, kind: u32, pos: u32, mut out: Vec<u32>) -> bool {
+    let slot: u32 = comp_small_local(c, a, mut strs, l)
+    if slot != COMP_NONE {
+        let lit: Option<i32> = comp_int_lit(c, a, mut strs, r)
+        if lit is .Some(k) {
+            if k >= -128i32 && k <= 127i32 {
+                let packed: u32 = slot | ((kind & 0xffu32) << 16u32) | ((k.to_u32() & 0xffu32) << 24u32)
+                let skip: u32 = comp_emit_at(mut c, OP_JUMP_UNLESS_LOCAL_I, packed, COMP_NONE, pos)
+                out.push(comp_jump(mut c, OP_JUMP, pos))
+                comp_patch_b(mut c, skip, comp_here(c))
+                return true
+            }
+        }
+    }
+    let lit2: Option<i32> = comp_int_lit(c, a, mut strs, r)
+    if lit2 is .Some(k2) {
+        if k2 >= -8388608i32 && k2 <= 8388607i32 && comp_orderly_expr(c, a, l, 0u32) {
+            comp_expr(mut c, a, mut strs, l)
+            let packed: u32 = ((kind & 0xffu32) << 24u32) | (k2.to_u32() & 0xffffffu32)
+            let skip: u32 = comp_emit_at(mut c, OP_JUMP_UNLESS_I, packed, COMP_NONE, pos)
+            out.push(comp_jump(mut c, OP_JUMP, pos))
+            comp_patch_b(mut c, skip, comp_here(c))
+            return true
+        }
+    }
+    false
+}
+
+/// The jumps taken when `cond` is false: one per `&&` arm that can decide it.
+priv fn comp_jfalse(mut c: Comp, a: AstArena, mut strs: StrTable, cond: u32, pos: u32, depth: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !c.labels_enabled && cond != AST_NONE && depth < 64u32 {
+        let ck: u8 = a.exprs[cond].kind
+        if ck == EXPR_LOGICAL {
+            let lop: u8 = a.exprs[cond].op
+            if lop == TOK_PIPEPIPE {
+                // `a || b` fails only when both do: a true arm skips the rest.
+                let done: Vec<u32> = comp_jtrue(mut c, a, mut strs, a.exprs[cond].a, pos, depth + 1u32)
+                let rest: Vec<u32> = comp_jfalse(mut c, a, mut strs, a.exprs[cond].b, pos, depth + 1u32)
+                comp_patch_jumps(mut c, done, comp_here(c))
+                return rest
+            }
+            if lop == TOK_AMPAMP {
+                out = comp_jfalse(mut c, a, mut strs, a.exprs[cond].a, pos, depth + 1u32)
+                for jump in comp_jfalse(mut c, a, mut strs, a.exprs[cond].b, pos, depth + 1u32) { out.push(jump) }
+                return out
+            }
+        } else if ck == EXPR_BINARY {
+            let op: u8 = a.exprs[cond].op
+            if op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE || op == TOK_EQEQ || op == TOK_BANGEQ || op == TOK_EQEQEQ || op == TOK_BANGEQEQ {
+                let l: u32 = a.exprs[cond].a
+                let r: u32 = a.exprs[cond].b
+                let kind: u32 = if op == TOK_EQEQ { BC_CMP_EQ } else if op == TOK_BANGEQ { BC_CMP_NE } else if op == TOK_EQEQEQ { BC_CMP_SEQ } else if op == TOK_BANGEQEQ { BC_CMP_SNE } else { comp_cmp_kind(op) }
+                if comp_jfalse_fused(mut c, a, mut strs, cond, l, r, kind, op, pos, mut out) {
+                    return out
+                }
+            }
+        }
+    }
+    let jump_pos: u32 = pos
+    if cond != AST_NONE && a.exprs[cond].kind == EXPR_BINARY {
+        let cop: u8 = a.exprs[cond].op
+        if cop == TOK_LT || cop == TOK_LE || cop == TOK_GT || cop == TOK_GE || cop == TOK_EQEQ || cop == TOK_BANGEQ || cop == TOK_EQEQEQ || cop == TOK_BANGEQEQ {
+            jump_pos = a.exprs[cond].pos
+        }
+    }
+    comp_expr(mut c, a, mut strs, cond)
+    out.push(comp_jump(mut c, OP_JUMP_IF_FALSE, jump_pos))
+    out
+}
+
+/// One false arm of a comparison: the local and local-pair fusions, plus a stack-top
+/// compare for any other orderly left side (`o.kind === 5`).
+priv fn comp_jfalse_fused(mut c: Comp, a: AstArena, mut strs: StrTable, cond: u32, l: u32, r: u32, kind: u32, op: u8, pos: u32, mut out: Vec<u32>) -> bool {
+    let slot: u32 = comp_small_local(c, a, mut strs, l)
+    if slot != COMP_NONE {
+        let lit: Option<i32> = comp_int_lit(c, a, mut strs, r)
+        if lit is .Some(k) {
+            if k >= -128i32 && k <= 127i32 {
+                let packed: u32 = slot | ((kind & 0xffu32) << 16u32) | ((k.to_u32() & 0xffu32) << 24u32)
+                let at: u32 = comp_emit_at(mut c, OP_JUMP_UNLESS_LOCAL_I, packed, COMP_NONE, pos)
+                out.push(at | COMP_PATCH_B)
+                return true
+            }
+        }
+    }
+    // Two plain locals: `a > b` is `b < a` and `a >= b` is `b <= a`, down to the
+    // order the operands are coerced in, so the fused `<`/`<=` forms cover both.
+    // Equality has no two-local fused form and keeps the long form below.
+    if op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE {
+        let slot1: u32 = comp_small_local(c, a, mut strs, l)
+        let slot2: u32 = comp_small_local(c, a, mut strs, r)
+        if slot1 != COMP_NONE && slot2 != COMP_NONE {
+            let swapped: bool = kind == BC_CMP_GT || kind == BC_CMP_GE
+            let first: u32 = if swapped { slot2 } else { slot1 }
+            let second: u32 = if swapped { slot1 } else { slot2 }
+            let opf: u8 = if kind == BC_CMP_LE || kind == BC_CMP_GE { OP_JUMP_IF_FALSE_LE_LOCAL } else { OP_JUMP_IF_FALSE_LT_LOCAL }
+            let at: u32 = comp_emit_at(mut c, opf, first | (second << 16u32), COMP_NONE, pos)
+            out.push(at | COMP_PATCH_B)
+            return true
+        }
+    }
+    // The left side runs once on the stack and compares there, like the long form's
+    // read, push and compare, but as one dispatch. Only orderly sides qualify: nothing
+    // the compare does not already evaluate may run, and no store is reordered.
+    let lit2: Option<i32> = comp_int_lit(c, a, mut strs, r)
+    if lit2 is .Some(k2) {
+        if k2 >= -8388608i32 && k2 <= 8388607i32 && comp_orderly_expr(c, a, l, 0u32) {
+            comp_expr(mut c, a, mut strs, l)
+            let packed: u32 = ((kind & 0xffu32) << 24u32) | (k2.to_u32() & 0xffffffu32)
+            let at: u32 = comp_emit_at(mut c, OP_JUMP_UNLESS_I, packed, COMP_NONE, pos)
+            out.push(at | COMP_PATCH_B)
+            return true
+        }
+    }
+    let jump_pos: u32 = pos
+    if a.exprs[cond].kind == EXPR_BINARY {
+        jump_pos = a.exprs[cond].pos
+    }
+    comp_expr(mut c, a, mut strs, cond)
+    out.push(comp_jump(mut c, OP_JUMP_IF_FALSE, jump_pos))
+    true
+}
+
+/// Compiles the test `cond` as a jump taken when it is false, and returns its patch
+/// handle. A plain local compared with a small constant, or two plain locals compared
+/// with `<`/`<=`, becomes one fused jump instead of a read, a push, a compare and a jump.
+/// Equality folds the same way: loose `==` answers through the existing kind, strict
+/// `===` through its own, and both agree with the long form on numbers and beyond them.
+/// `&&` and `||` jump from each of their sides, so that these keep that form.
+priv fn comp_jump_if_false(mut c: Comp, a: AstArena, mut strs: StrTable, cond: u32, pos: u32) -> Vec<u32> {
+    comp_jfalse(mut c, a, mut strs, cond, pos, 0u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -4585,11 +4722,11 @@ priv fn comp_logical(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
 /// `test ? a : b`.
 priv fn comp_cond(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let pos: u32 = a.exprs[eid].pos
-    let els: u32 = comp_jump_if_false(mut c, a, mut strs, a.exprs[eid].a, pos)
+    let els: Vec<u32> = comp_jump_if_false(mut c, a, mut strs, a.exprs[eid].a, pos)
     comp_expr(mut c, a, mut strs, a.exprs[eid].b)
     let end: u32 = comp_jump(mut c, OP_JUMP, pos)
     let here: u32 = comp_here(c)
-    comp_patch_jump(mut c, els, here)
+    comp_patch_jumps(mut c, els, here)
     comp_expr(mut c, a, mut strs, a.exprs[eid].c)
     comp_patch_here(mut c, end)
 }
@@ -4874,13 +5011,13 @@ priv fn comp_return_leaf(mut c: Comp, a: AstArena, mut strs: StrTable, v: u32, p
     if c.prog.protos[c.cur_proto].is_async && c.prog.protos[c.cur_proto].is_generator { return false }
     if a.exprs[v].kind == EXPR_COND {
         let epos: u32 = a.exprs[v].pos
-        let els: u32 = comp_jump_if_false(mut c, a, mut strs, a.exprs[v].a, epos)
+        let els: Vec<u32> = comp_jump_if_false(mut c, a, mut strs, a.exprs[v].a, epos)
         // Both arms end in a return, so the then arm never falls into the else label.
         if comp_return_leaf(mut c, a, mut strs, a.exprs[v].b, epos) == false {
             comp_return_expr(mut c, a, mut strs, a.exprs[v].b, epos)
         }
         let here: u32 = comp_here(c)
-        comp_patch_jump(mut c, els, here)
+        comp_patch_jumps(mut c, els, here)
         if comp_return_leaf(mut c, a, mut strs, a.exprs[v].c, epos) == false {
             comp_return_expr(mut c, a, mut strs, a.exprs[v].c, epos)
         }
@@ -4922,16 +5059,16 @@ priv fn comp_return(mut c: Comp, a: AstArena, mut strs: StrTable, v: u32, pos: u
 
 /// `if (test) then [else other]` with both branches' values discarded.
 priv fn comp_stmt_if_noval(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, pos: u32) {
-    let els: u32 = comp_jump_if_false(mut c, a, mut strs, a.stmts[sid].a, pos)
+    let els: Vec<u32> = comp_jump_if_false(mut c, a, mut strs, a.stmts[sid].a, pos)
     comp_stmt_noval(mut c, a, mut strs, a.stmts[sid].b)
     if a.stmts[sid].c == AST_NONE {
         let here: u32 = comp_here(c)
-        comp_patch_jump(mut c, els, here)
+        comp_patch_jumps(mut c, els, here)
         return
     }
     let end: u32 = comp_jump(mut c, OP_JUMP, pos)
     let here: u32 = comp_here(c)
-    comp_patch_jump(mut c, els, here)
+    comp_patch_jumps(mut c, els, here)
     comp_stmt_noval(mut c, a, mut strs, a.stmts[sid].c)
     comp_patch_here(mut c, end)
 }
@@ -6053,7 +6190,7 @@ priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, ke
         let copies: Vec<u32> = comp_loop_cells(mut c, a, mut strs, sid)
         comp_loop_copy_cells(mut c, copies)
         let top: u32 = comp_here(c)
-        let out: u32 = COMP_NONE
+        let out: Vec<u32> = []
         if test_expr != AST_NONE {
             out = comp_jump_if_false(mut c, a, mut strs, test_expr, pos)
         }
@@ -6070,9 +6207,7 @@ priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, ke
         }
         comp_emit(mut c, OP_JUMP, top, 0u32, pos)
         let end: u32 = comp_here(c)
-        if out != COMP_NONE {
-            comp_patch_jump(mut c, out, end)
-        }
+        comp_patch_jumps(mut c, out, end)
         comp_loop_patch_breaks(mut c, end)
         comp_loop_drop(mut c)
     }
@@ -6086,13 +6221,13 @@ priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, ke
 priv fn comp_while_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, keep: bool) {
     let pos: u32 = a.stmts[sid].pos
     let top: u32 = comp_here(c)
-    let out: u32 = comp_jump_if_false(mut c, a, mut strs, a.stmts[sid].a, pos)
+    let out: Vec<u32> = comp_jump_if_false(mut c, a, mut strs, a.stmts[sid].a, pos)
     let lbls: Vec<u32> = comp_take_labels(mut c)
     comp_loop_push(mut c, COMP_LOOP_LOOP, lbls, top, true, 0u32, COMP_ITER_NONE)
     comp_stmt_noval(mut c, a, mut strs, a.stmts[sid].b)
     comp_emit(mut c, OP_JUMP, top, 0u32, pos)
     let end: u32 = comp_here(c)
-    comp_patch_jump(mut c, out, end)
+    comp_patch_jumps(mut c, out, end)
     comp_loop_patch_breaks(mut c, end)
     comp_loop_drop(mut c)
     if keep {
@@ -6440,11 +6575,28 @@ priv fn comp_switch_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32)
         } else if use_table {
             case_pcs.push(COMP_NONE)
         } else {
-            comp_emit(mut c, OP_GET_LOCAL, disc, 0u32, pos)
-            comp_expr(mut c, a, mut strs, a.cases[start + k3].test_expr)
-            comp_emit(mut c, OP_STRICT_EQ, 0u32, 0u32, pos)
-            let pc: u32 = comp_jump(mut c, OP_JUMP_IF_TRUE, pos)
-            case_pcs.push(pc)
+            // An integer label against the discriminant local is one fused
+            // compare-and-skip over the case jump, instead of a read, a push, a
+            // compare and a conditional jump per label.
+            let fused: bool = false
+            if disc < 65536u32 {
+                if comp_switch_int(a, a.cases[start + k3].test_expr) is .Some(v) {
+                    if v >= -128i32 && v <= 127i32 {
+                        let packed: u32 = disc | ((BC_CMP_SEQ & 0xffu32) << 16u32) | ((v.to_u32() & 0xffu32) << 24u32)
+                        let skip: u32 = comp_emit_at(mut c, OP_JUMP_UNLESS_LOCAL_I, packed, COMP_NONE, pos)
+                        case_pcs.push(comp_jump(mut c, OP_JUMP, pos))
+                        comp_patch_b(mut c, skip, comp_here(c))
+                        fused = true
+                    }
+                }
+            }
+            if fused == false {
+                comp_emit(mut c, OP_GET_LOCAL, disc, 0u32, pos)
+                comp_expr(mut c, a, mut strs, a.cases[start + k3].test_expr)
+                comp_emit(mut c, OP_STRICT_EQ, 0u32, 0u32, pos)
+                let pc: u32 = comp_jump(mut c, OP_JUMP_IF_TRUE, pos)
+                case_pcs.push(pc)
+            }
         }
         k3 = k3 + 1u32
     }
@@ -6832,11 +6984,11 @@ priv fn comp_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
         comp_stmt_list(mut c, a, mut strs, a.stmts[sid].a, a.stmts[sid].b, true)
         comp_scope_pop(mut c)
     } else if k == STMT_IF {
-        let els: u32 = comp_jump_if_false(mut c, a, mut strs, a.stmts[sid].a, pos)
+        let els: Vec<u32> = comp_jump_if_false(mut c, a, mut strs, a.stmts[sid].a, pos)
         comp_stmt(mut c, a, mut strs, a.stmts[sid].b)
         let end: u32 = comp_jump(mut c, OP_JUMP, pos)
         let here: u32 = comp_here(c)
-        comp_patch_jump(mut c, els, here)
+        comp_patch_jumps(mut c, els, here)
         if a.stmts[sid].c != AST_NONE {
             comp_stmt(mut c, a, mut strs, a.stmts[sid].c)
         } else {
