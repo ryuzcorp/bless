@@ -1,9 +1,10 @@
-// Reads the data of `Intl` out of the pinned workerd and writes js/intl/data.txt:
+// Reads the data of `Intl` out of the pinned workerd and writes pkg/intl/data.blood:
 //   bin/bless scripts/intl/build.mjs [FIRST_PORT]
 // Every line is a name, a tab and the deflated base64 of a table. The first line of a table names the one it changes,
 // and the others have a key, a tab and JSON, in the order of the keys. No JSON means that this table lacks what the other has.
+import { createHash } from "node:crypto";
 import { deflateRawSync } from "node:zlib";
-import { writeFileSync, mkdirSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { cpus } from "node:os";
 import { startWorkerd } from "./workerd.mjs";
 import { zoneTable } from "./zones.mjs";
@@ -120,6 +121,12 @@ add("=root", "", [
 add("=zones", "", await zoneTable(ask, zones));
 add("=collate", "", await collateTable(ask, languages));
 await stop();
-mkdirSync(new URL("../../js/intl/", import.meta.url), { recursive: true });
-writeFileSync(new URL("../../js/intl/data.txt", import.meta.url), out.sort().join("\n") + "\n");
+const data = out.sort().join("\n");
+writeFileSync(new URL("../../pkg/intl/data.blood", import.meta.url), `/// Written by scripts/intl/build.mjs. Do not edit.
+namespace intl
+
+/// Which data this is: a program that has used it starts anew with another.
+pub const DATA_PIN: str = "${createHash("sha256").update(data + "\n").digest("hex").slice(0, 16)}"
+priv const DATA: str = "${data.replaceAll("\n", "\\n").replaceAll("\t", "\\t")}"
+`);
 console.log(out.length, "tables,", out.join("\n").length, "bytes;", raw, "lines differ in", variants.length, "variants");

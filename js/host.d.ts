@@ -128,6 +128,6 @@ declare function __bless_compress(
   b?: string,
 ): number | boolean | { d: string; m: boolean } | { e: string; m: string };
 
-/// A line of the tables of `Intl`, js/intl/data.txt; whether there is such a table if `key` is empty.
+/// A line of the tables of `Intl`, pkg/intl/data.blood; whether there is such a table if `key` is empty.
 /// With the table `=sort` the sort key of `text` for a collator, and with `=cut` where its characters, words or sentences end.
 declare function __bless_intl(table: string, key: string, text?: string): unknown;
