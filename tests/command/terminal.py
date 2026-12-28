@@ -32,7 +32,8 @@ def own_terminal():
 ours, theirs = pty.openpty()
 asking, side = socket.socketpair()
 resize(30)
-child = subprocess.Popen(sys.argv[1:], stdin=theirs, stdout=theirs, stderr=theirs, preexec_fn=own_terminal, pass_fds=[3], env={**os.environ, "TERM": "xterm"})
+env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "LANG": "C.UTF-8", "TERM": "xterm", "NODE_NO_WARNINGS": "1"}
+child = subprocess.Popen(sys.argv[1:], stdin=theirs, stdout=theirs, stderr=theirs, preexec_fn=own_terminal, pass_fds=[3], env=env)
 os.close(theirs)
 side.close()
 seen, end = b"", time.time() + 20
