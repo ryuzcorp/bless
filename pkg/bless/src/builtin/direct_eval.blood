@@ -1,0 +1,164 @@
+/// `eval(...)` written as such, which sees the names around the call.
+///
+/// A function with `eval(` in it keeps all of its variables in cells, and the call has a constant that says which names there
+/// are and where the running frame has their cells. The text is compiled as a unit whose outer names are those that occur in
+/// it, and its closure gets the same cells: so both sides read and write the same variables.
+namespace bless
+
+/// One name that is there at the call, with the kind of its binding. The frame has its cell in a slot, or its closure has it.
+priv struct DirectGiven { name: str, kind: u8, is_upvalue: bool, at: u32 }
+
+/// What a call sees. `is_top` is one in the outermost code of a program.
+priv struct DirectSite { is_strict: bool, is_top: bool, names: Map<str, DirectGiven> }
+
+/// A text compiled for one call, and the names of its cells after the first, which is that of `import()`.
+priv struct DirectUnit { proto: u32, names: Vec<DirectGiven> }
+
+/// Reads what `comp_direct_site` wrote: `STRICT TOP`, then `;NAME KIND IS_UPVALUE AT` for each name.
+priv fn direct_site(text: str) -> DirectSite {
+    let site = DirectSite { is_strict: text.starts_with("true"), is_top: false, names: Map.new() }
+    let parts = text.split(";")
+    site.is_top = parts[0].ends_with("true")
+    for i in 1..parts.len() {
+        let words = parts[i].split(" ")
+        let kind: u8 = (std.text.parse_u64(words[1]) ?? 0).to_u8()
+        let _ = site.names.insert(words[0].clone(), DirectGiven { name: words[0].clone(), kind, is_upvalue: words[2] == "true", at: (std.text.parse_u64(words[3]) ?? 0).to_u32() })
+    }
+    site
+}
+
+/// Whether a byte can be part of a name. That more than the names of the text are found costs nothing but a cell.
+priv fn direct_is_name(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 35 || b == 36 || b == 95 || b >= 128
+}
+
+/// The names of a call that a text can mean. One with an escape can mean any.
+priv fn direct_names_in(site: DirectSite, source: str) -> Vec<DirectGiven> {
+    let found: Vec<DirectGiven> = []
+    if source.contains("\\") {
+        for (_, given) in site.names.entries() { found.push(given.clone()) }
+        return found
+    }
+    let seen: Map<str, bool> = Map.new()
+    let i: u64 = 0
+    while i < source.len() {
+        let start = i
+        while i < source.len() && direct_is_name(source.byte(i)) { i += 1 }
+        if i == start { i += 1; continue }
+        let word: str = source[start..i].clone()
+        if seen.contains(word) { continue }
+        if site.names.lookup(word) is .Some(given) { found.push(given) }
+        let _ = seen.insert(word, true)
+    }
+    found
+}
+
+/// Compiles a text for the call whose constant is `desc`.
+priv fn direct_unit(mut vm: Vm, source: str, desc: u32) -> Option<DirectUnit> {
+    if !vm.eval_sites.contains(desc) {
+        let _ = vm.eval_sites.insert(desc, direct_site(str_get_utf8(vm.strs, val_as_id(vm.program.consts[desc.to_u64()]))))
+    }
+    let site = vm.eval_sites.lookup(desc)?
+    let names = direct_names_in(site, source)
+    let unit = match unit_compile_direct(source, "<anonymous>", names, site.is_strict, site.is_top, vm.limits.max_source_bytes, mut vm.strs) {
+        .Ok(unit) => unit,
+        .Err(why) => {
+            let shown: str = diag_format_parse_error(why, source, "<anonymous>").message.replace(". Code must be plain JavaScript written as a program body.", "")
+            vm_throw_syntax(mut vm, if shown.starts_with("SyntaxError: ") { shown[13..shown.len()].clone() } else { shown })
+            return .None
+        }
+    }
+    let taken: Vec<DirectGiven> = []
+    for i in 1..unit.names.len() { taken.push(site.names.lookup(unit.names[i].name)?) }
+    let Unit { program, .. } = move unit
+    .Some(DirectUnit { proto: vm_merge_module_program(mut vm, move program, "<anonymous>", source) + 1, names: taken })
+}
+
+/// The closure of a compiled text, with the cells of the frame `fi`.
+priv fn direct_closure(mut vm: Vm, fi: u64, unit: DirectUnit) -> u32 {
+    let id: u32 = heap_alloc_closure(mut vm.heap, vm.protos.function_proto.to_i32(), unit.proto)
+    let at: u64 = heap_closure_own(mut vm.heap, id)
+    vm.heap.closures[at].upvals.push(vm_new_cell(mut vm, SLOT_UNDEF))
+    for name in unit.names {
+        let cell = if name.is_upvalue { vm_frame_upval(vm, fi, name.at) } else { vm_cell_id(vm.stack[(vm.frames[fi].base + name.at).to_u64()]) }
+        vm.heap.closures[at].upvals.push(cell)
+    }
+    let outer: u32 = vm.frames[fi].closure_idx
+    if vm.program.protos[unit.proto.to_u64()].home && outer != FRAME_NO_CLOSURE {
+        let home: Slot = heap_closure(vm.heap, outer.to_u64()).home
+        if !val_is_uninit(home) { vm.heap.closures[at].home = home }
+    }
+    id
+}
+
+/// Runs the direct-`eval` closure to its return, with the caller's `this`, `new.target`,
+/// `arguments` and error positions. `.None` on an exception.
+priv fn direct_invoke(mut vm: Vm, fi: u64, callee: Slot, entry: u32) -> Option<Slot> needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
+    if vm.native_depth >= vm.limits.max_native_depth {
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return .None
+    }
+    if vm.frames.len() > VM_MAX_CALL_DEPTH {
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return .None
+    }
+    let at: u64 = entry.to_u64()
+    let nlocals: u64 = vm.program.protos[at].nlocals.to_u64()
+    let mark: u64 = vm.stack.len()
+    let frame_index: u64 = vm.frames.len()
+    let i: u64 = 0u64
+    while i < nlocals {
+        vm.stack.push(SLOT_UNDEF)
+        i += 1u64
+    }
+    let payload: u64 = vm.heap.objs[val_as_id(callee).to_u64()].payload.to_u64()
+    let caller: u64 = fi
+    vm.frames.push(Frame {
+        proto_id: entry
+        pc: 0u32
+        base: mark.to_u32()
+        closure_idx: payload.to_u32()
+        hbase: vm.handlers.len().to_u32()
+        // A direct `eval` shares its caller's `this`: the receiver of the `eval(...)` call itself is nothing.
+        this_val: vm.frames[caller].this_val
+        callee_val: callee
+        argc: 0u32
+        args_obj: if vm.program.protos[at].has_arguments { -1i32 } else { vm.frames[caller].args_obj }
+        kind: FRAME_NORMAL
+        aux_id: 0u32
+        is_ctor: false
+        ctor_obj: vm.frames[caller].ctor_obj
+        is_base: false
+        stack_drop: 0u32
+        this_cell: vm.frames[caller].this_cell
+    })
+    vm.native_depth += 1u32
+    vm_resume_loop(mut vm)
+    vm.native_depth -= 1u32
+    if vm.has_exception || vm.has_fatal {
+        vm_abandon(mut vm, frame_index, mark)
+        return .None
+    }
+    if vm.stack.len() <= mark {
+        return .Some(SLOT_UNDEF)
+    }
+    let v: Slot = vm.stack[mark]
+    vm.stack.truncate(mark)
+    .Some(v)
+}
+
+/// Runs `eval(...)` in the frame `fi`. `.None` after an exception.
+priv fn direct_run(mut vm: Vm, fi: u64, args: Vec<Slot>, desc: u32) -> Option<Slot> needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
+    let given = bi_core_arg(args, 0)
+    if !val_is_str(given) { return .Some(given) }
+    let source: str = str_get_utf8(vm.strs, val_as_id(given))
+    let key = "${desc} ${source}"
+    if !vm.eval_units.contains(key) {
+        let made = direct_unit(mut vm, source, desc)?
+        let _ = vm.eval_units.insert(key.clone(), move made)
+    }
+    let unit = vm.eval_units.lookup(key)?
+    let id: u32 = direct_closure(mut vm, fi, unit)
+    if source.contains("import") && ldr_import_for_caller(mut vm) is .Some(load) { bi_unit_imports_by(mut vm, id, load) }
+    direct_invoke(mut vm, fi, val_obj(id), unit.proto)
+}

@@ -16,7 +16,9 @@ export const {
   getDefaultResultOrder, getServers, lookup, lookupService, resolve, resolve4, resolve6, resolveAny, resolveCaa, resolveCname, resolveMx, resolveNaptr,
   resolveNs, resolvePtr, resolveSoa, resolveSrv, resolveTlsa, resolveTxt, Resolver, reverse, setDefaultResultOrder, setServers,
 } = dns;
-export const ADDRCONFIG = 1024, V4MAPPED = 2048, ALL = 256;
+// Those of the C library.
+declare const process: { platform: string };
+export const [ADDRCONFIG, V4MAPPED, ALL] = process.platform === "darwin" ? [1024, 2048, 256] : [32, 8, 16];
 export const {
   NODATA, FORMERR, SERVFAIL, NOTFOUND, NOTIMP, REFUSED, BADQUERY, BADNAME, BADFAMILY, BADRESP, CONNREFUSED, TIMEOUT, EOF, FILE, NOMEM, DESTRUCTION,
   BADSTR, BADFLAGS, NONAME, BADHINTS, NOTINITIALIZED, LOADIPHLPAPI, ADDRGETNETWORKPARAMS, CANCELLED,

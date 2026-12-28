@@ -2384,38 +2384,6 @@ priv fn comp_direct_eval_call(mut c: Comp, a: AstArena, mut strs: StrTable, eid:
 /// The scope a direct `eval` at this point sees, as a constant the run loop reads: strictness,
 /// whether the call sits in the program frame, and every visible name with its binding kind and
 /// where the running frame keeps it (a frame slot, or an upvalue of the callsite's closure).
-/// Appends one interned name to a descriptor without materializing it: the stored bytes go
-/// straight into the buffer. Anything beyond plain or grow-backed text falls back to a copy.
-priv fn comp_direct_append_name(mut out: std.bytes.Bytes, strs: StrTable, id: u32) {
-    let base: u32 = strs.base_len
-    if id < base {
-        if !strs.base.entries[id].alive { return }
-        if strs.base.entries[id].is_ascii || strs.base.entries[id].utf8.len() > 0u64 {
-            out.push_str(strs.base.entries[id].utf8)
-            return
-        }
-        out.push_str(str_get_utf8(strs, id))
-        return
-    }
-    let at: u64 = (id - base).to_u64()
-    if at >= strs.entries.len() || !strs.entries[at].alive { return }
-    let g: u32 = str_grow_buf_loc(strs, at)
-    if g == STR_NO_GROW {
-        if strs.entries[at].is_ascii || strs.entries[at].utf8.len() > 0u64 {
-            out.push_str(strs.entries[at].utf8)
-            return
-        }
-        out.push_str(str_get_utf8(strs, id))
-        return
-    }
-    if strs.entries[at].is_ascii {
-        let end: u64 = strs.grow_refs[at].off.to_u64() + strs.grow_refs[at].len.to_u64()
-        out.push_bytes(strs.grow_bufs[g.to_u64()].view_range(strs.grow_refs[at].off.to_u64(), end))
-        return
-    }
-    out.push_str(str_get_utf8(strs, id))
-}
-
 priv fn comp_direct_site(mut c: Comp, mut strs: StrTable) -> u32 {
     // A name of an enclosing frame reaches the call through the closure, whose upvalue is forced
     // here so the cell is there whatever the frame does later.
@@ -2425,23 +2393,13 @@ priv fn comp_direct_site(mut c: Comp, mut strs: StrTable) -> u32 {
         pres.push(c.prog.protos[c.fns[lev].proto.to_u64()].captures.len().to_u32())
         cap += c.fns[lev].locals.len() * 40u64
     }
-    // `D1 strict top;name:combined at;...`: names ride along raw, no name holds a colon, kind
-    // and tag share one number, and entries run to the end, so building and reading them is cheap.
+    // `STRICT TOP`, then `;NAME KIND IS_UPVALUE AT` for each name: see `direct_site`.
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
-    let strict_flag: u8 = if c.fns[c.cur_fn].strict { 1u8 } else { 0u8 }
-    let top_flag: u8 = if c.cur_fn == 0u32 && c.fns[0u32].is_program { 1u8 } else { 0u8 }
     // Like `comp_find`, innermost frame first and each frame's bindings last to first: a sloppy
     // function declaration is two entries (the hoisted `var`, then the function), and the later
     // one is the binding the code reads and writes.
-    // One bit per interned name: nothing about the table changes while the callsite compiles.
-    let bound: u64 = strs.base_len.to_u64() + strs.entries.len()
-    let seen: Vec<u64> = Vec.with_capacity<u64>((bound + 63u64) / 64u64)
-    let w: u64 = 0u64
-    while w < (bound + 63u64) / 64u64 {
-        seen.push(0u64)
-        w += 1u64
-    }
-    out.push_str("D1 ${strict_flag} ${top_flag};")
+    let seen: Vec<bool> = Vec.filled<bool>(strs.base_len.to_u64() + strs.entries.len(), false)
+    out.push_str("${c.fns[c.cur_fn].strict} ${c.cur_fn == 0u32 && c.fns[0u32].is_program}")
     let f: u32 = c.cur_fn + 1u32
     while f > 0u32 {
         f -= 1u32
@@ -2451,19 +2409,13 @@ priv fn comp_direct_site(mut c: Comp, mut strs: StrTable) -> u32 {
             i -= 1u32
             let lv: LocalVar = c.fns[f].locals[i]
             let id: u64 = lv.name.to_u64()
-            if lv.kind != COMP_LK_WITH && id < bound && seen[id / 64u64] & (1u64 << (id % 64u64)) == 0u64 {
-                seen[id / 64u64] = seen[id / 64u64] | (1u64 << (id % 64u64))
-                let combined: u32 = lv.kind.to_u32() * 2u32 + (if f != c.cur_fn { 1u32 } else { 0u32 })
+            if lv.kind != COMP_LK_WITH && !seen[id] {
+                seen[id] = true
                 let at: u32 = lv.slot
                 if f != c.cur_fn {
                     at = comp_upval_bulk(mut c, f, lv.slot, pres)
                 }
-                comp_direct_append_name(mut out, strs, lv.name)
-                out.push_str(":")
-                out.push_u64(combined.to_u64())
-                out.push_str(" ")
-                out.push_u64(at.to_u64())
-                out.push_str(";")
+                out.push_str(";${str_get_utf8(strs, lv.name)} ${lv.kind} ${f != c.cur_fn} ${at}")
             }
         }
     }

@@ -70,26 +70,35 @@ nub watch server.ts      # again after each change of a file that it loads
 
 Scripts of `package.json`, and whatever a program starts as `node`, run on Bless too.
 
-## Build tools
-
-Many build tools are native addons (`.node` files), which Bless does not load. Most of those have a WebAssembly build too, and take
-it when it is installed:
+## Start a project
 
 ```sh
-nub install --cpu x64,wasm32 --os linux      # arm64,wasm32 on arm64
+nub create vite my-app       # or hono, astro, svelte, vue, react-router, next-app, ...
+cd my-app
+nub install
+nub run dev
 ```
 
-We tried these in December 2026:
+We ran 53 programs of npm that make projects or do such work on Bless in December 2026, and compared them with Node: 51 did the
+same. The others are `create-payload-app`, which needs a native addon, and Storybook.
 
-| Works on Bless | With its WebAssembly build | Needs Node |
+## Build tools
+
+Many build tools are native addons (`.node` files), which Bless does not load. Most have a build in WebAssembly too. Nub installs
+that beside the native one when `~/.npmrc` has these two lines, for all of your projects:
+
+```ini
+supportedArchitectures={"cpu":["current","wasm32"]}
+packageExtensions={"rollup@4":{"dependencies":{"@rollup/wasm-node":"4"}},"rollup@5":{"dependencies":{"@rollup/wasm-node":"5"}},"lightningcss":{"dependencies":{"lightningcss-wasm":"1"}}}
+```
+
+The first is for packages that find their WebAssembly themselves, the second for Rollup and Lightning CSS, where Bless takes it.
+Node still takes the native ones. `npm` says that it does not know these lines, and goes on. Install again in projects that you
+have: `rm -rf node_modules nub.lock && nub install`.
+
+| Works on Bless | With these two lines | Needs Node |
 |---|---|---|
-| `tsc`, ESLint, Prettier, esbuild, tsx | Vite 8, Vitest, Astro and [Blume](https://useblume.dev) | oxlint |
-
-Rollup and Lightning CSS have theirs under another name. In `package.json`:
-
-```json
-{ "overrides": { "rollup": "npm:@rollup/wasm-node", "lightningcss": "npm:lightningcss-wasm" } }
-```
+| `tsc`, `vue-tsc`, ESLint, Prettier, esbuild, tsx, `npm`, `pnpm` | Vite 8 with React, Vue or Svelte, React Router, Astro, SvelteKit, Hono on Cloudflare, Vitest, Rollup, Tailwind CSS | Next.js, oxlint, Storybook |
 
 Bless has no compiler for machine code, so builds take longer than on Node: a site of ten pages with Blume took a minute and a half
 instead of eight seconds. For a tool that needs Node, name it for that one command:
