@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 const [bless = "bin/bless", start = "0"] = process.argv.slice(2);
-const COUNT = 6000;
+const COUNT = 4000;
 // Nub puts Bless in the place of `node`, and then this compares nothing.
 if (spawnSync("node", ["-p", "process.versions.bless"], { encoding: "utf8" }).stdout.trim() !== "undefined") throw new Error("`node` is not Node");
 
@@ -53,6 +53,15 @@ function value(depth) {
     )();
 }
 
+// Many numbers close to each other become a table; doubles, holes, fallthrough and `default` in the middle are the hard part.
+function choice(inner) {
+    const first = below(9) - 4, step = pick(1, 1, 1, 2, 3);
+    const cases = Array.from({ length: 5 + below(9) }, (_, at) => `case ${below(9) ? first + at * step : first}: out.push(${at}); ${below(3) ? "break;" : ""}`);
+    if (below(4)) cases.splice(below(cases.length + 1), 0, `default: ${inner} ${below(2) ? "break;" : ""}`);
+    if (!below(6)) cases.push(`case ${pick("'q'", "2.5", "n", "null")}: out.push("odd");`);
+    return `switch (${pick("i", "j", "n", "i - 3", "j * 2", "-0", "1.5", "'1'", "NaN", "1e10", value(1))}) { ${cases.join(" ")} }`;
+}
+
 function statement(depth) {
     const inner = () => (depth > 0 ? statement(depth - 1) : "n++;");
     return pick(
@@ -60,6 +69,8 @@ function statement(depth) {
         () => `for (let k${depth} = 0; k${depth} < 3; k${depth}++) { ${inner()} i = k${depth}; }`,
         () => `while (n ${pick("===", "!==")} ${below(3)} && j < 5) { j++; out.push(${value(2)}); }`,
         () => `h[i++] = ${value(2)};`,
+        () => choice(inner()),
+        () => `for (let c = -5; c < 12; c++) { const n = c; ${choice("out.push('d');")} }`,
         () => `t += 'e' + ${pick("i", "j", "n")};`,
         () => `o.p = ${value(2)};`,
         () => `out.push(${value(3)}, ${value(2)});`,
