@@ -258,10 +258,11 @@ priv struct NativeBase {
     bigints: u64,
     /// What `maxHeapBytes` counts of the objects.
     bytes: u64,
+    snap: SnapBase,
 }
 
 priv fn native_base_empty() -> NativeBase {
-    NativeBase { entries: [], closures: [], objs: [], props: [], loose: [], cells: 0u64, accessors: 0u64, bigints: 0u64, bytes: 0u64 }
+    NativeBase { entries: [], closures: [], objs: [], props: [], loose: [], cells: 0u64, accessors: 0u64, bigints: 0u64, bytes: 0u64, snap: snap_base_empty() }
 }
 
 /// Immutable property hash indices frozen from a started program and shared across its forks.
@@ -643,8 +644,6 @@ priv struct Heap {
     /// each delete that `prop_idx_deletes` counts.
     prop_idx_base_len: u32,
     prop_idx_base: PropIdxBase,
-    /// While a snapshot is read, wide objects have no index: most can take a shared one at the end.
-    unindexed: bool,
     prop_idxs: Vec<Map<u64, u32>>,
     prop_idx_deletes: Vec<u32>,
     /// Recycled absolute indices (`>= prop_idx_base_len`) into `prop_idxs`.
@@ -727,7 +726,6 @@ priv fn heap_new() -> Heap {
         builtin_extra: [],
         prop_idx_base_len: 0u32,
         prop_idx_base: prop_idx_base_empty(),
-        unindexed: false,
         prop_idxs: [],
         prop_idx_deletes: [],
         free_prop_idxs: [],
@@ -809,6 +807,9 @@ priv fn heap_is_shared(heap: Heap, id: u64) -> bool {
     heap.moved[id] == 0u32 && heap.objs[id].proto == heap.native_base.objs[id].proto && heap.objs[id].payload == heap.native_base.objs[id].payload
 }
 
+/// Whether the contents of such an object can change without the object.
+priv fn heap_is_loose(kind: u8) -> bool { kind != KIND_ORDINARY && kind != KIND_NATIVE && kind != KIND_CLOSURE }
+
 /// Makes the objects of a started program the base of its forks.
 priv fn heap_freeze_objs(mut heap: Heap, cells: u64) {
     heap_fit(mut heap.objs)
@@ -819,7 +820,7 @@ priv fn heap_freeze_objs(mut heap: Heap, cells: u64) {
     for id in 0..heap.objs.len() {
         let obj: Obj = heap.objs[id]
         if !obj.alive { continue }
-        if obj.kind != KIND_ORDINARY && obj.kind != KIND_NATIVE && obj.kind != KIND_CLOSURE { loose.push(id.to_u32()) }
+        if heap_is_loose(obj.kind) { loose.push(id.to_u32()) }
         if id >= heap.builtin_watermark.to_u64() {
             bytes += HEAP_OBJECT_BYTES + heap.props[id].len() * HEAP_PROPERTY_BYTES + gc_kind_bytes(heap, obj.kind, obj.payload.to_u64(), mut stores)
         }
@@ -833,37 +834,6 @@ priv fn heap_freeze_objs(mut heap: Heap, cells: u64) {
     heap.native_base.accessors = heap.accessors.len()
     heap.native_base.bigints = heap.bigints.len()
     heap.free_objs = []
-}
-
-/// Gives a restored heap the properties of the base that it has not changed.
-priv fn heap_share_objs(mut heap: Heap) {
-    let shared: u64 = heap.native_base.objs.len()
-    if shared == 0u64 || heap.objs.len() < shared { return }
-    let all: Vec<Vec<Prop>> = std.mem.replace(mut heap.props, [])
-    let changed: Vec<(u64, Vec<Prop>)> = []
-    let id: u64 = 0u64
-    for props in move all {
-        if id >= shared {
-            heap.props.push(move props)
-        } else if heap.objs[id].alive && !heap_same_props(props, heap.native_base.props[id]) {
-            changed.push((id, move props))
-        }
-        id += 1u64
-    }
-    heap.moved = std.Vec.filled<u32>(shared, 0u32)
-    for (at, props) in move changed { heap.moved[at] = heap_add_copy(mut heap, move props) }
-    heap_fit(mut heap.objs)
-    heap_fit(mut heap.props)
-}
-
-priv fn heap_same_props(a: Vec<Prop>, b: Vec<Prop>) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        let p: Prop = a[i]
-        let q: Prop = b[i]
-        if p.key != q.key || p.is_sym != q.is_sym || p.flags != q.flags || p.val.raw != q.val.raw { return false }
-    }
-    true
 }
 
 /// Total number of `NativeObj` records across the immutable base and this VM's own records.
@@ -1046,66 +1016,6 @@ priv fn heap_freeze_base(mut heap: Heap, cells: u64) {
     if heap.native_base.objs.is_empty() { heap_freeze_objs(mut heap, cells) }
 }
 
-/// Attaches a frozen `NativeBase` after `vm_init_builtins`, verifying built-in payloads fit inside it.
-priv fn heap_attach_native_base(mut heap: Heap, move base: NativeBase, base_len: u32) -> bool {
-    if heap.natives.len() > base_len.to_u64() {
-        heap.native_base = move base
-        heap.native_base_len = base_len
-        return false
-    }
-    heap.natives = []
-    heap.native_base = move base
-    heap.native_base_len = base_len
-    if heap.free_slots.len() > KIND_NATIVE.to_u64() {
-        heap.free_slots[KIND_NATIVE.to_u64()] = []
-        heap.free_slots[KIND_CLOSURE.to_u64()] = []
-    }
-    true
-}
-
-/// Attaches a frozen `PropIdxBase` before `vm_init_builtins`. No object gets an index of its own until
-/// `heap_settle_restored`.
-priv fn heap_attach_prop_idx_base(mut heap: Heap, move base: PropIdxBase, base_len: u32) {
-    heap.prop_idx_base = move base
-    heap.prop_idx_base_len = base_len
-    heap.unindexed = true
-}
-
-/// Ends a restore: the large tables give back the room they grew by, and every wide object gets its index: the shared one if the object still has the
-/// properties that it had in the started program, in the same places, and one of its own otherwise.
-priv fn heap_settle_restored(mut heap: Heap) {
-    heap.unindexed = false
-    heap_fit(mut heap.objs)
-    heap_fit(mut heap.props)
-    heap_fit(mut heap.closures)
-    for k in 0..heap.prop_idx_base.objs.len() {
-        let oid: u64 = heap.prop_idx_base.objs[k].to_u64()
-        if oid < heap.objs.len() && heap.objs[oid].alive && heap_idx_fits(heap_props(heap, oid), heap.prop_idx_base.entries[k]) {
-            obj_set_prop_idx(mut heap.objs[oid], k.to_u32())
-        }
-    }
-    for oid in 0..heap.objs.len() {
-        if heap.objs[oid].alive && heap_props(heap, oid).len() > OBJ_PROP_LINEAR_MAX && obj_prop_idx_of(heap.objs[oid]) == OBJ_NO_PROP_IDX {
-            heap_rebuild_prop_idx(mut heap, oid.to_u32())
-        }
-    }
-    heap_share_objs(mut heap)
-}
-
-/// Whether `index` names the place of every one of `props`, and nothing else.
-priv fn heap_idx_fits(props: Vec<Prop>, index: Map<u64, u32>) -> bool {
-    let n: u64 = props.len()
-    if n <= OBJ_PROP_LINEAR_MAX || index.len() != n { return false }
-    for i in 0..n {
-        let p: Prop = props[i]
-        match index.lookup(obj_prop_key_u64(p.key, p.is_sym)) {
-            .Some(at) => if at.to_u64() != i { return false },
-            .None => return false,
-        }
-    }
-    true
-}
-
 /// Releases an object's out-of-line property hash index back to `free_prop_idxs`, if it owns one.
 @inline
 priv fn heap_drop_prop_idx(mut heap: Heap, oid: u64) {
@@ -1240,6 +1150,16 @@ priv fn heap_arena_len(heap: Heap, arena: u8) -> u64 {
         KIND_RECORD => heap.records.len()
         _ => 0u64
     }
+}
+
+/// Forgets where there is room: a snapshot is about to fill places of its own choice.
+priv fn heap_forget_free_slots(mut heap: Heap) {
+    heap.free_objs = []
+    heap.free_slots = []
+    heap.free_accessors = []
+    heap.free_combinators = []
+    heap.free_bigints = []
+    heap.free_promises = []
 }
 
 priv fn heap_no_free_slots() -> Vec<Vec<u32>> {
@@ -2062,7 +1982,6 @@ priv fn heap_builtin_changed(heap: Heap, at: u64) -> bool { heap_print(heap, at)
 /// is small enough to scan linearly. Called when the list crosses the linear limit, and now and
 /// then after deletes.
 priv fn heap_rebuild_prop_idx(mut heap: Heap, id: u32) {
-    if heap.unindexed { return }
     let oid: u64 = id.to_u64()
     let n: u64 = heap_props(heap, oid).len()
     if n <= OBJ_PROP_LINEAR_MAX {

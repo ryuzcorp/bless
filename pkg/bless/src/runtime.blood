@@ -361,120 +361,57 @@ pub fn rt_snapshot_to_bytes(rt: Runtime) -> Result<Vec<u8>, str> {
     if !rt.has_active_vm {
         return .Err("This runtime has no active run to snapshot.")
     }
-    snap_to_bytes(rt.active_vm, true)
+    snap_to_bytes(rt.active_vm, false)
 }
 
-/// Only for `rt_snapshot_into_fork`: names the program instead of holding its text.
+/// What a fork has changed since its program started, for `rt_snapshot_into_fork`.
 pub fn rt_snapshot_fork_bytes(rt: Runtime) -> Result<Vec<u8>, str> {
     if rt.session_failed || !rt.has_active_vm { return rt_snapshot_to_bytes(rt) }
-    snap_to_bytes(rt.active_vm, false)
+    if rt.active_vm.heap.native_base.snap.print == 0u64 { return .Err("This runtime is no fork.") }
+    snap_to_bytes(rt.active_vm, true)
 }
 
 /// Restores a run from `snap_to_bytes` bytes, re-attaching the host functions and namespaces this
 /// runtime registered. `.Some(msg)` means the bytes were refused. A restored run carrying session
 /// exports marks the runtime as a session again.
 pub fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs { std.sys.Clock } {
-    rt_restore(mut rt, bytes, .None)
-}
-
-/// Like `rt_snapshot_from_bytes` for a fork, with the bytes of another fork of the same runtime. The
-/// two share a program and frozen strings, which `rt` has now, so nothing is compiled or copied again.
-pub fn rt_snapshot_into_fork(mut rt: Runtime, bytes: [u8]) -> Option<str> needs { std.sys.Clock } {
-    let program: ProgramData = std.mem.replace(mut rt.active_vm.program, ProgramData {})
-    let wasms: Vec<wasm.Module> = std.mem.replace(mut rt.active_vm.wasm_modules, [])
-    let str_base_len: u32 = rt.active_vm.strs.base_len
-    rt.active_vm.strs.base_len = 0u32
-    let str_base: StrBase = std.mem.replace(mut rt.active_vm.strs.base, str_base_empty())
-    let native_base_len: u32 = rt.active_vm.heap.native_base_len
-    rt.active_vm.heap.native_base_len = 0u32
-    let native_base: NativeBase = std.mem.replace(mut rt.active_vm.heap.native_base, native_base_empty())
-    let prop_idx_base_len: u32 = rt.active_vm.heap.prop_idx_base_len
-    rt.active_vm.heap.prop_idx_base_len = 0u32
-    let prop_idx_base: PropIdxBase = std.mem.replace(mut rt.active_vm.heap.prop_idx_base, prop_idx_base_empty())
-    let host_out: std.bytes.Bytes = std.mem.replace(mut rt.active_vm.host_out, std.bytes.Bytes.zeroed(0u64))
-    let builtin_prints: Vec<u64> = std.mem.replace(mut rt.active_vm.heap.builtin_prints, [])
-    let err = rt_restore_shared(mut rt, bytes, .Some(program), move wasms, move str_base, str_base_len, move native_base, native_base_len, move prop_idx_base, prop_idx_base_len)
-    rt.active_vm.host_out = move host_out
-    if err is .Some(_) {
-        rt.active_vm.heap.builtin_prints = move builtin_prints
-    }
-    err
-}
-
-priv fn rt_restore(mut rt: Runtime, bytes: [u8], move program: Option<ProgramData>) -> Option<str> needs { std.sys.Clock } {
-    rt_restore_shared(mut rt, bytes, move program, [], str_base_empty(), 0u32, native_base_empty(), 0u32, prop_idx_base_empty(), 0u32)
-}
-
-priv fn rt_restore_shared(
-    mut rt: Runtime,
-    bytes: [u8],
-    move program: Option<ProgramData>,
-    move wasms: Vec<wasm.Module>,
-    move str_base: StrBase,
-    str_base_len: u32,
-    move native_base: NativeBase,
-    native_base_len: u32,
-    move prop_idx_base: PropIdxBase,
-    prop_idx_base_len: u32,
-) -> Option<str> needs { std.sys.Clock } {
-    let lim: VmLimits = vm_limits_copy(rt.limits)
-    let restored: SnapRestore = snap_from_bytes_shared(bytes, lim, rt.translate, move program, move str_base, str_base_len, move native_base, native_base_len, move prop_idx_base, prop_idx_base_len)
-    let vm: Vm = match restored {
-        .Ok(v) => v,
-        .Err { msg, program: ret_prog, str_base: ret_sb, str_base_len: ret_sbl, native_base: ret_nb, native_base_len: ret_nbl, prop_idx_base: ret_pb, prop_idx_base_len: ret_pbl } => {
-            if move ret_prog is .Some(p) { rt.active_vm.program = move p }
-            rt.active_vm.wasm_modules = move wasms
-            rt.active_vm.strs.base = move ret_sb
-            rt.active_vm.strs.base_len = ret_sbl
-            rt.active_vm.heap.native_base = move ret_nb
-            rt.active_vm.heap.native_base_len = ret_nbl
-            rt.active_vm.heap.prop_idx_base = move ret_pb
-            rt.active_vm.heap.prop_idx_base_len = ret_pbl
-            return .Some(msg.clone())
+    match snap_from_bytes(bytes, vm_limits_copy(rt.limits), rt.translate) {
+        .Ok(vm) => {
+            if vm.labels.live && !rt.label_cfg.enabled { return .Some(RT_NEEDS_LABELS) }
+            if snap_validate_wasm(mut vm) is .Some(why) { return .Some(why) }
+            rt.active_vm = move vm
+            rt_go_on(mut rt)
+            .None
         },
+        .Err(why) => .Some(why),
     }
-    if vm.labels.live && !rt.label_cfg.enabled {
-        rt.active_vm.program = std.mem.replace(mut vm.program, ProgramData {})
-        rt.active_vm.wasm_modules = move wasms
-        rt.active_vm.strs.base_len = vm.strs.base_len
-        vm.strs.base_len = 0u32
-        rt.active_vm.strs.base = std.mem.replace(mut vm.strs.base, str_base_empty())
-        rt.active_vm.heap.native_base_len = vm.heap.native_base_len
-        vm.heap.native_base_len = 0u32
-        rt.active_vm.heap.native_base = std.mem.replace(mut vm.heap.native_base, native_base_empty())
-        rt.active_vm.heap.prop_idx_base_len = vm.heap.prop_idx_base_len
-        vm.heap.prop_idx_base_len = 0u32
-        rt.active_vm.heap.prop_idx_base = std.mem.replace(mut vm.heap.prop_idx_base, prop_idx_base_empty())
-        return .Some("This state was saved by a run with labels on; resume it with a runtime that has them.")
-    }
-    vm.wasm_modules = move wasms
-    if snap_validate_wasm(mut vm) is .Some(why) {
-        rt.active_vm.program = std.mem.replace(mut vm.program, ProgramData {})
-        rt.active_vm.wasm_modules = std.mem.replace(mut vm.wasm_modules, [])
-        rt.active_vm.strs.base_len = vm.strs.base_len
-        vm.strs.base_len = 0u32
-        rt.active_vm.strs.base = std.mem.replace(mut vm.strs.base, str_base_empty())
-        rt.active_vm.heap.native_base_len = vm.heap.native_base_len
-        vm.heap.native_base_len = 0u32
-        rt.active_vm.heap.native_base = std.mem.replace(mut vm.heap.native_base, native_base_empty())
-        rt.active_vm.heap.prop_idx_base_len = vm.heap.prop_idx_base_len
-        vm.heap.prop_idx_base_len = 0u32
-        rt.active_vm.heap.prop_idx_base = std.mem.replace(mut vm.heap.prop_idx_base, prop_idx_base_empty())
-        return .Some(why)
-    }
-    vm.labels.cfg = lbl_config_clone(rt.label_cfg)
-    lbl_table_recompute_picked(mut vm.labels.table, vm.labels.cfg)
-    rt_rebind_hosts(mut vm, rt.host_fns.clone(), rt.host_nss.clone())
-    rt.is_session = !val_is_undef(vm.session_exports)
+}
+
+/// Gives a new fork what another fork of the same program had changed, also one in another process. After a refusal the
+/// fork is of no use any more, only its program is.
+pub fn rt_snapshot_into_fork(mut rt: Runtime, bytes: [u8]) -> Option<str> needs { std.sys.Clock } {
+    if snap_into_fork(mut rt.active_vm, bytes) is .Some(why) { return .Some(why) }
+    if rt.active_vm.labels.live && !rt.label_cfg.enabled { return .Some(RT_NEEDS_LABELS) }
+    if snap_validate_wasm(mut rt.active_vm) is .Some(why) { return .Some(why) }
+    rt_go_on(mut rt)
+    .None
+}
+
+priv const RT_NEEDS_LABELS: str = "This state was saved by a run with labels on; resume it with a runtime that has them."
+
+/// Lets `rt` go on with what its VM was given.
+priv fn rt_go_on(mut rt: Runtime) needs { std.sys.Clock } {
+    rt.active_vm.labels.cfg = lbl_config_clone(rt.label_cfg)
+    lbl_table_recompute_picked(mut rt.active_vm.labels.table, rt.active_vm.labels.cfg)
+    rt_rebind_hosts(mut rt.active_vm, rt.host_fns.clone(), rt.host_nss.clone())
+    rt.is_session = !val_is_undef(rt.active_vm.session_exports)
     rt.session_failed = false
     rt.session_fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
     // The clocks restart here: the time the run was parked in snapshot bytes is host time, not
     // program time, and carrying it would charge a restore for time nobody ran.
-    rt_stamp_clocks(mut vm)
-    rt.active_vm = vm
+    rt_stamp_clocks(mut rt.active_vm)
     rt.has_active_vm = true
     rt.last_heap_bytes = rt_counted_bytes(rt.active_vm)
-    .None
 }
 
 /// Starts a session: runs `source` on a fresh VM and keeps that VM, whose completion value becomes
@@ -563,6 +500,8 @@ pub fn rt_freeze_strings(mut rt: Runtime) {
     if !rt.has_active_vm { return }
     str_freeze_base(mut rt.active_vm.strs)
     heap_freeze_base(mut rt.active_vm.heap, rt.active_vm.cells.len())
+    // The strings that native code held are among the frozen ones now.
+    rt.active_vm.held_roots = vm_held(rt.active_vm)
     // What it starts with is no garbage of a fork.
     rt.active_vm.meter.survivors = vm_live_objs(rt.active_vm) + vm_live_strs(rt.active_vm)
     rt.active_vm.meter.unswept = 0u64
@@ -581,22 +520,7 @@ pub fn rt_freeze_strings(mut rt: Runtime) {
     if rt.active_vm.handlers.is_empty() { rt.active_vm.handlers = [] }
     if rt.active_vm.jobs.is_empty() { rt.active_vm.jobs = [] }
     if rt.active_vm.coroutines.is_empty() { rt.active_vm.coroutines = [] }
-}
-
-/// Snapshots the active VM with `rng_state` zeroed (so every process computes the same baseline),
-/// without cloning `rt`. For `rt_snapshot_into_fork`, as those of `rt_snapshot_fork_bytes`.
-pub fn rt_snapshot_base_bytes(mut rt: Runtime) -> Result<Vec<u8>, str> {
-    if rt.session_failed {
-        return .Err("This session was stopped by a fatal limit and can no longer be snapshotted.")
-    }
-    if !rt.has_active_vm {
-        return .Err("This runtime has no active run to snapshot.")
-    }
-    let old_rng: u64 = rt.active_vm.rng_state
-    rt.active_vm.rng_state = 0u64
-    let res: Result<Vec<u8>, str> = snap_to_bytes(rt.active_vm, false)
-    rt.active_vm.rng_state = old_rng
-    res
+    rt.active_vm.heap.native_base.snap = snap_base_of(rt.active_vm)
 }
 
 /// Takes the program and frozen bases out. Until they are back, `rt` may only be forked: even a

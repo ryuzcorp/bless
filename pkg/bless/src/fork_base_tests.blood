@@ -91,7 +91,7 @@ const p = new Promise(r => { globalThis._res = r; });
         assert rt_session_call(mut f1, "readWide", "[\"a5\"]").value_json == "null"
         assert rt_session_call(mut f1, "mutFn", "[\"f1max\"]").value_json == "\"f1max\""
         assert rt_session_call(mut f1, "resolveOnce", "[]").value_json == "99"
-        let snap1: Vec<u8> = trt_snapshot(f1)
+        let snap1: Vec<u8> = saved_bytes(rt_snapshot_fork_bytes(f1))
         prog = rt_take_program(mut f1)
 
         // Fork 2 must not see any of fork 1's mutations.
@@ -101,7 +101,11 @@ const p = new Promise(r => { globalThis._res = r; });
         assert rt_session_call(mut f2, "fnInfo", "[]").value_json == "[\"max\",2,[\"length\",\"name\"],\"max\"]"
         assert rt_session_call(mut f2, "protoRead", "[]").value_json == "7"
 
-        // Restore fork 1's snapshot into fork 2 via rt_snapshot_into_fork; bases stay attached.
+        // Only a new fork takes what fork 1 changed.
+        assert rt_snapshot_into_fork(mut f2, snap1) is .Some("Only a new fork takes a snapshot.")
+        prog = rt_take_program(mut f2)
+        f2 = rt_fork(rt, 2u64)
+        rt_give_program(mut f2, move prog)
         let err: Option<str> = rt_snapshot_into_fork(mut f2, snap1)
         assert err is .None
         assert f2.active_vm.heap.native_base_len > 0u32
@@ -116,7 +120,10 @@ const p = new Promise(r => { globalThis._res = r; });
         // The same properties as in the base, but in another order.
         assert rt_session_call(mut f2, "delWide", "[\"z\"]").value_json == "13"
         assert rt_session_call(mut f2, "addWide", "[\"a5\", 5]").value_json == "5"
-        let moved: Vec<u8> = trt_snapshot(f2)
+        let moved: Vec<u8> = saved_bytes(rt_snapshot_fork_bytes(f2))
+        prog = rt_take_program(mut f2)
+        f2 = rt_fork(rt, 2u64)
+        rt_give_program(mut f2, move prog)
         let again: Option<str> = rt_snapshot_into_fork(mut f2, moved)
         assert again is .None
         for i in 0..14u64 { assert rt_session_call(mut f2, "readWide", "[\"a${i}\"]").value_json == "${i}" }
@@ -210,15 +217,17 @@ test "fork_base: bytes for a fork name the program by its hash, and no other pro
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let rt = started("const text = 'only in the program'; let n = 0; ({ next: () => [++n, text] })")
         let other = started("const text = 'some other program'; let n = 0; ({ next: () => [++n, text] })")
-        assert rt_session_call(mut rt, "next", "[]").ok
-        let whole = saved_bytes(rt_snapshot_to_bytes(rt))
-        let bytes = saved_bytes(rt_snapshot_fork_bytes(rt))
-        assert bytes.len() + 60 < whole.len()
+        let first = rt_fork(rt, 6)
+        assert rt_session_call(mut first, "next", "[]").ok
+        let whole = saved_bytes(rt_snapshot_to_bytes(first))
+        let bytes = saved_bytes(rt_snapshot_fork_bytes(first))
+        assert bytes.len() * 3 < whole.len()
         let woken = rt_fork(rt, 7)
         assert rt_snapshot_into_fork(mut woken, bytes) is .None
         assert rt_session_call(mut woken, "next", "[]").value_json == "[2,\"only in the program\"]"
-        assert rt_snapshot_into_fork(mut woken, whole) is .None
-        assert rt_session_call(mut woken, "next", "[]").value_json == "[2,\"only in the program\"]"
+        let fork = rt_fork(rt, 7)
+        assert rt_snapshot_into_fork(mut fork, whole) is .Some("Snapshot of a fork that started otherwise.")
+        assert rt_snapshot_from_bytes(mut fork, bytes) is .Some("Snapshot needs the program that it was forked from.")
         assert rt_snapshot_into_fork(mut other, bytes) is .Some("Snapshot source hash mismatch.")
         assert rt_session_call(mut other, "next", "[]").value_json == "[1,\"some other program\"]"
         for at in [16u64, bytes.len() / 2, bytes.len() - 1] {
@@ -263,6 +272,9 @@ let dropped = () => n;
         let woken = rt_fork(rt, 2)
         rt_give_program(mut woken, rt_take_program(mut rt))
         assert rt_session_call(mut woken, "one", "[]").value_json == "[1,2,2]"
+        let program = rt_take_program(mut woken)
+        woken = rt_fork(rt, 2)
+        rt_give_program(mut woken, move program)
         assert rt_snapshot_into_fork(mut woken, saved) is .None
         assert rt_session_call(mut woken, "one", "[]").value_json == "[7,8,null]"
         assert rt_session_call(mut woken, "sub", "[]").value_json == "[\"sub of base\",10]"
@@ -381,5 +393,110 @@ const held = [];
         fork.active_vm.meter.limit = 500_000
         assert rt_collect(mut fork) is .Some(_)
         assert !rt_session_call(mut fork, "litter", "[1]").ok
+    }
+}
+
+test "fork_base: a fork that sleeps and wakes again and again has what it had, and does not grow" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt = rt_new()
+        assert rt_session_start(mut rt, """
+// What it lets go of before it is ready leaves room in every table.
+for (let i = 0; i < 50; i++) [[i], new Map([[i, new Date(i)]]), Promise.resolve(i), /x/g.exec("x" + i), BigInt(i), (() => i), { get a() { return i; } }];
+let n = 0, o = { a: 1 }, big = 5n;
+const list = [1], map = new Map([["k", { deep: 0 }]]), gone = { of: { the: "program" } }, wide = Object.fromEntries(Array.from({ length: 20 }, (_, i) => ["p" + i, i]));
+class Kept { #x = 1; get x() { return this.#x++; } }
+const kept = new Kept();
+({
+  step() {
+    n++; o.b = n; o["c" + n % 3] = [n]; list.push(n); if (list.length > 4) list.shift();
+    map.get("k").deep++; map.set("new", { n }); delete gone.of; wide["p" + n] = "changed"; big *= 3n;
+    Array.prototype.last ??= function () { return this[this.length - 1]; };
+    globalThis.mine = { n };
+    o.made = [[n], new Map([[n, new Date(n)]]), /n+/g.exec("nn"), [[[n]]]]; o.made.push(o.made[0]);
+    return [n, o, list.last(), [...map], gone, Object.values(wide).join(""), String(big), kept.x, mine.n];
+  }
+})
+""").ok
+        let _ = rt_gc_collect(mut rt)
+        rt_freeze_strings(mut rt)
+        let awake = rt_fork(rt, 1)
+        let sleeper = rt_fork(rt, 1)
+        let size: u64 = 0
+        for round in 0..12 {
+            let want = rt_session_call(mut awake, "step", "[]")
+            let got = rt_session_call(mut sleeper, "step", "[]")
+            assert want.ok && got.value_json == want.value_json
+            let _ = rt_gc_collect(mut sleeper)
+            let bytes = saved_bytes(rt_snapshot_fork_bytes(sleeper))
+            sleeper = rt_fork(rt, 1)
+            assert rt_snapshot_into_fork(mut sleeper, bytes) is .None
+            if round == 5 { size = sleeper.active_vm.heap.objs.len() }
+        }
+        assert sleeper.active_vm.heap.objs.len() <= size + 8
+        assert saved_bytes(rt_snapshot_fork_bytes(sleeper)).len() * 2 < saved_bytes(rt_snapshot_to_bytes(sleeper)).len()
+    }
+}
+
+test "fork_base: whatever a fork does, it has the same after every sleep" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt = rt_new()
+        assert rt_session_start(mut rt, """
+let state = 1;
+const below = (n) => { state = (Math.imul(state, 1103515245) + 12345) >>> 0; return (state >>> 8) % n; };
+const pick = (list) => list[below(list.length)];
+class Box { #inner; constructor(v) { this.#inner = v; } get inner() { return this.#inner; } set inner(v) { this.#inner = v; } }
+const S = Symbol("s"), roots = { list: [1, , "three"], map: new Map([["a", { b: 1 }]]), set: new Set(["x"]), box: new Box([1]), fn: { get v() { return 1; } }, u8: new Uint8Array(8), deep: { a: { b: { c: {} } } } };
+for (let i = 0; i < 40; i++) roots["k" + i] = i % 3 ? { i } : [i, [i]];
+const ways = {
+  number: () => below(5) ? below(1000) : -below(9) / 4, text: () => "t" + below(50) + pick(["", "ż", "\\ud83d"]), object: () => ({ n: below(9), of: make(1) }), list: () => [make(1), , make(1)],
+  map: () => new Map([[make(0), make(1)]]), set: () => new Set([make(0), make(0)]), big: () => BigInt(below(1e6)) ** 5n, date: () => new Date(below(1e9)), regexp: () => new RegExp("a" + below(9), "g"),
+  box: () => new Box(make(1)), closure: () => { let n = below(9); return Object.assign(() => n, { up() { n++; } }); }, bytes: () => new Uint8Array([below(256), 1]).subarray(below(2)), bound: () => Math.max.bind(null, below(9)),
+  accessor: () => { const v = make(0); return { get v() { return v; } }; }, symbol: () => ({ [S]: make(0), [Symbol.for("r" + below(3))]: 1 }), error: () => new RangeError("e" + below(9)), frozen: () => Object.freeze([make(0)]),
+  wide: () => Object.fromEntries(Array.from({ length: 14 + below(4) }, (_, i) => ["w" + i, i])), proto: () => Object.create(pick(Object.values(roots).filter((v) => typeof v === "object"))), shared: () => pick(Object.values(roots)), weak: () => new WeakMap([[roots.deep, make(0)]]),
+};
+const make = (depth) => ways[depth ? pick(Object.keys(ways)) : pick(["number", "text"])]();
+const changes = [
+  () => { roots["k" + below(60)] = make(1); }, () => { delete roots["k" + below(60)]; }, () => { roots.list[below(9)] = make(1); }, () => { roots.list.length = below(6); }, () => roots.list.push(make(1)),
+  () => roots.map.set(make(0), make(1)), () => roots.map.delete([...roots.map.keys()][0]), () => roots.set.add(make(1)), () => { roots.box.inner = make(1); }, () => { roots.u8[below(8)] = below(256); },
+  () => { let at = roots.deep; for (let i = below(4); i > 0; i--) at = at.a ??= {}; at.b = make(1); }, () => { Object.defineProperty(roots.fn, "v" + below(4), { get: ways.closure(), configurable: true, enumerable: true }); },
+  () => { globalThis["g" + below(4)] = make(1); }, () => { for (const v of Object.values(roots)) v?.up?.(); }, () => { Array.prototype["x" + below(2)] = below(9); }, () => { for (let i = 0; i < 300; i++) make(1); },
+  () => { const v = pick(Object.values(roots)); if (v && typeof v === "object" && Object.isExtensible(v)) v["p" + below(3)] = make(1); }, () => { roots.later = Promise.resolve(make(0)).then((v) => { roots.came = v; }); },
+];
+const seen = (v, on = new Map()) => {
+  if (typeof v === "bigint") return v + "n";
+  if (typeof v === "string") return JSON.stringify(v);
+  if (typeof v === "function" && v.up) return "up" + v();
+  if (v === null || typeof v !== "object") return Object.is(v, -0) ? "-0" : String(v?.name ?? v);
+  if (on.has(v)) return "#" + on.get(v);
+  on.set(v, on.size);
+  const own = Reflect.ownKeys(v).map((k) => { try { return String(k) + ":" + seen(v[k], on); } catch (e) { return String(k) + "!" + e.name; } }).join();
+  const more = v instanceof Map ? [...v].map((e) => seen(e, on)) : v instanceof Set ? [...v].map((e) => seen(e, on)) : v instanceof Box ? seen(v.inner, on) : v instanceof Date ? +v : v instanceof RegExp ? v.source + v.lastIndex : "";
+  return [Object.prototype.toString.call(v), Object.isFrozen(v), "{", own, "|", more, "}"].join("");
+};
+({
+  start(seed) { state = seed; },
+  step() { for (let i = 1 + below(6); i > 0; i--) pick(changes)(); return state; },
+  look() { return [seen(roots), seen([globalThis.g0, globalThis.g1, globalThis.g2, globalThis.g3]), String([].x0) + [].x1].join(); },
+})
+""").ok
+        let _ = rt_gc_collect(mut rt)
+        rt_freeze_strings(mut rt)
+        for seed in 1..25 {
+            let awake = rt_fork(rt, 1)
+            let sleeper = rt_fork(rt, 1)
+            assert rt_session_call(mut awake, "start", "[${seed * 7919}]").ok
+            assert rt_session_call(mut sleeper, "start", "[${seed * 7919}]").ok
+            for _ in 0..12 {
+                let want = rt_session_call(mut awake, "step", "[]")
+                let got = rt_session_call(mut sleeper, "step", "[]")
+                assert want.ok && got.value_json == want.value_json
+                let _ = rt_gc_collect(mut sleeper)
+                let bytes = saved_bytes(rt_snapshot_fork_bytes(sleeper))
+                sleeper = rt_fork(rt, 1)
+                assert rt_snapshot_into_fork(mut sleeper, bytes) is .None
+                let all = rt_session_call(mut awake, "look", "[]")
+                assert all.ok && rt_session_call(mut sleeper, "look", "[]").value_json == all.value_json
+            }
+        }
     }
 }

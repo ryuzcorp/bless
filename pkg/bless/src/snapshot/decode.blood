@@ -310,7 +310,17 @@ priv fn snap_r_str(mut r: SnapReader) -> str {
 }
 
 priv fn snap_r_slot(mut r: SnapReader) -> Slot {
-    Slot { raw: snap_r_uint(mut r) }
+    snap_r_ws(mut r)
+    let kind: u8 = if r.i < r.s.len() { r.s.byte(r.i) } else { 0u8 }
+    if kind != 0x6fu8 && kind != 0x73u8 && kind != 0x69u8 { return Slot { raw: snap_r_uint(mut r) } }
+    r.i += 1u64
+    let n: u64 = snap_r_uint(mut r)
+    if n > 0xffff_ffffu64 { r.ok = false; return SLOT_UNDEF }
+    match kind {
+        0x6fu8 => val_obj(n.to_u32())
+        0x73u8 => val_str(n.to_u32())
+        _ => val_num(n.to_f64())
+    }
 }
 
 priv fn snap_r_slots(mut r: SnapReader) -> Vec<Slot> {
@@ -541,9 +551,10 @@ priv fn snap_r_props(mut r: SnapReader) -> Vec<Prop> {
         }
         let key: u32 = snap_r_uint(mut r).to_u32()
         snap_r_comma(mut r)
-        let is_sym: bool = snap_r_bool(mut r)
-        snap_r_comma(mut r)
-        let flags: u8 = snap_r_uint(mut r).to_u8()
+        let bits: u64 = snap_r_uint(mut r)
+        if bits > 511u64 { r.ok = false; return out }
+        let is_sym: bool = bits > 255u64
+        let flags: u8 = (bits & 255u64).to_u8()
         snap_r_comma(mut r)
         let val: Slot = snap_r_slot(mut r)
         if !snap_r_close_arr(mut r) {
@@ -714,8 +725,12 @@ priv fn snap_bad_payload() -> str {
     "Corrupted snapshot payload."
 }
 
-priv fn snap_restore_state(mut vm: Vm, payload: str, mut program: Option<ProgramData>) -> Option<str> {
+/// Puts a payload into `vm`: all of a run into a new one, or with `is_fork` what a fork had changed into a new fork of the
+/// same program. After a refusal `vm` is neither, but its program and its base are untouched.
+priv fn snap_restore_state(mut vm: Vm, payload: str, is_fork: bool) -> Option<str> {
     let r: SnapReader = snap_r_new(payload)
+    // Few bytes change much of a large program.
+    if is_fork { r.cap = std.num.min(r.cap + vm.heap.objs.len() * 4u64, SNAP_MAX_ARENA_IDX) }
     let cap: u64 = r.cap
     if !snap_r_obj_open(mut r) {
         return .Some(snap_bad_payload())
@@ -732,6 +747,17 @@ priv fn snap_restore_state(mut vm: Vm, payload: str, mut program: Option<Program
         return .Some(snap_bad_payload())
     }
     let source_hash: u64 = snap_r_uint(mut r)
+    if !snap_r_key(mut r, "base") {
+        return .Some(snap_bad_payload())
+    }
+    let base: u64 = snap_r_uint(mut r)
+    if is_fork {
+        if vm.program.source_hash != source_hash || vm.program.module_name != module_name { return .Some("Snapshot source hash mismatch.") }
+        if base == 0u64 || base != vm.heap.native_base.snap.print { return .Some("Snapshot of a fork that started otherwise.") }
+        if vm.steps != vm.heap.native_base.snap.steps { return .Some("Only a new fork takes a snapshot.") }
+    } else if base != 0u64 {
+        return .Some("Snapshot needs the program that it was forked from.")
+    }
     if !snap_r_key(mut r, "steps") {
         return .Some(snap_bad_payload())
     }
@@ -777,15 +803,8 @@ priv fn snap_restore_state(mut vm: Vm, payload: str, mut program: Option<Program
     if str_total_base(vm.strs) != str_base {
         return .Some("Snapshot string base is incompatible.")
     }
-    let same: bool = match program { .Some(p) => p.source_hash == source_hash && p.module_name == module_name, .None => false }
-    if !same && snap_hash(source) != source_hash {
-        return .Some("Snapshot source hash mismatch.")
-    }
-    if same {
-        if std.mem.replace(mut program, .None) is .Some(known) {
-            vm_load_program(mut vm, move known)
-        }
-    } else {
+    if !is_fork {
+        if snap_hash(source) != source_hash { return .Some("Snapshot source hash mismatch.") }
         let max_src: u64 = vm.limits.max_source_bytes
         let comp: CompileResult = comp_compile(source, module_name, max_src, mut vm.strs)
         if !comp.ok {
@@ -821,16 +840,20 @@ priv fn snap_restore_state(mut vm: Vm, payload: str, mut program: Option<Program
     if !r.ok {
         return .Some(snap_bad_payload())
     }
-    // Optional so a payload written before `combinators` was serialized (or with none) restores.
-    if snap_r_key_opt(mut r, "combinators") {
-        snap_restore_combinators(mut vm, mut r, cap)
-        if !r.ok {
-            return .Some(snap_bad_payload())
-        }
+    if !snap_r_key(mut r, "combinators") {
+        return .Some(snap_bad_payload())
     }
-    // Optional so a payload written before the `Symbol.for` registry existed still restores;
-    // without it the symbols come back but share no registry.
+    snap_restore_combinators(mut vm, mut r, cap)
+    if !r.ok || !snap_r_key(mut r, "cells") {
+        return .Some(snap_bad_payload())
+    }
+    snap_restore_cells(mut vm, mut r)
+    if !r.ok {
+        return .Some(snap_bad_payload())
+    }
+    // Each of these is only there if it is not as in the base.
     if snap_r_key_opt(mut r, "sym_registry") {
+        vm.heap.sym_registry = Map.new<str, u32>()
         if !snap_r_arr_open(mut r) {
             return .Some(snap_bad_payload())
         }
@@ -855,29 +878,20 @@ priv fn snap_restore_state(mut vm: Vm, payload: str, mut program: Option<Program
             return .Some(snap_bad_payload())
         }
     }
-    // Optional so a payload written before the template cache was serialized still restores;
-    // without it the first run of each site after the restore rebuilds its frozen pair.
     if snap_r_key_opt(mut r, "template_cache") {
         if !snap_restore_templates(mut vm, mut r, cap) {
             return .Some(snap_bad_payload())
         }
     }
-    if !snap_r_key(mut r, "cells") {
-        return .Some(snap_bad_payload())
+    if snap_r_key_opt(mut r, "globals") { snap_restore_globals(mut vm, mut r) }
+    if snap_r_key_opt(mut r, "coroutines") {
+        vm.coroutines = []
+        snap_restore_coroutines(mut vm, mut r)
     }
-    vm.cells = snap_r_slots(mut r)
-    if !snap_r_key(mut r, "globals") {
-        return .Some(snap_bad_payload())
+    if snap_r_key_opt(mut r, "jobs") {
+        vm.jobs = []
+        snap_restore_jobs(mut vm, mut r)
     }
-    snap_restore_globals(mut vm, mut r)
-    if !snap_r_key(mut r, "coroutines") {
-        return .Some(snap_bad_payload())
-    }
-    snap_restore_coroutines(mut vm, mut r)
-    if !snap_r_key(mut r, "jobs") {
-        return .Some(snap_bad_payload())
-    }
-    snap_restore_jobs(mut vm, mut r)
     if !snap_r_key(mut r, "pending_calls") {
         return .Some(snap_bad_payload())
     }
@@ -1001,25 +1015,13 @@ priv fn snap_restore_state(mut vm: Vm, payload: str, mut program: Option<Program
     if bad_lbl is .Some(lmsg) {
         return .Some(lmsg)
     }
-    // A property keyed `Symbol.hasInstance` may have hibernated with the heap; re-arm the
-    // `instanceof` hook path exactly when one survived.
-    vm.heap.has_instance_custom = snap_has_instance_custom(vm)
     snap_rebuild_free_lists(mut vm)
     .None
 }
 
-/// Whether any restored user object has an own property keyed `Symbol.hasInstance`.
-priv fn snap_has_instance_custom(vm: Vm) -> bool {
-    let n: u64 = vm.heap.objs.len()
-    let wm: u64 = vm.heap.builtin_watermark.to_u64()
-    for oid in 0u64..n {
-        if !vm.heap.objs[oid].alive || (oid < wm && !heap_builtin_changed(vm.heap, oid)) { continue }
-        let pn: u64 = heap_props(vm.heap, oid).len()
-        for pi in 0..pn {
-            let p: Prop = heap_props(vm.heap, oid)[pi]
-            if p.is_sym && p.key == SYM_HAS_INSTANCE { return true }
-        }
-    }
+/// Whether one of these is `Symbol.hasInstance`, from which on `instanceof` has to look for it.
+priv fn snap_has_instance_custom(props: Vec<Prop>) -> bool {
+    for p in props { if p.is_sym && p.key == SYM_HAS_INSTANCE { return true } }
     false
 }
 
@@ -1285,7 +1287,6 @@ priv fn snap_restore_strs(mut vm: Vm, mut r: SnapReader) {
 }
 
 priv fn snap_restore_bigints(mut vm: Vm, mut r: SnapReader, cap: u64) {
-    let idx: u64 = 0u64
     if !snap_r_arr_open(mut r) {
         return
     }
@@ -1293,6 +1294,10 @@ priv fn snap_restore_bigints(mut vm: Vm, mut r: SnapReader, cap: u64) {
         if !snap_r_obj_open(mut r) {
             return
         }
+        if !snap_r_key(mut r, "i") {
+            return
+        }
+        let idx: u64 = snap_r_uint(mut r)
         if !snap_r_key(mut r, "neg") {
             return
         }
@@ -1309,12 +1314,10 @@ priv fn snap_restore_bigints(mut vm: Vm, mut r: SnapReader, cap: u64) {
             r.ok = false
             return
         }
-        idx += 1u64
     }
 }
 
 priv fn snap_restore_accessors(mut vm: Vm, mut r: SnapReader, cap: u64) {
-    let idx: u64 = 0u64
     if !snap_r_arr_open(mut r) {
         return
     }
@@ -1322,6 +1325,8 @@ priv fn snap_restore_accessors(mut vm: Vm, mut r: SnapReader, cap: u64) {
         if !snap_r_arr_open(mut r) {
             return
         }
+        let idx: u64 = snap_r_uint(mut r)
+        snap_r_comma(mut r)
         let g: Slot = snap_r_slot(mut r)
         snap_r_comma(mut r)
         let s: Slot = snap_r_slot(mut r)
@@ -1336,14 +1341,17 @@ priv fn snap_restore_accessors(mut vm: Vm, mut r: SnapReader, cap: u64) {
             r.ok = false
             return
         }
-        idx += 1u64
     }
 }
 
-priv fn snap_r_combinator(mut vm: Vm, mut r: SnapReader, at: u64, cap: u64) {
+priv fn snap_r_combinator(mut vm: Vm, mut r: SnapReader, cap: u64) {
     if !snap_r_obj_open(mut r) {
         return
     }
+    if !snap_r_key(mut r, "i") {
+        return
+    }
+    let at: u64 = snap_r_uint(mut r)
     if !snap_r_key(mut r, "kind") {
         return
     }
@@ -1385,16 +1393,14 @@ priv fn snap_r_combinator(mut vm: Vm, mut r: SnapReader, at: u64, cap: u64) {
 }
 
 priv fn snap_restore_combinators(mut vm: Vm, mut r: SnapReader, cap: u64) {
-    let idx: u64 = 0u64
     if !snap_r_arr_open(mut r) {
         return
     }
     while snap_r_arr_more(mut r) {
-        snap_r_combinator(mut vm, mut r, idx, cap)
+        snap_r_combinator(mut vm, mut r, cap)
         if !r.ok {
             return
         }
-        idx += 1u64
     }
 }
 
@@ -1432,6 +1438,7 @@ priv fn snap_restore_changed_builtins(mut vm: Vm, mut r: SnapReader) {
             vm.heap.objs[id].flags
         }
         vm.heap.objs[id].flags = base_flags | flags
+        if snap_has_instance_custom(props) { vm.heap.has_instance_custom = true }
         vm.heap.props[heap_own(mut vm.heap, id)] = props
         heap_drop_shape(mut vm.heap, id)
         vm.heap.objs[id].is_proto = false
@@ -1464,34 +1471,22 @@ priv fn snap_restore_one_obj(mut vm: Vm, mut r: SnapReader, cap: u64, mut seen: 
         return
     }
     seen[id] = true
-    if !snap_r_key(mut r, "alive") {
-        return
-    }
-    if !snap_r_bool(mut r) {
+    if !snap_r_key_opt(mut r, "is") {
         if !snap_place_obj(mut vm.heap, id, cap, heap_obj_dead(), []) { r.ok = false }
         let _: bool = snap_r_obj_close(mut r)
         return
     }
-    if !snap_r_key(mut r, "proto") {
-        return
-    }
+    if !snap_r_arr_open(mut r) { return }
     let proto: i32 = snap_r_int(mut r).to_i32()
-    if !snap_r_key(mut r, "flags") {
-        return
-    }
+    snap_r_comma(mut r)
     let flags: u8 = snap_r_uint(mut r).to_u8()
-    if !snap_r_key(mut r, "kind") {
-        return
-    }
+    snap_r_comma(mut r)
     let kind: u8 = snap_r_uint(mut r).to_u8()
-    if !snap_r_key(mut r, "payload") {
-        return
-    }
+    snap_r_comma(mut r)
     let payload: u32 = snap_r_uint(mut r).to_u32()
-    if !snap_r_key(mut r, "props") {
-        return
-    }
-    let props: Vec<Prop> = snap_r_props(mut r)
+    if !snap_r_close_arr(mut r) { return }
+    let props: Vec<Prop> = if snap_r_key_opt(mut r, "props") { snap_r_props(mut r) } else { [] }
+    if snap_has_instance_custom(props) { vm.heap.has_instance_custom = true }
     snap_restore_obj_payload(mut vm, mut r, kind, payload, cap)
     let placed: bool = snap_place_obj(mut vm.heap, id, cap, Obj {
         proto: proto
@@ -2334,7 +2329,7 @@ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payloa
         if !snap_r_key(mut r, "comb") {
             return
         }
-        snap_r_combinator(mut vm, mut r, at, cap)
+        snap_r_combinator(mut vm, mut r, cap)
         return
     }
     if kind == KIND_FINREG {
@@ -2607,7 +2602,36 @@ priv fn snap_r_kvpairs(mut r: SnapReader) -> Vec<KeyValPair> {
     out
 }
 
+/// The number of cells, and those that are not in the base.
+priv fn snap_restore_cells(mut vm: Vm, mut r: SnapReader) {
+    if !snap_r_obj_open(mut r) || !snap_r_key(mut r, "n") { return }
+    let n: u64 = snap_r_uint(mut r)
+    // `vm` has those of the base, and the payload each one after them.
+    if n < vm.cells.len() || n > vm.cells.len() + r.cap { r.ok = false; return }
+    if !snap_r_key(mut r, "at") || !snap_r_arr_open(mut r) { return }
+    while snap_r_arr_more(mut r) {
+        if !snap_r_arr_open(mut r) { return }
+        let at: u64 = snap_r_uint(mut r)
+        snap_r_comma(mut r)
+        for cell in snap_r_slots(mut r) {
+            if at > vm.cells.len() || at >= n { r.ok = false; return }
+            if at == vm.cells.len() { vm.cells.push(cell) } else { vm.cells[at] = cell }
+            at += 1u64
+        }
+        if !snap_r_close_arr(mut r) { return }
+    }
+    if vm.cells.len() != n { r.ok = false }
+    let _ = snap_r_obj_close(mut r)
+}
+
+/// All names that the program put on the global object, instead of those that `vm` has.
 priv fn snap_restore_globals(mut vm: Vm, mut r: SnapReader) {
+    let builtin: Map<u32, Slot> = Map.new<u32, Slot>()
+    for name in vm.globals.keys() {
+        let raw = vm.globals.lookup(name) ?? continue
+        if snap_global_builtin(vm, raw) { builtin.insert(name, raw) }
+    }
+    vm.globals = move builtin
     if !snap_r_arr_open(mut r) {
         return
     }
@@ -3540,7 +3564,8 @@ priv fn snap_proto_acyclic(vm: Vm) -> bool {
     let state: Vec<u8> = Vec.filled(n, 0u8)
     let i: u64 = 0u64
     while i < n {
-        if !vm.heap.objs[i].alive || state[i] != 0u8 {
+        // A circle has one in it that is not as in the base.
+        if !vm.heap.objs[i].alive || state[i] != 0u8 || snap_is_base_obj(vm.heap, i) {
             i += 1u64
             continue
         }
@@ -3786,7 +3811,8 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
     }
     let running_gens: u64 = 0u64
     while oid < n {
-        if vm.heap.objs[oid].alive {
+        // One that is as in the base names what is there, whatever became of that.
+        if vm.heap.objs[oid].alive && !(snap_is_base_obj(vm.heap, oid) && !heap_is_loose(vm.heap.objs[oid].kind)) {
             if !snap_obj_ref_ok(vm, vm.heap.objs[oid].proto) {
                 return .Some(snap_bad_slot())
             }
@@ -3826,7 +3852,10 @@ priv fn snap_rebuild_free_lists(mut vm: Vm) {
     let free: Vec<u32> = []
     let i: u64 = std.num.max(vm.heap.builtin_watermark.to_u64(), vm.heap.native_base.objs.len())
     let n: u64 = vm.heap.objs.len()
-    while i < n {
+    // From the first copy on, the ids stand for places of copies.
+    let end: u64 = n
+    for place in vm.heap.moved { if place != 0u32 { end = std.num.min(end, vm.heap.moved.len() + place.to_u64() - 1u64) } }
+    while i < end {
         if !vm.heap.objs[i].alive {
             free.push(i.to_u32())
         }
@@ -3855,7 +3884,10 @@ priv fn snap_rebuild_free_lists(mut vm: Vm) {
     // Cells and side-arena slots carry no mark of their own.
     vm.gc.at_rest = !vm.labels.live
     vm.gc.counts_bytes = true
+    vm.gc.quick = !vm.heap.moved.is_empty()
+    if vm.gc.quick { vm.gc.quicks = 1u64 }
     vm_collect(mut vm)
+    vm.gc.quick = false
     vm.gc.counts_bytes = false
     vm.gc.at_rest = false
 }

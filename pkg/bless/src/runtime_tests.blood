@@ -876,6 +876,14 @@ priv fn test_pack_snap(payload: str, version: u32 = SNAP_VERSION) -> Vec<u8> {
     out.into_vec()
 }
 
+/// Asserts that a new fork does not take these, and that its program is still good after that.
+priv fn refused_by_fork(rt: Runtime, mut program: Program, bytes: [u8]) needs { std.sys.Clock } {
+    let fork: Runtime = rt_fork(rt, 9u64)
+    rt_give_program(mut fork, std.mem.replace(mut program, rt_take_program(mut fork)))
+    assert rt_snapshot_into_fork(mut fork, bytes) is .Some(_)
+    program = rt_take_program(mut fork)
+}
+
 test "shared strings: lookup, append, twin forks, GC, hibernate/wake, and untrusted snapshot ids" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let src: str = """
@@ -934,7 +942,7 @@ let own = "";
         assert rt.active_vm.strs.entries.len() == 0u64
 
         // Snapshot taken on the base runtime carries empty user_strs and str_base == base_len.
-        let base_snap: Vec<u8> = match rt_snapshot_base_bytes(mut rt) {
+        let base_snap: Vec<u8> = match rt_snapshot_fork_bytes(rt) {
             .Ok(b) => b,
             .Err(_) => { assert false; [] },
         }
@@ -995,7 +1003,7 @@ let own = "";
         assert mk.ok && mk.value_json == "true"
         let _ = rt_gc_collect(mut f1)
         let saved_pr: u64 = f1.active_vm.program_result.raw
-        let snap1: Vec<u8> = match rt_snapshot_to_bytes(f1) {
+        let snap1: Vec<u8> = match rt_snapshot_fork_bytes(f1) {
             .Ok(b) => b,
             .Err(_) => { assert false; [] },
         }
@@ -1006,39 +1014,37 @@ let own = "";
         let woke: OutcomeData = rt_session_call(mut f3, "checkAfterWake", "[]")
         assert woke.ok && woke.value_json == "\"after-wake|shared-base-token|true|boom|WM-VAL-123\""
 
+        prog = rt_take_program(mut f3)
+
         // 6. Untrusted snapshots are refused without losing the shared Program or string base.
         let snap_json: str = std.text.from_utf8_lossy(snap1[SNAP_HEADER_BYTES..snap1.len()])
 
         // 6a. Wrong version (v3) refused.
         let old_ver: Vec<u8> = test_pack_snap(snap_json, 3u32)
-        assert rt_snapshot_into_fork(mut f3, old_ver.view_of()) is .Some(_)
-        assert f3.active_vm.strs.base_len == base_len
+        refused_by_fork(rt, mut prog, old_ver.view_of())
 
         // 6b. Snapshot with str_base mismatch (standalone 53 into fork) refused.
         let bad_base: str = snap_json.replace("\"str_base\":${base_len}", "\"str_base\":53")
-        assert rt_snapshot_into_fork(mut f3, test_pack_snap(bad_base).view_of()) is .Some(_)
-        assert f3.active_vm.strs.base_len == base_len
+        refused_by_fork(rt, mut prog, test_pack_snap(bad_base).view_of())
 
         // 6c. Snapshot with a user_strs entry id below base_len refused.
         let low_id: str = snap_json.replace("\"user_strs\":[", "\"user_strs\":[{\"id\":1,\"alive\":true,\"key\":true,\"ascii\":true,\"s\":\"x\"},")
-        assert rt_snapshot_into_fork(mut f3, test_pack_snap(low_id).view_of()) is .Some(_)
-        assert f3.active_vm.strs.base_len == base_len
+        refused_by_fork(rt, mut prog, test_pack_snap(low_id).view_of())
 
         // 6d. Snapshot referencing a string id beyond base + own refused.
         let huge_sid: u64 = (base_len.to_u64() + f3.active_vm.strs.entries.len() + 1000u64)
         let bad_slot: u64 = val_str(huge_sid.to_u32()).raw
         let oob_ref: str = snap_json.replace("\"program_result\":${saved_pr}", "\"program_result\":${bad_slot}")
         assert oob_ref != snap_json
-        assert rt_snapshot_into_fork(mut f3, test_pack_snap(oob_ref).view_of()) is .Some(_)
-        assert f3.active_vm.strs.base_len == base_len
+        refused_by_fork(rt, mut prog, test_pack_snap(oob_ref).view_of())
 
         // 6e. Snapshot with a regexp pattern id beyond base + own refused.
         let bad_re_id: str = snap_json.replace("\"pattern\":", "\"pattern\":${huge_sid},\"_unused\":")
         if bad_re_id != snap_json {
-            assert rt_snapshot_into_fork(mut f3, test_pack_snap(bad_re_id).view_of()) is .Some(_)
-            assert f3.active_vm.strs.base_len == base_len
+            refused_by_fork(rt, mut prog, test_pack_snap(bad_re_id).view_of())
         }
 
+        rt_give_program(mut f3, move prog)
         // After all refused restores, f3 still has its intact program and shared string base.
         let still_ok: OutcomeData = rt_session_call(mut f3, "checkAfterWake", "[]")
         assert still_ok.ok && still_ok.value_json == "\"after-wake|shared-base-token|true|boom|WM-VAL-123\""
@@ -1089,7 +1095,7 @@ let plain, one;
         assert rt_session_call(mut f, "read", "[]").value_json == want
         let _ = rt_gc_collect(mut f)
         assert rt_session_call(mut f, "read", "[]").value_json == want
-        let snap: Vec<u8> = match rt_snapshot_to_bytes(f) { .Ok(bytes) => bytes, .Err(_) => { assert false; [] } }
+        let snap: Vec<u8> = match rt_snapshot_fork_bytes(f) { .Ok(bytes) => bytes, .Err(_) => { assert false; [] } }
         prog = rt_take_program(mut f)
         rt_give_program(mut g, move prog)
         assert rt_snapshot_into_fork(mut g, snap.view_of()) is .None

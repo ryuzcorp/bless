@@ -11,6 +11,24 @@ priv fn snap_w_bool(mut b: std.bytes.Bytes, x: bool) {
     }
 }
 
+/// A value: `o` or `s` and the id of an object or a string, `i` and a whole number, or the 64 bits of anything else.
+priv fn snap_w_slot(mut b: std.bytes.Bytes, v: Slot) {
+    if val_is_obj(v) || val_is_str(v) {
+        b.push_byte(if val_is_obj(v) { 0x6fu8 } else { 0x73u8 })
+        b.push_u64(val_as_id(v).to_u64())
+        return
+    }
+    if val_is_num(v) {
+        let n: f64 = val_as_num(v)
+        if n >= 0.0f64 && n < 4294967296.0f64 && val_num(n.to_u64().to_f64()).raw == v.raw {
+            b.push_byte(0x69u8)
+            b.push_u64(n.to_u64())
+            return
+        }
+    }
+    b.push_u64(v.raw)
+}
+
 /// `\uXXXX` for a code unit.
 @overflow(wrap)
 priv fn snap_w_hex4(mut b: std.bytes.Bytes, v: u16) {
@@ -157,7 +175,7 @@ priv fn snap_w_slots(mut b: std.bytes.Bytes, v: Vec<Slot>) {
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
-        b.push_u64(v[i].raw)
+        snap_w_slot(mut b, v[i])
         i += 1u64
     }
     b.push_byte(0x5du8)
@@ -240,11 +258,10 @@ priv fn snap_w_props(mut b: std.bytes.Bytes, v: Vec<Prop>) {
         b.push_byte(0x5bu8)
         b.push_u64(p.key.to_u64())
         b.push_byte(0x2cu8)
-        snap_w_bool(mut b, p.is_sym)
+        // One number for the flags and whether the key is a symbol.
+        b.push_u64(p.flags.to_u64() + if p.is_sym { 256u64 } else { 0u64 })
         b.push_byte(0x2cu8)
-        b.push_u64(p.flags.to_u64())
-        b.push_byte(0x2cu8)
-        b.push_u64(p.val.raw)
+        snap_w_slot(mut b, p.val)
         b.push_byte(0x5du8)
         i += 1u64
     }
@@ -255,9 +272,9 @@ priv fn snap_w_reaction(mut b: std.bytes.Bytes, x: Reaction) {
     b.push_byte(0x5bu8)
     b.push_u64(x.kind.to_u64())
     b.push_byte(0x2cu8)
-    b.push_u64(x.on_fulfill.raw)
+    snap_w_slot(mut b, x.on_fulfill)
     b.push_byte(0x2cu8)
-    b.push_u64(x.on_reject.raw)
+    snap_w_slot(mut b, x.on_reject)
     b.push_byte(0x2cu8)
     b.push_i64(x.child_promise.to_i64())
     b.push_byte(0x2cu8)
@@ -268,7 +285,7 @@ priv fn snap_w_reaction(mut b: std.bytes.Bytes, x: Reaction) {
     // `aux_idx`, and the reader treats the missing entry as the empty context, so version 2
     // payloads still restore.
     b.push_byte(0x2cu8)
-    b.push_u64(x.ctx.raw)
+    snap_w_slot(mut b, x.ctx)
     b.push_byte(0x5du8)
 }
 
@@ -287,9 +304,9 @@ priv fn snap_w_saved(mut b: std.bytes.Bytes, f: SavedFrame) {
     b.push_str(",\"h\":")
     snap_w_handlers(mut b, f.handlers)
     b.push_str(",\"this\":")
-    b.push_u64(f.this_val.raw)
+    snap_w_slot(mut b, f.this_val)
     b.push_str(",\"callee\":")
-    b.push_u64(f.callee_val.raw)
+    snap_w_slot(mut b, f.callee_val)
     b.push_str(",\"args_obj\":")
     b.push_i64(f.args_obj.to_i64())
     b.push_str(",\"yield_pc\":")
@@ -297,20 +314,26 @@ priv fn snap_w_saved(mut b: std.bytes.Bytes, f: SavedFrame) {
     b.push_str(",\"is_ctor\":")
     snap_w_bool(mut b, f.is_ctor)
     b.push_str(",\"ctor\":")
-    b.push_u64(f.ctor_obj.raw)
+    snap_w_slot(mut b, f.ctor_obj)
     b.push_byte(0x7du8)
 }
 
 // -- capture ------------------------------------------------------------------------------
 
-priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm, with_source: bool) {
+/// With `changes` only what is not in the base: `vm` is a fork then.
+priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm, changes: bool) {
+    let one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let none = snap_base_empty()
+    let base = if changes { vm.heap.native_base.snap } else { none }
     b.push_byte(0x7bu8)
     b.push_str("\"source\":")
-    snap_w_escaped(mut b, if with_source { vm.program.source } else { "" })
+    snap_w_escaped(mut b, if changes { "" } else { vm.program.source })
     b.push_str(",\"module_name\":")
     snap_w_escaped(mut b, vm.program.module_name)
     b.push_str(",\"source_hash\":")
     b.push_u64(vm.program.source_hash)
+    b.push_str(",\"base\":")
+    b.push_u64(base.print)
     b.push_str(",\"steps\":")
     b.push_u64(vm.steps)
     b.push_str(",\"rng_state\":")
@@ -328,42 +351,38 @@ priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm, with_source: bool) {
     b.push_u64(str_total_base(vm.strs))
     b.push_str(",\"user_strs\":")
     snap_w_user_strs(mut b, vm)
-    b.push_str(",\"user_bigints\":")
-    snap_w_bigints(mut b, vm)
-    b.push_str(",\"user_accessors\":")
-    snap_w_accessors(mut b, vm)
-    b.push_str(",\"user_objs\":")
-    snap_w_objs(mut b, vm)
+    b.push_str(",\"user_bigints\":[")
+    for i in 0u64..vm.heap.bigints.len() { snap_w_bigint(mut one, vm, i); snap_w_entry(mut b, mut one, base.bigints, i) }
+    b.push_str("],\"user_accessors\":[")
+    for i in 0u64..vm.heap.accessors.len() { snap_w_accessor(mut one, vm, i); snap_w_entry(mut b, mut one, base.accessors, i) }
+    b.push_str("],\"user_objs\":")
+    snap_w_objs(mut b, mut one, vm, changes)
     b.push_str(",\"changed_builtins\":")
-    snap_w_changed_builtins(mut b, vm)
-    if vm.heap.combinators.len() > 0u64 {
-        b.push_str(",\"combinators\":")
-        snap_w_combinators(mut b, vm)
-    }
-    if vm.heap.sym_registry.keys().len() > 0u64 {
-        b.push_str(",\"sym_registry\":")
-        snap_w_sym_registry(mut b, vm)
-    }
-    b.push_str(",\"template_cache\":")
-    snap_w_slots(mut b, vm.templates_cache)
-    b.push_str(",\"cells\":")
-    snap_w_slots(mut b, vm.cells)
-    b.push_str(",\"globals\":")
-    snap_w_globals(mut b, vm)
-    b.push_str(",\"coroutines\":")
-    snap_w_coroutines(mut b, vm)
-    b.push_str(",\"jobs\":")
-    snap_w_jobs(mut b, vm)
+    snap_w_changed_builtins(mut b, vm, changes)
+    b.push_str(",\"combinators\":[")
+    for i in 0u64..vm.heap.combinators.len() { snap_w_combinator(mut one, vm, i); snap_w_entry(mut b, mut one, base.combinators, i) }
+    b.push_str("],\"cells\":")
+    snap_w_cells(mut b, vm.cells, base.cells)
+    snap_w_sym_registry(mut one, vm)
+    snap_w_section(mut b, mut one, "sym_registry", base.symbols)
+    snap_w_slots(mut one, vm.templates_cache)
+    snap_w_section(mut b, mut one, "template_cache", base.templates)
+    snap_w_globals(mut one, vm)
+    snap_w_section(mut b, mut one, "globals", base.globals)
+    snap_w_coroutines(mut one, vm)
+    snap_w_section(mut b, mut one, "coroutines", base.coroutines)
+    snap_w_jobs(mut one, vm)
+    snap_w_section(mut b, mut one, "jobs", base.jobs)
     b.push_str(",\"pending_calls\":")
     snap_w_pending_calls(mut b, vm)
     b.push_str(",\"session_exports\":")
-    b.push_u64(vm.session_exports.raw)
+    snap_w_slot(mut b, vm.session_exports)
     b.push_str(",\"program_done\":")
     snap_w_bool(mut b, vm.program_done)
     b.push_str(",\"program_rejected\":")
     snap_w_bool(mut b, vm.program_rejected)
     b.push_str(",\"program_result\":")
-    b.push_u64(vm.program_result.raw)
+    snap_w_slot(mut b, vm.program_result)
     b.push_str(",\"next_call_id\":")
     b.push_u64(vm.next_call_id)
     b.push_str(",\"suspended\":")
@@ -400,8 +419,55 @@ priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm, with_source: bool) {
     // what the first job after the restore puts back. Always written; older payloads simply lack
     // the key and restore with the empty context.
     b.push_str(",\"async_ctx\":")
-    b.push_u64(vm.async_ctx.raw)
+    snap_w_slot(mut b, vm.async_ctx)
     b.push_byte(0x7du8)
+}
+
+/// Moves `one` to the end of the list that `b` ends with, unless `known` has the same at this place.
+priv fn snap_w_entry(mut b: std.bytes.Bytes, mut one: std.bytes.Bytes, known: Vec<u64>, at: u64) {
+    if at >= known.len() || known[at] != snap_hash(one.view_of()) {
+        snap_w_between(mut b)
+        b.push_bytes(one.view_of())
+    }
+    one.clear()
+}
+
+/// The comma before what is not the first of a list.
+priv fn snap_w_between(mut b: std.bytes.Bytes) {
+    if b.view_of()[b.len() - 1] != 0x5bu8 { b.push_byte(0x2cu8) }
+}
+
+/// Moves `one` into `b` under a name, unless it is as in the base.
+priv fn snap_w_section(mut b: std.bytes.Bytes, mut one: std.bytes.Bytes, name: str, known: u64) {
+    if known == 0u64 || known != snap_hash(one.view_of()) {
+        b.push_str(",\"")
+        b.push_str(name)
+        b.push_str("\":")
+        b.push_bytes(one.view_of())
+    }
+    one.clear()
+}
+
+/// How many cells there are, then where each stretch of those that differ from `known` starts, and the stretch.
+priv fn snap_w_cells(mut b: std.bytes.Bytes, cells: Vec<Slot>, known: Vec<Slot>) {
+    b.push_str("{\"n\":")
+    b.push_u64(cells.len())
+    b.push_str(",\"at\":[")
+    let i: u64 = 0u64
+    while i < cells.len() {
+        if i < known.len() && known[i].raw == cells[i].raw { i += 1u64; continue }
+        snap_w_between(mut b)
+        b.push_byte(0x5bu8)
+        b.push_u64(i)
+        b.push_str(",[")
+        while i < cells.len() && (i >= known.len() || known[i].raw != cells[i].raw) {
+            snap_w_between(mut b)
+            snap_w_slot(mut b, cells[i])
+            i += 1u64
+        }
+        b.push_str("]]")
+    }
+    b.push_str("]}")
 }
 
 priv fn snap_w_labels(mut b: std.bytes.Bytes, st: LabelState) {
@@ -515,47 +581,32 @@ priv fn snap_w_user_strs(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_bigints(mut b: std.bytes.Bytes, vm: Vm) {
+priv fn snap_w_bigint(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
+    b.push_str("{\"i\":")
+    b.push_u64(at)
+    b.push_str(",\"neg\":")
+    snap_w_bool(mut b, vm.heap.bigints[at].neg)
+    b.push_str(",\"limbs\":")
+    snap_w_u32s(mut b, vm.heap.bigints[at].limbs)
+    b.push_byte(0x7du8)
+}
+
+priv fn snap_w_accessor(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
     b.push_byte(0x5bu8)
-    let n: u64 = vm.heap.bigints.len()
-    let i: u64 = 0u64
-    while i < n {
-        if i > 0u64 {
-            b.push_byte(0x2cu8)
-        }
-        b.push_byte(0x7bu8)
-        b.push_str("\"neg\":")
-        snap_w_bool(mut b, vm.heap.bigints[i].neg)
-        b.push_str(",\"limbs\":")
-        snap_w_u32s(mut b, vm.heap.bigints[i].limbs)
-        b.push_byte(0x7du8)
-        i += 1u64
-    }
+    b.push_u64(at)
+    b.push_byte(0x2cu8)
+    snap_w_slot(mut b, vm.heap.accessors[at].get)
+    b.push_byte(0x2cu8)
+    snap_w_slot(mut b, vm.heap.accessors[at].set)
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_accessors(mut b: std.bytes.Bytes, vm: Vm) {
-    b.push_byte(0x5bu8)
-    let n: u64 = vm.heap.accessors.len()
-    let i: u64 = 0u64
-    while i < n {
-        if i > 0u64 {
-            b.push_byte(0x2cu8)
-        }
-        let a: AccessorObj = vm.heap.accessors[i]
-        b.push_byte(0x5bu8)
-        b.push_u64(a.get.raw)
-        b.push_byte(0x2cu8)
-        b.push_u64(a.set.raw)
-        b.push_byte(0x5du8)
-        i += 1u64
-    }
-    b.push_byte(0x5du8)
-}
-
+/// `heap_alloc_combinator` keeps combinators beside the objects, so `snap_w_objs` never comes to them. The collector does
+/// not look into a finished one, so it goes out blank.
 priv fn snap_w_combinator(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
-    b.push_byte(0x7bu8)
-    b.push_str("\"kind\":")
+    b.push_str("{\"i\":")
+    b.push_u64(at)
+    b.push_str(",\"kind\":")
     b.push_u64(vm.heap.combinators[at].kind.to_u64())
     if vm.heap.combinators[at].done {
         b.push_str(",\"promise\":0,\"results\":[],\"rem\":0,\"done\":true")
@@ -569,23 +620,6 @@ priv fn snap_w_combinator(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
         b.push_str(",\"done\":false")
     }
     b.push_byte(0x7du8)
-}
-
-/// Writes `vm.heap.combinators` in arena order. `heap_alloc_combinator` stores combinators outside
-/// `vm.heap.objs`, so `snap_w_objs` never visits them; finished slots are emitted blank because the
-/// collector stops rooting them once `done` is set.
-priv fn snap_w_combinators(mut b: std.bytes.Bytes, vm: Vm) {
-    b.push_byte(0x5bu8)
-    let n: u64 = vm.heap.combinators.len()
-    let i: u64 = 0u64
-    while i < n {
-        if i > 0u64 {
-            b.push_byte(0x2cu8)
-        }
-        snap_w_combinator(mut b, vm, i)
-        i += 1u64
-    }
-    b.push_byte(0x5du8)
 }
 
 /// Writes the `Symbol.for` registry as `[description, backing object id]` pairs, so a hibernated
@@ -610,28 +644,41 @@ priv fn snap_w_sym_registry(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_objs(mut b: std.bytes.Bytes, vm: Vm) {
+/// Every object of the program. With `changes` the new ones come first: a fork that takes these has its copies of the
+/// changed ones of the base after all others, see `heap_add_copy`.
+priv fn snap_w_objs(mut b: std.bytes.Bytes, mut one: std.bytes.Bytes, vm: Vm, changes: bool) {
+    let first: u64 = vm.heap.builtin_watermark.to_u64()
+    let shared: u64 = if changes { std.num.max(vm.heap.moved.len(), first) } else { first }
+    // Dead ones at the end are the places of copies, and would become more with every snapshot.
+    let end: u64 = vm.heap.objs.len()
+    while end > shared && !vm.heap.objs[end - 1].alive { end -= 1u64 }
     b.push_byte(0x5bu8)
-    let wm: u64 = vm.heap.builtin_watermark.to_u64()
-    let n: u64 = vm.heap.objs.len()
-    let i: u64 = wm
-    while i < n {
-        if i > wm {
-            b.push_byte(0x2cu8)
+    for id in shared..end {
+        snap_w_between(mut b)
+        snap_w_one_obj(mut b, vm, id)
+    }
+    let loose: u64 = 0u64
+    for id in first..shared {
+        if snap_is_base_obj(vm.heap, id) {
+            while loose < vm.heap.native_base.loose.len() && vm.heap.native_base.loose[loose].to_u64() < id { loose += 1u64 }
+            if loose >= vm.heap.native_base.loose.len() || vm.heap.native_base.loose[loose].to_u64() != id || !vm.heap.objs[id].alive { continue }
+            snap_w_one_obj(mut one, vm, id)
+            snap_w_entry(mut b, mut one, vm.heap.native_base.snap.loose, loose)
+            continue
         }
-        snap_w_one_obj(mut b, vm, i)
-        i += 1u64
+        snap_w_between(mut b)
+        snap_w_one_obj(mut b, vm, id)
     }
     b.push_byte(0x5du8)
 }
 
-/// The built-in objects that are not what a new VM has: `Array.prototype.last = ...`, a polyfill, or a name that the
+/// The built-in objects that are not what a new VM has, or what the base has with `changes`: `Array.prototype.last = ...`, a polyfill, or a name that the
 /// program put on the global object.
-priv fn snap_w_changed_builtins(mut b: std.bytes.Bytes, vm: Vm) {
+priv fn snap_w_changed_builtins(mut b: std.bytes.Bytes, vm: Vm, changes: bool) {
     b.push_byte(0x5bu8)
     let wrote: bool = false
     for id in 0u64..vm.heap.builtin_watermark.to_u64() {
-        if !heap_builtin_changed(vm.heap, id) { continue }
+        if if changes { snap_is_base_obj(vm.heap, id) } else { !heap_builtin_changed(vm.heap, id) } { continue }
         if wrote { b.push_byte(0x2cu8) }
         wrote = true
         b.push_byte(0x5bu8)
@@ -651,21 +698,22 @@ priv fn snap_w_one_obj(mut b: std.bytes.Bytes, vm: Vm, id: u64) {
     b.push_byte(0x7bu8)
     b.push_str("\"id\":")
     b.push_u64(id)
-    b.push_str(",\"alive\":")
-    snap_w_bool(mut b, vm.heap.objs[id].alive)
     if !vm.heap.objs[id].alive { b.push_byte(0x7du8); return }
     let kind: u8 = vm.heap.objs[id].kind
     let payload: u32 = vm.heap.objs[id].payload
-    b.push_str(",\"proto\":")
+    b.push_str(",\"is\":[")
     b.push_i64(vm.heap.objs[id].proto.to_i64())
-    b.push_str(",\"flags\":")
+    b.push_byte(0x2cu8)
     b.push_u64(vm.heap.objs[id].flags.to_u64())
-    b.push_str(",\"kind\":")
+    b.push_byte(0x2cu8)
     b.push_u64(kind.to_u64())
-    b.push_str(",\"payload\":")
+    b.push_byte(0x2cu8)
     b.push_u64(payload.to_u64())
-    b.push_str(",\"props\":")
-    snap_w_props(mut b, heap_props(vm.heap, id))
+    b.push_byte(0x5du8)
+    if !heap_props(vm.heap, id).is_empty() {
+        b.push_str(",\"props\":")
+        snap_w_props(mut b, heap_props(vm.heap, id))
+    }
     snap_w_obj_payload(mut b, vm, kind, payload)
     b.push_byte(0x7du8)
 }
@@ -692,11 +740,11 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"upvals\":")
         snap_w_u32s(mut b, heap_closure(vm.heap, at).upvals)
         b.push_str(",\"this\":")
-        b.push_u64(heap_closure(vm.heap, at).bound_this.raw)
+        snap_w_slot(mut b, heap_closure(vm.heap, at).bound_this)
         b.push_str(",\"nt\":")
-        b.push_u64(heap_closure(vm.heap, at).bound_nt.raw)
+        snap_w_slot(mut b, heap_closure(vm.heap, at).bound_nt)
         b.push_str(",\"home\":")
-        b.push_u64(heap_closure(vm.heap, at).home.raw)
+        snap_w_slot(mut b, heap_closure(vm.heap, at).home)
         b.push_str(",\"fields\":")
         b.push_i64(heap_closure(vm.heap, at).fields_proto.to_i64())
         b.push_str(",\"parent\":")
@@ -735,9 +783,9 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"bnd\":")
         b.push_byte(0x7bu8)
         b.push_str("\"target\":")
-        b.push_u64(vm.heap.bounds[at].target.raw)
+        snap_w_slot(mut b, vm.heap.bounds[at].target)
         b.push_str(",\"this\":")
-        b.push_u64(vm.heap.bounds[at].this_arg.raw)
+        snap_w_slot(mut b, vm.heap.bounds[at].this_arg)
         b.push_str(",\"args\":")
         snap_w_slots(mut b, vm.heap.bounds[at].args)
         b.push_byte(0x7du8)
@@ -750,9 +798,9 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"prx\":")
         b.push_byte(0x7bu8)
         b.push_str("\"target\":")
-        b.push_u64(vm.heap.proxies[at].target.raw)
+        snap_w_slot(mut b, vm.heap.proxies[at].target)
         b.push_str(",\"handler\":")
-        b.push_u64(vm.heap.proxies[at].handler.raw)
+        snap_w_slot(mut b, vm.heap.proxies[at].handler)
         b.push_str(",\"revoked\":")
         snap_w_bool(mut b, vm.heap.proxies[at].revoked)
         b.push_byte(0x7du8)
@@ -772,7 +820,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str("\"state\":")
         b.push_u64(vm.heap.promises[at].state.to_u64())
         b.push_str(",\"result\":")
-        b.push_u64(vm.heap.promises[at].result.raw)
+        snap_w_slot(mut b, vm.heap.promises[at].result)
         b.push_str(",\"handled\":")
         snap_w_bool(mut b, vm.heap.promises[at].handled)
         b.push_str(",\"throw_offset\":")
@@ -821,7 +869,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
             b.push_byte(0x5bu8)
             b.push_u64(vm.heap.generators[at].queue[qi].req_kind.to_u64())
             b.push_byte(0x2cu8)
-            b.push_u64(vm.heap.generators[at].queue[qi].arg.raw)
+            snap_w_slot(mut b, vm.heap.generators[at].queue[qi].arg)
             b.push_byte(0x2cu8)
             b.push_u64(vm.heap.generators[at].queue[qi].promise_id.to_u64())
             b.push_byte(0x5du8)
@@ -829,7 +877,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         }
         b.push_byte(0x5du8)
         b.push_str(",\"delegate\":")
-        b.push_u64(vm.heap.generators[at].delegate_iter.raw)
+        snap_w_slot(mut b, vm.heap.generators[at].delegate_iter)
         b.push_byte(0x7du8)
         return
     }
@@ -925,7 +973,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str("\"kind\":")
         b.push_u64(vm.heap.iters[at].kind.to_u64())
         b.push_str(",\"target\":")
-        b.push_u64(vm.heap.iters[at].target.raw)
+        snap_w_slot(mut b, vm.heap.iters[at].target)
         b.push_str(",\"index\":")
         b.push_u64(vm.heap.iters[at].index)
         b.push_str(",\"sub\":")
@@ -933,13 +981,13 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"done\":")
         snap_w_bool(mut b, vm.heap.iters[at].done)
         b.push_str(",\"cb\":")
-        b.push_u64(vm.heap.iters[at].callback.raw)
+        snap_w_slot(mut b, vm.heap.iters[at].callback)
         b.push_str(",\"limit\":")
         b.push_u64(vm.heap.iters[at].limit)
         b.push_str(",\"keys\":")
         snap_w_u32s(mut b, vm.heap.iters[at].extra_keys)
         b.push_str(",\"inner\":")
-        b.push_u64(vm.heap.iters[at].inner_iter.raw)
+        snap_w_slot(mut b, vm.heap.iters[at].inner_iter)
         b.push_byte(0x7du8)
         return
     }
@@ -1033,7 +1081,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
             return
         }
         b.push_str(",\"box\":")
-        b.push_u64(vm.heap.boxed_prims[at].raw)
+        snap_w_slot(mut b, vm.heap.boxed_prims[at])
         return
     }
     if kind == KIND_LABELED {
@@ -1043,7 +1091,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"lbl\":{\"k\":")
         b.push_u64(vm.heap.labeled[at].kind.to_u64())
         b.push_str(",\"v\":")
-        b.push_u64(vm.heap.labeled[at].inner.raw)
+        snap_w_slot(mut b, vm.heap.labeled[at].inner)
         b.push_str(",\"s\":")
         b.push_u64(vm.heap.labeled[at].set.to_u64())
         b.push_str(",\"p\":[")
@@ -1065,7 +1113,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         for ii in 0..inn {
             if ii > 0u64 { b.push_byte(0x2cu8) }
             b.push_byte(0x5bu8)
-            b.push_u64(vm.heap.labeled[at].inputs[ii].val.raw)
+            snap_w_slot(mut b, vm.heap.labeled[at].inputs[ii].val)
             b.push_byte(0x2cu8)
             b.push_u64(vm.heap.labeled[at].inputs[ii].set.to_u64())
             b.push_byte(0x5du8)
@@ -1106,9 +1154,9 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
                 b.push_byte(0x5bu8)
                 b.push_u64(rec.target.to_u64())
                 b.push_byte(0x2cu8)
-                b.push_u64(rec.held.raw)
+                snap_w_slot(mut b, rec.held)
                 b.push_byte(0x2cu8)
-                b.push_u64(rec.token.raw)
+                snap_w_slot(mut b, rec.token)
                 b.push_byte(0x2cu8)
                 b.push_u64(if rec.alive { 1u64 } else { 0u64 })
                 b.push_byte(0x5du8)
@@ -1219,7 +1267,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
             b.push_byte(0x5bu8)
             b.push_u64(vm.heap.wasm_instances[at].exported_funcs[j].func_idx.to_u64())
             b.push_byte(0x2cu8)
-            b.push_u64(vm.heap.wasm_instances[at].exported_funcs[j].slot.raw)
+            snap_w_slot(mut b, vm.heap.wasm_instances[at].exported_funcs[j].slot)
             b.push_byte(0x5du8)
         }
         b.push_str("],\"hs\":")
@@ -1242,9 +1290,9 @@ priv fn snap_w_omap(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
                 }
                 wrote = true
                 b.push_byte(0x5bu8)
-                b.push_u64(vm.heap.maps[at].entries[i].key.raw)
+                snap_w_slot(mut b, vm.heap.maps[at].entries[i].key)
                 b.push_byte(0x2cu8)
-                b.push_u64(vm.heap.maps[at].entries[i].val.raw)
+                snap_w_slot(mut b, vm.heap.maps[at].entries[i].val)
                 b.push_byte(0x5du8)
             }
             i += 1u64
@@ -1302,7 +1350,7 @@ priv fn snap_w_globals(mut b: std.bytes.Bytes, vm: Vm) {
             b.push_byte(0x5bu8)
             snap_w_escaped(mut b, str_get_utf8(vm.strs, ks[i]))
             b.push_byte(0x2cu8)
-            b.push_u64(raw.raw)
+            snap_w_slot(mut b, raw)
             b.push_byte(0x5du8)
         }
         i += 1u64
@@ -1351,13 +1399,13 @@ priv fn snap_w_jobs(mut b: std.bytes.Bytes, vm: Vm) {
         b.push_str(",\"reject\":")
         snap_w_bool(mut b, vm.jobs[i].is_reject)
         b.push_str(",\"value\":")
-        b.push_u64(vm.jobs[i].value.raw)
+        snap_w_slot(mut b, vm.jobs[i].value)
         b.push_str(",\"promise\":")
         b.push_u64(vm.jobs[i].promise_id.to_u64())
         b.push_str(",\"thenable\":")
-        b.push_u64(vm.jobs[i].thenable.raw)
+        snap_w_slot(mut b, vm.jobs[i].thenable)
         b.push_str(",\"then_fn\":")
-        b.push_u64(vm.jobs[i].then_fn.raw)
+        snap_w_slot(mut b, vm.jobs[i].then_fn)
         b.push_byte(0x7du8)
         i += 1u64
     }
