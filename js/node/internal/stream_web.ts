@@ -12,6 +12,7 @@ interface StreamWebNative {
   writableToWeb: (stream: NodeStream) => WritableStream;
   duplexToWeb: (stream: NodeStream) => { readable: ReadableStream; writable: WritableStream };
   setDuplex: (made: unknown) => void;
+  ReadableStreamTee: (stream: ReadableStream) => [ReadableStream, ReadableStream];
 }
 
-export const { webReadable, webWritable, webDuplex, readableToWeb, writableToWeb, duplexToWeb, setDuplex } = __ps_lib("node_stream_web") as StreamWebNative;
+export const { webReadable, webWritable, webDuplex, readableToWeb, writableToWeb, duplexToWeb, setDuplex, ReadableStreamTee } = __ps_lib("node_stream_web") as StreamWebNative;

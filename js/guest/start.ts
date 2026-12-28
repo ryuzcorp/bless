@@ -40,7 +40,7 @@ const _answered = (question: number, isOk: boolean, value: unknown): void => {
   if (isOk) resolve(value); else reject(new Error(value as string));
 };
 
-_defineGlobals({ console });
+_defineGlobals({ console, navigator: _navigator });
 /// Each answers with a promise, because everything that waits for one then runs before the host goes on.
 const _entry = {
   define: async (names: string[]) => { _defineGlobals(Object.fromEntries(names.map((name) => [name, _ask(name)]))); },

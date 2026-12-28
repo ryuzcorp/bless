@@ -12,6 +12,7 @@ interface UrlModule {
   format: (urlObject: string | Record<string, unknown>, options?: Record<string, unknown>) => string;
   URL: { new (url: string, base?: string): unknown; canParse: (url: string, base?: string) => boolean; parse: (url: string, base?: string) => unknown };
   URLSearchParams: { new (init?: unknown): unknown };
+  URLPattern: unknown;
   domainToASCII: (domain: unknown) => string;
   domainToUnicode: (domain: unknown) => string;
   pathToFileURL: (path: string, options?: { windows?: boolean }) => unknown;
@@ -27,4 +28,5 @@ export const {
 } = made;
 export const URL = made.URL;
 export const URLSearchParams = made.URLSearchParams;
+export const URLPattern = made.URLPattern;
 export default made;

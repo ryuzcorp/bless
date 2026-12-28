@@ -35,6 +35,25 @@ priv fn wc_random_uuid(mut vm: Vm) -> Slot needs { Js } {
     js_text(mut vm, "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}")
 }
 
+/// A version 7 identifier: the Unix time in milliseconds, then random bits, like Node makes them.
+priv fn wc_random_uuid_v7(mut vm: Vm) -> Slot needs { Js } {
+    let bytes = crypto_random_bytes(mut vm, 16) ?? return SLOT_UNDEF
+    let date = vm_global_prop(mut vm, js_key(mut vm, "Date")) ?? return SLOT_UNDEF
+    let now = js_call_method(mut vm, date, "now", []) ?? return SLOT_UNDEF
+    let ms = if val_is_num(now) { val_as_num(now) } else { 0.0 }
+    let t = ms.to_i64()
+    bytes[0] = ((t >> 40) & 255).to_u8()
+    bytes[1] = ((t >> 32) & 255).to_u8()
+    bytes[2] = ((t >> 24) & 255).to_u8()
+    bytes[3] = ((t >> 16) & 255).to_u8()
+    bytes[4] = ((t >> 8) & 255).to_u8()
+    bytes[5] = (t & 255).to_u8()
+    bytes[6] = (bytes[6] & 15u8) | 112u8
+    bytes[8] = (bytes[8] & 63u8) | 128u8
+    let h = bi_typed_hex_encode(bytes)
+    js_text(mut vm, "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}")
+}
+
 priv fn wc_random_values(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
     let view_slot = bi_core_arg(args, 0)
     let is_view = val_is_obj(view_slot) && bi_typed_view_of(vm, val_as_id(view_slot)) is .Some(_)
@@ -487,15 +506,17 @@ priv fn lib_crypto_open(mut vm: Vm, fail: Slot, given: Slot) -> Slot needs { Js 
         if js_construct(mut vm, wm_ctor, []) is .Some(wm) { js_keep(mut vm, "ds_map", wm) }
     }
 
-    let crypto_obj = js_object(mut vm)
-    lib_put_function(mut vm, crypto_obj, "getRandomValues", crypto_data(CR_RANDOM_VALUES, 0), 1u8)
-    lib_put_function(mut vm, crypto_obj, "randomUUID", crypto_data(CR_RANDOM_UUID, 0), 0u8)
-    lib_put(mut vm, crypto_obj, "subtle", subtle)
-    lib_put(mut vm, crypto_obj, "DigestStream", ds_ctor)
-    vm_define_global(mut vm, "crypto", val_obj(crypto_obj))
+    let (crypto_ctor, crypto_proto) = js_class(mut vm, "Crypto", CLASS_CRYPTO, crypto_data(CR_NEW, 0), 0u8, SLOT_UNDEF)
+    js_method(mut vm, crypto_proto, "getRandomValues", crypto_data(CR_RANDOM_VALUES, 0), 1u8, true)
+    js_method(mut vm, crypto_proto, "randomUUID", crypto_data(CR_RANDOM_UUID, 0), 0u8, true)
+    lib_put(mut vm, crypto_proto, "subtle", subtle)
+    let crypto_obj = js_new(mut vm, CLASS_CRYPTO, false, []) ?? SLOT_UNDEF
+    lib_put(mut vm, val_as_id(crypto_obj), "DigestStream", ds_ctor)
+    vm_define_global(mut vm, "Crypto", crypto_ctor)
+    vm_define_global(mut vm, "crypto", crypto_obj)
 
     let out = js_object(mut vm)
-    lib_put(mut vm, out, "crypto", val_obj(crypto_obj))
+    lib_put(mut vm, out, "crypto", crypto_obj)
     lib_put(mut vm, out, "subtle", subtle)
     lib_put(mut vm, out, "CryptoKey", ck_ctor)
     lib_put(mut vm, out, "SubtleCrypto", sc_ctor)
@@ -506,10 +527,17 @@ priv fn lib_crypto_open(mut vm: Vm, fail: Slot, given: Slot) -> Slot needs { Js 
 }
 
 priv fn lib_crypto(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if op == CR_NEW { vm_throw_type(mut vm, "Illegal constructor"); return SLOT_UNDEF }
     if op == CR_SUBTLE_NEW { vm_throw_type(mut vm, "Illegal constructor"); return SLOT_UNDEF }
     if op == CR_SUBTLE_OP { return wc_subtle_op(mut vm, detail, args) }
-    if op == CR_RANDOM_VALUES { return wc_random_values(mut vm, args) }
-    if op == CR_RANDOM_UUID { return wc_random_uuid(mut vm) }
+    if op == CR_RANDOM_VALUES {
+        let _ = js_this(mut vm, this_val, CLASS_CRYPTO) ?? return SLOT_UNDEF
+        return wc_random_values(mut vm, args)
+    }
+    if op == CR_RANDOM_UUID {
+        let _ = js_this(mut vm, this_val, CLASS_CRYPTO) ?? return SLOT_UNDEF
+        return wc_random_uuid(mut vm)
+    }
     if op == CR_DS_NEW { return ds_new(mut vm, args, is_new) }
     if op == CR_DS_GET {
         let at = ds_state(mut vm, this_val) ?? return SLOT_UNDEF

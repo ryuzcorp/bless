@@ -8,11 +8,13 @@ interface Native {
   PerformanceMeasure: new (name: string, entryType: string, startTime: number, duration: number, detail?: unknown) => Record<string, unknown>;
   PerformanceObserverEntryList: new (entries: unknown[]) => Record<string, unknown>;
   PerformanceObserver: { new (callback: (list: unknown, observer: unknown) => void): Record<string, unknown>; supportedEntryTypes: string[] };
+  Performance: unknown;
+  PerformanceResourceTiming: unknown;
   timerify: <F extends (...args: unknown[]) => unknown>(f: F) => F;
   eventLoopUtilization: () => object;
   constants: Record<string, number>;
 }
 
 const _ph = __ps_lib("command/perf_hooks", undefined, loader.clock) as Native;
-export const { performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceObserverEntryList, PerformanceObserver, timerify, eventLoopUtilization, constants } = _ph;
+export const { performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceObserverEntryList, PerformanceObserver, timerify, eventLoopUtilization, constants, Performance, PerformanceResourceTiming } = _ph;
 export default _ph;

@@ -12,6 +12,7 @@ interface CryptoNative {
   randomBytes: (size: unknown, callback?: (error: Error | null, bytes?: Buffer) => void) => Buffer | undefined;
   pseudoRandomBytes: (size: unknown, callback?: (error: Error | null, bytes?: Buffer) => void) => Buffer | undefined;
   randomUUID: () => string;
+  randomUUIDv7: () => string;
   getRandomValues: <T extends ArrayBufferView>(view: T) => T;
   randomInt: (min: unknown, max?: unknown, callback?: (...args: never[]) => void) => number | undefined;
   randomFill: (buffer: unknown, offset: unknown, size?: unknown, callback?: (error: Error | null, buffer?: unknown) => void) => void;
@@ -76,7 +77,7 @@ const _base = __ps_lib("crypto", fail, { mode: "node", Buffer, Transform, nextTi
 const _native = Object.assign(_base, asymmetric(_base));
 
 export const {
-  createHash, createHmac, hash, randomBytes, pseudoRandomBytes, randomUUID, getRandomValues,
+  createHash, createHmac, hash, randomBytes, pseudoRandomBytes, randomUUID, randomUUIDv7, getRandomValues,
   randomInt, randomFill, randomFillSync, timingSafeEqual, pbkdf2, pbkdf2Sync, hkdf, hkdfSync,
   webcrypto, subtle, Hash, Hmac, KeyObject, PublicKeyObject, PrivateKeyObject,
   SecretKeyObject, X509Certificate, Certificate, Cipher, Cipheriv, Decipher, Decipheriv,
