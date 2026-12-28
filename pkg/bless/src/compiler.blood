@@ -6145,6 +6145,25 @@ priv fn comp_bind_loop(mut c: Comp, a: AstArena, mut strs: StrTable, decl: u32, 
     comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
 }
 
+/// The integer a `switch` case tests, when it is a plain number literal. Anything else keeps
+/// the linear comparison chain.
+priv fn comp_switch_int(a: AstArena, eid: u32) -> Option<i32> {
+    if eid == AST_NONE { return .None }
+    if a.exprs[eid].kind == EXPR_NUM && !a.exprs[eid].flag_a {
+        return comp_fit_i32(a.exprs[eid].num_val)
+    }
+    if a.exprs[eid].kind == EXPR_UNARY && a.exprs[eid].op == TOK_MINUS {
+        let inner: u32 = a.exprs[eid].a
+        if inner != AST_NONE && a.exprs[inner].kind == EXPR_NUM && !a.exprs[inner].flag_a {
+            return comp_fit_i32(-a.exprs[inner].num_val)
+        }
+    }
+    .None
+}
+
+/// At least this many integer cases earn a jump table instead of a comparison chain.
+priv const SWITCH_TABLE_MIN: u64 = 8u64
+
 /// `switch (disc) { ... }`.
 priv fn comp_switch_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     let pos: u32 = a.stmts[sid].pos
@@ -6175,34 +6194,98 @@ priv fn comp_switch_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32)
         c.fns[bf].locals[bi].switch_bound = true
         bi = bi + 1u32
     }
-    let case_pcs: Vec<u32> = []
-    let default_at: u32 = COMP_NONE
+    // A dense run of integer labels dispatches through one jump table: the words after the
+    // header are one `OP_JUMP` per label, so the switch costs two dispatches whatever its size.
+    let int_vals: Vec<i32> = []
+    let int_count: u64 = 0u64
+    let all_int: bool = true
+    let lo: i32 = 0i32
+    let hi: i32 = 0i32
     let k: u32 = 0u32
     while k < len {
-        if a.cases[start + k].test_expr == AST_NONE {
-            default_at = k
+        let eid: u32 = a.cases[start + k].test_expr
+        if eid == AST_NONE {
+            int_vals.push(0i32)
+        } else if comp_switch_int(a, eid) is .Some(v) {
+            int_vals.push(v)
+            if int_count == 0u64 {
+                lo = v
+                hi = v
+            } else {
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+            int_count += 1u64
+        } else {
+            all_int = false
+            int_vals.push(0i32)
+        }
+        k = k + 1u32
+    }
+    let range: i64 = hi.to_i64() - lo.to_i64() + 1i64
+    let use_table: bool = all_int && int_count >= SWITCH_TABLE_MIN && range > 0i64 && range <= 4096i64 && range <= int_count.to_i64() * 16i64
+    // First occurrence wins, like the linear chain: later duplicates stay laid out for
+    // fallthrough but link nowhere.
+    let first_at: Vec<i32> = Vec.filled<i32>(if use_table { range.to_u64() } else { 0u64 }, -1i32)
+    let slot_jumps: Vec<u32> = []
+    let h1: u32 = COMP_NONE
+    let no_match: u32 = COMP_NONE
+    if use_table {
+        comp_emit(mut c, OP_SWITCH_TABLE, disc, 0u32, pos)
+        comp_emit(mut c, OP_NOP, lo.to_u32(), hi.to_u32(), pos)
+        h1 = comp_emit_at(mut c, OP_NOP, COMP_NONE, COMP_NONE, pos)
+        let s: i64 = 0i64
+        while s < range {
+            slot_jumps.push(comp_jump(mut c, OP_JUMP, pos))
+            s += 1i64
+        }
+        let k2: u32 = 0u32
+        while k2 < len {
+            if a.cases[start + k2].test_expr != AST_NONE {
+                let idx: u64 = (int_vals[k2].to_i64() - lo.to_i64()).to_u64()
+                if first_at[idx] < 0i32 { first_at[idx] = k2.to_i32() }
+            }
+            k2 += 1u32
+        }
+    }
+    let case_pcs: Vec<u32> = []
+    let default_at: u32 = COMP_NONE
+    let k3: u32 = 0u32
+    while k3 < len {
+        if a.cases[start + k3].test_expr == AST_NONE {
+            default_at = k3
+            case_pcs.push(COMP_NONE)
+        } else if use_table {
             case_pcs.push(COMP_NONE)
         } else {
             comp_emit(mut c, OP_GET_LOCAL, disc, 0u32, pos)
-            comp_expr(mut c, a, mut strs, a.cases[start + k].test_expr)
+            comp_expr(mut c, a, mut strs, a.cases[start + k3].test_expr)
             comp_emit(mut c, OP_STRICT_EQ, 0u32, 0u32, pos)
             let pc: u32 = comp_jump(mut c, OP_JUMP_IF_TRUE, pos)
             case_pcs.push(pc)
         }
-        k = k + 1u32
+        k3 = k3 + 1u32
     }
-    let no_match: u32 = comp_jump(mut c, OP_JUMP, pos)
+    if !use_table {
+        no_match = comp_jump(mut c, OP_JUMP, pos)
+    }
     let lbls: Vec<u32> = comp_take_labels(mut c)
     comp_loop_push(mut c, COMP_LOOP_SWITCH, lbls, COMP_NONE, false, 0u32, COMP_ITER_NONE)
     let default_pc: u32 = COMP_NONE
+    let case_bodies: Vec<u32> = []
     let at: u32 = 0u32
     while at < len {
         let here: u32 = comp_here(c)
-        let cp: u32 = case_pcs[at]
-        if cp != COMP_NONE {
-            comp_patch(mut c, cp, here)
+        case_bodies.push(here)
+        if use_table {
+            if a.cases[start + at].test_expr == AST_NONE { default_pc = here }
         } else {
-            default_pc = here
+            let cp: u32 = case_pcs[at]
+            if cp != COMP_NONE {
+                comp_patch(mut c, cp, here)
+            } else {
+                default_pc = here
+            }
         }
         comp_stmt_list(mut c, a, mut strs, a.cases[start + at].stmts_start, a.cases[start + at].stmts_len, false)
         at = at + 1u32
@@ -6210,7 +6293,18 @@ priv fn comp_switch_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32)
     let end: u32 = comp_here(c)
     comp_loop_patch_breaks(mut c, end)
     comp_loop_drop(mut c)
-    if default_at != COMP_NONE {
+    if use_table {
+        let dend: u32 = if default_at != COMP_NONE { default_pc } else { end }
+        comp_patch(mut c, h1, dend)
+        comp_patch_b(mut c, h1, dend)
+        let s2: i64 = 0i64
+        while s2 < range {
+            let fi: i32 = first_at[s2.to_u64()]
+            let target: u32 = if fi >= 0i32 { case_bodies[fi.to_u64()] } else { dend }
+            comp_patch(mut c, slot_jumps[s2.to_u64()], target)
+            s2 += 1i64
+        }
+    } else if default_at != COMP_NONE {
         comp_patch(mut c, no_match, default_pc)
     } else {
         comp_patch(mut c, no_match, end)
