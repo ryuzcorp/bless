@@ -398,6 +398,10 @@ priv struct Vm {
     /// Bounded LRU cache of compiled PCRE matchers (transient; never serialized, cleared on GC).
     re_cache: Vec<ReCacheEntry>
     re_cache_bytes: u64
+    /// Parsed direct-`eval` callsite scopes by constant index (transient; rebuilt after a restore).
+    eval_sites: Map<u32, DirectSite>
+    /// Compiled direct-`eval` bodies by callsite and source hash (transient; rebuilt after a restore).
+    eval_units: Map<u64, DirectUnit>
 }
 
 // ---------------------------------------------------------------------------
@@ -697,6 +701,8 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         stack_hook: SLOT_UNDEF
         re_cache: []
         re_cache_bytes: 0u64
+        eval_sites: Map.new<u32, DirectSite>()
+        eval_units: Map.new<u64, DirectUnit>()
     }
 }
 
@@ -1160,6 +1166,19 @@ priv fn vm_closure_idx_of(vm: Vm, callee: Slot) -> u32 {
     vm.heap.objs[id.to_u64()].payload
 }
 
+/// Whether `callee` is the original global `eval`: the native the compiler's direct calls check
+/// before sharing the caller's scope. Anything else (a shadowed or reassigned `eval`) keeps the
+/// general call path.
+priv fn vm_is_global_eval(vm: Vm, callee: Slot) -> bool {
+    if !val_is_obj(callee) { return false }
+    let cid: u32 = val_as_id(callee)
+    if !vm_obj_alive(vm, cid) || vm.heap.objs[cid.to_u64()].kind != KIND_NATIVE { return false }
+    let np: u64 = vm.heap.objs[cid.to_u64()].payload.to_u64()
+    if np >= heap_natives_len(vm.heap) { return false }
+    let nat: NativeObj = heap_native_get(vm.heap, np)
+    nat.native_id == BI_FUNCTION_CTOR && nat.data == BI_EVAL
+}
+
 /// Upvalue cell id `idx` of frame `fi`: the closure the frame names owns the list. `0` when the
 /// frame has no closure or the index is past the list, which is what a frame without a closure has
 /// always answered.
@@ -1546,6 +1565,8 @@ priv fn vm_merge_module_program(mut vm: Vm, move prog: ProgramData, mod_name: st
                 proto.code[ci].a = proto.code[ci].a + glob_base
             } else if op == OP_CLOSURE {
                 proto.code[ci].a = proto.code[ci].a + proto_base
+            } else if op == OP_DIRECT_EVAL {
+                proto.code[ci].b = proto.code[ci].b + const_base
             } else if op == OP_GET_PROP || op == OP_SET_PROP || op == OP_GET_METHOD || op == OP_DEFINE_FIELD || op == OP_STR_CHARCODE || op == OP_INC_PROP || op == OP_DEC_PROP || op == OP_ADD_PROP {
                 proto.code[ci].b = bc_ic_slot(mut next_ic)
             } else if op == OP_GET_PROP_LOCAL {
@@ -12293,6 +12314,36 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { bl
     } else if op == OP_IMPORT {
         vm_op_import(mut vm, a)
 
+    } else if op == OP_DIRECT_EVAL {
+        // `eval(...)` on the global `eval`: the text runs with the names around the call.
+        let argc: u64 = a.to_u64()
+        let sp: u64 = vm.stack.len()
+        if sp < argc + 2u64 {
+            vm_throw_type(mut vm, "Invalid direct eval call")
+        } else {
+            let send_at: u64 = sp - argc
+            let callee: Slot = vm.stack[send_at - 1u64]
+            let is_eval: bool = vm_is_global_eval(vm, callee)
+            if !vm.allows_units {
+                vm.stack.truncate(send_at - 2u64)
+                vm_throw_err(mut vm, "EvalError", "Code generation from strings disallowed for this context")
+            } else if is_eval {
+                let args: Vec<Slot> = vm_take_args(mut vm, argc)
+                let _ = vm_pop(mut vm)
+                let _ = vm_pop(mut vm)
+                if bi_direct_run(mut vm, fi, args, b) is .Some(r) {
+                    vm.stack.push(r)
+                }
+            } else {
+                let args: Vec<Slot> = vm_take_args(mut vm, argc)
+                let callee: Slot = vm_pop(mut vm)
+                let this_val: Slot = vm_pop(mut vm)
+                if vm_call(mut vm, callee, this_val, args) is .Some(r) {
+                    vm.stack.push(r)
+                }
+            }
+        }
+        return 1u8
     } else if op == OP_SWAP {
         let n: u64 = vm.stack.len()
         if n >= 2u64 {

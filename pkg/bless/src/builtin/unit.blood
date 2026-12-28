@@ -244,6 +244,30 @@ priv fn bi_unit_place(mut vm: Vm, move unit: UnitMade, source: str, file: str, k
     (id, json)
 }
 
+/// One name a direct `eval` shares with its caller: where the running frame keeps the cell.
+@derive(Copy)
+priv struct DirectLoc {
+    /// `0` a frame slot of the callsite, `1` an upvalue of the callsite's closure.
+    tag: u8
+    at: u32
+}
+
+/// A direct `eval` callsite: its caller's strictness, whether it sits in the program frame, and
+/// every visible name with its binding kind and cell location.
+priv struct DirectSite {
+    strict: bool
+    top: bool
+    names: Vec<DirectGiven>
+    by_name: Map<str, u64>
+}
+
+/// A compiled direct-`eval` body: its entry prototype and, in upvalue order, where each cell comes from.
+priv struct DirectUnit {
+    proto: u32
+    source: str
+    locs: Vec<DirectLoc>
+}
+
 /// `eval(source)`, which here never sees the names around the call: only the global ones.
 priv fn bi_unit_eval(mut vm: Vm, args: Vec<Slot>) -> Slot needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
     let source = bi_core_arg(args, 0)
@@ -268,6 +292,339 @@ priv fn bi_unit_function(mut vm: Vm, data: i64, args: Vec<Slot>) -> Slot needs {
 priv fn bi_unit_imports_by(mut vm: Vm, id: u32, load: Slot) {
     let cell = vm.heap.closures[heap_closure_own(mut vm.heap, id)].upvals[0]
     vm.cells[cell] = load
+}
+
+/// Hashes `source` for the direct-`eval` cache: FNV-1a over its bytes, exact-compared on a hit.
+@overflow(wrap)
+priv fn bi_direct_hash(source: str) -> u64 {
+    let bytes: Vec<u8> = std.bytes.of_str(source)
+    let h: u64 = 14695981039346656037u64
+    for i in 0..bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+/// Reads one decimal number from `text` at `*i`. `.None` when there is none.
+@overflow(wrap)
+priv fn bi_direct_num(text: str, mut i: u64) -> Option<u64> {
+    if i >= text.len() || text.byte(i) < 48u8 || text.byte(i) > 57u8 { return .None }
+    let out: u64 = 0u64
+    while i < text.len() && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 {
+        out = out * 10u64 + (text.byte(i) - 48u8).to_u64()
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// Expects `want` at `*i`. False when the text ends or differs.
+priv fn bi_direct_at(text: str, mut i: u64, want: u8) -> bool {
+    if i >= text.len() || text.byte(i) != want { return false }
+    i += 1u64
+    true
+}
+
+/// Parses the scope constant of an `OP_DIRECT_EVAL` (see `comp_direct_site`): the caller's
+/// strictness, whether it sits in the program frame, and every visible name with its binding kind
+/// and cell location. `.None` on anything unexpected, which runs as an indirect `eval` instead.
+priv fn bi_direct_parse(text: str) -> Option<DirectSite> {
+    // `D1 strict top;name:combined at;...`: entries run to the end, with single spaces.
+    if text.len() < 6u64 || text.byte(0) != 68u8 || text.byte(1) != 49u8 || text.byte(2) != 32u8 { return .None }
+    let i: u64 = 3u64
+    let .Some(strict) = bi_direct_num(text, mut i) else { return .None }
+    if bi_direct_at(text, mut i, 32u8) == false { return .None }
+    let .Some(top) = bi_direct_num(text, mut i) else { return .None }
+    if bi_direct_at(text, mut i, 59u8) == false { return .None }
+    let names: Vec<DirectGiven> = []
+    while i < text.len() {
+        let start: u64 = i
+        while i < text.len() && text.byte(i) != 58u8 { i += 1u64 }
+        if i >= text.len() || i == start { return .None }
+        let name: str = std.text.from_utf8_lossy(text[start..i])
+        i += 1u64
+        let .Some(combined) = bi_direct_num(text, mut i) else { return .None }
+        if bi_direct_at(text, mut i, 32u8) == false { return .None }
+        let .Some(at) = bi_direct_num(text, mut i) else { return .None }
+        if bi_direct_at(text, mut i, 59u8) == false { return .None }
+        if combined > 19u64 || at > 0xffff_ffffu64 { return .None }
+        names.push(DirectGiven { name, kind: (combined / 2u64).to_u8(), tag: (combined % 2u64).to_u8(), at: at.to_u32() })
+    }
+    let by_name: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..names.len() { by_name.insert(names[i].name.clone(), i) }
+    .Some(DirectSite { strict: strict != 0u64, top: top != 0u64, names, by_name })
+}
+
+/// Whether `b` may start an identifier of the evaluated text. Over-approximating is safe: an
+/// unused given only costs an upvalue, while a missing one would cut off its binding.
+priv fn bi_direct_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 36u8 || b == 95u8 || b == 35u8 || b >= 128u8
+}
+
+priv fn bi_direct_ident_part(b: u8) -> bool {
+    bi_direct_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+/// The parsed callsite, reading and caching its constant.
+priv fn bi_direct_ensure_site(mut vm: Vm, desc: u32) -> bool {
+    if vm.eval_sites.lookup(desc) is .Some(_) { return true }
+    if desc.to_u64() >= vm.program.consts.len() { return false }
+    let c: Slot = vm.program.consts[desc.to_u64()]
+    if !val_is_str(c) { return false }
+    let .Some(site) = bi_direct_parse(str_get_utf8(vm.strs, val_as_id(c))) else { return false }
+    vm.eval_sites.insert(desc, site)
+    true
+}
+
+/// Resolves one shared cell of the callsite frame `fi`.
+priv fn bi_direct_cell(mut vm: Vm, fi: u64, loc: DirectLoc) -> u32 {
+    if loc.tag == 0u8 {
+        let slot: u64 = vm.frames[fi].base.to_u64() + loc.at.to_u64()
+        if slot < vm.stack.len() {
+            let cid: u32 = vm_cell_id(vm.stack[slot])
+            if cid.to_u64() < vm.cells.len() { return cid }
+        }
+    } else {
+        let cid: u32 = vm_frame_upval(vm, fi, loc.at)
+        if cid.to_u64() < vm.cells.len() { return cid }
+    }
+    // Unreachable for compiled callsites, whose cells the compiler forced. A fresh cell keeps
+    // the evaluated code running instead of naming another binding's cell.
+    vm_new_cell(mut vm, SLOT_UNDEF)
+}
+
+/// Compiles `source` for the callsite `desc`, merges it and caches the entry prototype with its
+/// cell layout. Only the names the text may reach become cells of the unit.
+priv fn bi_direct_make(mut vm: Vm, source: str, desc: u32, hash: u64) -> Option<u64> needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
+    let strict: bool = false
+    let top: bool = false
+    let givens: Vec<DirectGiven> = []
+    if vm.eval_sites.get_view(desc) is .Some(site) {
+        strict = site.strict
+        top = site.top
+        // An escape may name a binding without writing it out, so those texts see every name.
+        if source.contains("\\") {
+            for i in 0..site.names.len() { givens.push(site.names[i].clone()) }
+        } else {
+            let seen: Map<str, bool> = Map.new<str, bool>()
+            let i: u64 = 0u64
+            let n: u64 = source.len()
+            while i < n {
+                if bi_direct_ident_start(source.byte(i)) {
+                    let j: u64 = i + 1u64
+                    while j < n && bi_direct_ident_part(source.byte(j)) { j += 1u64 }
+                    let word: str = source[i..j]
+                    if seen.lookup(word) is .None {
+                        seen.insert(word.clone(), true)
+                        if site.by_name.lookup(word) is .Some(at) && at < site.names.len() {
+                            givens.push(site.names[at].clone())
+                        }
+                    }
+                    i = j
+                } else {
+                    i += 1u64
+                }
+            }
+        }
+    }
+    let unit: Unit = match unit_compile_direct(source, "<anonymous>", givens, strict, top, vm.limits.max_source_bytes, mut vm.strs) {
+        .Ok(unit) => unit,
+        .Err(why) => {
+            let shown: str = diag_format_parse_error(why, source, "<anonymous>").message.replace(". Code must be plain JavaScript written as a program body.", "")
+            vm_throw_syntax(mut vm, if shown.starts_with("SyntaxError: ") { shown[13..shown.len()].clone() } else { shown })
+            return .None
+        }
+    }
+    let locs: Vec<DirectLoc> = []
+    if vm.eval_sites.get_view(desc) is .Some(site) {
+        for i in 1..unit.names.len() {
+            let at: u64 = match site.by_name.lookup(unit.names[i].name) {
+                .Some(at) => at,
+                .None => {
+                    vm_throw_syntax(mut vm, "Invalid direct eval scope")
+                    return .None
+                }
+            }
+            if at >= site.names.len() {
+                vm_throw_syntax(mut vm, "Invalid direct eval scope")
+                return .None
+            }
+            locs.push(DirectLoc { tag: site.names[at].tag, at: site.names[at].at })
+        }
+    } else if unit.names.len() > 1u64 {
+        vm_throw_syntax(mut vm, "Invalid direct eval scope")
+        return .None
+    }
+    let Unit { program, .. } = move unit
+    let proto: u32 = vm_merge_module_program(mut vm, move program, "<anonymous>", source) + 1u32
+    let key: u64 = (desc.to_u64() << 32u64) ^ (hash & 0xffff_ffffu64)
+    vm.eval_units.insert(key, DirectUnit { proto, source: source.clone(), locs })
+    .Some(key)
+}
+
+/// Makes the closure of `entry`, sharing the callsite frame `fi`'s cells for its upvalues.
+priv fn bi_direct_place(mut vm: Vm, fi: u64, entry: u32, locs: Vec<DirectLoc>) -> u32 {
+    let id: u32 = heap_alloc_closure(mut vm.heap, vm.protos.function_proto.to_i32(), entry)
+    let at: u64 = heap_closure_own(mut vm.heap, id)
+    vm.heap.closures[at].upvals.push(vm_new_cell(mut vm, SLOT_UNDEF))
+    for loc in locs { vm.heap.closures[at].upvals.push(bi_direct_cell(mut vm, fi, loc)) }
+    if vm.program.protos[entry.to_u64()].home && fi < vm.frames.len() {
+        let cidx: u32 = vm.frames[fi].closure_idx
+        if cidx != FRAME_NO_CLOSURE && cidx.to_u64() < heap_closures_len(vm.heap) {
+            let h: Slot = heap_closure(vm.heap, cidx.to_u64()).home
+            if !val_is_uninit(h) { vm.heap.closures[at].home = h }
+        }
+    }
+    id
+}
+
+/// Runs the direct-`eval` closure to its return, with the caller's `this`, `new.target`,
+/// `arguments` and error positions. `.None` on an exception.
+priv fn bi_direct_invoke(mut vm: Vm, fi: u64, callee: Slot, entry: u32) -> Option<Slot> needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
+    if vm.native_depth >= vm.limits.max_native_depth {
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return .None
+    }
+    if vm.frames.len() > VM_MAX_CALL_DEPTH {
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return .None
+    }
+    let at: u64 = entry.to_u64()
+    let nlocals: u64 = vm.program.protos[at].nlocals.to_u64()
+    let mark: u64 = vm.stack.len()
+    let frame_index: u64 = vm.frames.len()
+    let i: u64 = 0u64
+    while i < nlocals {
+        vm.stack.push(SLOT_UNDEF)
+        i += 1u64
+    }
+    let payload: u64 = vm.heap.objs[val_as_id(callee).to_u64()].payload.to_u64()
+    let caller: u64 = fi
+    vm.frames.push(Frame {
+        proto_id: entry
+        pc: 0u32
+        base: mark.to_u32()
+        closure_idx: payload.to_u32()
+        hbase: vm.handlers.len().to_u32()
+        // A direct `eval` shares its caller's `this`: the receiver of the `eval(...)` call itself is nothing.
+        this_val: vm.frames[caller].this_val
+        callee_val: callee
+        argc: 0u32
+        args_obj: if vm.program.protos[at].has_arguments { -1i32 } else { vm.frames[caller].args_obj }
+        kind: FRAME_NORMAL
+        aux_id: 0u32
+        is_ctor: false
+        ctor_obj: vm.frames[caller].ctor_obj
+        is_base: false
+        stack_drop: 0u32
+        this_cell: vm.frames[caller].this_cell
+    })
+    vm.native_depth += 1u32
+    vm_resume_loop(mut vm)
+    vm.native_depth -= 1u32
+    if vm.has_exception || vm.has_fatal {
+        vm_abandon(mut vm, frame_index, mark)
+        return .None
+    }
+    if vm.stack.len() <= mark {
+        return .Some(SLOT_UNDEF)
+    }
+    let v: Slot = vm.stack[mark]
+    vm.stack.truncate(mark)
+    .Some(v)
+}
+
+/// Whether `b` may start a lone name read through the fast path (no `#`: that alone is no expression).
+priv fn bi_direct_fast_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 36u8 || b == 95u8 || b >= 128u8
+}
+
+priv fn bi_direct_fast_part(b: u8) -> bool {
+    bi_direct_fast_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn bi_direct_fast_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// A lone name reads its binding with no compile: what the slow path would push for `eval(name)`,
+/// with the same dead-zone error. `.None` both when the text is no lone name (take the slow path)
+/// and when it threw.
+priv fn bi_direct_fast(mut vm: Vm, fi: u64, source: str, desc: u32) -> Option<Slot> {
+    let n: u64 = source.len()
+    let i: u64 = 0u64
+    while i < n && bi_direct_fast_ws(source.byte(i)) { i += 1u64 }
+    if i >= n || !bi_direct_fast_start(source.byte(i)) { return .None }
+    let j: u64 = i + 1u64
+    while j < n && bi_direct_fast_part(source.byte(j)) { j += 1u64 }
+    let k: u64 = j
+    while k < n && bi_direct_fast_ws(source.byte(k)) { k += 1u64 }
+    if k != n { return .None }
+    let word: str = source[i..j].clone()
+    if vm.eval_sites.get_view(desc) is .Some(site) {
+        if site.by_name.lookup(word) is .Some(at) && at < site.names.len() {
+            let tag: u8 = site.names[at].tag
+            let idx: u32 = site.names[at].at
+            let kind: u8 = site.names[at].kind
+            let cid: u32 = 0xffff_ffffu32
+            if tag == 0u8 {
+                let slot: u64 = vm.frames[fi].base.to_u64() + idx.to_u64()
+                if slot < vm.stack.len() {
+                    let c: u32 = vm_cell_id(vm.stack[slot])
+                    if c.to_u64() < vm.cells.len() { cid = c }
+                }
+            } else if tag == 1u8 {
+                let cidx: u32 = vm.frames[fi].closure_idx
+                if cidx != FRAME_NO_CLOSURE && cidx.to_u64() < heap_closures_len(vm.heap) && idx.to_u64() < heap_closure(vm.heap, cidx.to_u64()).upvals.len() {
+                    let c: u32 = heap_closure(vm.heap, cidx.to_u64()).upvals[idx.to_u64()]
+                    if c.to_u64() < vm.cells.len() { cid = c }
+                }
+            }
+            if cid != 0xffff_ffffu32 {
+                let v: Slot = vm.cells[cid.to_u64()]
+                if val_is_uninit(v) && (kind == COMP_LK_LET || kind == COMP_LK_CONST || kind == COMP_LK_CLASS) {
+                    vm_throw_tdz(mut vm, str_intern(mut vm.strs, word))
+                    return .None
+                }
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+/// Runs `eval(...)` on the global `eval` with the names around the callsite at `fi`: what a call
+/// written `eval(...)` does. The evaluated code shares the caller's cells, so reading and writing
+/// a name reads and writes the caller's binding. `.None` on an exception.
+priv fn bi_direct_run(mut vm: Vm, fi: u64, args: Vec<Slot>, desc: u32) -> Option<Slot> needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
+    if args.len() == 0u64 { return .Some(SLOT_UNDEF) }
+    if !val_is_str(args[0]) { return .Some(args[0]) }
+    let source: str = str_get_utf8(vm.strs, val_as_id(args[0]))
+    let fast: Option<Slot> = bi_direct_fast(mut vm, fi, source, desc)
+    if vm.has_exception { return fast }
+    if fast is .Some(_) { return fast }
+    let hash: u64 = bi_direct_hash(source)
+    let key: u64 = (desc.to_u64() << 32u64) ^ (hash & 0xffff_ffffu64)
+    let cached: Option<DirectUnit> = vm.eval_units.lookup(key)
+    if cached is .Some(hit) && hit.source == source {
+        let id: u32 = bi_direct_place(mut vm, fi, hit.proto, hit.locs)
+        if source.contains("import") && ldr_import_for_caller(mut vm) is .Some(load) {
+            bi_unit_imports_by(mut vm, id, load)
+        }
+        return bi_direct_invoke(mut vm, fi, val_obj(id), hit.proto)
+    }
+    if bi_direct_ensure_site(mut vm, desc) == false {
+        return .Some(bi_unit_run(mut vm, source, UNIT_EVAL))
+    }
+    let .Some(found) = bi_direct_make(mut vm, source, desc, hash) else { return .None }
+    let fresh: Option<DirectUnit> = vm.eval_units.lookup(found)
+    if fresh is .Some(hit) {
+        let id: u32 = bi_direct_place(mut vm, fi, hit.proto, hit.locs)
+        if source.contains("import") && ldr_import_for_caller(mut vm) is .Some(load) {
+            bi_unit_imports_by(mut vm, id, load)
+        }
+        return bi_direct_invoke(mut vm, fi, val_obj(id), hit.proto)
+    }
+    .None
 }
 
 priv fn bi_unit_run(mut vm: Vm, source: str, kind: u8) -> Slot needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {

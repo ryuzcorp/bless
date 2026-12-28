@@ -15,6 +15,8 @@ priv const UNIT_MODULE: u8 = 2u8
 priv const UNIT_SCRIPT: u8 = 3u8
 /// A script given to `eval`: it keeps its names to itself in strict mode.
 priv const UNIT_EVAL: u8 = 4u8
+/// A direct `eval(...)`: its outer scope is the names around the call, in cells the caller shares.
+priv const UNIT_DIRECT: u8 = 5u8
 
 /// Whether the names that a unit declares are properties of the global object, and not its own.
 priv fn unit_is_global(c: Comp) -> bool { c.unit.kind == UNIT_SCRIPT || (c.unit.kind == UNIT_EVAL && !c.fns[1].strict) }
@@ -38,14 +40,26 @@ priv struct UnitName {
     declared: bool
 }
 
+/// One name a direct `eval` sees around its call: the binding kind, and where the running frame
+/// keeps it (`0` a frame slot of the callsite, `1` an upvalue of the callsite's closure).
+priv struct DirectGiven {
+    name: str
+    kind: u8
+    tag: u8
+    at: u32
+}
+
 priv struct UnitState {
     kind: u8
     names: Vec<UnitName>
     /// The `with` statements that the compiler is in, see `compiler/with.blood`.
     withs: Vec<RefHit>
+    /// A direct `eval` inherits its caller's strictness, and knows whether the call sits in the program frame.
+    direct_strict: bool
+    direct_top: bool
 }
 
-priv fn unit_none() -> UnitState { UnitState { kind: UNIT_NONE, names: [], withs: [] } }
+priv fn unit_none() -> UnitState { UnitState { kind: UNIT_NONE, names: [], withs: [], direct_strict: false, direct_top: false } }
 
 priv struct UnitImport { request: u64, name: str, cell: u64 }
 priv struct UnitExport { name: str, cell: u64 }
@@ -86,6 +100,22 @@ priv fn unit_is_lexical(n: UnitName) -> bool { n.kind == COMP_LK_CONST || n.kind
 /// Whether the declaration of `id` that the compiler is at is one of the unit's own, which has its cell already.
 priv fn unit_owns(mut c: Comp, id: u32, lexical: bool, pos: u32) -> bool {
     if c.unit.kind == UNIT_NONE || c.cur_fn != 1u32 { return false }
+    // A direct `eval` shares the names around its call: a `var` or `function` for one of them
+    // assigns the caller's binding (never a lexical one), while its own lexical names shadow.
+    if c.unit.kind == UNIT_DIRECT {
+        if lexical { return false }
+        for i in 0..c.unit.names.len() {
+            if c.unit.names[i].id != id || c.unit.names[i].is_import { continue }
+            let gk: u8 = c.unit.names[i].kind
+            if gk == COMP_LK_LET || gk == COMP_LK_CONST || gk == COMP_LK_CLASS {
+                comp_set_err(mut c, "Identifier '${c.unit.names[i].name}' has already been declared", pos)
+                return true
+            }
+            c.unit.names[i].declared = true
+            return true
+        }
+        return false
+    }
     // A lexical name of an inner block is another one.
     if lexical && c.fns[1].scopes.len() != 2u64 { return false }
     // It has none of its own: they are properties of the global object.
@@ -183,9 +213,11 @@ priv fn unit_bind_default(mut c: Comp, a: AstArena, mut strs: StrTable, value: u
 }
 
 priv fn unit_body(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len: u32) {
-    if c.unit.kind == UNIT_MODULE || comp_body_has_use_strict(c, a, start, len) { c.fns[c.cur_fn].strict = true }
+    // A direct `eval` runs in its caller's strictness.
+    if c.unit.kind == UNIT_MODULE || comp_body_has_use_strict(c, a, start, len) || (c.unit.kind == UNIT_DIRECT && c.unit.direct_strict) { c.fns[c.cur_fn].strict = true }
     if c.unit.kind == UNIT_FUNCTION { comp_arguments_local(mut c, mut strs) }
-    let has_value = c.unit.kind == UNIT_SCRIPT || c.unit.kind == UNIT_EVAL
+    if c.unit.kind == UNIT_DIRECT { comp_arguments_local(mut c, mut strs) }
+    let has_value = c.unit.kind == UNIT_SCRIPT || c.unit.kind == UNIT_EVAL || c.unit.kind == UNIT_DIRECT
     comp_hoist_vars_list(mut c, a, mut strs, start, len)
     comp_block_enter(mut c, a, mut strs, start, len)
     if c.unit.kind == UNIT_MODULE {
@@ -317,17 +349,55 @@ priv fn unit_compile(src: str, file: str, kind: u8, given: Vec<str>, max_source_
             .Err((why, pos)) => return .Err(diag_parse(why, src, pos)),
         }
     }
+    unit_compile_tail(move arena, body_start, body_len, src, file, kind, move names, move links, false, false, mut strs)
+}
+
+/// Compiles the body of a direct `eval`: `givens` are the names around the call the text may
+/// reach, with their binding kinds, which become cells of the unit in order.
+priv fn unit_compile_direct(src: str, file: str, givens: Vec<DirectGiven>, caller_strict: bool, caller_top: bool, max_source_bytes: u64, mut strs: StrTable) -> Result<Unit, Diagnostic> {
+    let parsed: ParseResult = ps_parse_unit(src, max_source_bytes, false)
+    if !parsed.ok { return .Err(parsed.error) }
+    let ParseResult { arena, body_start, body_len, .. } = move parsed
+    if arena.guard != AST_NONE { return .Err(diag_parse("'using' is not allowed at the top level of a script", src, arena.stmts[arena.guard].pos)) }
+    // A strict `eval` takes its own `arguments`, like a function does.
+    let strict: bool = caller_strict || unit_direct_prologue_strict(arena, body_start, body_len)
+    let names: Vec<UnitName> = [unit_name(UNIT_IMPORT, COMP_LK_CONST, true)]
+    for e in givens {
+        if e.name == "arguments" && strict { continue }
+        names.push(unit_name(e.name, e.kind, false))
+    }
+    let links = UnitLinks { requests: [], imports: [], exports: [], passed: [], stars: [] }
+    unit_compile_tail(move arena, body_start, body_len, src, file, UNIT_DIRECT, move names, move links, caller_strict, caller_top, mut strs)
+}
+
+/// Whether the text starts with a `"use strict"` directive.
+priv fn unit_direct_prologue_strict(a: AstArena, start: u32, len: u32) -> bool {
+    let i: u32 = 0u32
+    while i < len {
+        let sid: u32 = a.id_pool[start + i]
+        if a.stmts[sid].kind != STMT_EXPR { return false }
+        let eid: u32 = a.stmts[sid].a
+        if eid == AST_NONE || a.exprs[eid].kind != EXPR_STR { return false }
+        if a.exprs[eid].str_val == "use strict" { return true }
+        i = i + 1u32
+    }
+    false
+}
+
+priv fn unit_compile_tail(move arena: AstArena, body_start: u32, body_len: u32, src: str, file: str, kind: u8, move names: Vec<UnitName>, move links: UnitLinks, direct_strict: bool, direct_top: bool, mut strs: StrTable) -> Result<Unit, Diagnostic> {
     for i in 0..names.len() { names[i].id = str_intern(mut strs, names[i].name) }
 
     let c: Comp = comp_empty(src, file, false, MAX_LOCALS, [])
-    c.unit = UnitState { kind, names, withs: [] }
+    c.unit = UnitState { kind, names, withs: [], direct_strict, direct_top }
     comp_scan_program(mut c, arena, mut strs, body_start, body_len)
     let name_id: u32 = str_intern(mut strs, file)
     let _ = comp_fn_begin(mut c, UNIT_OUTER_KEY, name_id, false, false, false, CLASS_NONE, false, 0u32, 0u32)
     for i in 0..c.unit.names.len() {
         let n = c.unit.names[i].kind
-        let is_const = n == COMP_LK_CONST
-        let _ = comp_declare_slot(mut c, c.unit.names[i].id, n, is_const || n == COMP_LK_LET || n == COMP_LK_CLASS, is_const, true, i.to_u32())
+        // A named function expression's own name binds like the compiler binds it: read-only, and no dead zone.
+        let is_const = n == COMP_LK_CONST || (kind == UNIT_DIRECT && n == COMP_LK_SELF)
+        let lexical = n == COMP_LK_CONST || n == COMP_LK_LET || n == COMP_LK_CLASS
+        let _ = comp_declare_slot(mut c, c.unit.names[i].id, n, lexical, is_const, true, i.to_u32())
     }
     let _ = comp_fn_begin(mut c, 0u64, ATOM_EMPTY, false, kind == UNIT_MODULE, false, CLASS_NONE, false, 0u32, src.len().to_u32())
     // So that the cell of a name has the same number in the closure.

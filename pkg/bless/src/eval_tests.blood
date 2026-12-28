@@ -1,0 +1,163 @@
+/// Direct `eval`: the call shares the caller's bindings through cells, falls back to the
+/// global object for names the caller never declared, and runs anything else as an indirect
+/// `eval`. Every case compiles and runs source through the runtime, so each asserts what the
+/// bytecode VM actually did.
+namespace bless
+
+/// The value a run produced, or `!err:<kind>:<name>:<message>` when it failed. A JSON string
+/// result is unquoted, so a string expectation compares against the text itself.
+priv fn tev_value(src: str) -> str needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
+    let rt: Runtime = rt_new()
+    rt_allow_units(mut rt)
+    let out: OutcomeData = rt_eval(mut rt, src)
+    if !out.ok {
+        let name: str = diag_kind_name(out.error)
+        return "!err:${out.error.kind.to_u64()}:${name}:${out.error.message}"
+    }
+    tvm_unquote(out.value_json)
+}
+
+test "eval: reads and writes the caller's let, var and function bindings" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let got: str = tev_value("""
+let lv = 1;
+var vv = 2;
+function fn() { return 3; }
+const seen = [eval("lv"), eval("vv"), eval("fn()")];
+eval("lv = 10; vv = 20;");
+seen.push(lv, vv);
+seen.join(",")
+""")
+        assert got == "1,2,3,10,20"
+    }
+}
+
+test "eval: a sloppy var or function new in the text lands on the global object" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let got: str = tev_value("""
+eval("var freshVar = 41; function freshFn() { return 1; }");
+[typeof freshVar, freshVar + freshFn(), typeof globalThis.freshVar].join(",")
+""")
+        assert got == "number,42,number"
+    }
+}
+
+test "eval: reading a let in its dead zone throws" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let got: str = tev_value("""
+function f() {
+  const probe = eval("tdz");
+  let tdz = 1;
+  return probe;
+}
+try { f(); } catch (e) { return e.constructor.name; }
+return "no-throw";
+""")
+        assert got == "ReferenceError"
+    }
+}
+
+test "eval: assigning to a const throws" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let got: str = tev_value("""
+const cc = 1;
+try { eval("cc = 2"); } catch (e) { return e.constructor.name + ":" + cc; }
+return "no-throw";
+""")
+        assert got == "TypeError:1"
+    }
+}
+
+test "eval: unknown names fall back to the global object" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let got: str = tev_value("""
+eval("fallbackSomeName = 99;");
+const out = [globalThis.fallbackSomeName];
+try { eval("noSuchNameAnywhere"); } catch (e) { out.push(e.constructor.name); }
+out.join(",")
+""")
+        assert got == "99,ReferenceError"
+    }
+}
+
+test "eval: strict text keeps its own var environment" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let got: str = tev_value("""
+"use strict";
+eval("var scoped = 5;");
+[typeof scoped, eval("'use strict'; var inner = 1; inner")].join(",")
+""")
+        assert got == "undefined,1"
+    }
+}
+
+test "eval: return and new.target at the top are early errors" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let got: str = tev_value("""
+const out = [];
+try { eval("return 1;"); } catch (e) { out.push(e.constructor.name); }
+try { eval("new.target"); } catch (e) { out.push(e.constructor.name); }
+out.join(",")
+""")
+        assert got == "SyntaxError,SyntaxError"
+    }
+}
+
+test "eval: indirect forms run in the global scope" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let got: str = tev_value("""
+let local = 5;
+const alias = eval;
+const out = [];
+try { alias("local"); } catch (e) { out.push("alias:" + e.constructor.name); }
+try { (0, eval)("local"); } catch (e) { out.push("comma:" + e.constructor.name); }
+try { eval(...["local"]); } catch (e) { out.push("spread:" + e.constructor.name); }
+out.join(",")
+""")
+        assert got == "alias:ReferenceError,comma:ReferenceError,spread:ReferenceError"
+    }
+}
+
+test "eval: nested eval sees through every level" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let got: str = tev_value("""
+function outer() {
+  const depth = 3;
+  return eval("eval(\\"eval('depth * 2')\\")");
+}
+outer()
+""")
+        assert got == "6"
+    }
+}
+
+test "eval: closures made after return still share the caller's cells" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let got: str = tev_value("""
+function adder(n) {
+  eval("n = n + 1;");
+  return function () { return eval("n * 10"); };
+}
+const f = adder(4);
+f()
+""")
+        assert got == "50"
+    }
+}
+
+test "eval: eval-defined functions close over the caller and survive it" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let got: str = tev_value("""
+function maker() {
+  const base = 100;
+  eval("function get() { return base + 1; }");
+  return globalThis.get;
+}
+const g = maker();
+const out = g();
+delete globalThis.get;
+out
+""")
+        assert got == "101"
+    }
+}
