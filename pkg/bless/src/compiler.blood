@@ -52,6 +52,8 @@ namespace bless
 //   OP_GET_METHOD a=StrId        [obj] -> [this, fn]
 //   OP_GET_ELEM b=keep           [obj, key] -> [value] (b=1: [obj, value])
 //   OP_SET_PROP a=StrId          [obj, value] -> [value]
+//   OP_INC_PROP / OP_DEC_PROP a=StrId   [obj] -> [] (a discarded o.k++ / o.k--)
+//   OP_ADD_PROP a=StrId          [obj, rhs] -> [] (a discarded o.k += rhs)
 //   OP_SET_ELEM                  [obj, key, value] -> [value]
 //   OP_DEL_PROP a=StrId          [obj] -> [bool]
 //   OP_DEL_ELEM                  [obj, key] -> [bool]
@@ -3340,6 +3342,20 @@ priv fn comp_update(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
 priv fn comp_update_drop(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, pos: u32) -> bool {
     let target: u32 = a.exprs[eid].a
     if target == AST_NONE { return false }
+    // `o.z++` (and `this.z++`) whose value is discarded: the read and the write name the
+    // same property, so one `OP_INC_PROP` / `OP_DEC_PROP` reads, updates and writes through
+    // one cache slot instead of a read plus a write. Postfix and prefix agree here because
+    // the value is gone either way. Optional and computed members keep the long form.
+    if a.exprs[target].kind == EXPR_MEMBER && a.exprs[target].flag_a == false {
+        let obj: u32 = a.exprs[target].a
+        if obj != AST_NONE && a.exprs[obj].kind != EXPR_SUPER {
+            let inc: bool = a.exprs[eid].op == TOK_PLUSPLUS
+            comp_expr(mut c, a, mut strs, obj)
+            comp_emit(mut c, if inc { OP_INC_PROP } else { OP_DEC_PROP }, str_intern(mut strs, a.exprs[target].str_val), 0u32, pos)
+            return true
+        }
+        return false
+    }
     if a.exprs[target].kind != EXPR_IDENT { return false }
     let nm: u32 = str_intern(mut strs, a.exprs[target].str_val)
     let hit: RefHit = comp_find(c, nm)
@@ -3645,6 +3661,9 @@ priv fn comp_expr_drop(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -
         if pk == PAT_EXPR && a.exprs[eid].op == TOK_EQ {
             return comp_assign_elem_drop(mut c, a, mut strs, a.pats[pat].a, a.exprs[eid].b, pos)
         }
+        if pk == PAT_EXPR && a.exprs[eid].op == TOK_PLUSEQ {
+            return comp_assign_prop_add_drop(mut c, a, mut strs, a.pats[pat].a, a.exprs[eid].b, pos)
+        }
         return false
     }
     false
@@ -3696,6 +3715,21 @@ priv fn comp_assign_elem_drop(mut c: Comp, a: AstArena, mut strs: StrTable, mid:
     comp_expr(mut c, a, mut strs, a.exprs[mid].b)
     comp_expr(mut c, a, mut strs, val)
     comp_emit(mut c, OP_SET_ELEM_DROP, 0u32, 0u32, pos)
+    true
+}
+
+/// `o.z += value` in statement position on a plain named property: the object and the value
+/// stay on the stack in evaluation order, and one `OP_ADD_PROP` reads, adds and writes
+/// through one cache slot. No reordering, so any value shape works. Computed, optional
+/// and super members keep the long form.
+priv fn comp_assign_prop_add_drop(mut c: Comp, a: AstArena, mut strs: StrTable, mid: u32, val: u32, pos: u32) -> bool {
+    if mid == AST_NONE || val == AST_NONE { return false }
+    if a.exprs[mid].kind != EXPR_MEMBER || a.exprs[mid].flag_a { return false }
+    let obj: u32 = a.exprs[mid].a
+    if obj == AST_NONE || a.exprs[obj].kind == EXPR_SUPER { return false }
+    comp_expr(mut c, a, mut strs, obj)
+    comp_expr(mut c, a, mut strs, val)
+    comp_emit(mut c, OP_ADD_PROP, str_intern(mut strs, a.exprs[mid].str_val), 0u32, pos)
     true
 }
 
