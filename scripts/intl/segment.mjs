@@ -1,5 +1,5 @@
 // Writes pkg/intl/segment_tables.blood by the Unicode properties of the pinned workerd:
-//   node scripts/intl/segment.mjs [PORT]
+//   bin/bless scripts/intl/segment.mjs [PORT]
 import { writeFileSync } from "node:fs";
 import { startWorkerd } from "./workerd.mjs";
 

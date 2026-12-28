@@ -1,5 +1,5 @@
 // Reads the data of `Intl` out of the pinned workerd and writes js/intl/data.txt:
-//   node scripts/intl/build.mjs [FIRST_PORT]
+//   bin/bless scripts/intl/build.mjs [FIRST_PORT]
 // Every line is a name, a tab and the deflated base64 of a table. The first line of a table names the one it changes,
 // and the others have a key, a tab and JSON, in the order of the keys. No JSON means that this table lacks what the other has.
 import { deflateRawSync } from "node:zlib";

@@ -1,5 +1,5 @@
 // Random programs made of the shapes that the compiler fuses into single instructions, with values around them: what
-// they give has to be what Node gives. `node tests/shapes/run.mjs [BLESS] [SEED]`.
+// they give has to be what Node gives. `bin/bless tests/shapes/run.mjs [BLESS] [SEED]`; `node` in the path is Node.
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 
 const [bless = "bin/bless", start = "0"] = process.argv.slice(2);
 const COUNT = 6000;
+// Nub puts Bless in the place of `node`, and then this compares nothing.
+if (spawnSync("node", ["-p", "process.versions.bless"], { encoding: "utf8" }).stdout.trim() !== "undefined") throw new Error("`node` is not Node");
 
 // A generator of its own (mulberry32), so that a seed stays the same program.
 let state = 0;
@@ -81,7 +83,7 @@ const dir = mkdtempSync(join(tmpdir(), "shapes-"));
 try {
     const file = join(dir, "programs.js");
     writeFileSync(file, show + programs.join("\n"));
-    const [wanted, got] = [process.execPath, bless].map((it) => {
+    const [wanted, got] = ["node", bless].map((it) => {
         const run = spawnSync(it, [file], { encoding: "utf8", maxBuffer: 1 << 30 });
         if (run.status !== 0) throw new Error(`${it} ended with ${run.status}: ${run.stderr.slice(0, 500)}`);
         return run.stdout.split("\n");

@@ -10,7 +10,7 @@ Needs Blood 0.0.22, clang, git, Node 24 and [Nub](https://nubjs.com).
 ./scripts/test.sh           # their own tests
 nub ci && nub run check     # types of js/
 ./tests/command/run.sh      # programs, against what Node prints for them
-node tests/shapes/run.mjs   # random programs of what the compiler fuses, against Node
+bin/bless tests/shapes/run.mjs  # random programs of what the compiler fuses, against Node
 ./tests/node/run.sh         # Node's own tests; --update rewrites the list of what passes
 ./tests/nub/run.sh          # Nub, with Bless in the place of Node
 ./tests/typescript/run.sh   # programs and TypeScript's own tests, against its compiler; --update rewrites the list of what differs
