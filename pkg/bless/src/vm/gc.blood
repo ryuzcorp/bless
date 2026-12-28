@@ -199,11 +199,11 @@ priv fn gc_new() -> GcState {
 priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: Vec<Slot>, coroutines: Vec<Coroutine>, cell_roots: Vec<u32>, roots: Vec<Slot>) -> u64 {
     gc.restless = if gc.at_rest { 0u64 } else { gc.restless + 1u64 }
     str_clear_sole(mut strs)
-    gc_reset_marks(mut gc, heap, strs, cells)
+    let grey: Vec<u32> = []
+    gc_reset_marks(mut gc, heap, strs, cells, mut grey)
     let big_count: u64 = if gc.at_rest { heap.bigints.len() } else { 0u64 }
     let big_marks: Vec<u8> = gc_zeroes(big_count)
-    let grey: Vec<u32> = []
-    gc_mark_builtins(mut gc, heap, mut grey, strs)
+    gc_mark_base_atoms(mut gc, strs)
     if gc.quick { gc_mark_program(mut gc, heap, mut grey, cells, big_count, mut big_marks) }
     for r in roots {
         gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, r)
@@ -346,11 +346,11 @@ priv fn gc_sweep_combinators(mut heap: Heap, queued: Vec<u32>) {
 /// and the base atoms count zero: they are the runtime's fixed cost, identical for every program.
 /// `log_bytes` is added unchanged, because the console log is heap the program caused.
 priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, cell_roots: Vec<u32>, roots: Vec<Slot>, log_bytes: u64) -> u64 {
-    let marks: GcState = gc_marks_for(heap, strs, cells)
+    let grey: Vec<u32> = []
+    let marks: GcState = gc_marks_for(heap, strs, cells, mut grey)
     let big_count: u64 = heap.bigints.len()
     let big_marks: Vec<u8> = gc_zeroes(big_count)
-    let grey: Vec<u32> = []
-    gc_mark_builtins(mut marks, heap, mut grey, strs)
+    gc_mark_base_atoms(mut marks, strs)
     for r in roots {
         gc_mark_slot(mut marks, mut grey, mut big_marks, big_count, r)
     }
@@ -470,8 +470,8 @@ priv fn gc_meter_record(mut m: HeapMeter, measured: u64, heap_len: u64, str_len:
 /// Resize the mark sets to the live arenas and start every slot unmarked. A dead object or string
 /// starts `GC_FREE` so a stale `Slot` cannot resurrect reclaimed memory; a cell has no liveness of
 /// its own and always starts `GC_WHITE`.
-priv fn gc_reset_marks(mut gc: GcState, heap: Heap, strs: StrTable, cells: Vec<Slot>) {
-    gc_find_objs(mut gc, heap)
+priv fn gc_reset_marks(mut gc: GcState, heap: Heap, strs: StrTable, cells: Vec<Slot>, mut grey: Vec<u32>) {
+    gc_find_objs(mut gc, heap, mut grey)
     gc_fit(mut gc.str_marked, str_own_len(strs), GC_WHITE)
     gc.str_base_len = strs.base_len
     gc.weak.clear()
@@ -487,19 +487,32 @@ priv fn gc_reset_marks(mut gc: GcState, heap: Heap, strs: StrTable, cells: Vec<S
 }
 
 /// Finds the objects to look at. One that is dead starts `GC_FREE`, one that a quick collection takes for granted `GC_BLACK`.
-priv fn gc_find_objs(mut gc: GcState, heap: Heap) {
+/// Permanent roots (below the watermark, or flagged `OBJ_BUILTIN`) go straight onto the worklist here,
+/// so no second walk hunts for them: every other live id starts `GC_WHITE` on `walk`.
+/// See `gc_mark_base_atoms` for why the flag is read instead of skipped.
+priv fn gc_find_objs(mut gc: GcState, heap: Heap, mut grey: Vec<u32>) {
     gc_fit(mut gc.colors, heap.objs.len(), GC_WHITE)
     gc.walk = Vec.with_capacity<u32>(if gc.quick { heap.objs.len() } else { heap.objs.len() })
     let shared: u64 = heap.moved.len()
     for id in 0..shared {
         if !heap.objs[id].alive { gc.colors[id] = GC_FREE; continue }
         if gc.quick && heap_is_shared(heap, id) { gc.colors[id] = GC_BLACK; continue }
-        gc.colors[id] = GC_WHITE
+        if id < heap.builtin_watermark.to_u64() || (heap.objs[id].flags & OBJ_BUILTIN) != 0u8 {
+            gc.colors[id] = GC_GREY
+            grey.push(id.to_u32())
+        } else {
+            gc.colors[id] = GC_WHITE
+        }
         gc.walk.push(id.to_u32())
     }
     for id in shared..heap.objs.len() {
         if !heap.objs[id].alive { gc.colors[id] = GC_FREE; continue }
-        gc.colors[id] = GC_WHITE
+        if id < heap.builtin_watermark.to_u64() || (heap.objs[id].flags & OBJ_BUILTIN) != 0u8 {
+            gc.colors[id] = GC_GREY
+            grey.push(id.to_u32())
+        } else {
+            gc.colors[id] = GC_WHITE
+        }
         gc.walk.push(id.to_u32())
     }
 }
@@ -511,7 +524,7 @@ priv fn gc_find_objs(mut gc: GcState, heap: Heap) {
 /// result is identical — `GC_WHITE` for a live id, `GC_FREE` for an id the heap already
 /// reclaimed, `GC_WHITE` for a cell — and skipping the second pass matters because
 /// `gc_measure_bytes` runs at the end of every iteration.
-priv fn gc_marks_for(heap: Heap, strs: StrTable, cells: Vec<Slot>) -> GcState {
+priv fn gc_marks_for(heap: Heap, strs: StrTable, cells: Vec<Slot>, mut grey: Vec<u32>) -> GcState {
     let gc: GcState = GcState {
         colors: []
         str_marked: gc_str_marks(strs)
@@ -538,7 +551,7 @@ priv fn gc_marks_for(heap: Heap, strs: StrTable, cells: Vec<Slot>) -> GcState {
         collections: 0u64
         trigger: GC_INITIAL_TRIGGER
     }
-    gc_find_objs(mut gc, heap)
+    gc_find_objs(mut gc, heap, mut grey)
     gc
 }
 
@@ -561,9 +574,9 @@ priv fn gc_fit(mut marks: Vec<u8>, want: u64, fill: u8) {
     if marks.len() > want { marks.truncate(want) }
 }
 
-/// Mark every permanent root: objects below the built-in watermark, objects flagged `OBJ_BUILTIN`,
-/// and the base atoms `0..strs.base_count`. These are marked, not merely skipped, because a built-in
-/// prototype that references a user object must keep it alive.
+/// Mark the base atoms `0..strs.base_count`. A built-in prototype that references a user object
+/// must keep it alive, so the objects themselves are marked, not merely skipped: `gc_find_objs`
+/// queues everything below the watermark or flagged `OBJ_BUILTIN` while it walks the heap.
 ///
 /// The ids past the watermark cannot be skipped even though `vm_seal_builtins` has already flagged
 /// everything that existed when the watermark was frozen: `bi_core_hold` sets `OBJ_BUILTIN` on an
@@ -571,11 +584,7 @@ priv fn gc_fit(mut marks: Vec<u8>, want: u64, fill: u8) {
 /// it), so a pinned object above the watermark is a real root whenever user code runs inside one.
 /// Reading the flag is therefore what keeps such an object alive; only an index compare can be
 /// hoisted out of the loop.
-priv fn gc_mark_builtins(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, strs: StrTable) {
-    for id in gc.walk {
-        if id < heap.builtin_watermark || (heap.objs[id.to_u64()].flags & OBJ_BUILTIN) != 0u8 { grey.push(id) }
-    }
-    for id in grey { gc.colors[id] = GC_GREY }
+priv fn gc_mark_base_atoms(mut gc: GcState, strs: StrTable) {
     let base: u64 = str_base_atoms_len(strs)
     for i in 0..base {
         if i < gc.str_marked.len() { gc.str_marked[i] = GC_BLACK }
@@ -731,9 +740,10 @@ priv fn gc_trace_obj(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_ma
     gc.colors[at] = GC_BLACK
     let proto: i32 = heap.objs[at].proto
     if proto >= 0i32 { gc_mark_obj(mut gc, mut grey, proto.to_u32()) }
-    let nprops: u64 = heap_props(heap, at).len()
+    let props = heap_props(heap, at)
+    let nprops: u64 = props.len()
     for k in 0..nprops {
-        let prop: Prop = heap_props(heap, at)[k]
+        let prop: Prop = props[k]
         // A symbol key names its backing object, which must stay alive exactly like a value the
         // property holds; a well-known id is not an object and marks nothing.
         if prop.is_sym {
@@ -1486,12 +1496,21 @@ priv fn gc_sweep_strs(mut gc: GcState, mut strs: StrTable) {
     } else {
         gc_mark_interned(mut gc, strs)
     }
+    // One backward pass frees the unmarked entries and publishes their ids for reuse, lowest
+    // last the way `str_rebuild_free_ids` ordered them: the next collection only adds to this
+    // list, so the table is walked once per collection instead of twice.
     let freed_grow: bool = false
     let n: u64 = str_own_len(strs)
-    for i in str_own_floor(strs)..n {
+    let floor: u64 = str_own_floor(strs)
+    if n > floor { strs.gc_str_visits += n - floor }
+    let i: u64 = n
+    while i > floor {
+        i -= 1u64
         if !str_own_alive(strs, i) { continue }
         if gc.str_marked[i] != GC_WHITE { continue }
-        if str_gc_sweep_release(mut strs, str_own_id(strs, i)) { freed_grow = true }
+        let id: u32 = str_own_id(strs, i)
+        if str_gc_sweep_release(mut strs, id) { freed_grow = true }
+        strs.free_ids.push(id)
     }
     str_gc_after_sweep(mut strs, freed_grow, gc.sweep_names)
 }

@@ -198,6 +198,13 @@ priv struct StrTable {
     /// Grow buffers allocated since the last reclamation pass, so a long run of one-shot
     /// concatenations does not pay for a scan on every one of them.
     grow_allocs_since_gc: u32,
+    /// Live entries reading each grow buffer. A buffer with no readers waits on `grow_dead`
+    /// for the next reclamation, so retiring buffers walks buffers, not entries.
+    grow_users: Vec<u32>,
+    /// Buffers with no live readers that no reclamation has retired yet.
+    grow_dead: Vec<u32>,
+    /// String entries visited by collection-time table walks, for tests that count work.
+    gc_str_visits: u64,
     /// Lazy direct-mapped non-pinning memo for `str_concat_str_i64(prefix, n)`.
     /// Every hit is verified against `alive` and exact bytes; entries are never GC roots.
     ci_tag: Vec<u64>,
@@ -237,6 +244,9 @@ priv fn str_table_new() -> StrTable {
         last_alloc_bytes: 0u64,
         ascii_chars: Vec.filled<u32>(128u64, STR_NO_GROW),
         grow_allocs_since_gc: 0u32,
+        grow_users: Vec.new<u32>(),
+        grow_dead: Vec.new<u32>(),
+        gc_str_visits: 0u64,
         ci_tag: Vec.new<u64>(),
         ci_id: Vec.new<u32>(),
         sole_grow_id: STR_NO_GROW,
@@ -380,6 +390,8 @@ priv fn str_freeze_base(mut tbl: StrTable) {
     tbl.grow_refs = Vec.new<StrGrowRef>()
     tbl.grow_bufs = Vec.new<std.bytes.Bytes>()
     tbl.grow_free = Vec.new<u32>()
+    tbl.grow_users = Vec.new<u32>()
+    tbl.grow_dead = Vec.new<u32>()
     tbl.arena_id = STR_NO_GROW
     tbl.arena_u16_id = STR_NO_GROW
     tbl.last_alloc_bytes = 0u64
@@ -1385,6 +1397,27 @@ priv fn str_arena_ensure(mut tbl: StrTable) -> u32 {
     g
 }
 
+/// One more live entry reads buffer `g`. Only a buffer the free list or a fresh allocation
+/// handed out can gain a reader, so one with no readers left is never on the dead list twice.
+@inline
+priv fn str_grow_use(mut tbl: StrTable, g: u32) {
+    let at: u64 = g.to_u64()
+    if at >= tbl.grow_users.len() { return }
+    tbl.grow_users[at] += 1u32
+}
+
+/// One fewer live entry reads buffer `g`. A buffer with no readers left waits on the dead list
+/// for the next reclamation; reusing it meanwhile only happens through the free list, which a
+/// listed buffer never reaches before it is retired, so the liveness check on pop stays honest.
+@inline
+priv fn str_grow_drop(mut tbl: StrTable, g: u32) {
+    let at: u64 = g.to_u64()
+    if at >= tbl.grow_users.len() { return }
+    if tbl.grow_users[at] == 0u32 { return }
+    tbl.grow_users[at] -= 1u32
+    if tbl.grow_users[at] == 0u32 { tbl.grow_dead.push(g) }
+}
+
 /// A cleared grow buffer with room for at least `hint` bytes: a recycled one when the free list
 /// has one, else a fresh block.
 priv fn str_grow_take_buf(mut tbl: StrTable, hint: u64) -> u32 {
@@ -1399,6 +1432,7 @@ priv fn str_grow_take_buf(mut tbl: StrTable, hint: u64) -> u32 {
         return g
     }
     tbl.grow_bufs.push(std.bytes.Bytes.with_capacity(hint))
+    tbl.grow_users.push(0u32)
     tbl.grow_bufs.len().to_u32() - 1u32
 }
 
@@ -1406,37 +1440,28 @@ priv fn str_grow_take_buf(mut tbl: StrTable, hint: u64) -> u32 {
 /// would otherwise keep every buffer it ever built.
 priv fn str_grow_maybe_gc(mut tbl: StrTable) {
     if !tbl.grow_free.is_empty() { return }
+    // Nothing died since the last pass, so a walk would retire nothing: the buffers that are
+    // still read stay, and the storm of one scan per 256 buffers never starts.
+    if tbl.grow_dead.is_empty() { return }
     if tbl.grow_bufs.len() < 8u64 { return }
     if tbl.grow_allocs_since_gc < 256u32 { return }
     str_grow_reclaim(mut tbl)
 }
 
-/// Mark every buffer a live entry still reads and hand the rest back for reuse.
-///
-/// `1` marks a buffer a live entry reads, `2` one the free list already holds; only a `0` is
-/// retired, so no buffer is ever handed out twice.
+/// Hand every buffer on the dead list that no live entry still reads back for reuse. Buffers land
+/// there exactly when their last reader died, so this walks buffers, not entries: work
+/// proportional to what was freed. A listed buffer still reads as live only when the arena or a
+/// recycled block gained a reader after its death, and those are skipped, so no buffer is ever
+/// handed out twice.
 priv fn str_grow_reclaim(mut tbl: StrTable) {
-    let n: u64 = tbl.grow_bufs.len()
-    let live: std.bytes.Bytes = std.bytes.Bytes.zeroed(n)
-    let f: u64 = 0
-    while f < tbl.grow_free.len() {
-        let at: u64 = tbl.grow_free[f].to_u64()
-        if at < n { live.set(at, 2u8) }
-        f = f + 1u64
-    }
-    let k: u64 = tbl.entries.len()
-    let i: u64 = 0
-    while i < k {
-        if tbl.entries[i].alive {
-            let b: u32 = str_grow_buf_loc(tbl, i)
-            if b != STR_NO_GROW { live.set(b.to_u64(), 1u8) }
-        }
-        i = i + 1u64
-    }
-    let g: u64 = 0
-    while g < n {
-        if live.byte(g) == 0u8 { str_grow_retire(mut tbl, g.to_u32()) }
-        g = g + 1u64
+    while !tbl.grow_dead.is_empty() {
+        let last: u64 = tbl.grow_dead.len() - 1u64
+        let g: u32 = tbl.grow_dead[last]
+        tbl.grow_dead.truncate(last)
+        let at: u64 = g.to_u64()
+        if at >= tbl.grow_bufs.len() || at >= tbl.grow_users.len() { continue }
+        if tbl.grow_users[at] != 0u32 { continue }
+        str_grow_retire(mut tbl, g)
     }
     tbl.grow_allocs_since_gc = 0u32
 }
@@ -1624,9 +1649,11 @@ priv fn str_gc_sweep_release(mut tbl: StrTable, id: u32) -> bool {
     str_unmap_id(mut tbl, id)
     let was_grow: bool = false
     if at < tbl.grow_refs.len() {
-        if tbl.grow_refs[at].buf_id != STR_NO_GROW {
+        let old: u32 = tbl.grow_refs[at].buf_id
+        if old != STR_NO_GROW {
             was_grow = true
             tbl.grow_refs[at] = str_no_grow_ref()
+            str_grow_drop(mut tbl, old)
         }
     }
     tbl.entries[at].interned = false
@@ -1636,8 +1663,10 @@ priv fn str_gc_sweep_release(mut tbl: StrTable, id: u32) -> bool {
     was_grow
 }
 
-/// After a GC sweep, publish the free slots, and reclaim any grow buffers left with zero live entries if
-/// `freed_grow`. `at_rest` cuts the dead end of the table off, too: nothing may still name one of its ids.
+/// After a GC sweep, reclaim any grow buffers left with zero live entries if `freed_grow`.
+/// `at_rest` cuts the dead end of the table off, too: nothing may still name one of its ids.
+/// The sweep already published the freed ids, so the free list is rebuilt only then, to drop
+/// the truncated ones.
 priv fn str_gc_after_sweep(mut tbl: StrTable, freed_grow: bool, at_rest: bool) {
     tbl.wide_utf8_id = STR_NO_GROW
     tbl.wide_utf8 = ""
@@ -1646,10 +1675,12 @@ priv fn str_gc_after_sweep(mut tbl: StrTable, freed_grow: bool, at_rest: bool) {
     if at_rest {
         let n: u64 = tbl.entries.len()
         while n > 0u64 && !tbl.entries[n - 1u64].alive { n -= 1u64 }
-        tbl.entries.truncate(n)
-        tbl.grow_refs.truncate(n)
+        if n < tbl.entries.len() {
+            tbl.entries.truncate(n)
+            tbl.grow_refs.truncate(n)
+            str_rebuild_free_ids(mut tbl)
+        }
     }
-    str_rebuild_free_ids(mut tbl)
 }
 
 /// Record that `id` owns a key in `intern` (used by snapshot restore after inserting into `intern`).
@@ -1916,6 +1947,7 @@ priv fn str_snap_intern_add(mut tbl: StrTable, text: str, id: u32) {
 priv fn str_rebuild_free_ids(mut tbl: StrTable) {
     let free: Vec<u32> = []
     let floor: u64 = str_own_floor(tbl)
+    if tbl.entries.len() > floor { tbl.gc_str_visits += tbl.entries.len() - floor }
     let loc: u64 = tbl.entries.len()
     while loc > floor {
         loc -= 1u64
@@ -1928,7 +1960,12 @@ priv fn str_rebuild_free_ids(mut tbl: StrTable) {
 priv fn str_test_kill(mut tbl: StrTable, id: u32) {
     if id < tbl.base_len { return }
     let at: u64 = (id - tbl.base_len).to_u64()
-    if at < tbl.entries.len() { tbl.entries[at].alive = false }
+    if at >= tbl.entries.len() { return }
+    if at < tbl.grow_refs.len() && tbl.grow_refs[at].buf_id != STR_NO_GROW {
+        str_grow_drop(mut tbl, tbl.grow_refs[at].buf_id)
+        tbl.grow_refs[at] = str_no_grow_ref()
+    }
+    tbl.entries[at].alive = false
 }
 
 /// Count one grow buffer allocation toward the next reclamation pass.
@@ -2802,6 +2839,7 @@ priv fn str_alloc_adopt_ascii_bytes(mut tbl: StrTable, move buf: std.bytes.Bytes
         }
         g = tbl.grow_bufs.len().to_u32()
         tbl.grow_bufs.push(buf)
+        tbl.grow_users.push(0u32)
         str_grow_tick(mut tbl)
         return str_push_grow_fast(mut tbl, g, 0u32, n.to_u32())
     }
@@ -2970,6 +3008,9 @@ priv fn str_push_entry(
     tbl.entries[at].hash = h
     tbl.entries[at].alive = true
     // A recycled slot drops whatever grow ref and key the entry before it left behind.
+    if tbl.grow_refs[at].buf_id != STR_NO_GROW {
+        str_grow_drop(mut tbl, tbl.grow_refs[at].buf_id)
+    }
     tbl.grow_refs[at] = str_no_grow_ref()
     tbl.entries[at].interned = false
     id
@@ -2994,6 +3035,7 @@ priv fn str_push_grow_fast(mut tbl: StrTable, buf_id: u32, off: u32, len: u32) -
         tbl.grow_refs.push(StrGrowRef { buf_id: buf_id, off: off, len: len })
         let id: u32 = tbl.base_len + (tbl.entries.len() - 1u64).to_u32()
         tbl.held.push(id)
+        str_grow_use(mut tbl, buf_id)
         return id
     }
     let id: u32 = str_take_slot(mut tbl)
@@ -3006,7 +3048,11 @@ priv fn str_push_grow_fast(mut tbl: StrTable, buf_id: u32, off: u32, len: u32) -
     tbl.entries[at].hash = 0u64
     tbl.entries[at].alive = true
     tbl.entries[at].interned = false
+    if tbl.grow_refs[at].buf_id != STR_NO_GROW {
+        str_grow_drop(mut tbl, tbl.grow_refs[at].buf_id)
+    }
     tbl.grow_refs[at] = StrGrowRef { buf_id: buf_id, off: off, len: len }
+    str_grow_use(mut tbl, buf_id)
     id
 }
 
@@ -3060,6 +3106,7 @@ priv fn str_alloc_adopt_u16_bytes(mut tbl: StrTable, move buf: std.bytes.Bytes, 
     }
     g = tbl.grow_bufs.len().to_u32()
     tbl.grow_bufs.push(buf)
+    tbl.grow_users.push(0u32)
     str_grow_tick(mut tbl)
     str_push_grow_u16(mut tbl, g, 0u32, unit_len.to_u32(), false, lone_unk)
 }

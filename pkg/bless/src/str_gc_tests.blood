@@ -1,0 +1,55 @@
+/// Collections over string garbage stay proportional to what was allocated or freed:
+// one backward pass frees dead entries and publishes their ids, and retiring grow buffers
+// walks the dead buffers instead of every entry.
+namespace bless
+
+test "str gc: short-lived big strings never scan the string table" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("let keep = []; for (let i = 0; i < 2000; i++) keep[i] = {v: i}; ({ round: () => { let n = 0; for (let i = 0; i < 2000; i++) { let q = 'y'.repeat(200) + i; n += q.length; } return n + keep.length; } })")
+        let out: OutcomeData = rt_session_call(mut rt, "round", "[]")
+        assert out.ok
+        // Far below the collection trigger, and nothing died that a collection had seen, so no
+        // collection-time walk ran at all: 2000 fresh buffers retired nothing and scanned nothing.
+        assert rt.active_vm.strs.gc_str_visits <= str_own_len(rt.active_vm.strs)
+    }
+}
+
+test "str gc: one collection walks the string table once" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("let keep = []; for (let i = 0; i < 2000; i++) keep[i] = {v: i}; ({ round: () => { let s = ''; let i = 0; while (i < 3000) { s += 'x'; i++; } return s.length + keep.length; } })")
+        let out: OutcomeData = rt_session_call(mut rt, "round", "[]")
+        assert out.ok
+        let peak: u64 = str_own_len(rt.active_vm.strs)
+        let c0: u64 = rt.active_vm.collections
+        vm_collect(mut rt.active_vm)
+        assert rt.active_vm.collections == c0 + 1u64
+        // The sweep freed the dead builders and published their ids in the same backward pass:
+        // one walk of the table, not a sweep plus a free-list rebuild plus a reclaim scan.
+        assert rt.active_vm.strs.gc_str_visits <= peak
+    }
+}
+
+test "str gc: collected grow buffers come back with the right text" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("let keep = ['a'.repeat(500), 'b'.repeat(500)]; ({ round: (drop) => { if (drop == 1) keep = [keep[1]]; let c = 'c'.repeat(500); keep.push(c); return [keep.length, keep[0].slice(0, 3), keep[1].slice(0, 3)]; } })")
+        let first: OutcomeData = rt_session_call(mut rt, "round", "[0]")
+        assert first.ok
+        assert first.value_json == "[3,\"aaa\",\"bbb\"]"
+        vm_collect(mut rt.active_vm)
+        let second: OutcomeData = rt_session_call(mut rt, "round", "[1]")
+        assert second.ok
+        // The collect ran while 'bbb' was live: a buffer retired too early would be handed out
+        // again below, corrupting the 'bbb' this reads.
+        assert second.value_json == "[2,\"bbb\",\"ccc\"]"
+        vm_collect(mut rt.active_vm)
+        // Both dropped strings freed their buffers.
+        assert rt.active_vm.strs.grow_free.len() == 2u64
+        let bufs: u64 = str_grow_buf_count(rt.active_vm.strs)
+        let third: OutcomeData = rt_session_call(mut rt, "round", "[1]")
+        assert third.ok
+        assert third.value_json == "[2,\"ccc\",\"ccc\"]"
+        // The new string reused a freed buffer instead of growing the table.
+        assert str_grow_buf_count(rt.active_vm.strs) == bufs
+        assert rt.active_vm.strs.grow_free.len() == 1u64
+    }
+}
