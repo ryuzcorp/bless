@@ -8,6 +8,6 @@ export const {
   env, exitCode, connected, debugPort, noDeprecation, throwDeprecation, traceDeprecation, features,
   report, config, moduleLoadList, domain, stdout, stderr, stdin, nextTick, hrtime, uptime, memoryUsage,
   resourceUsage, cwd, umask, getuid, getgid, geteuid, getegid, getgroups, emitWarning, getBuiltinModule,
-  binding, dlopen, cpuUsage, kill,
+  binding, dlopen, cpuUsage, kill, threadCpuUsage, ref, unref, sourceMapsEnabled,
 } = _proc;
 export default _proc.default;

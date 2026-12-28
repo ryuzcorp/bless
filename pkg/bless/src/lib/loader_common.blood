@@ -38,6 +38,13 @@ priv const MOD_REGISTER: i64 = 85
 priv const MOD_ENABLE_CACHE: i64 = 86
 priv const MOD_NOOP: i64 = 87
 priv const MOD_RUN_MAIN: i64 = 88
+priv const MOD_SM_NEW: i64 = 89
+priv const MOD_SM_ENTRY: i64 = 90
+priv const MOD_SM_ORIGIN: i64 = 91
+priv const MOD_SM_PAYLOAD: i64 = 92
+priv const MOD_SM_LENGTHS: i64 = 93
+priv const MOD_SMS_GET: i64 = 94
+priv const MOD_SMS_SET: i64 = 95
 
 priv fn cjs_data(op: i64, detail: i64) -> i64 { lib_data(LIB_LOADER, op, detail) }
 
@@ -842,6 +849,328 @@ priv fn mod_enable_cache_op(mut vm: Vm) -> Slot {
     val_obj(obj)
 }
 
+/// Whether source maps are on, and for what, shared by `module` and `process.sourceMapsEnabled`.
+priv fn mod_sms_state(mut vm: Vm) -> u32 needs { Js } {
+    let kept = js_kept(mut vm, "source maps")
+    if val_is_obj(kept) { return val_as_id(kept) }
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "enabled", SLOT_FALSE)
+    lib_put(mut vm, out, "nodeModules", SLOT_FALSE)
+    lib_put(mut vm, out, "generatedCode", SLOT_FALSE)
+    vm_hold(mut vm, val_obj(out))
+    js_keep(mut vm, "source maps", val_obj(out))
+    out
+}
+
+priv fn mod_sms_set(mut vm: Vm, args: Vec<Slot>) -> Slot needs { Js } {
+    let enabled = bi_core_arg(args, 0)
+    if !val_is_bool(enabled) {
+        let _ = lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [js_text(mut vm, "enabled"), js_text(mut vm, "boolean"), enabled])
+        return SLOT_UNDEF
+    }
+    let options = bi_core_arg(args, 1)
+    if !val_is_undef(options) && (val_is_null(options) || !val_is_obj(options)) {
+        let _ = lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [js_text(mut vm, "options"), js_text(mut vm, "object"), options])
+        return SLOT_UNDEF
+    }
+    let id = mod_sms_state(mut vm)
+    lib_put(mut vm, id, "enabled", enabled)
+    lib_put(mut vm, id, "nodeModules", SLOT_FALSE)
+    lib_put(mut vm, id, "generatedCode", SLOT_FALSE)
+    if val_is_undef(options) { return SLOT_UNDEF }
+    for name in ["nodeModules", "generatedCode"] {
+        let one = js_get(mut vm, options, name) ?? return SLOT_UNDEF
+        if val_is_undef(one) { continue }
+        if !val_is_bool(one) {
+            let _ = lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [js_text(mut vm, "options.${name}"), js_text(mut vm, "boolean"), one])
+            return SLOT_UNDEF
+        }
+        lib_put(mut vm, id, name, one)
+    }
+    SLOT_UNDEF
+}
+
+/// The value of a base-64 digit in a mapping, or 0 for what is none: Node reads past the end as 0 too.
+priv fn mod_sm_digit(byte: u8) -> i64 {
+    if byte >= 65 && byte <= 90 { return byte.to_i64() - 65 }
+    if byte >= 97 && byte <= 122 { return byte.to_i64() - 71 }
+    if byte >= 48 && byte <= 57 { return byte.to_i64() + 4 }
+    if byte == 43 { return 62 }
+    if byte == 47 { return 63 }
+    0
+}
+
+/// One VLQ number from `bytes` at `at`, and where it ends. Past the end reads as 0, like Node.
+priv fn mod_sm_vlq(bytes: [u8], at: u64) -> (i64, u64) {
+    let (result, place, next) = (0i64, 1i64, at)
+    loop {
+        let digit = if next < bytes.len() { mod_sm_digit(bytes[next]) } else { 0 }
+        next += 1
+        result += (digit & 31i64) * place
+        place *= 32
+        if digit & 32i64 == 0 { break }
+    }
+    let value = result >> 1
+    (if result & 1 == 0 { value } else { -value }, next)
+}
+
+/// The mappings of one map, shifted by its offset, each beside its line and column for the sort.
+priv fn mod_sm_parse(mut vm: Vm, map: Slot, base_line: f64, base_col: f64) -> Option<Vec<Slot>> needs { Js } {
+    let sources = js_get(mut vm, map, "sources")?
+    if val_is_undef(sources) {
+        vm_throw_type(mut vm, "Cannot read properties of undefined (reading 'length')")
+        return .None
+    }
+    let names = js_get(mut vm, map, "names")?
+    let mappings = js_get(mut vm, map, "mappings")?
+    let text = js_string_of(mut vm, mappings) ?? return .None
+    let bytes = std.bytes.of_str(str_get_utf8(vm.strs, val_as_id(text)))
+    let count = if bi_arr_is_array(vm, sources) { array_len(vm, sources) } else { 0 }
+    let url = if count > 0 { js_at(mut vm, sources, 0)? } else { SLOT_UNDEF }
+    let (line, col) = (base_line, base_col)
+    let (source_index, source_line, source_col, name_index) = (0i64, 0i64, 0i64, 0i64)
+    let source_url = url
+    let at = 0u64
+    let out: Vec<Slot> = []
+    loop {
+        if at < bytes.len() && bytes[at] == 44u8 {
+            at += 1
+        } else {
+            while at < bytes.len() && bytes[at] == 59u8 {
+                line += 1.0
+                col = 0.0
+                at += 1
+            }
+            if at >= bytes.len() { break }
+        }
+        let (gen_col, next) = mod_sm_vlq(bytes, at)
+        at = next
+        col += gen_col.to_f64()
+        let peek = if at < bytes.len() { bytes[at] } else { 0u8 }
+        if peek == 44u8 || peek == 59u8 {
+            out.push(js_array(mut vm, [val_num(line), val_num(col)]))
+            continue
+        }
+        let (delta, after) = mod_sm_vlq(bytes, at)
+        at = after
+        if delta != 0 {
+            source_index += delta
+            source_url = if source_index >= 0 && source_index < count.to_i64() { js_at(mut vm, sources, source_index.to_u64())? } else { SLOT_UNDEF }
+        }
+        let (line_delta, spot) = mod_sm_vlq(bytes, at)
+        at = spot
+        source_line += line_delta
+        let (col_delta, rest) = mod_sm_vlq(bytes, at)
+        at = rest
+        source_col += col_delta
+        let mut_name = SLOT_UNDEF
+        let more = if at < bytes.len() { bytes[at] } else { 0u8 }
+        if more != 44u8 && more != 59u8 {
+            let (name_delta, end) = mod_sm_vlq(bytes, at)
+            at = end
+            name_index += name_delta
+            mut_name = if name_index >= 0 { js_at(mut vm, names, name_index.to_u64()) ?? SLOT_UNDEF } else { SLOT_UNDEF }
+        }
+        out.push(js_array(mut vm, [val_num(line), val_num(col), source_url, val_num(source_line.to_f64()), val_num(source_col.to_f64()), mut_name]))
+    }
+    .Some(out)
+}
+
+/// The line and column a mapping starts, for the sort and the search.
+priv fn mod_sm_num(mut vm: Vm, entry: Slot, at: u64) -> f64 needs { Js } {
+    let one = js_at(mut vm, entry, at) ?? SLOT_UNDEF
+    if val_is_num(one) { val_as_num(one) } else { 0.0 }
+}
+
+/// The mappings sorted by line and column, earliest first, like `Array` sorts them.
+priv fn mod_sm_sort(mut vm: Vm, entries: Vec<Slot>) -> Vec<Slot> needs { Js } {
+    let n = entries.len()
+    if n < 2 { return entries.clone() }
+    let src = entries.clone()
+    let lines: Vec<f64> = []
+    let cols: Vec<f64> = []
+    for it in src {
+        lines.push(mod_sm_num(mut vm, it, 0))
+        cols.push(mod_sm_num(mut vm, it, 1))
+    }
+    let buf = src.clone()
+    let lbuf = lines.clone()
+    let cbuf = cols.clone()
+    let width: u64 = 1
+    while width < n {
+        let i: u64 = 0
+        while i < n {
+            let mid = if i + width < n { i + width } else { n }
+            let end = if i + width * 2 < n { i + width * 2 } else { n }
+            let l = i
+            let r = mid
+            let k = i
+            while l < mid && r < end {
+                if lines[l] < lines[r] || lines[l] == lines[r] && cols[l] <= cols[r] {
+                    buf[k] = src[l]
+                    lbuf[k] = lines[l]
+                    cbuf[k] = cols[l]
+                    l += 1
+                } else {
+                    buf[k] = src[r]
+                    lbuf[k] = lines[r]
+                    cbuf[k] = cols[r]
+                    r += 1
+                }
+                k += 1
+            }
+            while l < mid { buf[k] = src[l]; lbuf[k] = lines[l]; cbuf[k] = cols[l]; l += 1; k += 1 }
+            while r < end { buf[k] = src[r]; lbuf[k] = lines[r]; cbuf[k] = cols[r]; r += 1; k += 1 }
+            i = end
+        }
+        let tmp_s = src.clone()
+        src = buf.clone()
+        buf = move tmp_s
+        let tmp_l = lines.clone()
+        lines = lbuf.clone()
+        lbuf = move tmp_l
+        let tmp_c = cols.clone()
+        cols = cbuf.clone()
+        cbuf = move tmp_c
+        width *= 2
+    }
+    src.clone()
+}
+
+/// A field of a source map: the payload afresh each time, or a copy of the line lengths.
+priv fn mod_sm_field_op(mut vm: Vm, this_val: Slot, which: u64) -> Slot needs { Js } {
+    let at = js_this(mut vm, this_val, CLASS_SOURCE_MAP) ?? return SLOT_UNDEF
+    let got = js_field(mut vm, at, which)
+    if which == 0 {
+        let clone = vm_global_prop(mut vm, js_key(mut vm, "structuredClone")) ?? return SLOT_UNDEF
+        return js_call(mut vm, clone, SLOT_UNDEF, [got]) ?? SLOT_UNDEF
+    }
+    if val_is_undef(got) { return SLOT_UNDEF }
+    js_call_method(mut vm, got, "slice", []) ?? SLOT_UNDEF
+}
+
+priv fn mod_sm_new(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "SourceMap") { return SLOT_UNDEF }
+    let payload = bi_core_arg(args, 0)
+    if val_is_null(payload) || !val_is_obj(payload) || bi_arr_is_array(vm, payload) {
+        let _ = lib_wrong_type(mut vm, "payload", "object", payload)
+        return SLOT_UNDEF
+    }
+    let clone = vm_global_prop(mut vm, js_key(mut vm, "structuredClone")) ?? return SLOT_UNDEF
+    let copy = js_call(mut vm, clone, SLOT_UNDEF, [payload]) ?? return SLOT_UNDEF
+    let lengths = SLOT_UNDEF
+    let second = bi_core_arg(args, 1)
+    if val_is_null(second) {
+        vm_throw_type(mut vm, "Cannot destructure property 'lineLengths' of '(intermediate value)' as it is null.")
+        return SLOT_UNDEF
+    }
+    if !val_is_undef(second) {
+        let ll = js_get(mut vm, second, "lineLengths") ?? return SLOT_UNDEF
+        if bi_arr_is_array(vm, ll) && array_len(vm, ll) > 0 { lengths = ll }
+    }
+    let all: Vec<Slot> = []
+    let sections = js_get(mut vm, copy, "sections") ?? return SLOT_UNDEF
+    if bi_arr_is_array(vm, sections) {
+        for i in 0..array_len(vm, sections) {
+            let section = js_at(mut vm, sections, i) ?? return SLOT_UNDEF
+            let offset = js_get(mut vm, section, "offset") ?? return SLOT_UNDEF
+            let map = js_get(mut vm, section, "map") ?? return SLOT_UNDEF
+            let maps = mod_sm_parse(mut vm, map, mod_sm_section_num(mut vm, offset, "line"), mod_sm_section_num(mut vm, offset, "column")) ?? return SLOT_UNDEF
+            for it in maps { all.push(it) }
+        }
+    } else {
+        for it in mod_sm_parse(mut vm, copy, 0.0, 0.0) ?? return SLOT_UNDEF { all.push(it) }
+    }
+    let stored = js_array(mut vm, mod_sm_sort(mut vm, all))
+    vm_hold(mut vm, stored)
+    js_new(mut vm, CLASS_SOURCE_MAP, is_new, [copy, stored, lengths]) ?? SLOT_UNDEF
+}
+
+/// A number field of a section offset, or 0 for what is none.
+priv fn mod_sm_section_num(mut vm: Vm, offset: Slot, name: str) -> f64 needs { Js } {
+    if !val_is_obj(offset) || val_is_null(offset) { return 0.0 }
+    let one = js_get(mut vm, offset, name) ?? SLOT_UNDEF
+    if val_is_num(one) { val_as_num(one) } else { 0.0 }
+}
+
+/// The last mapping at or before (`line`, `col`), or none.
+priv fn mod_sm_lookup(mut vm: Vm, at: u64, line: f64, col: f64) -> Option<Slot> needs { Js } {
+    let mappings = js_field(mut vm, at, 1)
+    let n = array_len(vm, mappings)
+    if n == 0 { return .None }
+    let first = 0u64
+    let count = n
+    while count > 1 {
+        let step = count >> 1
+        let middle = first + step
+        let entry = js_at(mut vm, mappings, middle) ?? return .None
+        let (mline, mcol) = (mod_sm_num(mut vm, entry, 0), mod_sm_num(mut vm, entry, 1))
+        if line < mline || line == mline && col < mcol {
+            count = step
+        } else {
+            first = middle
+            count -= step
+        }
+    }
+    let entry = js_at(mut vm, mappings, first) ?? return .None
+    if first == 0 {
+        let (mline, mcol) = (mod_sm_num(mut vm, entry, 0), mod_sm_num(mut vm, entry, 1))
+        if line < mline || line == mline && col < mcol { return .None }
+    }
+    .Some(entry)
+}
+
+priv fn mod_sm_entry_obj(mut vm: Vm, entry: Slot) -> Option<Slot> needs { Js } {
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "generatedLine", js_at(mut vm, entry, 0) ?? return .None)
+    lib_put(mut vm, out, "generatedColumn", js_at(mut vm, entry, 1) ?? return .None)
+    let wide = array_len(vm, entry) >= 6
+    lib_put(mut vm, out, "originalSource", if wide { js_at(mut vm, entry, 2) ?? return .None } else { SLOT_UNDEF })
+    lib_put(mut vm, out, "originalLine", if wide { js_at(mut vm, entry, 3) ?? return .None } else { SLOT_UNDEF })
+    lib_put(mut vm, out, "originalColumn", if wide { js_at(mut vm, entry, 4) ?? return .None } else { SLOT_UNDEF })
+    lib_put(mut vm, out, "name", if wide { js_at(mut vm, entry, 5) ?? return .None } else { SLOT_UNDEF })
+    vm_hold(mut vm, val_obj(out))
+    .Some(val_obj(out))
+}
+
+/// An argument as a number, throwing for what cannot be one, like Node does.
+priv fn mod_sm_arg_num(mut vm: Vm, args: Vec<Slot>, i: u64) -> Option<f64> needs { Js } {
+    ops_to_number(mut vm, bi_core_arg(args, i))
+}
+
+priv fn mod_sm_entry_op(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let at = js_this(mut vm, this_val, CLASS_SOURCE_MAP) ?? return SLOT_UNDEF
+    let line = mod_sm_arg_num(mut vm, args, 0) ?? return SLOT_UNDEF
+    let col = mod_sm_arg_num(mut vm, args, 1) ?? return SLOT_UNDEF
+    match mod_sm_lookup(mut vm, at, line, col) {
+        .Some(entry) => mod_sm_entry_obj(mut vm, entry) ?? SLOT_UNDEF,
+        .None => val_obj(js_object(mut vm)),
+    }
+}
+
+priv fn mod_sm_origin_op(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let at = js_this(mut vm, this_val, CLASS_SOURCE_MAP) ?? return SLOT_UNDEF
+    let line = mod_sm_arg_num(mut vm, args, 0) ?? return SLOT_UNDEF
+    let col = mod_sm_arg_num(mut vm, args, 1) ?? return SLOT_UNDEF
+    let entry = match mod_sm_lookup(mut vm, at, line - 1.0, col - 1.0) { .Some(it) => it, .None => return val_obj(js_object(mut vm)) }
+    if array_len(vm, entry) < 6 { return val_obj(js_object(mut vm)) }
+    let source = js_at(mut vm, entry, 2) ?? return SLOT_UNDEF
+    let oline = js_at(mut vm, entry, 3) ?? return SLOT_UNDEF
+    let ocol = js_at(mut vm, entry, 4) ?? return SLOT_UNDEF
+    let gline = js_at(mut vm, entry, 0) ?? return SLOT_UNDEF
+    let gcol = js_at(mut vm, entry, 1) ?? return SLOT_UNDEF
+    if val_is_undef(source) || val_is_undef(oline) || val_is_undef(ocol) || val_is_undef(gline) || val_is_undef(gcol) {
+        return val_obj(js_object(mut vm))
+    }
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "name", js_at(mut vm, entry, 5) ?? return SLOT_UNDEF)
+    lib_put(mut vm, out, "fileName", source)
+    lib_put(mut vm, out, "lineNumber", val_num(val_as_num(oline) + (line - val_as_num(gline))))
+    lib_put(mut vm, out, "columnNumber", val_num(val_as_num(ocol) + (col - val_as_num(gcol))))
+    vm_hold(mut vm, val_obj(out))
+    val_obj(out)
+}
+
 priv fn cjs_new_op(mut vm: Vm, this_val: Slot, first: Slot, parent: Slot, is_new: bool) -> Slot needs { Js } {
     let id = if val_is_undef(first) { "" } else { js_to_text(mut vm, first) ?? return SLOT_UNDEF }
     cjs_new_instance(mut vm, this_val, id, parent, is_new) ?? SLOT_UNDEF
@@ -889,6 +1218,13 @@ priv fn lib_loader_common(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args
         MOD_WRAP => mod_wrap_op(mut vm, first)
         MOD_REGISTER => { ldr_throw_coded(mut vm, "Error", "ERR_NOT_SUPPORTED", "module.register is not supported by Bless; module.registerHooks is"); SLOT_UNDEF }
         MOD_ENABLE_CACHE => mod_enable_cache_op(mut vm)
+        MOD_SM_NEW => mod_sm_new(mut vm, this_val, args, is_new)
+        MOD_SM_ENTRY => mod_sm_entry_op(mut vm, this_val, args)
+        MOD_SM_ORIGIN => mod_sm_origin_op(mut vm, this_val, args)
+        MOD_SM_PAYLOAD => mod_sm_field_op(mut vm, this_val, 0)
+        MOD_SM_LENGTHS => mod_sm_field_op(mut vm, this_val, 2)
+        MOD_SMS_GET => val_obj(mod_sms_state(mut vm))
+        MOD_SMS_SET => mod_sms_set(mut vm, args)
         MOD_NOOP => SLOT_UNDEF
         MOD_RUN_MAIN => { vm_throw_err(mut vm, "Error", "The program runs already"); SLOT_UNDEF }
         _ => SLOT_UNDEF,
@@ -972,13 +1308,26 @@ priv fn lib_node_module_open(mut vm: Vm) -> Slot needs { Js } {
     let flush_cc = bi_core_new_native(mut vm, "flushCompileCache", BI_LIB, cjs_data(MOD_NOOP, 0), 0u8, false)
     let find_sm = bi_core_new_native(mut vm, "findSourceMap", BI_LIB, cjs_data(MOD_NOOP, 0), 0u8, false)
     let run_main = bi_core_new_native(mut vm, "runMain", BI_LIB, cjs_data(MOD_RUN_MAIN, 0), 0u8, false)
+    let sms_get = bi_core_new_native(mut vm, "getSourceMapsSupport", BI_LIB, cjs_data(MOD_SMS_GET, 0), 0u8, false)
+    let sms_set = bi_core_new_native(mut vm, "setSourceMapsSupport", BI_LIB, cjs_data(MOD_SMS_SET, 0), 1u8, false)
+    let (sm_ctor, sm_proto) = js_class(mut vm, "SourceMap", CLASS_SOURCE_MAP, cjs_data(MOD_SM_NEW, 0), 1u8, SLOT_UNDEF)
+    for (name, op, length) in [("findEntry", MOD_SM_ENTRY, 2u8), ("findOrigin", MOD_SM_ORIGIN, 2u8)] { js_method(mut vm, sm_proto, name, cjs_data(op, 0), length, true) }
+    js_accessor(mut vm, sm_proto, "payload", cjs_data(MOD_SM_PAYLOAD, 0), 0, true)
+    js_accessor(mut vm, sm_proto, "lineLengths", cjs_data(MOD_SM_LENGTHS, 0), 0, true)
+    let ccs = js_object(mut vm)
+    let codes: [(str, i32); 4] = [("FAILED", 0), ("ENABLED", 1), ("ALREADY_ENABLED", 2), ("DISABLED", 3)]
+    for (name, value) in codes { lib_put(mut vm, ccs, name, val_int(value)) }
+    let constants = js_object(mut vm)
+    lib_put(mut vm, constants, "compileCacheStatus", val_obj(ccs))
     let path_cache = val_obj(bi_core_new_object(mut vm, -1))
     for (k, v) in [
         ("Module", ctor), ("builtinModules", builtins), ("isBuiltin", is_builtin), ("createRequire", create_req),
         ("findPackageJSON", find_pkg), ("stripTypeScriptTypes", strip_ts), ("wrap", wrap),
         ("syncBuiltinESMExports", sync_esm), ("registerHooks", reg_hooks), ("register", register),
         ("enableCompileCache", enable_cc), ("getCompileCacheDir", get_cc_dir), ("flushCompileCache", flush_cc),
-        ("findSourceMap", find_sm), ("_pathCache", path_cache), ("runMain", run_main),
+        ("findSourceMap", find_sm), ("constants", val_obj(constants)), ("SourceMap", sm_ctor),
+        ("getSourceMapsSupport", sms_get), ("setSourceMapsSupport", sms_set),
+        ("_pathCache", path_cache), ("runMain", run_main),
     ] { lib_put(mut vm, cid, k, v) }
     ctor
 }

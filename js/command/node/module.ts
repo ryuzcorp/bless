@@ -1,6 +1,10 @@
 // `node:module`: implemented in Blood (pkg/bless/src/lib/loader_common.blood).
 interface NodeModule {
   Module: unknown;
+  constants: { compileCacheStatus: { FAILED: number; ENABLED: number; ALREADY_ENABLED: number; DISABLED: number } };
+  SourceMap: unknown;
+  getSourceMapsSupport: () => { enabled: boolean; nodeModules: boolean; generatedCode: boolean };
+  setSourceMapsSupport: (enabled: boolean, options?: { nodeModules?: boolean; generatedCode?: boolean }) => void;
   builtinModules: string[];
   isBuiltin: (name: string) => boolean;
   createRequire: (from: unknown) => unknown;
@@ -20,5 +24,6 @@ export const {
   Module, builtinModules, isBuiltin, createRequire, findPackageJSON,
   stripTypeScriptTypes, wrap, syncBuiltinESMExports, registerHooks,
   register, enableCompileCache, getCompileCacheDir, flushCompileCache, findSourceMap,
+  constants, SourceMap, getSourceMapsSupport, setSourceMapsSupport,
 } = _mod;
 export default Module;
