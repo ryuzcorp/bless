@@ -43,11 +43,12 @@ const _fs = __ps_lib("node/fs", undefined, {
 export const {
   constants, promises, Stats, Dirent, Dir, exists, existsSync, watch, watchFile, unwatchFile, access, accessSync, appendFile, appendFileSync, chmod,
   chmodSync, chown, chownSync, close, closeSync, copyFile, copyFileSync, cp, cpSync, fchmod, fchmodSync, fchown, fchownSync, fdatasync, fdatasyncSync,
-  fstat, fstatSync, fsync, fsyncSync, ftruncate, ftruncateSync, futimes, futimesSync, lchmod, lchmodSync, lchown, lchownSync, link, linkSync, lstat,
-  lstatSync, lutimes, lutimesSync, mkdir, mkdirSync, mkdtemp, mkdtempSync, open, openSync, opendir, opendirSync, read, readSync, readdir, readdirSync,
+  fstat, fstatSync, fsync, fsyncSync, ftruncate, ftruncateSync, futimes, futimesSync, glob, globSync, lchmod, lchmodSync, lchown, lchownSync, link, linkSync, lstat,
+  lstatSync, lutimes, lutimesSync, mkdir, mkdirSync, mkdtemp, mkdtempDisposableSync, mkdtempSync, open, openAsBlob, openSync, opendir, opendirSync, read, readSync, readdir, readdirSync,
   readFile, readFileSync, readlink, readlinkSync, readv, readvSync, realpath, realpathSync, rename, renameSync, rm, rmSync, rmdir, rmdirSync, stat,
   statSync, statfs, statfsSync, symlink, symlinkSync, truncate, truncateSync, unlink, unlinkSync, utimes, utimesSync, write, writeSync, writeFile,
   writeFileSync, writev, writevSync, ReadStream, WriteStream, createReadStream, createWriteStream,
 } = _fs;
 export const { F_OK, R_OK, W_OK, X_OK } = constants;
+
 export default _fs;

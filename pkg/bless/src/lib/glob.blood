@@ -1,0 +1,1156 @@
+/// `fs.glob`, `openAsBlob` and the disposables of `node:fs`, over the files.
+/// Patterns walk in Blood: braces, extglobs and wildcards, with the same
+/// answers as Node down to the bytes.
+namespace ps
+
+priv const FS_GLOB: i64 = 35
+priv const GLOB_SYNC: i64 = 0
+priv const GLOB_CALLBACK: i64 = 1
+priv const GLOB_OPEN_AS_BLOB: i64 = 2
+priv const GLOB_MKDTEMP_SYNC: i64 = 3
+priv const GLOB_PROMISES_GLOB: i64 = 4
+priv const GLOB_PROMISES_MKDTEMP: i64 = 5
+priv const GLOB_WALK_NEXT: i64 = 6
+priv const GLOB_WALK_RETURN: i64 = 7
+priv const GLOB_DISPOSE_REMOVE: i64 = 8
+priv const GLOB_DISPOSE_REMOVE_ASYNC: i64 = 9
+priv const GLOB_WALK_SELF: i64 = 10
+
+/// What walks, and what answers it: one entry of a directory listing.
+priv struct GlobWalk {
+    found: Vec<GlobFound>,
+    seen: Slot,
+    excluded: Vec<Vec<u16>>,
+    function_excluded: Slot,
+    with_types: bool,
+}
+
+priv struct GlobFound {
+    display: Vec<u16>,
+    dirent: Slot,
+}
+
+priv struct GlobPattern {
+    absolute: bool,
+    dirs_only: bool,
+    segments: Vec<Vec<u16>>,
+}
+
+priv fn glob_install(mut vm: Vm, out: u32, promises: Slot) {
+    lib_put_function(mut vm, out, "globSync", fs_data(FS_GLOB, GLOB_SYNC), 2u8)
+    lib_put_function(mut vm, out, "glob", fs_data(FS_GLOB, GLOB_CALLBACK), 3u8)
+    lib_put_function(mut vm, out, "openAsBlob", fs_data(FS_GLOB, GLOB_OPEN_AS_BLOB), 2u8)
+    lib_put_function(mut vm, out, "mkdtempDisposableSync", fs_data(FS_GLOB, GLOB_MKDTEMP_SYNC), 2u8)
+    if val_is_obj(promises) {
+        let at = val_as_id(promises)
+        lib_put_function(mut vm, at, "glob", fs_data(FS_GLOB, GLOB_PROMISES_GLOB), 2u8)
+        lib_put_function(mut vm, at, "mkdtempDisposable", fs_data(FS_GLOB, GLOB_PROMISES_MKDTEMP), 2u8)
+    }
+}
+
+priv fn glob_do(mut vm: Vm, detail: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    match detail {
+        GLOB_SYNC => glob_sync(mut vm, first, bi_core_arg(args, 1)) ?? SLOT_UNDEF
+        GLOB_CALLBACK => glob_callback(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2))
+        GLOB_OPEN_AS_BLOB => glob_blob(mut vm, first, bi_core_arg(args, 1)) ?? SLOT_UNDEF
+        GLOB_MKDTEMP_SYNC => glob_mkdtemp_sync(mut vm, first, bi_core_arg(args, 1)) ?? SLOT_UNDEF
+        GLOB_PROMISES_GLOB => glob_promises_glob(mut vm, first, bi_core_arg(args, 1)) ?? SLOT_UNDEF
+        GLOB_PROMISES_MKDTEMP => glob_mkdtemp_async(mut vm, first, bi_core_arg(args, 1)) ?? SLOT_UNDEF
+        GLOB_WALK_NEXT => glob_walk_next(mut vm, this_val) ?? SLOT_UNDEF
+        GLOB_WALK_RETURN => glob_walk_return(mut vm, this_val) ?? SLOT_UNDEF
+        GLOB_DISPOSE_REMOVE => glob_dispose(mut vm, this_val, false) ?? SLOT_UNDEF
+        GLOB_DISPOSE_REMOVE_ASYNC => glob_dispose(mut vm, this_val, true) ?? SLOT_UNDEF
+        GLOB_WALK_SELF => this_val
+        _ => SLOT_UNDEF
+    }
+}
+
+/// Throws the invalid argument of a glob call, with `property` for options.
+priv fn glob_fail(mut vm: Vm, name: str, expected: str, actual: Slot) -> Option<()> needs { Js } {
+    let kind = if name.starts_with("options.") { "property" } else { "argument" }
+    let msg = js_text(mut vm, "The \"${name}\" ${kind} must be ${expected}. Received ${error_describe(mut vm, actual) ?? return .None}")
+    let made = error_coded(mut vm, [js_text(mut vm, "ERR_INVALID_ARG_TYPE"), msg, error_class(vm, "TypeError")]) ?? return .None
+    vm_throw(mut vm, made)
+    .None
+}
+
+/// The module of the files, for listings and reads.
+priv fn glob_fs(mut vm: Vm) -> Option<Slot> needs { Js } {
+    let held = js_kept(mut vm, "fs module")
+    if val_is_obj(held) { return .Some(held) }
+    ldr_builtin_exports(mut vm, "fs")
+}
+
+/// The directory the program stands in.
+priv fn glob_cwd(mut vm: Vm) -> Option<str> needs { Js } {
+    let host = js_kept(mut vm, "fs host")
+    if !val_is_obj(host) { return .None }
+    let cwd = js_get(mut vm, host, "cwd")?
+    let out = js_call(mut vm, cwd, SLOT_UNDEF, [])?
+    js_to_text(mut vm, out)
+}
+
+/// The base a relative pattern walks from: the option, or where the program stands.
+priv fn glob_base(mut vm: Vm, options: Slot) -> Option<str> needs { Js } {
+    let given = if val_is_obj(options) { js_get(mut vm, options, "cwd")? } else { SLOT_UNDEF }
+    if val_is_undef(given) { return glob_cwd(mut vm) }
+    if val_is_str(given) { return .Some(lib_text(vm, given)) }
+    if val_is_obj(given) && vm_obj_kind(vm, val_as_id(given)) == KIND_URL {
+        if ldr_builtin_exports(mut vm, "url") is .Some(url) {
+            if js_call_method(mut vm, url, "fileURLToPath", [given]) is .Some(path) { return js_to_text(mut vm, path) }
+        }
+        return .None
+    }
+    if ldr_builtin_exports(mut vm, "url") is .Some(url) {
+        if js_call_method(mut vm, url, "fileURLToPath", [given]) is .Some(path) { return js_to_text(mut vm, path) }
+    }
+    .None
+}
+
+priv fn glob_join_absolute(base: str, path: str) -> str {
+    if path.starts_with("/") { return glob_normalize(path) }
+    glob_normalize("${base}/${path}")
+}
+
+priv fn glob_normalize(path: str) -> str {
+    let parts: Vec<str> = []
+    // Splitting on bytes is safe: `/` and `.` are ASCII, and no UTF-8 tail holds them.
+    for i in 0..path.split("/").len() {
+        let part = path.split("/")[i].clone()
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            if !parts.is_empty() { parts.truncate(parts.len() - 1) }
+            continue
+        }
+        parts.push(move part)
+    }
+    {
+        let out = "/"
+        for i in 0..parts.len() {
+            if i > 0 { out.push("/") }
+            out.push(parts[i].clone())
+        }
+        move out
+    }
+}
+
+priv fn glob_join_child(base: str, name: str) -> str {
+    if base == "" || base == "/" { "${base}${name}" } else { "${base}/${name}" }
+}
+
+/// The patterns of one call, with braces grown.
+priv fn glob_patterns(mut vm: Vm, patterns: Slot) -> Option<Vec<Vec<u16>>> needs { Js } {
+    if val_is_str(patterns) { return .Some(glob_braces(move lib_text(vm, patterns))) }
+    if val_is_obj(patterns) && vm_obj_kind(vm, val_as_id(patterns)) == KIND_ARRAY {
+        let length = bi_arr_len_ok(mut vm, patterns)?
+        let out: Vec<Vec<u16>> = []
+        for i in 0..length {
+            let one = bi_arr_get(mut vm, patterns, i)
+            if vm.has_exception { return .None }
+            if !val_is_str(one) {
+                glob_fail(mut vm, "patterns[${i}]", "of type string", one)?
+                return .None
+            }
+            let grown = glob_braces(move lib_text(vm, one))
+            for i in 0..grown.len() { out.push(grown[i].clone()) }
+        }
+        return .Some(move out)
+    }
+    glob_fail(mut vm, "patterns", "of type string", patterns)?
+    .None
+}
+
+priv fn glob_string_excludes(mut vm: Vm, exclude: Slot) -> Option<(Vec<Vec<u16>>, Slot)> needs { Js } {
+    if val_is_undef(exclude) { return .Some(([], SLOT_UNDEF)) }
+    if js_is_function(vm, exclude) { return .Some(([], exclude)) }
+    if val_is_obj(exclude) && vm_obj_kind(vm, val_as_id(exclude)) == KIND_ARRAY {
+        let length = bi_arr_len_ok(mut vm, exclude)?
+        let out: Vec<Vec<u16>> = []
+        for i in 0..length {
+            let one = bi_arr_get(mut vm, exclude, i)
+            if vm.has_exception { return .None }
+            if !val_is_str(one) {
+                glob_fail(mut vm, "options.exclude[${i}]", "of type string", one)?
+                return .None
+            }
+            out.push(str_to_utf16(vm.strs, val_as_id(one)))
+        }
+        return .Some((move out, SLOT_UNDEF))
+    }
+    glob_fail(mut vm, "options.exclude", "of type function or string[]", exclude)?
+    .None
+}
+
+/// Whether the options abort the walk before it starts.
+priv fn glob_aborted(mut vm: Vm, options: Slot) -> Option<bool> needs { Js } {
+    if !val_is_obj(options) { return .Some(false) }
+    let signal = js_get(mut vm, options, "signal")?
+    if val_is_nullish(signal) { return .Some(false) }
+    .Some(ops_truthy(vm, js_get(mut vm, signal, "aborted")?))
+}
+
+priv fn glob_throw_aborted(mut vm: Vm, signal: Slot) -> Option<()> needs { Js } {
+    let opts = js_object(mut vm)
+    lib_put(mut vm, opts, "cause", signal)
+    let made = abort_error(mut vm, [SLOT_UNDEF, val_obj(opts)])
+    vm_throw(mut vm, made)
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Braces: `{a,{b,c},d}` grows at its top-level commas; unbalanced stays.
+// ---------------------------------------------------------------------------
+
+/// Splits the text after an opening brace at its top-level commas: the parts
+/// and how many units the closing brace ate, or none when unbalanced.
+priv fn glob_split_top(text: [u8]) -> Option<(Vec<Vec<u8>>, u64)> {
+    let parts: Vec<Vec<u8>> = []
+    let depth: u64 = 1
+    let bracket = false
+    let current: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let char = text[i]
+        if char == 92u8 {
+            current.push(char)
+            if i + 1 < text.len() { current.push(text[i + 1]); i += 1 }
+            i += 1
+            continue
+        }
+        if char == 91u8 { bracket = true } else if char == 93u8 { bracket = false }
+        if !bracket {
+            if char == 123u8 {
+                if depth > 0 { current.push(char) }
+                depth += 1
+                i += 1
+                continue
+            }
+            if char == 125u8 {
+                depth -= 1
+                if depth == 0 {
+                    parts.push(move current)
+                    return .Some((move parts, i + 1))
+                }
+                current.push(char)
+                i += 1
+                continue
+            }
+            if char == 44u8 && depth == 1 {
+                parts.push(move current)
+                current = []
+                i += 1
+                continue
+            }
+        }
+        current.push(char)
+        i += 1
+    }
+    .None
+}
+
+/// A pattern with its braces grown. Bytes are safe to split: braces, commas,
+/// escapes and brackets are ASCII, and no UTF-8 tail holds them.
+priv fn glob_expand(move text: Vec<u8>) -> Vec<Vec<u8>> {
+    let bracket = false
+    let i: u64 = 0
+    while i < text.len() {
+        let char = text[i]
+        if char == 92u8 {
+            i += 2
+            continue
+        }
+        if char == 91u8 {
+            bracket = true
+            i += 1
+            continue
+        }
+        if char == 93u8 {
+            bracket = false
+            i += 1
+            continue
+        }
+        if bracket || char != 123u8 {
+            i += 1
+            continue
+        }
+        if glob_split_top(text[i + 1..text.len()]) is .Some((parts, ate)) {
+            let before = text[0..i].to_vec()
+            let after = text[i + 1 + ate..text.len()].to_vec()
+            let out: Vec<Vec<u8>> = []
+            for part in parts {
+                let middle = before.clone()
+                for b in part { middle.push(b) }
+                for b in after { middle.push(b) }
+                for rest in glob_expand(move middle) { out.push(rest.clone()) }
+            }
+            return move out
+        }
+        i += 1
+    }
+    let single: Vec<Vec<u8>> = []
+    single.push(move text)
+    move single
+}
+
+priv fn glob_braces(move text: str) -> Vec<Vec<u16>> {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<Vec<u16>> = []
+    for expanded in glob_expand(move bytes) { out.push(str_utf8_to_utf16(std.text.from_utf8_lossy(expanded.view_of()))) }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// One segment: whether it is a pattern at all, and what names it takes.
+// ---------------------------------------------------------------------------
+
+/// The end of a character class opened at `open`, past its `]`, or none when open.
+priv fn glob_class_end(pat: [u16], open: u64) -> Option<u64> {
+    let i = open + 1
+    if i < pat.len() && (pat[i] == 33u16 || pat[i] == 94u16) { i += 1 }
+    let first = true
+    while i < pat.len() && (pat[i] != 93u16 || first) {
+        first = false
+        if pat[i] == 92u16 && i + 1 < pat.len() {
+            i += 2
+            continue
+        }
+        if i + 1 < pat.len() && pat[i + 1] == 45u16 && i + 2 < pat.len() && pat[i + 2] != 93u16 {
+            i += 3
+            continue
+        }
+        i += 1
+    }
+    if i >= pat.len() { return .None }
+    .Some(i + 1)
+}
+
+/// Whether the pattern of a class takes the unit.
+priv fn glob_class_test(pat: [u16], open: u64, unit: u16) -> bool {
+    let i = open + 1
+    let neg = false
+    if i < pat.len() && (pat[i] == 33u16 || pat[i] == 94u16) {
+        neg = true
+        i += 1
+    }
+    let hit = false
+    let first = true
+    while i < pat.len() && (pat[i] != 93u16 || first) {
+        first = false
+        if pat[i] == 92u16 && i + 1 < pat.len() {
+            if unit == pat[i + 1] { hit = true }
+            i += 2
+            continue
+        }
+        if i + 1 < pat.len() && pat[i + 1] == 45u16 && i + 2 < pat.len() && pat[i + 2] != 93u16 {
+            if pat[i] <= unit && unit <= pat[i + 2] { hit = true }
+            i += 3
+            continue
+        }
+        if unit == pat[i] { hit = true }
+        i += 1
+    }
+    if neg { !hit } else { hit }
+}
+
+/// The end of the text at `pi`, stopping at a top-level pipe or paren, or none
+/// when an extglob or class never closes.
+priv fn glob_valid_at(pat: [u16], pi: u64, stop_at_pipe: bool) -> Option<u64> {
+    let at = pi
+    while at < pat.len() {
+        let c = pat[at]
+        if c == 92u16 {
+            at += if at + 1 < pat.len() { 2 } else { 1 }
+            continue
+        }
+        if c == 42u16 || c == 63u16 {
+            at += 1
+            continue
+        }
+        if c == 91u16 {
+            at = glob_class_end(pat, at)?
+            continue
+        }
+        if (c == 63u16 || c == 42u16 || c == 43u16 || c == 64u16 || c == 33u16) && at + 1 < pat.len() && pat[at + 1] == 40u16 {
+            at = glob_group_end(pat, at + 2)?
+            continue
+        }
+        if c == 41u16 && stop_at_pipe { return .Some(at) }
+        if c == 124u16 && stop_at_pipe { return .Some(at) }
+        at += 1
+    }
+    .Some(at)
+}
+
+/// Past the `)` that closes the group opened before `pi`, or none.
+priv fn glob_group_end(pat: [u16], pi: u64) -> Option<u64> {
+    let at = pi
+    loop {
+        at = glob_valid_at(pat, at, true)?
+        if at >= pat.len() { return .None }
+        if pat[at] == 41u16 { return .Some(at + 1) }
+        at += 1
+    }
+}
+
+/// Whether two unit strings hold the same units.
+priv fn glob_units_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Whether a segment holds magic: what compiles to more than itself.
+priv fn glob_has_magic(segment: [u16]) -> bool {
+    for i in 0..segment.len() {
+        let c = segment[i]
+        if c == 42u16 || c == 63u16 || c == 91u16 || c == 123u16 || c == 125u16 || c == 40u16 || c == 41u16 || c == 33u16 || c == 43u16 || c == 64u16 || c == 92u16 || c == 124u16 {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a name answers a segment: literally, or by its pattern.
+priv fn glob_seg_match(segment: [u16], name: [u16]) -> bool {
+    if !glob_has_magic(segment) { return glob_units_eq(segment, name) }
+    if glob_valid_at(segment, 0, false).is_none() { return glob_units_eq(segment, name) }
+    if name.len() > 0 && name[0] == 46u16 && (segment.len() == 0 || segment[0] != 46u16) { return false }
+    gs_match(segment, 0, segment.len(), name, 0, name.len())
+}
+
+/// Whether the pattern between `pi` and `pend` takes the name between `ni` and `nend`.
+priv fn gs_match(pat: [u16], pi: u64, pend: u64, name: [u16], ni: u64, nend: u64) -> bool {
+    if pi >= pend { return ni >= nend }
+    let c = pat[pi]
+    if c == 42u16 {
+        let k = ni
+        while k <= nend {
+            if gs_match(pat, pi + 1, pend, name, k, nend) { return true }
+            k += 1
+        }
+        return false
+    }
+    if c == 63u16 { return ni < nend && gs_match(pat, pi + 1, pend, name, ni + 1, nend) }
+    if c == 91u16 {
+        if ni >= nend { return false }
+        match glob_class_end(pat, pi) {
+            .Some(end) => return glob_class_test(pat, pi, name[ni]) && gs_match(pat, end, pend, name, ni + 1, nend),
+            .None => return false,
+        }
+    }
+    if (c == 63u16 || c == 42u16 || c == 43u16 || c == 64u16 || c == 33u16) && pi + 1 < pend && pat[pi + 1] == 40u16 {
+        return gs_ext(pat, pi, pend, name, ni, nend)
+    }
+    if c == 92u16 && pi + 1 < pend {
+        return ni < nend && name[ni] == pat[pi + 1] && gs_match(pat, pi + 2, pend, name, ni + 1, nend)
+    }
+    ni < nend && name[ni] == c && gs_match(pat, pi + 1, pend, name, ni + 1, nend)
+}
+
+/// The alternatives of the group opened at `pi`, and past its `)`.
+priv fn gs_split_group(pat: [u16], pi: u64) -> Option<(Vec<(u64, u64)>, u64)> {
+    let alts: Vec<(u64, u64)> = []
+    let depth: u64 = 1
+    let start = pi
+    let at = pi
+    while at < pat.len() {
+        let c = pat[at]
+        if c == 92u16 {
+            at += 2
+            continue
+        }
+        if c == 91u16 {
+            at = glob_class_end(pat, at)?
+            continue
+        }
+        if (c == 63u16 || c == 42u16 || c == 43u16 || c == 64u16 || c == 33u16) && at + 1 < pat.len() && pat[at + 1] == 40u16 {
+            depth += 1
+            at += 2
+            continue
+        }
+        if c == 40u16 {
+            at += 1
+            continue
+        }
+        if c == 41u16 {
+            depth -= 1
+            if depth == 0 {
+                alts.push((start, at))
+                return .Some((move alts, at + 1))
+            }
+            at += 1
+            continue
+        }
+        if c == 124u16 && depth == 1 {
+            alts.push((start, at))
+            start = at + 1
+            at += 1
+            continue
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Whether the rest after `after` matches from `k`, after more of the group.
+priv fn gs_many(pat: [u16], open: u64, after: u64, pend: u64, name: [u16], k: u64, nend: u64) -> bool {
+    if gs_match(pat, after, pend, name, k, nend) { return true }
+    match gs_split_group(pat, open) {
+        .Some((alts, _)) => {
+            for i in 0..alts.len() {
+                let (a, b) = alts[i]
+                let k2 = k + 1
+                while k2 <= nend {
+                    if gs_match(pat, a, b, name, k, k2) && gs_many(pat, open, after, pend, name, k2, nend) { return true }
+                    k2 += 1
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+/// An extglob group at `pi`: one of `? * + @ !` with its alternatives.
+priv fn gs_ext(pat: [u16], pi: u64, pend: u64, name: [u16], ni: u64, nend: u64) -> bool {
+    let op = pat[pi]
+    match gs_split_group(pat, pi + 2) {
+        .Some((alts, after)) => {
+            if op == 33u16 {
+                let k = ni
+                while k <= nend {
+                    let bad = false
+                    for i in 0..alts.len() {
+                        let (a, b) = alts[i]
+                        if gs_match(pat, a, b, name, ni, k) {
+                            bad = true
+                            break
+                        }
+                    }
+                    if !bad && gs_match(pat, after, pend, name, k, nend) { return true }
+                    k += 1
+                }
+                return false
+            }
+            if op == 64u16 || op == 63u16 {
+                if op == 63u16 && gs_match(pat, after, pend, name, ni, nend) { return true }
+                for i in 0..alts.len() {
+                    let (a, b) = alts[i]
+                    let k = ni
+                    while k <= nend {
+                        if gs_match(pat, a, b, name, ni, k) && gs_match(pat, after, pend, name, k, nend) { return true }
+                        k += 1
+                    }
+                }
+                return false
+            }
+            if op == 42u16 { return gs_many(pat, pi + 2, after, pend, name, ni, nend) }
+            for i in 0..alts.len() {
+                let (a, b) = alts[i]
+                let k = ni + 1
+                while k <= nend {
+                    if gs_match(pat, a, b, name, ni, k) && (gs_match(pat, after, pend, name, k, nend) || gs_many(pat, pi + 2, after, pend, name, k, nend)) {
+                        return true
+                    }
+                    k += 1
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Whole patterns: split, resolved, and matched against a path.
+// ---------------------------------------------------------------------------
+
+/// A pattern, split for the walker.
+priv fn glob_split_pattern(move expanded: Vec<u16>) -> GlobPattern {
+    let absolute = !expanded.is_empty() && expanded[0] == 47u16
+    let dirs_only = false
+    let tail = expanded.len()
+    while tail > 0 && expanded[tail - 1] == 47u16 {
+        dirs_only = true
+        tail -= 1
+    }
+    let segments: Vec<Vec<u16>> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= tail {
+        if i == tail || expanded[i] == 47u16 {
+            if i > start {
+                let part = expanded[start..i].to_vec()
+                if !(part.len() == 1 && part[0] == 46u16) { segments.push(move part) }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    GlobPattern { absolute, dirs_only, segments: glob_resolve_dots(move segments) }
+}
+
+/// Drops what `..` undoes, except through `**`, which no listing resolves.
+priv fn glob_resolve_dots(move segments: Vec<Vec<u16>>) -> Vec<Vec<u16>> {
+    let out: Vec<Vec<u16>> = []
+    for i in 0..segments.len() {
+        let segment = segments[i].clone()
+        if segment.len() == 2 && segment[0] == 46u16 && segment[1] == 46u16 && !out.is_empty() {
+            let last = out[out.len() - 1].clone()
+            if !(last.len() == 2 && last[0] == 46u16 && last[1] == 46u16) && !glob_is_stars(last.view_of()) {
+                out.truncate(out.len() - 1)
+                continue
+            }
+        }
+        out.push(move segment)
+    }
+    move out
+}
+
+priv fn glob_is_stars(segment: [u16]) -> bool {
+    segment.len() == 2 && segment[0] == 42u16 && segment[1] == 42u16
+}
+
+/// Whether the names answer the compiled segments.
+priv fn glob_match_compiled(segments: [Vec<u16>], names: [Vec<u16>]) -> bool {
+    if segments.is_empty() { return names.is_empty() }
+    let head = segments[0].view_of()
+    if glob_is_stars(head) {
+        let skip: u64 = 0
+        while skip <= names.len() {
+            let dotted = false
+            for i in 0..skip {
+                if !names[i].is_empty() && names[i][0] == 46u16 { dotted = true }
+            }
+            if !dotted && glob_match_compiled(segments[1..segments.len()], names[skip..names.len()]) { return true }
+            skip += 1
+        }
+        return false
+    }
+    if names.is_empty() {
+        if head.len() == 2 && head[0] == 46u16 && head[1] == 46u16 { return glob_match_compiled(segments[1..segments.len()], names) }
+        for tail in segments {
+            if !glob_is_stars(tail.view_of()) { return false }
+        }
+        return true
+    }
+    if names[0].len() == 0 { return glob_match_compiled(segments, names[1..names.len()]) }
+    let first = names[0].view_of()
+    if first.len() == 1 && first[0] == 46u16 { return glob_match_compiled(segments, names[1..names.len()]) }
+    if head.len() == 2 && head[0] == 46u16 && head[1] == 46u16 { return glob_match_compiled(segments[1..segments.len()], names[1..names.len()]) }
+    glob_seg_match(head, first) && glob_match_compiled(segments[1..segments.len()], names[1..names.len()])
+}
+
+priv fn glob_split_names(path: [u16], absolute: bool) -> Vec<Vec<u16>> {
+    let out: Vec<Vec<u16>> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= path.len() {
+        if i == path.len() || path[i] == 47u16 {
+            let part = path[start..i].to_vec()
+            if absolute {
+                if !part.is_empty() { out.push(move part) }
+            } else {
+                out.push(move part)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    move out
+}
+
+/// Whether a whole path answers a pattern with its braces grown.
+priv fn glob_match_path(pattern: [u16], path: [u16]) -> bool {
+    let absolute = !path.is_empty() && path[0] == 47u16
+    let all = glob_expand_units(pattern)
+    for i in 0..all.len() {
+        let parsed = glob_split_pattern(move all[i].clone())
+        if parsed.absolute != absolute { continue }
+        if glob_match_compiled(parsed.segments.view_of(), glob_split_names(path, absolute).view_of()) { return true }
+    }
+    false
+}
+
+priv fn glob_expand_units(pattern: [u16]) -> Vec<Vec<u16>> {
+    let bytes: Vec<u8> = []
+    for i in 0..pattern.len() {
+        let u = pattern[i]
+        if u < 128u16 {
+            bytes.push(u.to_u8())
+        } else if u < 2048u16 {
+            bytes.push((192u16 | (u >> 6)).to_u8())
+            bytes.push((128u16 | (u & 63u16)).to_u8())
+        } else {
+            bytes.push((224u16 | (u >> 12)).to_u8())
+            bytes.push((128u16 | ((u >> 6) & 63u16)).to_u8())
+            bytes.push((128u16 | (u & 63u16)).to_u8())
+        }
+    }
+    let out: Vec<Vec<u16>> = []
+    for expanded in glob_expand(move bytes) { out.push(str_utf8_to_utf16(std.text.from_utf8_lossy(expanded.view_of()))) }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// The walk: listings in, answers out.
+// ---------------------------------------------------------------------------
+
+/// Units as text.
+priv fn glob_text(mut vm: Vm, move units: Vec<u16>) -> str {
+    str_get_utf8(vm.strs, str_alloc_utf16(mut vm.strs, move units))
+}
+
+priv fn glob_dirent_name(mut vm: Vm, entry: Slot) -> Option<Vec<u16>> needs { Js } {
+    let name = js_get(mut vm, entry, "name")?
+    if !val_is_str(name) { return .None }
+    .Some(str_to_utf16(vm.strs, val_as_id(name)))
+}
+
+priv fn glob_entry_is_dir(mut vm: Vm, entry: Slot) -> Option<bool> needs { Js } {
+    let out = js_call_method(mut vm, entry, "isDirectory", [])?
+    .Some(ops_truthy(vm, out))
+}
+
+priv fn glob_entry_is_link(mut vm: Vm, entry: Slot) -> Option<bool> needs { Js } {
+    let method = js_get(mut vm, entry, "isSymbolicLink")?
+    if !js_is_function(vm, method) { return .Some(false) }
+    let out = js_call(mut vm, method, entry, [])?
+    .Some(ops_truthy(vm, out))
+}
+
+/// The entries of one directory, or none when it cannot be listed.
+priv fn glob_list(mut vm: Vm, fsmod: Slot, move absolute: Vec<u16>) -> Option<Vec<Slot>> needs { Js } {
+    let opts = js_object(mut vm)
+    lib_put(mut vm, opts, "withFileTypes", SLOT_TRUE)
+    match js_call_method(mut vm, fsmod, "readdirSync", [js_text(mut vm, glob_text(mut vm, move absolute)), val_obj(opts)]) {
+        .Some(out) => js_list(mut vm, out),
+        .None => {
+            let _ = js_catch(mut vm)
+            .Some([])
+        },
+    }
+}
+
+/// One entry through its parent, or none when it is not there.
+priv fn glob_lookup(mut vm: Vm, fsmod: Slot, parent: Vec<u16>, name: [u16]) -> Option<Slot> needs { Js } {
+    let shown = if parent.is_empty() { "." } else { glob_text(mut vm, parent.clone()) }
+    if glob_list(mut vm, fsmod, str_utf8_to_utf16(shown)) is .Some(entries) {
+        for entry in entries {
+            if glob_dirent_name(mut vm, entry)? == name.to_vec() { return .Some(entry) }
+        }
+    }
+    .None
+}
+
+/// Whether a display path is one of the excluded.
+priv fn glob_is_excluded(w: GlobWalk, display: [u16]) -> bool {
+    for i in 0..w.excluded.len() {
+        let pattern = w.excluded[i].view_of()
+        let base = glob_base_of_units(display)
+        if !glob_has_slash(pattern) && !base.is_empty() && glob_match_path(pattern, base) { return true }
+        if glob_match_path(pattern, display) { return true }
+    }
+    false
+}
+
+priv fn glob_has_slash(pattern: [u16]) -> bool {
+    for i in 0..pattern.len() { if pattern[i] == 47u16 { return true } }
+    false
+}
+
+priv fn glob_base_of_units(path: [u16]) -> Vec<u16> {
+    let cut = if path.len() > 1 && path[path.len() - 1] == 47u16 { path[0..path.len() - 1].to_vec() } else { path.to_vec() }
+    match glob_rfind(cut.view_of(), 47u16) {
+        .Some(slash) => cut[slash + 1..cut.len()].to_vec(),
+        .None => move cut,
+    }
+}
+
+priv fn glob_parent_of_units(path: [u16]) -> Vec<u16> {
+    if path.is_empty() { return [46u16, 46u16] }
+    if path.len() == 1 && path[0] == 46u16 { return [46u16, 46u16] }
+    if path.len() == 1 && path[0] == 47u16 { return [47u16] }
+    let cut = if path[path.len() - 1] == 47u16 { path[0..path.len() - 1].to_vec() } else { path.to_vec() }
+    match glob_rfind(cut.view_of(), 47u16) {
+        .Some(0) => [47u16],
+        .Some(slash) => cut[0..slash].to_vec(),
+        .None => {
+            if path.len() >= 2 && path[0] == 46u16 && path[1] == 46u16 {
+                let out = path.to_vec()
+                out.push(47u16)
+                out.push(46u16)
+                out.push(46u16)
+                move out
+            } else {
+                []
+            }
+        },
+    }
+}
+
+priv fn glob_rfind(units: [u16], unit: u16) -> Option<u64> {
+    let i = units.len()
+    while i > 0 {
+        i -= 1
+        if units[i] == unit { return .Some(i) }
+    }
+    .None
+}
+
+priv fn glob_join_child_units(base: [u16], name: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..base.len() { out.push(base[i]) }
+    if !base.is_empty() && !(base.len() == 1 && base[0] == 47u16) { out.push(47u16) }
+    for i in 0..name.len() { out.push(name[i]) }
+    move out
+}
+
+priv fn glob_seen_has(mut vm: Vm, seen: Slot, display: [u16]) -> Option<bool> {
+    let key = val_str(str_alloc_utf16(mut vm.strs, display.to_vec()))
+    if !val_is_obj(seen) { return .Some(false) }
+    .Some(omap_get(vm.heap.maps[vm.heap.objs[val_as_id(seen)].payload.to_u64()], vm.strs, vm.heap, key).is_some())
+}
+
+priv fn glob_seen_add(mut vm: Vm, seen: Slot, display: [u16]) {
+    let key = val_str(str_alloc_utf16(mut vm.strs, display.to_vec()))
+    if val_is_obj(seen) {
+        omap_heap_set(mut vm.heap, vm.heap.objs[val_as_id(seen)].payload, vm.strs, key, SLOT_UNDEF)
+    }
+}
+
+/// Records an answer, looking its entry up when the listing did not name it.
+priv fn glob_keep(mut vm: Vm, fsmod: Slot, mut w: GlobWalk, absolute: Vec<u16>, move display: Vec<u16>, dirent: Slot, dirs_only: bool) -> Option<()> needs { Js } {
+    if glob_seen_has(mut vm, w.seen, display.view_of())? { return .Some(()) }
+    if !val_is_obj(dirent) {
+        let base = glob_base_of_units(absolute.view_of())
+        let parent = glob_parent_of_units(absolute.view_of())
+        let shown = if parent.is_empty() { str_utf8_to_utf16(".") } else { parent }
+        if glob_lookup(mut vm, fsmod, shown, base) is .Some(found) {
+            if dirs_only && !glob_entry_is_dir(mut vm, found)? { return .Some(()) }
+            if glob_is_excluded(w, display.view_of()) { return .Some(()) }
+            glob_seen_add(mut vm, w.seen, display.view_of())
+            w.found.push(GlobFound { display, dirent: found })
+            return .Some(())
+        }
+        return .Some(())
+    }
+    if dirs_only && !glob_entry_is_dir(mut vm, dirent)? { return .Some(()) }
+    if glob_is_excluded(w, display.view_of()) { return .Some(()) }
+    glob_seen_add(mut vm, w.seen, display.view_of())
+    w.found.push(GlobFound { display, dirent })
+    .Some(())
+}
+
+/// Whether the walker descends below a queued entry: the function sees the
+/// entry on its way down, as it does in Node.
+priv fn glob_descends(mut vm: Vm, w: GlobWalk, display: [u16], entry: Slot) -> Option<bool> needs { Js } {
+    if !val_is_undef(w.function_excluded) {
+        let arg = if w.with_types { entry } else { js_text(mut vm, glob_text(mut vm, display.to_vec())) }
+        if ops_truthy(vm, js_call(mut vm, w.function_excluded, SLOT_UNDEF, [arg])?) { return .Some(false) }
+    }
+    .Some(!glob_is_excluded(w, display))
+}
+
+/// The walk itself: `at` is the directory the walker stands in, `rel` how
+/// the answer names it (`absolute` answers name it by `at` instead).
+priv fn glob_visit(
+    mut vm: Vm, fsmod: Slot, opts: Slot, mut w: GlobWalk, absolute: Vec<u16>, segments: [Vec<u16>], at: u64, rel: Vec<u16>, pattern_absolute: bool, dirs_only: bool,
+) -> Option<()> needs { Js } {
+    if at >= segments.len() {
+        let display = if pattern_absolute { absolute.clone() } else if rel.is_empty() { str_utf8_to_utf16(".") } else { rel.clone() }
+        glob_keep(mut vm, fsmod, mut w, absolute, move display, SLOT_UNDEF, dirs_only)
+        return .Some(())
+    }
+    let segment = segments[at].view_of()
+    if segment.len() == 2 && segment[0] == 46u16 && segment[1] == 46u16 {
+        let up = glob_parent_of_units(absolute.view_of())
+        let rel_up = glob_parent_of_units(rel.view_of())
+        glob_visit(mut vm, fsmod, opts, mut w, up, segments, at + 1, rel_up, pattern_absolute, dirs_only)
+        return .Some(())
+    }
+    if glob_list(mut vm, fsmod, absolute.clone()) is .Some(entries) {
+        glob_visit_entries(mut vm, fsmod, opts, mut w, absolute, segments, at, rel, pattern_absolute, dirs_only, entries)?
+    }
+    .Some(())
+}
+
+priv fn glob_visit_entries(
+    mut vm: Vm, fsmod: Slot, opts: Slot, mut w: GlobWalk, absolute: Vec<u16>, segments: [Vec<u16>], at: u64, rel: Vec<u16>, pattern_absolute: bool, dirs_only: bool, entries: Vec<Slot>,
+) -> Option<()> needs { Js } {
+    let segment = segments[at].view_of()
+    if glob_is_stars(segment) {
+        glob_visit(mut vm, fsmod, opts, mut w, absolute.clone(), segments, at + 1, rel.clone(), pattern_absolute, dirs_only)?
+        let after = if at + 1 < segments.len() { segments[at + 1].clone() } else { [] }
+        let has_after = at + 1 < segments.len()
+        for entry in entries {
+            let name = glob_dirent_name(mut vm, entry)?
+            if !name.is_empty() && name[0] == 46u16 { continue }
+            if !val_is_undef(w.function_excluded) {
+                let arg = if w.with_types { entry } else { js_text(mut vm, glob_text(mut vm, name.clone())) }
+                if ops_truthy(vm, js_call(mut vm, w.function_excluded, SLOT_UNDEF, [arg])?) { continue }
+            }
+            let next = if pattern_absolute { glob_join_child_units(absolute.view_of(), name.view_of()) } else { glob_join_child_units(rel.view_of(), name.view_of()) }
+            let matches_next = has_after && !glob_is_stars(after.view_of()) && glob_seg_match(after.view_of(), name.view_of())
+            let is_dir = glob_entry_is_dir(mut vm, entry)?
+            if !is_dir {
+                if at + 1 >= segments.len() || (at + 1 == segments.len() - 1 && matches_next) {
+                    glob_keep(mut vm, fsmod, mut w, glob_join_child_units(absolute.view_of(), name.view_of()), move next, entry, dirs_only)?
+                }
+                continue
+            }
+            if !glob_descends(mut vm, w, next.view_of(), entry)? { continue }
+            if matches_next && at + 1 == segments.len() - 1 {
+                glob_keep(mut vm, fsmod, mut w, glob_join_child_units(absolute.view_of(), name.view_of()), next.clone(), entry, dirs_only)?
+            }
+            glob_visit(mut vm, fsmod, opts, mut w, glob_join_child_units(absolute.view_of(), name.view_of()), segments, at, next, pattern_absolute, dirs_only)?
+            if matches_next && at + 2 < segments.len() {
+                let deeper = glob_join_child_units(absolute.view_of(), name.view_of())
+                let rel_deeper = if pattern_absolute { deeper.clone() } else { glob_join_child_units(rel.view_of(), name.view_of()) }
+                glob_visit(mut vm, fsmod, opts, mut w, deeper, segments, at + 2, rel_deeper, pattern_absolute, dirs_only)?
+            }
+        }
+        return .Some(())
+    }
+    for entry in entries {
+        let name = glob_dirent_name(mut vm, entry)?
+        if !name.is_empty() && name[0] == 46u16 && (segment.is_empty() || segment[0] != 46u16) { continue }
+        if !glob_seg_match(segment, name.view_of()) { continue }
+        let next = if pattern_absolute { glob_join_child_units(absolute.view_of(), name.view_of()) } else { glob_join_child_units(rel.view_of(), name.view_of()) }
+        if at + 1 >= segments.len() {
+            glob_keep(mut vm, fsmod, mut w, glob_join_child_units(absolute.view_of(), name.view_of()), move next, entry, dirs_only)?
+            continue
+        }
+        if !glob_entry_is_dir(mut vm, entry)? && !glob_entry_is_link(mut vm, entry)? { continue }
+        if !glob_descends(mut vm, w, next.view_of(), entry)? { continue }
+        glob_visit(mut vm, fsmod, opts, mut w, glob_join_child_units(absolute.view_of(), name.view_of()), segments, at + 1, next, pattern_absolute, dirs_only)?
+    }
+    .Some(())
+}
+
+/// Every pattern walked from its start.
+priv fn glob_walk(mut vm: Vm, fsmod: Slot, opts: Slot, base: Vec<u16>, patterns: Vec<GlobPattern>, move excluded: Vec<Vec<u16>>, function_excluded: Slot, with_types: bool) -> Option<Vec<GlobFound>> needs { Js } {
+    let seen = val_obj(heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32()))
+    vm_hold(mut vm, seen)
+    let w = GlobWalk { found: [], seen, excluded: move excluded, function_excluded, with_types }
+    for i in 0..patterns.len() {
+        if patterns[i].segments.is_empty() { continue }
+        let start = if patterns[i].absolute { str_utf8_to_utf16("/") } else { base.clone() }
+        let rel = if patterns[i].absolute { start.clone() } else { [] }
+        glob_visit(mut vm, fsmod, opts, mut w, start, patterns[i].segments.view_of(), 0, rel, patterns[i].absolute, patterns[i].dirs_only)?
+    }
+    .Some(move w.found)
+}
+
+/// What one call means, before it touches the files.
+priv struct GlobReady {
+    base: Vec<u16>,
+    patterns: Vec<GlobPattern>,
+    with_types: bool,
+    excluded: Vec<Vec<u16>>,
+    function_excluded: Slot,
+    signal: Slot,
+}
+
+priv fn glob_prepare(mut vm: Vm, patterns_arg: Slot, options_arg: Slot) -> Option<GlobReady> needs { Js } {
+    let opts = if val_is_nullish(options_arg) { val_obj(js_object(mut vm)) } else { options_arg }
+    if !val_is_obj(opts) || js_is_function(vm, opts) {
+        glob_fail(mut vm, "options", "of type object", options_arg)?
+        return .None
+    }
+    let signal = js_get(mut vm, opts, "signal")?
+    if !val_is_nullish(signal) && ops_truthy(vm, js_get(mut vm, signal, "aborted")?) {
+        glob_throw_aborted(mut vm, signal)?
+        return .None
+    }
+    let cwd = glob_cwd(mut vm)?
+    let raw_base = glob_base(mut vm, opts)?
+    let base = str_utf8_to_utf16(glob_join_absolute(cwd, raw_base))
+    let with_types = ops_truthy(vm, js_get(mut vm, opts, "withFileTypes")?)
+    let (excluded, function_excluded) = glob_string_excludes(mut vm, js_get(mut vm, opts, "exclude")?)?
+    let ready_patterns: Vec<GlobPattern> = []
+    let grown = glob_patterns(mut vm, patterns_arg)?
+    for i in 0..grown.len() { ready_patterns.push(glob_split_pattern(grown[i].clone())) }
+    .Some(GlobReady { base: move base, patterns: move ready_patterns, with_types, excluded: move excluded, function_excluded, signal })
+}
+
+priv fn glob_run(mut vm: Vm, fsmod: Slot, opts: Slot, move ready: GlobReady) -> Option<Vec<GlobFound>> needs { Js } {
+    glob_walk(mut vm, fsmod, opts, ready.base, ready.patterns, move ready.excluded, ready.function_excluded, ready.with_types)
+}
+
+priv fn glob_results(mut vm: Vm, move found: Vec<GlobFound>, with_types: bool) -> Slot {
+    let out: Vec<Slot> = []
+    for i in 0..found.len() {
+        if with_types {
+            out.push(found[i].dirent)
+        } else {
+            out.push(val_str(str_alloc_utf16(mut vm.strs, found[i].display.clone())))
+        }
+    }
+    js_array(mut vm, out)
+}
+
+priv fn glob_sync(mut vm: Vm, patterns: Slot, options: Slot) -> Option<Slot> needs { Js } {
+    let fsmod = glob_fs(mut vm)?
+    let ready = glob_prepare(mut vm, patterns, options)?
+    let with_types = ready.with_types
+    let found = glob_run(mut vm, fsmod, options, move ready)?
+    .Some(glob_results(mut vm, move found, with_types))
+}
+
+priv fn glob_callback(mut vm: Vm, patterns: Slot, options: Slot, callback: Slot) -> Slot needs { Js } {
+    let done = if js_is_function(vm, options) { options } else { callback }
+    if !js_is_function(vm, done) {
+        let _ = glob_fail(mut vm, "cb", "of type function", done)
+        return SLOT_UNDEF
+    }
+    let opts = if js_is_function(vm, options) { SLOT_UNDEF } else { options }
+    let fsmod = match glob_fs(mut vm) { .Some(f) => f, .None => { let err = js_catch(mut vm) ?? SLOT_UNDEF; let _ = js_call(mut vm, done, SLOT_UNDEF, [err]); return SLOT_UNDEF } }
+    let ready = match glob_prepare(mut vm, patterns, opts) {
+        .Some(r) => r,
+        .None => { let err = js_catch(mut vm) ?? SLOT_UNDEF; let _ = js_call(mut vm, done, SLOT_UNDEF, [err]); return SLOT_UNDEF },
+    }
+    let with_types = ready.with_types
+    match glob_run(mut vm, fsmod, opts, move ready) {
+        .Some(found) => { let _ = js_call(mut vm, done, SLOT_UNDEF, [SLOT_NULL, glob_results(mut vm, move found, with_types)]); SLOT_UNDEF },
+        .None => { let err = js_catch(mut vm) ?? SLOT_UNDEF; let _ = js_call(mut vm, done, SLOT_UNDEF, [err]); SLOT_UNDEF },
+    }
+}
+
+priv fn glob_blob(mut vm: Vm, path: Slot, options: Slot) -> Option<Slot> needs { Js } {
+    let fsmod = glob_fs(mut vm)?
+    let data = match js_call_method(mut vm, fsmod, "readFileSync", [path]) {
+        .Some(out) => crypto_bytes_of(mut vm, out) ?? return .None,
+        .None => return .None,
+    }
+    let mime = ""
+    if val_is_obj(options) {
+        let given = js_get(mut vm, options, "type")?
+        if !val_is_undef(given) { mime = js_to_text(mut vm, given)? }
+    }
+    .Some(fs_promised(mut vm, .Some(bytes_as(mut vm, move data, READ_BLOB, mime.clone()))))
+}
+
+priv fn glob_mkdtemp_sync(mut vm: Vm, prefix: Slot, options: Slot) -> Option<Slot> needs { Js } {
+    let fsmod = glob_fs(mut vm)?
+    let path = js_call_method(mut vm, fsmod, "mkdtempSync", [prefix, options])?
+    glob_disposable(mut vm, path, false)
+}
+
+priv fn glob_mkdtemp_async(mut vm: Vm, prefix: Slot, options: Slot) -> Option<Slot> needs { Js } {
+    let fsmod = glob_fs(mut vm)?
+    match js_call_method(mut vm, fsmod, "mkdtempSync", [prefix, options]) {
+        .Some(path) => match glob_disposable(mut vm, path, true) {
+            .Some(made) => .Some(fs_promised(mut vm, .Some(made))),
+            .None => .Some(fs_promised(mut vm, .None)),
+        },
+        .None => .Some(fs_promised(mut vm, .None)),
+    }
+}
+
+/// A directory with `remove`, cleaning itself up on disposal.
+priv fn glob_disposable(mut vm: Vm, path: Slot, is_async: bool) -> Option<Slot> needs { Js } {
+    if !val_is_str(path) { return .None }
+    let made = js_object(mut vm)
+    lib_put(mut vm, made, "path", path)
+    let remove = bi_core_new_native(mut vm, "remove", BI_LIB, fs_data(FS_GLOB, if is_async { GLOB_DISPOSE_REMOVE_ASYNC } else { GLOB_DISPOSE_REMOVE }), 0u8, false)
+    lib_put(mut vm, made, "remove", remove)
+    let dispose = bi_core_new_native(mut vm, if is_async { "[Symbol.asyncDispose]" } else { "[Symbol.dispose]" }, BI_LIB, fs_data(FS_GLOB, if is_async { GLOB_DISPOSE_REMOVE_ASYNC } else { GLOB_DISPOSE_REMOVE }), 0u8, false)
+    obj_define_prop(mut vm.heap, made, if is_async { SYM_ASYNC_DISPOSE } else { SYM_DISPOSE }, true, dispose, PROP_HIDDEN)
+    .Some(val_obj(made))
+}
+
+/// The lazy walk of `promises.glob`: an iterator over answers not yet listed.
+priv fn glob_promises_glob(mut vm: Vm, patterns: Slot, options: Slot) -> Option<Slot> needs { Js } {
+    let made = js_object(mut vm)
+    lib_put(mut vm, made, "patterns", patterns)
+    lib_put(mut vm, made, "options", options)
+    lib_put(mut vm, made, "items", SLOT_UNDEF)
+    lib_put(mut vm, made, "at", val_num(0.0))
+    glob_walk_method(mut vm, made, "next", GLOB_WALK_NEXT)
+    glob_walk_method(mut vm, made, "return", GLOB_WALK_RETURN)
+    glob_walk_symbol(mut vm, made, SYM_ASYNC_ITERATOR, GLOB_WALK_SELF)
+    .Some(val_obj(made))
+}
+
+priv fn glob_walk_method(mut vm: Vm, on: u32, name: str, detail: i64) {
+    lib_put_function(mut vm, on, name, fs_data(FS_GLOB, detail), 0u8)
+}
+
+priv fn glob_walk_symbol(mut vm: Vm, on: u32, symbol: u32, detail: i64) {
+    let made = bi_core_new_native(mut vm, "[Symbol.asyncIterator]", BI_LIB, fs_data(FS_GLOB, detail), 0u8, false)
+    obj_define_prop(mut vm.heap, on, symbol, true, made, PROP_HIDDEN)
+}
+
+priv fn glob_walk_next(mut vm: Vm, this_val: Slot) -> Option<Slot> needs { Js } {
+    let fsmod = match glob_fs(mut vm) { .Some(f) => f, .None => return .Some(fs_promised(mut vm, .None)) }
+    let items = js_own(mut vm, this_val, "items") ?? {
+        vm_throw_type(mut vm, "Illegal invocation")
+        return .None
+    }
+    if val_is_undef(items) {
+        let patterns = js_own(mut vm, this_val, "patterns") ?? SLOT_UNDEF
+        let options = js_own(mut vm, this_val, "options") ?? SLOT_UNDEF
+        let ready = match glob_prepare(mut vm, patterns, options) {
+            .Some(r) => r,
+            .None => return .Some(fs_promised(mut vm, .None)),
+        }
+        let with_types = ready.with_types
+        match glob_run(mut vm, fsmod, options, move ready) {
+            .Some(found) => {
+                items = glob_results(mut vm, move found, with_types)
+                vm_hold(mut vm, items)
+                js_set(mut vm, this_val, "items", items)
+            },
+            .None => return .Some(fs_promised(mut vm, .None)),
+        }
+    }
+    if !val_is_obj(items) {
+        vm_throw_type(mut vm, "Illegal invocation")
+        return .None
+    }
+    let at = val_as_num(js_own(mut vm, this_val, "at") ?? SLOT_UNDEF)
+    let length = bi_arr_len_ok(mut vm, items) ?? return .Some(fs_promised(mut vm, .None))
+    let answer = js_object(mut vm)
+    if at >= length.to_f64() {
+        lib_put(mut vm, answer, "value", SLOT_UNDEF)
+        lib_put(mut vm, answer, "done", SLOT_TRUE)
+        return .Some(fs_promised(mut vm, .Some(val_obj(answer))))
+    }
+    lib_put(mut vm, answer, "value", bi_arr_get(mut vm, items, at.to_u64()))
+    if vm.has_exception { return .Some(fs_promised(mut vm, .None)) }
+    lib_put(mut vm, answer, "done", SLOT_FALSE)
+    js_set(mut vm, this_val, "at", val_num(at + 1.0))
+    .Some(fs_promised(mut vm, .Some(val_obj(answer))))
+}
+
+priv fn glob_walk_return(mut vm: Vm, this_val: Slot) -> Option<Slot> needs { Js } {
+    let items = js_own(mut vm, this_val, "items") ?? SLOT_UNDEF
+    if val_is_obj(items) {
+        if bi_arr_len_ok(mut vm, items) is .Some(length) { js_set(mut vm, this_val, "at", val_num(length.to_f64())) }
+    }
+    let answer = js_object(mut vm)
+    lib_put(mut vm, answer, "value", SLOT_UNDEF)
+    lib_put(mut vm, answer, "done", SLOT_TRUE)
+    .Some(fs_promised(mut vm, .Some(val_obj(answer))))
+}
+
+priv fn glob_dispose(mut vm: Vm, this_val: Slot, is_async: bool) -> Option<Slot> needs { Js } {
+    let path = js_own(mut vm, this_val, "path") ?? {
+        vm_throw_type(mut vm, "Illegal invocation")
+        return .None
+    }
+    if !val_is_str(path) {
+        vm_throw_type(mut vm, "Illegal invocation")
+        return .None
+    }
+    let fsmod = glob_fs(mut vm)?
+    let opts = js_object(mut vm)
+    lib_put(mut vm, opts, "recursive", SLOT_TRUE)
+    lib_put(mut vm, opts, "force", SLOT_TRUE)
+    match js_call_method(mut vm, fsmod, "rmSync", [path, val_obj(opts)]) {
+        .Some(_) => if is_async { .Some(fs_promised(mut vm, .Some(SLOT_UNDEF))) } else { .Some(SLOT_UNDEF) },
+        .None => if is_async { .Some(fs_promised(mut vm, .None)) } else { .None },
+    }
+}
