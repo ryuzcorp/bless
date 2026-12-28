@@ -7019,9 +7019,9 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                         x > limit
                     } else if cmp == BC_CMP_GE {
                         x >= limit
-                    } else if cmp == BC_CMP_EQ {
+                    } else if cmp == BC_CMP_EQ || cmp == BC_CMP_SEQ {
                         x == limit
-                    } else if cmp == BC_CMP_NE {
+                    } else if cmp == BC_CMP_NE || cmp == BC_CMP_SNE {
                         x != limit
                     } else {
                         x < limit
@@ -9823,6 +9823,68 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { ps.Host, p
                     }
                 }
             }
+            194u8 => { // OP_GET_ELEM_ELEM_K
+                // `rows[i][k]` with a constant `k`: both locals are compiled slots of this frame,
+                // so the two reads need no bounds test of their own. Dense arrays answer from
+                // their payloads, typed arrays through the element cache; anything else takes
+                // the two general element reads, exactly as the long form would.
+                let aslot: u64 = base + (a & 0xffffu32).to_u64()
+                let islot: u64 = base + (a >> 16u32).to_u64()
+                let arr: Slot = SLOT_UNDEF
+                let iv: Slot = SLOT_UNDEF
+                if aslot < vm.stack.len() {
+                    arr = vm.stack[aslot]
+                }
+                if islot < vm.stack.len() {
+                    iv = vm.stack[islot]
+                }
+                if vm_val_is_num(iv) && val_is_obj(arr) {
+                    let x: f64 = vm_val_as_num(iv)
+                    if x >= 0.0f64 && x < 4294967296.0f64 && x.trunc() == x {
+                        let i: u64 = x.to_u64()
+                        let oid: u32 = val_as_id(arr)
+                        if heap_is(vm.heap, oid.to_u64(), KIND_ARRAY) && (vm.heap.objs[oid.to_u64()].flags & OBJ_SPARSE) == 0u8 {
+                            let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+                            if p < vm.heap.arrays.len() && i < vm.heap.arrays[p].len() {
+                                let e: Slot = vm.heap.arrays[p][i]
+                                if !val_is_uninit(e) && val_is_obj(e) {
+                                    let eid: u32 = val_as_id(e)
+                                    if heap_is(vm.heap, eid.to_u64(), KIND_ARRAY) && (vm.heap.objs[eid.to_u64()].flags & OBJ_SPARSE) == 0u8 {
+                                        let q: u64 = vm.heap.objs[eid.to_u64()].payload.to_u64()
+                                        if q < vm.heap.arrays.len() && b.to_u64() < vm.heap.arrays[q].len() {
+                                            let f: Slot = vm.heap.arrays[q][b.to_u64()]
+                                            if !val_is_uninit(f) {
+                                                vm.stack.push(f)
+                                                continue
+                                            }
+                                        }
+                                    } else {
+                                        let got: Option<Slot> = vm_tv_get(mut vm, mut c, e, b.to_u64())
+                                        if got is .Some(v) {
+                                            vm.stack.push(v)
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                vm.frames[fi].pc = pc.to_u32()
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let first: Option<Slot> = ops_get_elem(mut vm, arr, iv)
+                if first is .Some(e) {
+                    if !vm.has_exception && !vm.has_fatal {
+                        let second: Option<Slot> = ops_get_elem(mut vm, e, val_num(b.to_f64()))
+                        if second is .Some(f) {
+                            vm.stack.push(f)
+                        }
+                    }
+                    if !vm.has_exception && !vm.has_fatal {
+                        continue
+                    }
+                }
+            }
             // ---------------------------------------------------------------- everything else
             _ => {
                 if vm_quick(mut vm, ins, fi, base, mut pc) { continue }
@@ -9953,6 +10015,12 @@ priv fn vm_cmp_slots(mut vm: Vm, cmp: u32, lhs: Slot, rhs: Slot) -> bool needs {
             return !r
         }
         return false
+    }
+    if cmp == BC_CMP_SEQ {
+        return ops_strict_eq(vm, lhs, rhs)
+    }
+    if cmp == BC_CMP_SNE {
+        return !ops_strict_eq(vm, lhs, rhs)
     }
     let out: Option<bool> = ops_lt(mut vm, lhs, rhs)
     if out is .Some(r) {
@@ -10089,7 +10157,7 @@ priv fn vm_slow_cmp(mut vm: Vm, cmp: u32, lhs: Slot, rhs: Slot) -> bool needs { 
     if vm.has_exception || vm.has_fatal { return false }
     if val_is_lbl(lhs) || val_is_lbl(rhs) {
         let set: u32 = lbl_union(mut vm, lbl_set_of(vm, lhs), lbl_set_of(vm, rhs))
-        let op_s: str = if cmp == BC_CMP_LT { "<" } else if cmp == BC_CMP_LE { "<=" } else if cmp == BC_CMP_GT { ">" } else if cmp == BC_CMP_GE { ">=" } else if cmp == BC_CMP_EQ { "===" } else { "!==" }
+        let op_s: str = if cmp == BC_CMP_LT { "<" } else if cmp == BC_CMP_LE { "<=" } else if cmp == BC_CMP_GT { ">" } else if cmp == BC_CMP_GE { ">=" } else if cmp == BC_CMP_EQ || cmp == BC_CMP_SEQ { "===" } else { "!==" }
         let d: Slot = lbl_derived(mut vm, op_s, [lhs, rhs], val_bool(raw), set)
         if vm.has_exception || vm.has_fatal { return false }
         return lbl_branch(mut vm, d, DEC_BRANCH, "")
@@ -12096,9 +12164,9 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
                 keep = x > limit
             } else if cmp == BC_CMP_GE {
                 keep = x >= limit
-            } else if cmp == BC_CMP_EQ {
+            } else if cmp == BC_CMP_EQ || cmp == BC_CMP_SEQ {
                 keep = x == limit
-            } else if cmp == BC_CMP_NE {
+            } else if cmp == BC_CMP_NE || cmp == BC_CMP_SNE {
                 keep = x != limit
             } else {
                 keep = x < limit

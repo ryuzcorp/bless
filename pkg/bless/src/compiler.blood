@@ -2036,6 +2036,25 @@ priv fn comp_member_tail(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32,
         return
     }
     if a.exprs[eid].flag_a {
+        // `localA[localI][k]` with a constant `k`: one fused double read, where the long form
+        // reads the element and indexes it again. Both locals are plain (never cells), so the
+        // reads are effect-free and order is unobservable.
+        if keep == false {
+            let inner: u32 = obj
+            if inner != AST_NONE && a.exprs[inner].kind == EXPR_MEMBER && a.exprs[inner].flag_a {
+                let arr: u32 = comp_small_local(c, a, mut strs, a.exprs[inner].a)
+                if arr != COMP_NONE {
+                    let idx: u32 = comp_small_local(c, a, mut strs, a.exprs[inner].b)
+                    if idx != COMP_NONE {
+                        let k: u32 = comp_u32_const(c, a, mut strs, a.exprs[eid].b, 0xffff_ffffu32)
+                        if k != COMP_NONE {
+                            comp_emit(mut c, OP_GET_ELEM_ELEM_K, arr | (idx << 16u32), k, pos)
+                            return
+                        }
+                    }
+                }
+            }
+        }
         comp_expr(mut c, a, mut strs, a.exprs[eid].b)
         if keep {
             comp_emit(mut c, OP_GET_ELEM, 0u32, COMP_GET_KEEP, pos)
@@ -2796,13 +2815,15 @@ priv fn comp_patch_jump(mut c: Comp, handle: u32, target: u32) {
 /// Compiles the test `cond` as a jump taken when it is false, and returns its patch
 /// handle. A plain local compared with a small constant, or two plain locals compared
 /// with `<`/`<=`, becomes one fused jump instead of a read, a push, a compare and a jump.
+/// Equality folds the same way: loose `==` answers through the existing kind, strict
+/// `===` through its own, and both agree with the long form on numbers and beyond them.
 priv fn comp_jump_if_false(mut c: Comp, a: AstArena, mut strs: StrTable, cond: u32, pos: u32) -> u32 {
     if !c.labels_enabled && cond != AST_NONE && a.exprs[cond].kind == EXPR_BINARY {
         let op: u8 = a.exprs[cond].op
-        if op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE {
+        if op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE || op == TOK_EQEQ || op == TOK_BANGEQ || op == TOK_EQEQEQ || op == TOK_BANGEQEQ {
             let l: u32 = a.exprs[cond].a
             let r: u32 = a.exprs[cond].b
-            let kind: u32 = comp_cmp_kind(op)
+            let kind: u32 = if op == TOK_EQEQ { BC_CMP_EQ } else if op == TOK_BANGEQ { BC_CMP_NE } else if op == TOK_EQEQEQ { BC_CMP_SEQ } else if op == TOK_BANGEQEQ { BC_CMP_SNE } else { comp_cmp_kind(op) }
             let slot: u32 = comp_small_local(c, a, mut strs, l)
             if slot != COMP_NONE {
                 let lit: Option<i32> = comp_int_lit(c, a, mut strs, r)
@@ -2816,22 +2837,25 @@ priv fn comp_jump_if_false(mut c: Comp, a: AstArena, mut strs: StrTable, cond: u
             }
             // Two plain locals: `a > b` is `b < a` and `a >= b` is `b <= a`, down to the
             // order the operands are coerced in, so the fused `<`/`<=` forms cover both.
-            let slot1: u32 = comp_small_local(c, a, mut strs, l)
-            let slot2: u32 = comp_small_local(c, a, mut strs, r)
-            if slot1 != COMP_NONE && slot2 != COMP_NONE {
-                let swapped: bool = kind == BC_CMP_GT || kind == BC_CMP_GE
-                let first: u32 = if swapped { slot2 } else { slot1 }
-                let second: u32 = if swapped { slot1 } else { slot2 }
-                let opf: u8 = if kind == BC_CMP_LE || kind == BC_CMP_GE { OP_JUMP_IF_FALSE_LE_LOCAL } else { OP_JUMP_IF_FALSE_LT_LOCAL }
-                let at: u32 = comp_emit_at(mut c, opf, first | (second << 16u32), COMP_NONE, pos)
-                return at | COMP_PATCH_B
+            // Equality has no two-local fused form and keeps the long form below.
+            if op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE {
+                let slot1: u32 = comp_small_local(c, a, mut strs, l)
+                let slot2: u32 = comp_small_local(c, a, mut strs, r)
+                if slot1 != COMP_NONE && slot2 != COMP_NONE {
+                    let swapped: bool = kind == BC_CMP_GT || kind == BC_CMP_GE
+                    let first: u32 = if swapped { slot2 } else { slot1 }
+                    let second: u32 = if swapped { slot1 } else { slot2 }
+                    let opf: u8 = if kind == BC_CMP_LE || kind == BC_CMP_GE { OP_JUMP_IF_FALSE_LE_LOCAL } else { OP_JUMP_IF_FALSE_LT_LOCAL }
+                    let at: u32 = comp_emit_at(mut c, opf, first | (second << 16u32), COMP_NONE, pos)
+                    return at | COMP_PATCH_B
+                }
             }
         }
     }
     let jump_pos: u32 = pos
     if cond != AST_NONE && a.exprs[cond].kind == EXPR_BINARY {
         let cop: u8 = a.exprs[cond].op
-        if cop == TOK_LT || cop == TOK_LE || cop == TOK_GT || cop == TOK_GE || cop == TOK_EQEQEQ || cop == TOK_BANGEQEQ {
+        if cop == TOK_LT || cop == TOK_LE || cop == TOK_GT || cop == TOK_GE || cop == TOK_EQEQ || cop == TOK_BANGEQ || cop == TOK_EQEQEQ || cop == TOK_BANGEQEQ {
             jump_pos = a.exprs[cond].pos
         }
     }
