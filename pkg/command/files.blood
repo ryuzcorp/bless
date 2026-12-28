@@ -11,12 +11,16 @@ pub enum Reply {
 }
 
 /// The files that the program has open, those that it was started with once it has used them.
-pub linear struct Files { priv open: Vec<std.os.Fd> }
+pub linear struct Files {
+    priv open: Vec<std.os.Fd>
+    /// The terminal that is in raw mode.
+    priv raw: Option<Terminal>
+}
 
 /// Descriptors 0 to 2 are the standard streams.
 priv const FIRST_FILE: u64 = 3
 
-pub fn Files.new() -> Files { Files { open: Vec.new_linear<std.os.Fd>() } }
+pub fn Files.new() -> Files { Files { open: Vec.new_linear<std.os.Fd>(), raw: .None } }
 
 /// The error of a call into the system. `during` is for the few that say too little.
 priv fn refusal(e: std.sys.IoError) -> Refused {
@@ -189,6 +193,12 @@ priv fn Files.find(mut f: Files, number: u64) -> u64 needs { System } fails { st
     f.open.len() - 1
 }
 
+/// The terminal is as the program found it. It has to be before the program ends.
+pub fn Files.leave_raw_mode(mut f: Files) needs { System } {
+    if f.raw is .Some(terminal) { let _ = try terminal.restore() }
+    f.raw = .None
+}
+
 /// The operations on a descriptor.
 priv fn Files.on_open(mut f: Files, op: str, args: [std.json.Value], lent: [u8]) -> Reply needs { std.sys.Env, System, std.sys.Fs, std.sys.Stdio } fails { Refused, std.os.Errno, std.Malformed, std.sys.IoError } {
     let fd = arg_number(args, 0) ?? std.u64.MAX
@@ -197,9 +207,15 @@ priv fn Files.on_open(mut f: Files, op: str, args: [std.json.Value], lent: [u8])
         if op == "readFile" && fd == 0 { let _ = std.sys.Stdio.read_in_max(mut into, arg_number(args, 1) ?? 65536)?; return .Raw { bytes: std.bytes.Bytes.into_vec(move into) } }
         if op == "writeFile" && fd == 1 { std.sys.Stdio.write_out(lent)?; return done() }
         if op == "writeFile" && fd == 2 { std.sys.Stdio.write_err_bytes(lent)?; return done() }
-        if op == "isTerminal" { return .Json { text: "${std.sys.Stdio.is_tty(fd.to_i32())}" } }
     }
     if fd > std.i32.MAX.to_u64() { fail Refused { code: "EBADF" } }
+    if op == "isTerminal" { return .Json { text: "${is_terminal(fd.to_i32())}" } }
+    if op == "windowSize" { return .Json { text: window_size(fd.to_i32())? } }
+    if op == "rawMode" {
+        f.leave_raw_mode()
+        if args[1].as_bool() ?? false { f.raw = .Some(Terminal.raw(fd.to_i32())?) }
+        return done()
+    }
     let at = f.find(fd)?
     if op == "closeFile" {
         std.sys.Fs.close(move (f.open.swap_remove(at) catch { _ => fail Refused { code: "EBADF" } }))?
@@ -235,6 +251,5 @@ priv fn Files.on_open(mut f: Files, op: str, args: [std.json.Value], lent: [u8])
         let _ = System.times_of_file(fd.to_i32(), Times { accessed, accessed_ns, changed, changed_ns })?
         return done()
     }
-    if op == "isTerminal" { return .Json { text: "false" } }
     fail Refused { code: "EINVAL" }
 }

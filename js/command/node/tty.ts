@@ -1,5 +1,5 @@
 // `node:tty`: implemented in Blood (pkg/bless/src/lib/tty.blood).
-import { ReadStream as FileReadStream, WriteStream as FileWriteStream } from "node:fs";
+import "node:internal/stdio";
 
 interface Native {
   isatty: (fd: unknown) => boolean;
@@ -7,6 +7,6 @@ interface Native {
   WriteStream: new (fd: number) => Record<string, unknown>;
 }
 
-const _tty = __ps_lib("node/tty", undefined, { FileReadStream, FileWriteStream, file: __bless_file }) as Native;
+const _tty = __ps_lib("node/tty") as Native;
 export const { isatty, ReadStream, WriteStream } = _tty;
 export default _tty;

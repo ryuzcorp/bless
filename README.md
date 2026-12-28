@@ -29,13 +29,13 @@ bless app.ts
 It runs JavaScript, TypeScript and JSX, with most modules of Node, and starts in about 4 ms. It compiles nothing to machine code, so
 work that keeps the processor busy is many times slower than in Node. Hono, Express, Fastify, Koa, Socket.IO and Axios run as they are.
 
-With [Nub](https://nubjs.com), which has the packages and scripts, name it in `nub.jsonc`:
+With [Nub](https://nubjs.com), which has the packages and scripts, say once that it shall run them on Bless:
 
-```jsonc
-{ "nodeExecutable": "$(which bless)" }
+```sh
+bless --setup-nub
 ```
 
-or for your shell: `export NODE_EXECUTABLE=$(which bless)`.
+or only for your shell: `export NODE_EXECUTABLE=$(which bless)`. More of this: [Use it with Nub](docs/nub.md).
 
 ## What it is for
 

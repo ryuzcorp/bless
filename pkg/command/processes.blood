@@ -34,16 +34,18 @@ pub linear struct Processes {
     priv poller: Vec<std.sys.Poller>
     priv seen: Vec<std.sys.PollEvent>
     priv events: Vec<Event>
-    priv signals: Vec<std.sys.SignalWatcher>
+    /// Where signals are read that the program listens to, or -1, and which they are.
+    priv signals: i32
+    priv heard: std.sys.SigSet
 }
 
 pub fn Processes.new() -> Processes {
-    Processes { children: [], watches: [], poller: [], seen: [], events: [], signals: Vec.new_linear<std.sys.SignalWatcher>() }
+    Processes { children: [], watches: [], poller: [], seen: [], events: [], signals: -1, heard: std.sys.SigSet { words: [0; 16] } }
 }
 
-pub fn Processes.close(move p: Processes) needs { std.sys.Signals } {
+pub fn Processes.close(move p: Processes) needs { System } {
     let Processes { signals, .. } = move p
-    std.Vec.drain_with<std.sys.SignalWatcher>(move signals) { move one => { let _ = try std.sys.Signals.close(move one) } }
+    if signals >= 0 { let _ = try System.close(signals) }
 }
 
 /// Whether the program waits for something other than its timers.
@@ -87,9 +89,9 @@ priv fn Processes.gather(mut p: Processes, until_ns: Option<u64>) needs { World 
         }
     }
     p.reap()
-    for i in 0..p.signals.len() {
-        while (std.sys.Signals.try_recv(p.signals[i]) ?? .None) is .Some(signal) { p.events.push(.Signal { number: signal.number() }) }
-    }
+    // Each is a `struct signalfd_siginfo`, which begins with the number.
+    let told: [u8; 128] = [0; 128]
+    while p.signals >= 0 && (System.read(p.signals, mut told) ?? 0) == 128 { p.events.push(.Signal { number: told[0].to_i32() }) }
 }
 
 /// Children that have ended since. Their number is free again after this.
@@ -180,7 +182,7 @@ pub fn Processes.run(mut p: Processes, op: str, args: [std.json.Value], lent: [u
             return done()
         }
         // They are the first thread's, as in Node.
-        if op == "signals" { if !is_thread { p.listen(arg_list(args, 0)) }; return done() }
+        if op == "signals" { if !is_thread { p.listen(args[0])? }; return done() }
         fail Refused { code: "EINVAL" }
     } catch {
         std.os.Errno { code } => fail Refused { code: number_name(code) },
@@ -207,19 +209,20 @@ priv fn Processes.watch(mut p: Processes, fd: i32, readable: bool, writable: boo
     p.watches.push(Watch { fd, readable, writable, awaited, polled })
 }
 
-priv fn Processes.listen(mut p: Processes, names: Vec<str>) needs { World } {
-    while !p.signals.is_empty() { let _ = try std.sys.Signals.close(move (p.signals.swap_remove(0) ?? return)) }
-    let wanted: Vec<std.sys.Signal> = []
-    for name in names {
-        for (known, signal) in [("SIGINT", std.sys.Signal.Int), ("SIGTERM", std.sys.Signal.Term), ("SIGHUP", std.sys.Signal.Hup), ("SIGQUIT", std.sys.Signal.Quit), ("SIGUSR1", std.sys.Signal.Usr1), ("SIGUSR2", std.sys.Signal.Usr2)] {
-            if name == known { wanted.push(signal) }
-        }
+/// Hears of these signals, and leaves the others to the system.
+priv fn Processes.listen(mut p: Processes, numbers: std.json.Value) needs { World } fails { std.os.Errno } {
+    let wanted = std.sys.SigSet { words: [0; 16] }
+    for i in 0..numbers.len() {
+        if numbers.at_view(i) is .Some(one) && one.as_u64() is .Some(number) && number > 0 { wanted.words[0] |= 1 << (number - 1) }
     }
-    if wanted.is_empty() { return }
-    let watcher = std.sys.Signals.open(wanted) ?? return
-    let fd = match std.sys.Signals.poll_fd(watcher) { .Some(fd) => fd.raw_fd(), .None => -1 }
-    p.signals.push_linear(move watcher)
-    if fd >= 0 { let _ = p.poll(fd, true, false) }
+    let before = std.sys.SigSet { words: [0; 16] }
+    let _ = System.mask_signals(SIG_BLOCK, wanted, mut before)
+    let fd = System.signals(p.signals, wanted, std.os.O_NONBLOCK | std.os.O_CLOEXEC)?
+    if p.signals < 0 { p.signals = fd; let _ = p.poll(fd, true, false) }
+    let gone = std.sys.SigSet { words: [0; 16] }
+    gone.words[0] = p.heard.words[0] & ~wanted.words[0]
+    let _ = System.mask_signals(SIG_UNBLOCK, gone, mut before)
+    p.heard = wanted
 }
 
 priv fn set_blocking(fd: i32, on: bool) needs { World } fails { std.os.Errno } {

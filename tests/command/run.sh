@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the programs of this directory, and compares what they print and their exit codes with what Node did.
+# Runs the programs of this directory, one of them in a terminal, and compares what they print and their exit codes with what Node did.
 # `--update` asks the `node` in the path again.
 set -euo pipefail
 cd "$(dirname "$0")/programs"
@@ -12,6 +12,7 @@ ran() {
     echo "status $status"
 }
 
+[[ ${1-} == --update ]] && python3 ../terminal.py node ../terminal.cjs >../terminal.txt
 [[ ${1-} == --update ]] && for program in *.* modules/*.cjs modules/*.mjs unmarked/*.js; do [[ $program == *.out ]] || NODE_NO_WARNINGS=1 ran node "$program" >"$program.out" ; done
 failed=0
 # Under this name it takes a file for CommonJS that does not say what it is.
@@ -34,5 +35,17 @@ diff <(echo 'still here true') <(../../../bin/bless own/gone.mjs) || failed=1
 diff <(echo 'done') <(../../../bin/bless own/language.mjs 2>/dev/null) || failed=1
 status=0; ../../../bin/bless -e 'await new Promise(() => {})' 2>/dev/null || status=$?
 [[ $status == 13 ]] || { echo "an await that never ends: $status, not 13"; failed=1; }
+diff ../terminal.txt <(python3 ../terminal.py ../../../bin/bless ../terminal.cjs) || { echo "^ terminal.cjs"; failed=1; }
+# It adds what is missing to the files of Nub and npm, once, and leaves what is there.
+(
+    mkdir -p "$as/own/.config/nub" "$as/new"
+    printf '// {\n{\n  "nodeCompat": false,\n}\n' >"$as/own/.config/nub/nub.jsonc"
+    printf 'registry=https://example.org/\nsupportedArchitectures={"os":["linux"]}' >"$as/own/.npmrc"
+    unset XDG_CONFIG_HOME
+    cp ../../../bin/bless "$as/bless"
+    export PATH="$as:$PATH"
+    for home in new new own; do status=0; HOME="$as/$home" bless --setup-nub || status=$?; echo "status $status"; done
+    cat "$as"/{new,own}/{.config/nub/nub.jsonc,.npmrc}
+) 2>&1 | sed "s|$as||" | diff ../setup.txt - || { echo "^ bless --setup-nub"; failed=1; }
 ../watch.sh ../../../bin/bless --watch --watch-preserve-output || failed=1
 exit $failed

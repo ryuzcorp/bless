@@ -80,4 +80,7 @@ export const {
   ZSTD_error_noForwardProgress_destFull, ZSTD_error_noForwardProgress_inputEmpty,
 } = constants;
 
+// Older programs have them from `require("zlib")` itself.
+for (const name of Object.keys(constants)) if (!(name in native)) Object.defineProperty(native, name, { value: constants[name] });
+
 export default native;

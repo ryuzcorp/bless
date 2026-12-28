@@ -1,0 +1,88 @@
+/// `bless --setup-nub`: tells Nub, for all projects of a user, to run programs on Bless, and to install the builds in WebAssembly
+/// that some native addons have beside them.
+namespace command
+
+/// Lines of `~/.npmrc`, by their names. The first is for packages that look for such a build themselves, the second for those
+/// where Bless does, see `IN_WASM`.
+priv const NPMRC: [(str, str); 2] = [
+    ("supportedArchitectures", "{\"cpu\":[\"current\",\"wasm32\"]}"),
+    ("packageExtensions", "{\"rollup@4\":{\"dependencies\":{\"@rollup/wasm-node\":\"4\"}},\"rollup@5\":{\"dependencies\":{\"@rollup/wasm-node\":\"5\"}},\"lightningcss\":{\"dependencies\":{\"lightningcss-wasm\":\"1\"}}}"),
+]
+
+/// Returns what the process ends with: 1 if something is left to do by hand.
+pub fn setup_nub() -> u8 needs { World } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home == "" { std.sys.Stdio.eprintln("bless: HOME is not set"); return 1 }
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if config == "" { config = "${home}/.config" }
+    try {
+        let has_nub = name_bless(config, "${config}/nub/nub.jsonc")?
+        let has_npm = ask_for_wasm("${home}/.npmrc")?
+        if !has_nub || !has_npm { return 1 }
+    } catch {
+        _ => { std.sys.Stdio.eprintln("bless: could not write to ${config}/nub or ${home}/.npmrc"); return 1 }
+    }
+    say("\nDone. In projects that you have, run `nub install` again.")
+    0
+}
+
+/// What `path` holds, or nothing.
+priv fn text_at(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// Sets `nodeExecutable`, unless it is set.
+priv fn name_bless(config: str, path: str) -> bool needs { World } fails { std.sys.IoError } {
+    let text = text_at(path)
+    if text.contains("\"nodeExecutable\"") {
+        let is_ours = text.contains("bless")
+        say(if is_ours { "${path}: names Bless already" } else { "${path}: names another `nodeExecutable`. To run on Bless, make it \"$$(which bless)\"" })
+        return is_ours
+    }
+    // By its name, Nub finds the next version too.
+    let program = if (try find_program("bless", "", ["PATH=${std.sys.Env.var("PATH") ?? ""}"])).is_ok() { "$$(which bless)" } else { std.sys.Process.self_path() ?? "bless" }
+    let line = "\"nodeExecutable\": ${std.json.encode<str>(program)}"
+    let made = if start_of_object(text) is .Some(at) { "${text[0..at]}\n  ${line},${text[at..text.len()]}" } else { "{ ${line} }\n" }
+    for dir in [config.clone(), "${config}/nub"] { if !(std.sys.Fs.exists(dir)?) { std.sys.Fs.create_dir_mode(dir, 448)? } }
+    std.sys.write_text(path, made)?
+    say("${path}: Nub runs programs on Bless")
+    true
+}
+
+/// Behind the first `{` that is not in a comment.
+priv fn start_of_object(text: str) -> Option<u64> {
+    let i = 0u64
+    while i < text.len() {
+        let rest = text[i..text.len()]
+        if rest.starts_with("{") { return .Some(i + 1) }
+        if rest.starts_with("//") { i += rest.find("\n") ?? return .None } else if rest.starts_with("/*") { i += (rest.find("*/") ?? return .None) + 1 }
+        i += 1
+    }
+    .None
+}
+
+/// Appends the lines of `NPMRC` that are missing: the file may be a link and hold secrets, so it is not written anew.
+priv fn ask_for_wasm(path: str) -> bool needs { World } fails { std.os.Errno, std.Malformed } {
+    let text = text_at(path)
+    let added = if text == "" || text.ends_with("\n") { "" } else { "\n" }
+    let is_whole = true
+    for (name, value) in NPMRC {
+        let known: Option<str> = .None
+        for line in text.split("\n") { if line.trim().starts_with(name) { known = .Some(line.trim()) } }
+        match known {
+            .None => { added.push("${name}=${value}\n") }
+            .Some(line) => if line != "${name}=${value}" {
+                say("${path}: has a `${name}` of its own. Bless needs this in it too: ${value}")
+                is_whole = false
+            }
+        }
+    }
+    if added.trim() != "" {
+        let fd = provide { std.mem.Arena } { System.open(std.ffi.CStr.from_str(path)?, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.O_CLOEXEC, 384)? }
+        let written = try System.write(fd, std.bytes.of_str(added))
+        let _ = System.close(fd)?
+        let _ = written?
+    }
+    if is_whole { say("${path}: Nub installs builds in WebAssembly beside native addons") }
+    is_whole
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) }

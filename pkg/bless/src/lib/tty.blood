@@ -1,4 +1,5 @@
-/// `node:tty`: `isatty`, `ReadStream`, `WriteStream`.
+/// `node:tty`: `isatty`, `ReadStream`, `WriteStream`. The standard streams of a program in a terminal are of these classes, and
+/// each class is made when something first needs it.
 namespace bless
 
 // Ops 140..149 inside LIB_PROCESS.
@@ -9,88 +10,151 @@ priv const TTY_WRITE_NEW: i64 = 143
 priv const TTY_COLOR_DEPTH: i64 = 144
 priv const TTY_HAS_COLORS: i64 = 145
 priv const TTY_WIN_SIZE: i64 = 146
+priv const TTY_REFRESH: i64 = 147
+/// `detail` says which of the functions of `node:readline` that move the cursor.
+priv const TTY_CURSOR: i64 = 148
 
-priv fn lib_tty_open(mut vm: Vm, host: Slot) -> Slot needs { Js } {
-    if val_is_obj(host) { js_keep(mut vm, "tty host", host) }
+priv fn lib_tty_open(mut vm: Vm) -> Slot needs { Js } {
     let out = js_object(mut vm)
     vm_hold(mut vm, val_obj(out))
     lib_put_function(mut vm, out, "isatty", proc_data(TTY_ISATTY, 0), 1u8)
-
-    let frs = js_own(mut vm, host, "FileReadStream") ?? SLOT_UNDEF
-    let (read_ctor, read_proto) = js_class(mut vm, "ReadStream", CLASS_TTY_READ, proc_data(TTY_READ_NEW, 0), 1u8, frs)
-    let _ = obj_delete_prop(mut vm.heap, read_proto, SYM_TO_STRING_TAG, true)
-    js_method(mut vm, read_proto, "setRawMode", proc_data(TTY_SET_RAW, 0), 1u8, true)
-    lib_put(mut vm, out, "ReadStream", read_ctor)
-
-    let fws = js_own(mut vm, host, "FileWriteStream") ?? SLOT_UNDEF
-    let (write_ctor, write_proto) = js_class(mut vm, "WriteStream", CLASS_TTY_WRITE, proc_data(TTY_WRITE_NEW, 0), 1u8, fws)
-    let _ = obj_delete_prop(mut vm.heap, write_proto, SYM_TO_STRING_TAG, true)
-    js_method(mut vm, write_proto, "getColorDepth", proc_data(TTY_COLOR_DEPTH, 0), 1u8, true)
-    js_method(mut vm, write_proto, "hasColors", proc_data(TTY_HAS_COLORS, 0), 2u8, true)
-    js_method(mut vm, write_proto, "getWindowSize", proc_data(TTY_WIN_SIZE, 0), 0u8, true)
-    lib_put(mut vm, out, "WriteStream", write_ctor)
+    for (name, proto) in [("ReadStream", tty_input_class(mut vm) ?? return SLOT_UNDEF), ("WriteStream", tty_output_class(mut vm) ?? return SLOT_UNDEF)] {
+        let class = js_get(mut vm, proto, "constructor") ?? return SLOT_UNDEF
+        lib_put(mut vm, out, name, class)
+    }
     val_obj(out)
+}
+
+/// Asks the system about the terminal at `fd`.
+priv fn tty_ask(mut vm: Vm, op: str, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let file = js_own(mut vm, js_kept(mut vm, "stdio host"), "file")?
+    let all: Vec<Slot> = [SLOT_NULL, js_text(mut vm, op)]
+    for one in args { all.push(one) }
+    js_call(mut vm, file, SLOT_UNDEF, all)
 }
 
 priv fn tty_is_tty(mut vm: Vm, fd: Slot) -> bool needs { Js } {
     if !is_whole(fd) || val_as_num(fd) < 0.0 || val_as_num(fd) > 2147483647.0 { return false }
-    let file_fn = js_own(mut vm, js_kept(mut vm, "tty host"), "file") ?? return false
-    let ans = js_call(mut vm, file_fn, SLOT_UNDEF, [SLOT_NULL, js_text(mut vm, "isTerminal"), fd]) ?? return false
-    ans == SLOT_TRUE
+    tty_ask(mut vm, "isTerminal", [fd]) == .Some(SLOT_TRUE)
 }
 
-priv fn tty_make_stream(mut vm: Vm, class: u32, base_name: str, fd: Slot, is_new: bool) -> Option<Slot> needs { Js } {
-    if !js_is_new(mut vm, is_new, if class == CLASS_TTY_READ { "ReadStream" } else { "WriteStream" }) { return .None }
-    let base = js_own(mut vm, js_kept(mut vm, "tty host"), base_name)?
-    let opts = js_object(mut vm)
-    lib_put(mut vm, opts, "fd", fd)
-    let nt = ops_take_new_target(mut vm)
-    let proto_slot = js_kept(mut vm, "class ${class}")
-    let fallback = if val_is_obj(proto_slot) { val_as_id(proto_slot) } else { vm.protos.object_proto }
-    let proto = ops_over_target_proto(mut vm, nt, fallback)?
-    let made = val_obj(bi_core_new_object(mut vm, proto.to_i32()))
+priv fn tty_input_class(mut vm: Vm) -> Option<Slot> needs { Js } {
+    let kept = js_kept(mut vm, "class ${CLASS_TTY_READ}")
+    if val_is_obj(kept) { return .Some(kept) }
+    // The class and not the export, which may not be there yet while a program is linked.
+    let _ = ldr_builtin_exports(mut vm, "net")?
+    let socket = js_get(mut vm, js_kept(mut vm, "class ${CLASS_SOCKET}"), "constructor")?
+    let (_, proto) = js_class(mut vm, "ReadStream", CLASS_TTY_READ, proc_data(TTY_READ_NEW, 0), 2u8, socket)
+    let _ = obj_delete_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true)
+    js_method(mut vm, proto, "setRawMode", proc_data(TTY_SET_RAW, 0), 1u8, true)
+    .Some(val_obj(proto))
+}
+
+priv fn tty_output_class(mut vm: Vm) -> Option<Slot> needs { Js } {
+    let kept = js_kept(mut vm, "class ${CLASS_TTY_WRITE}")
+    if val_is_obj(kept) { return .Some(kept) }
+    let writable = js_own(mut vm, js_kept(mut vm, "stdio host"), "Writable")?
+    let (_, proto) = js_class(mut vm, "WriteStream", CLASS_TTY_WRITE, proc_data(TTY_WRITE_NEW, 0), 1u8, writable)
+    let _ = obj_delete_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true)
+    lib_put(mut vm, proto, "isTTY", SLOT_TRUE)
+    js_method(mut vm, proto, "getColorDepth", proc_data(TTY_COLOR_DEPTH, 0), 1u8, true)
+    js_method(mut vm, proto, "hasColors", proc_data(TTY_HAS_COLORS, 0), 2u8, true)
+    js_method(mut vm, proto, "_refreshSize", proc_data(TTY_REFRESH, 0), 0u8, true)
+    for (name, which, length) in [("cursorTo", 0i64, 3u8), ("moveCursor", 1, 3), ("clearLine", 2, 2), ("clearScreenDown", 3, 1)] {
+        js_method(mut vm, proto, name, proc_data(TTY_CURSOR, which), length, true)
+    }
+    js_method(mut vm, proto, "getWindowSize", proc_data(TTY_WIN_SIZE, 0), 0u8, true)
+    .Some(val_obj(proto))
+}
+
+/// The columns and rows of the terminal at `fd`.
+priv fn tty_size(mut vm: Vm, fd: Slot) -> Option<(Slot, Slot)> needs { Js } {
+    let size = tty_ask(mut vm, "windowSize", [fd])?
+    if host_refused(mut vm, size) is .Some(_) { return .None }
+    let both = js_list(mut vm, size)?
+    .Some((bi_core_arg(both, 0), bi_core_arg(both, 1)))
+}
+
+/// Makes the stream to `fd` one to a terminal.
+priv fn tty_dress_output(mut vm: Vm, stream: Slot, fd: Slot, proto: Slot) needs { Js } {
+    let _ = ops_set_prototype_of(mut vm, stream, proto)
+    let id = val_as_id(stream)
+    lib_put(mut vm, id, "_type", js_text(mut vm, "tty"))
+    if tty_size(mut vm, fd) is .Some((columns, rows)) {
+        lib_put(mut vm, id, "columns", columns)
+        lib_put(mut vm, id, "rows", rows)
+    }
+}
+
+priv fn tty_dress_input(mut vm: Vm, stream: Slot, fd: Slot, proto: Slot) needs { Js } {
+    let _ = ops_set_prototype_of(mut vm, stream, proto)
+    let id = val_as_id(stream)
+    lib_put(mut vm, id, "fd", fd)
+    lib_put(mut vm, id, "isRaw", SLOT_FALSE)
+    lib_put(mut vm, id, "isTTY", SLOT_TRUE)
+    // Nothing is read ahead: a paused terminal would keep the process otherwise, and take keys from the next program.
+    if js_get(mut vm, stream, "_readableState") is .Some(state) { let _ = js_set(mut vm, state, "highWaterMark", val_int(0)) }
+}
+
+priv fn tty_new(mut vm: Vm, class: u32, fd: Slot, is_new: bool) -> Option<Slot> needs { Js } {
+    let is_input = class == CLASS_TTY_READ
+    let target = if is_new { ops_take_new_target(mut vm) } else { SLOT_UNDEF }
+    let usual = if is_input { tty_input_class(mut vm)? } else { tty_output_class(mut vm)? }
+    let proto = val_obj(ops_over_target_proto(mut vm, target, val_as_id(usual))?)
+    if !tty_is_tty(mut vm, fd) {
+        if !is_whole(fd) || val_as_num(fd) < 0.0 { let _ = lib_fail(mut vm, "ERR_INVALID_FD", [fd]); return .None }
+        ldr_throw_coded(mut vm, "SystemError", "ERR_TTY_INIT_FAILED", "TTY initialization failed: uv_tty_init returned EINVAL (invalid argument)")
+        return .None
+    }
+    let made = if is_input { proc_make_socket(mut vm, fd, true, false, false) } else { stdio_make_output(mut vm, val_as_num(fd).to_i64()) }
+    if vm.has_exception { return .None }
     vm_hold(mut vm, made)
-    let _ = js_call(mut vm, base, made, [js_text(mut vm, ""), val_obj(opts)])?
+    if is_input { tty_dress_input(mut vm, made, fd, proto) } else { tty_dress_output(mut vm, made, fd, proto) }
     .Some(made)
 }
 
-priv fn tty_env_num(mut vm: Vm, key: str, fallback: i32) -> Slot needs { Js } {
-    let proc = vm_global_prop(mut vm, js_key(mut vm, "process")) ?? SLOT_UNDEF
-    let env = js_get(mut vm, proc, "env") ?? return val_int(fallback)
-    let v = js_get(mut vm, env, key) ?? return val_int(fallback)
-    let n = ops_to_number(mut vm, v) ?? return val_int(fallback)
-    if n == 0.0 || n.is_nan() { val_int(fallback) } else { val_num(n) }
+priv fn tty_set_raw(mut vm: Vm, stream: Slot, wanted: Slot) -> Slot needs { Js } {
+    let on = val_bool(ops_truthy(vm, wanted))
+    let fd = js_get(mut vm, stream, "fd") ?? return SLOT_UNDEF
+    let answer = tty_ask(mut vm, "rawMode", [fd, on]) ?? return SLOT_UNDEF
+    if host_refused(mut vm, answer) is .Some(code) {
+        let _ = js_emit(mut vm, stream, "error", [errno_error(mut vm, [val_int(proc_errno(code)), js_text(mut vm, "setRawMode")])])
+        return stream
+    }
+    let _ = js_set(mut vm, stream, "isRaw", on)
+    stream
 }
 
-priv fn lib_tty(mut vm: Vm, op: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+/// The size may have changed.
+priv fn tty_refresh(mut vm: Vm, stream: Slot) -> Slot needs { Js } {
+    let fd = js_get(mut vm, stream, "fd") ?? return SLOT_UNDEF
+    let (columns, rows) = tty_size(mut vm, fd) ?? return SLOT_UNDEF
+    if js_get(mut vm, stream, "columns") == .Some(columns) && js_get(mut vm, stream, "rows") == .Some(rows) { return SLOT_UNDEF }
+    let _ = js_set(mut vm, stream, "columns", columns)
+    let _ = js_set(mut vm, stream, "rows", rows)
+    let _ = js_emit(mut vm, stream, "resize", [])
+    SLOT_UNDEF
+}
+
+priv fn lib_tty(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
     let first = bi_core_arg(args, 0)
     match op {
         TTY_ISATTY => val_bool(tty_is_tty(mut vm, first))
-        TTY_READ_NEW => {
-            let made = tty_make_stream(mut vm, CLASS_TTY_READ, "FileReadStream", first, is_new) ?? return SLOT_UNDEF
-            lib_put(mut vm, val_as_id(made), "isRaw", SLOT_FALSE)
-            lib_put(mut vm, val_as_id(made), "isTTY", SLOT_TRUE)
-            made
-        }
-        TTY_SET_RAW => {
-            let _ = js_set(mut vm, this_val, "isRaw", first)
-            this_val
-        }
-        TTY_WRITE_NEW => {
-            let made = tty_make_stream(mut vm, CLASS_TTY_WRITE, "FileWriteStream", first, is_new) ?? return SLOT_UNDEF
-            let cols = tty_env_num(mut vm, "COLUMNS", 80)
-            let rows = tty_env_num(mut vm, "LINES", 24)
-            lib_put(mut vm, val_as_id(made), "isTTY", SLOT_TRUE)
-            lib_put(mut vm, val_as_id(made), "columns", cols)
-            lib_put(mut vm, val_as_id(made), "rows", rows)
-            made
-        }
+        TTY_READ_NEW => tty_new(mut vm, CLASS_TTY_READ, first, is_new) ?? SLOT_UNDEF
+        TTY_WRITE_NEW => tty_new(mut vm, CLASS_TTY_WRITE, first, is_new) ?? SLOT_UNDEF
+        TTY_SET_RAW => tty_set_raw(mut vm, this_val, first)
+        TTY_REFRESH => tty_refresh(mut vm, this_val)
         TTY_COLOR_DEPTH => stdio_color_depth(mut vm, first)
         TTY_HAS_COLORS => stdio_has_colors(mut vm, first, bi_core_arg(args, 1))
+        TTY_CURSOR => {
+            let all: Vec<Slot> = [this_val]
+            for one in args { all.push(one) }
+            match detail { 0 => rl_cursor_to(mut vm, all), 1 => rl_move_cursor(mut vm, all), 2 => rl_clear_line(mut vm, all), _ => rl_clear_screen_down(mut vm, all) }
+        }
         _ => {
-            let cols = js_get(mut vm, this_val, "columns") ?? return SLOT_UNDEF
+            let columns = js_get(mut vm, this_val, "columns") ?? return SLOT_UNDEF
             let rows = js_get(mut vm, this_val, "rows") ?? return SLOT_UNDEF
-            js_array(mut vm, [cols, rows])
+            js_array(mut vm, [columns, rows])
         }
     }
 }

@@ -5,10 +5,12 @@ import { builtinModules } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const names = async (module) => Object.keys(await import(`node:${module}`));
+/** The names whose value is not the one that the default export has: a copy of it from too early, for one. */
+const others = async (module) => { const all = await import(`node:${module}`); return Object.keys(all).filter((name) => !/^(default|module\.exports)$/.test(name) && !Object.is(all[name], all.default[name])); };
 
 if (process.argv[2] === "list") {
   const found = {};
-  for (const module of process.argv[3].split(",")) found[module] = await names(module);
+  for (const module of process.argv[3].split(",")) found[module] = { all: await names(module), others: await others(module) };
   console.log(JSON.stringify(found));
 } else {
   const bless = process.argv[2];
@@ -20,7 +22,10 @@ if (process.argv[2] === "list") {
   let failed = 0;
   let refused = 0;
   for (const module of modules) {
-    const missing = (await names(module)).filter((name) => !theirs[module].includes(name) && !(module === "constants" && /^UV_FS_O_|^RSA_SSLV23/.test(name)));
+    const ours = await names(module), own = await others(module);
+    const strange = theirs[module].others.filter((name) => ours.includes(name) && !own.includes(name));
+    if (strange.length > 0) { console.log(`FAIL  node:${module} exports something else than it has as ${strange.join(" ")}`); failed++; }
+    const missing = ours.filter((name) => !theirs[module].all.includes(name) && !(module === "constants" && /^UV_FS_O_|^RSA_SSLV23/.test(name)));
     if (missing.length === 0) continue;
     try {
       run(`import { ${missing.map((name, i) => `${name} as n${i}`)} } from "node:${module}"; void [${missing.map((_, i) => `n${i}`)}]`);

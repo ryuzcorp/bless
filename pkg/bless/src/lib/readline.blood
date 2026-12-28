@@ -67,7 +67,10 @@ priv const RLS_ABORT_FN: u64 = 28
 priv const RLS_Q_SIG: u64 = 29
 priv const RLS_Q_ABORT_FN: u64 = 30
 priv const RLS_ITER: u64 = 31
-priv const RLS_COUNT: u64 = 32
+/// The row of the cursor below that of the prompt.
+priv const RLS_PREV_ROWS: u64 = 32
+priv const RLS_RESIZE_FN: u64 = 33
+priv const RLS_COUNT: u64 = 34
 
 // Async iterator record fields.
 priv const RLI_IFACE: u64 = 0
@@ -196,6 +199,8 @@ priv fn lib_readline(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec
         RL_ON_END => { rl_on_end(mut vm, bi_core_arg(args, 0)); SLOT_UNDEF }
         RL_ON_ERROR => { let _ = js_emit(mut vm, bi_core_arg(args, 0), "error", [bi_core_arg(args, 1)]); SLOT_UNDEF }
         RL_ON_ABORT => { rl_close(mut vm, bi_core_arg(args, 0)); SLOT_UNDEF }
+        RL_ON_RESIZE => { rl_refresh_line(mut vm, bi_core_arg(args, 0)); SLOT_UNDEF }
+        RL_CONTINUED => { rl_continued(mut vm, bi_core_arg(args, 0)); SLOT_UNDEF }
         RL_ITER_DO => rl_iter_do(mut vm, this_val, detail)
         RL_ITER_EVENT => rl_iter_event(mut vm, detail, args)
         RL_QUESTION_CB => rl_question_resolve(mut vm, detail, args)
@@ -228,7 +233,7 @@ priv fn rl_construct(mut vm: Vm, class: u32, args: Vec<Slot>, this_val: Slot, is
     let output = if is_opts { js_get(mut vm, first, "output") ?? return SLOT_UNDEF } else { bi_core_arg(args, 1) }
     let completer = if is_opts { js_get(mut vm, first, "completer") ?? return SLOT_UNDEF } else { bi_core_arg(args, 2) }
     let term_raw = if is_opts { js_get(mut vm, first, "terminal") ?? return SLOT_UNDEF } else { bi_core_arg(args, 3) }
-    let terminal = if val_is_undef(term_raw) { val_is_obj(output) && ops_truthy(vm, own(mut vm, output, "isTTY")) } else { ops_truthy(vm, term_raw) }
+    let terminal = if val_is_undef(term_raw) { val_is_obj(output) && ops_truthy(vm, js_get(mut vm, output, "isTTY") ?? return SLOT_UNDEF) } else { ops_truthy(vm, term_raw) }
     if !val_is_undef(completer) && !js_is_function(vm, completer) { return lib_wrong_type(mut vm, "completer", "Function", completer) }
     let prompt_str = "> "
     let history = js_array(mut vm, [])
@@ -276,7 +281,7 @@ priv fn rl_construct(mut vm: Vm, class: u32, args: Vec<Slot>, this_val: Slot, is
         history, val_int(-1), val_num(history_size), val_bool(remove_dup), SLOT_FALSE, SLOT_FALSE,
         val_num(crlf_delay), val_num(esc_timeout), val_num(tab_size), empty, val_num(0.0), SLOT_FALSE,
         SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, decoder, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF,
-        signal, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF,
+        signal, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, SLOT_UNDEF, val_int(0), SLOT_UNDEF,
     ])
     js_note(mut vm, made, state)
     if !rl_attach_input(mut vm, made, input, terminal, signal) { return SLOT_UNDEF }
@@ -300,8 +305,12 @@ priv fn rl_attach_input(mut vm: Vm, made: Slot, input: Slot, terminal: bool, sig
     if !val_is_obj(input) { return true }
     if terminal {
         let _ = rl_emit_keypress_events(mut vm, [input, made])
-        if js_is_function(vm, own(mut vm, input, "setRawMode")) {
-            let _ = js_call_method(mut vm, input, "setRawMode", [SLOT_TRUE])
+        rl_set_raw(mut vm, input, true)
+        let output = rl_sget(mut vm, made, RLS_OUTPUT)
+        if val_is_obj(output) && js_is_function(vm, js_get(mut vm, output, "on") ?? return false) {
+            let resized = js_closure(mut vm, "onresize", rl_data(RL_ON_RESIZE, 0), [made], 0u8)
+            rl_sset(mut vm, made, RLS_RESIZE_FN, resized)
+            let _ = js_call_method(mut vm, output, "on", [js_text(mut vm, "resize"), resized])
         }
         let key_fn = js_closure(mut vm, "onkeypress", rl_data(RL_ON_KEY, 0), [made], 2u8)
         rl_sset(mut vm, made, RLS_KEY_FN, key_fn)
@@ -317,9 +326,7 @@ priv fn rl_attach_input(mut vm: Vm, made: Slot, input: Slot, terminal: bool, sig
     rl_sset(mut vm, made, RLS_ERR_FN, err_fn)
     let _ = js_call_method(mut vm, input, "on", [js_text(mut vm, "end"), end_fn])
     let _ = js_call_method(mut vm, input, "on", [js_text(mut vm, "error"), err_fn])
-    if js_is_function(vm, own(mut vm, input, "resume")) {
-        let _ = js_call_method(mut vm, input, "resume", [])
-    }
+    rl_tell_input(mut vm, input, "resume")
     true
 }
 
@@ -347,7 +354,7 @@ priv fn rl_method(mut vm: Vm, this_val: Slot, det: i64, args: Vec<Slot>) -> Slot
         RLM_PAUSE => { rl_pause(mut vm, this_val); this_val }
         RLM_RESUME => { rl_resume(mut vm, this_val); this_val }
         RLM_WRITE => { rl_write(mut vm, this_val, bi_core_arg(args, 0), bi_core_arg(args, 1)); SLOT_UNDEF }
-        RLM_CLEAR_LINE => { rl_sset(mut vm, this_val, RLS_LINE, js_text(mut vm, "")); rl_sset(mut vm, this_val, RLS_CURSOR, val_int(0)); SLOT_UNDEF }
+        RLM_CLEAR_LINE => { rl_leave_line(mut vm, this_val); SLOT_UNDEF }
         RLM_GET_CURSOR_POS => rl_get_cursor_pos(mut vm, this_val)
         RLM_QUESTION => { rl_question(mut vm, this_val, args); SLOT_UNDEF }
         RLM_QUESTION_PROMISE => rl_question_promise(mut vm, this_val, args)
@@ -356,12 +363,19 @@ priv fn rl_method(mut vm: Vm, this_val: Slot, det: i64, args: Vec<Slot>) -> Slot
     }
 }
 
+/// Calls a method of the input, which may be a stream that has not all of them.
+priv fn rl_tell_input(mut vm: Vm, input: Slot, name: str) needs { Js } {
+    if val_is_obj(input) && js_is_function(vm, js_get(mut vm, input, name) ?? return) { let _ = js_call_method(mut vm, input, name, []) }
+}
+
+priv fn rl_set_raw(mut vm: Vm, input: Slot, on: bool) needs { Js } {
+    if js_is_function(vm, js_get(mut vm, input, "setRawMode") ?? return) { let _ = js_call_method(mut vm, input, "setRawMode", [val_bool(on)]) }
+}
+
 priv fn rl_pause(mut vm: Vm, iface: Slot) needs { Js } {
     if rl_sget(mut vm, iface, RLS_PAUSED) == SLOT_TRUE { return }
     let input = rl_sget(mut vm, iface, RLS_INPUT)
-    if val_is_obj(input) && js_is_function(vm, own(mut vm, input, "pause")) {
-        let _ = js_call_method(mut vm, input, "pause", [])
-    }
+    rl_tell_input(mut vm, input, "pause")
     rl_sset(mut vm, iface, RLS_PAUSED, SLOT_TRUE)
     let _ = js_emit(mut vm, iface, "pause", [])
 }
@@ -369,9 +383,7 @@ priv fn rl_pause(mut vm: Vm, iface: Slot) needs { Js } {
 priv fn rl_resume(mut vm: Vm, iface: Slot) needs { Js } {
     if rl_sget(mut vm, iface, RLS_PAUSED) != SLOT_TRUE { return }
     let input = rl_sget(mut vm, iface, RLS_INPUT)
-    if val_is_obj(input) && js_is_function(vm, own(mut vm, input, "resume")) {
-        let _ = js_call_method(mut vm, input, "resume", [])
-    }
+    rl_tell_input(mut vm, input, "resume")
     rl_sset(mut vm, iface, RLS_PAUSED, SLOT_FALSE)
     let _ = js_emit(mut vm, iface, "resume", [])
 }
@@ -392,10 +404,10 @@ priv fn rl_close(mut vm: Vm, iface: Slot) needs { Js } {
             let fn_val = rl_sget(mut vm, iface, idx)
             if !val_is_undef(fn_val) { let _ = js_call_method(mut vm, input, "removeListener", [js_text(mut vm, ev), fn_val]) }
         }
-        if rl_sget(mut vm, iface, RLS_TERMINAL) == SLOT_TRUE && js_is_function(vm, own(mut vm, input, "setRawMode")) {
-            let _ = js_call_method(mut vm, input, "setRawMode", [SLOT_FALSE])
-        }
+        if rl_sget(mut vm, iface, RLS_TERMINAL) == SLOT_TRUE { rl_set_raw(mut vm, input, false) }
     }
+    let resized = rl_sget(mut vm, iface, RLS_RESIZE_FN)
+    if !val_is_undef(resized) { let _ = js_call_method(mut vm, rl_sget(mut vm, iface, RLS_OUTPUT), "removeListener", [js_text(mut vm, "resize"), resized]) }
     let _ = js_emit(mut vm, iface, "close", [])
 }
 

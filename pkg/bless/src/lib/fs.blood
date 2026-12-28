@@ -23,6 +23,7 @@ priv const FS_DATE: i64 = 18
 priv const FS_NEWS_OR_ABORT: i64 = 19
 priv const FS_SECONDS: i64 = 20
 priv const FS_IDLE: i64 = 21
+priv const FS_CP_DONE: i64 = 36
 
 /// An operation: its name, how many arguments its synchronous function has, and what else its callback gets: the argument that it filled.
 priv struct FsOperation { name: str, length: u8, also: i64 }
@@ -149,6 +150,7 @@ priv fn lib_fs(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>
         FS_CALLBACK => fs_with_callback(mut vm, detail.to_u64(), args)
         FS_PROMISE => fs_promise(mut vm, detail.to_u64(), args)
         FS_NEWS => js_call(mut vm, first, SLOT_UNDEF, js_rest(args, 1)) ?? SLOT_UNDEF
+        FS_CP_DONE => { fs_later(mut vm, FS_NEWS, 0, [first, if detail == 1 { bi_core_arg(args, 1) } else { SLOT_NULL }]); SLOT_UNDEF }
         FS_NEWS_OR_ABORT => {
             let is_stopped = fs_stopped(mut vm, first) ?? return SLOT_UNDEF
             let news: Vec<Slot> = if is_stopped { [js_catch(mut vm) ?? return SLOT_UNDEF] } else { js_rest(args, 2) }
@@ -227,6 +229,11 @@ priv fn fs_with_callback(mut vm: Vm, which: u64, given: Vec<Slot>) -> Slot needs
         let _ = fs_run(mut vm, which, args, true) ?? return SLOT_UNDEF
         return lib_wrong_type(mut vm, if which == FS_OPENDIR { "callback" } else { "cb" }, "function", if args.len().to_u8() > FS_NAMES[which].1 { args[args.len() - 1] } else { SLOT_UNDEF })
     }
+    if which == FS_CP && fs_copy_asked(mut vm, args) is .Some(promise) {
+        let (well, badly) = (js_closure(mut vm, "", fs_data(FS_CP_DONE, 0), [done], 1u8), js_closure(mut vm, "", fs_data(FS_CP_DONE, 1), [done], 1u8))
+        let _ = js_then(mut vm, promise, well, badly)
+        return SLOT_UNDEF
+    }
     let news: Vec<Slot> = [done, SLOT_NULL]
     if fs_run(mut vm, which, args, false) is .Some(value) {
         vm_hold(mut vm, value)
@@ -265,9 +272,19 @@ priv fn fs_promise(mut vm: Vm, which: u64, given: Vec<Slot>) -> Slot needs { Js 
     // What works on a path works on an open file too.
     if (which == FS_READ_FILE || which == FS_WRITE_FILE || which == FS_APPEND_FILE) && file_fd(mut vm, bi_core_arg(args, 0)) is .Some(fd) { args[0] = fd }
     if (which == FS_WRITE_FILE || which == FS_APPEND_FILE) && fs_poured(mut vm, args, which == FS_APPEND_FILE) is .Some(promise) { return promise }
+    if which == FS_CP && fs_copy_asked(mut vm, args) is .Some(promise) { return promise }
     let made = fs_run(mut vm, which, args, false)
     if which == FS_OPEN && made is .Some(fd) { made = file_new(mut vm, fd) }
     fs_promised_with(mut vm, made, fs_signal(mut vm, which, args))
+}
+
+/// `cp` with a filter, which may answer with a promise. What is wrong with the arguments is left to `fs_cp`.
+priv fn fs_copy_asked(mut vm: Vm, args: Vec<Slot>) -> Option<Slot> needs { Js } {
+    let options = bi_core_arg(args, 2)
+    if !val_is_obj(options) || !js_is_function(vm, js_get(mut vm, options, "filter")?) { return .None }
+    if fs_run(mut vm, FS_CP, args, true) is .None { let _ = js_catch(mut vm); return .None }
+    let (from, to) = (fs_path(mut vm, args, 0, "src")?, fs_path(mut vm, args, 1, "dest")?)
+    js_call_method(mut vm, js_kept(mut vm, "fs host"), "copyAsked", [js_text(mut vm, from), js_text(mut vm, to), options])
 }
 
 /// `writeFile` of what gives its pieces one by one, such as a stream.

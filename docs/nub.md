@@ -1,6 +1,6 @@
 ---
 title: Use it with Nub
-description: Nub brings scripts and packages. One line in nub.jsonc, or one variable, makes it run them on Bless.
+description: Nub brings scripts and packages. One command makes it run them on Bless.
 group: Start
 order: 2
 ---
@@ -9,7 +9,16 @@ order: 2
 [`nodeExecutable`](https://nubjs.com/docs/config#nodeexecutable) can name Bless instead, and so can the variable
 `NODE_EXECUTABLE`. Both need `bless` in your `PATH`.
 
-## For a project
+## For all of your projects
+
+```sh
+bless --setup-nub
+```
+
+It writes `nodeExecutable` into `~/.config/nub/nub.jsonc`, and two lines for [build tools](#build-tools) into `~/.npmrc`. What is
+there already stays as it is. Run `nub install` again in projects that you have.
+
+## For one project
 
 Put this next to `package.json`:
 
@@ -19,7 +28,7 @@ Put this next to `package.json`:
 { "nodeExecutable": "$(which bless)" }
 ```
 
-It names no path of your machine, so commit it. For all of your projects, put it into `~/.config/nub/nub.jsonc`.
+It names no path of your machine, so commit it.
 
 ## For your shell
 
@@ -43,7 +52,7 @@ The variable comes before every `nub.jsonc`. Nobody else gets it, so a project t
 ## Check it
 
 ```sh
-nub -p process.versions.bless      # 0.1.0-beta.5, or undefined on Node
+nub -p process.versions.bless      # 0.1.0-beta.6, or undefined on Node
 ```
 
 ## A server
@@ -85,7 +94,7 @@ other 50, 48 did the same on Bless; `create-payload-app` and Storybook need nati
 ## Build tools
 
 Many build tools are native addons (`.node` files), which Bless does not load. Most have a build in WebAssembly too. Nub installs
-that beside the native one when `~/.npmrc` has these two lines, for all of your projects:
+that beside the native one when `~/.npmrc` has these two lines, which `bless --setup-nub` writes:
 
 ```ini
 supportedArchitectures={"cpu":["current","wasm32"]}
@@ -93,10 +102,10 @@ packageExtensions={"rollup@4":{"dependencies":{"@rollup/wasm-node":"4"}},"rollup
 ```
 
 The first is for packages that find their WebAssembly themselves, the second for Rollup and Lightning CSS, where Bless takes it.
-Node still takes the native ones. `npm` says that it does not know these lines, and goes on. Install again in projects that you
-have: `rm -rf node_modules nub.lock && nub install`.
+Node still takes the native ones. `npm` says that it does not know these lines, and goes on. If a tool says that it cannot find its
+native binding, or `@rolldown/binding-wasm32-wasi`, the lines are missing, or `nub install` has not run since.
 
-| Works on Bless | With these two lines | Needs Node |
+| Works on Bless | With the build in WebAssembly | Needs Node |
 |---|---|---|
 | `tsc`, `vue-tsc`, ESLint, Prettier, esbuild, tsx, `npm`, `pnpm` | Vite 8 with React, Vue or Svelte, React Router, Astro, SvelteKit, Hono on Cloudflare, Vitest, Rollup, Tailwind CSS | Next.js, oxlint, Storybook |
 

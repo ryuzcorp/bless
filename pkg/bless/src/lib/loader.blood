@@ -64,14 +64,14 @@ priv const BUILTIN_NAMES: [str; 53] = [
 
 /// What the modules that are here do not have of Node's. A program may import these, and fails when it uses one.
 /// tests/node/exports.mjs holds that nothing else is missing.
-priv const LEFT_OUT: [(str, str); 16] = [
+priv const LEFT_OUT: [(str, str); 15] = [
     ("assert", "CallTracker"), ("assert/strict", "CallTracker"),
     ("crypto", "argon2 argon2Sync createMac decapsulate encapsulate getMacs parsePKCS12"),
     ("events", "init"), ("fs", "Utf8Stream _toUnixTimestamp"),
     ("http", "WebSocket _connectionListener setGlobalProxyFromEnv"),
     ("module", "_debug"), ("net", "BoundSocket _TransferredBoundSocket _createServerHandle _normalizeArgs"),
     ("perf_hooks", "createHistogram createSlidingWindowHistogram importHistogram monitorEventLoopDelay"),
-    ("sys", "debounce throttle"), ("util", "debounce throttle"),
+    ("util", "debounce throttle"),
     ("tls", "SecureContext convertALPNProtocols getCACertificates getCertificateCompressionAlgorithms setDefaultCACertificates"),
     ("v8", "GCProfiler getCppHeapStatistics getHeapCodeStatistics getHeapSnapshot isStringOneByteRepresentation promiseHooks queryObjects setHeapSnapshotNearHeapLimit startCpuProfile startupSnapshot stopCoverage takeCoverage writeHeapSnapshot"),
     ("vm", "createScript"), ("worker_threads", "locks"),
@@ -747,6 +747,8 @@ priv fn ldr_make_command_obj(mut vm: Vm) -> Option<Slot> needs { Js } {
 }
 
 priv fn ldr_builtin(mut vm: Vm, name: str) -> Option<Slot> needs { Js } {
+    // The old name of it.
+    if name == "sys" { return ldr_builtin(mut vm, "util") }
     let url = "node:${name}"
     if ldr_map_get(mut vm, "loader records", url) is .Some(known) { return .Some(known) }
     if name == "internal/command" {
@@ -828,32 +830,46 @@ priv fn ldr_sync_builtins(mut vm: Vm) -> Option<Slot> needs { Js } {
         let e = vm.heap.maps[whole_at].entries[i]
         if e.alive && val_is_str(e.key) { pairs.push((str_get_utf8(vm.strs, val_as_id(e.key)), e.val)) }
     }
-    for (name, whole) in pairs {
-        if !val_is_obj(whole) { continue }
-        let rec = ldr_builtin(mut vm, name)?
-        let names_map = gr_names_map(mut vm, rec)
-        if !val_is_obj(names_map) || vm_obj_kind(vm, val_as_id(names_map)) != KIND_MAP { continue }
-        let nm = vm.heap.objs[val_as_id(names_map)].payload
-        let items: Vec<(str, Slot)> = []
-        for i in 0..vm.heap.maps[nm].entries.len() {
-            let e = vm.heap.maps[nm].entries[i]
-            if e.alive && val_is_str(e.key) {
-                let k = str_get_utf8(vm.strs, val_as_id(e.key))
-                if k != "default" { items.push((k, e.val)) }
-            }
-        }
-        let wid = val_as_id(whole)
-        for (k, cell_pair) in items {
-            let kid = js_key(mut vm, k)
-            if obj_get_own(vm.heap, wid, kid, false) is .Some(_) {
-                let val = js_get_key(mut vm, whole, kid, false)?
-                let unit = js_at(mut vm, cell_pair, 0)?
-                let idx = val_as_num(js_at(mut vm, cell_pair, 1)?).to_u64()
-                let _ = ldr_cell_set(mut vm, unit, idx, val)
-            }
+    for (name, whole) in pairs { ldr_sync_builtin(mut vm, name, whole)? }
+    .Some(SLOT_UNDEF)
+}
+
+/// A module of Node as a program imports it. What `node:process` exports is only complete once the command has made its
+/// `process`, and the standard streams are only opened for who asks for them.
+priv fn ldr_builtin_for_program(mut vm: Vm, name: str) -> Option<Slot> needs { Js } {
+    if name == "process" && val_is_undef(js_kept(mut vm, "process synced")) {
+        js_keep(mut vm, "process synced", SLOT_TRUE)
+        ldr_sync_builtin(mut vm, name, ldr_builtin_exports(mut vm, name)?)?
+    }
+    ldr_builtin(mut vm, name)
+}
+
+/// Gives the named exports of a module the values that `whole`, its default one, has.
+priv fn ldr_sync_builtin(mut vm: Vm, name: str, whole: Slot) -> Option<()> needs { Js } {
+    if !val_is_obj(whole) { return .Some(()) }
+    let rec = ldr_builtin(mut vm, name)?
+    let names_map = gr_names_map(mut vm, rec)
+    if !val_is_obj(names_map) || vm_obj_kind(vm, val_as_id(names_map)) != KIND_MAP { return .Some(()) }
+    let nm = vm.heap.objs[val_as_id(names_map)].payload
+    let items: Vec<(str, Slot)> = []
+    for i in 0..vm.heap.maps[nm].entries.len() {
+        let e = vm.heap.maps[nm].entries[i]
+        if e.alive && val_is_str(e.key) {
+            let k = str_get_utf8(vm.strs, val_as_id(e.key))
+            if k != "default" { items.push((k, e.val)) }
         }
     }
-    .Some(SLOT_UNDEF)
+    let wid = val_as_id(whole)
+    for (k, cell_pair) in items {
+        let kid = js_key(mut vm, k)
+        if obj_get_own(vm.heap, wid, kid, false) is .Some(_) {
+            let val = js_get_key(mut vm, whole, kid, false)?
+            let unit = js_at(mut vm, cell_pair, 0)?
+            let idx = val_as_num(js_at(mut vm, cell_pair, 1)?).to_u64()
+            let _ = ldr_cell_set(mut vm, unit, idx, val)
+        }
+    }
+    .Some(())
 }
 
 priv fn ldr_data_of(mut vm: Vm, url: str) -> Option<(str, str)> needs { Js } {
@@ -1065,7 +1081,7 @@ priv fn ldr_module_at(mut vm: Vm, url: str, named: Slot, import_attrs: Slot) -> 
     let cut = ldr_query_cut(url)
     if is_builtin && !ldr_has_load_hooks(mut vm) {
         let name = match ldr_builtin_of(mut vm, url) { .Some(.Some(n)) => n, _ => return .None }
-        return ldr_builtin(mut vm, name)
+        return ldr_builtin_for_program(mut vm, name)
     }
     let path = if is_file { ldr_to_path(mut vm, if cut < 0 { url.clone() } else { url[0..cut.to_u64()].clone() })? } else { url.clone() }
     let key = if is_builtin { "instead of ${url}" }
@@ -1082,7 +1098,7 @@ priv fn ldr_module_at(mut vm: Vm, url: str, named: Slot, import_attrs: Slot) -> 
     let code = js_to_text(mut vm, js_get(mut vm, loaded, "code")?)?
     if fmt == "builtin" {
         let name = match ldr_builtin_of(mut vm, url) { .Some(.Some(n)) => n, _ => return .None }
-        return ldr_builtin(mut vm, name)
+        return ldr_builtin_for_program(mut vm, name)
     }
     if fmt == "module" {
         let meta = if is_file { ldr_import_meta(mut vm, path, url) } else {
@@ -1188,7 +1204,7 @@ priv fn ldr_imported_from(mut vm: Vm, from: str, url: Option<str>, specifier: st
     }
     if specifier.starts_with("data:") { return ldr_data_module(mut vm, specifier) }
     match ldr_builtin_of(mut vm, specifier) {
-        .Some(.Some(name)) => return ldr_builtin(mut vm, name),
+        .Some(.Some(name)) => return ldr_builtin_for_program(mut vm, name),
         .Some(.None) => (),
         .None => return .None,
     }

@@ -16,6 +16,9 @@ export interface WriteStream extends Writable { fd: number | null; path: Path; b
 interface Fs extends Record<string, Any> {
   readFileSync: (path: Path | number, options?: unknown) => string & Buffer;
   statSync: (path: Path, options?: unknown) => Stats;
+  lstatSync: (path: Path, options?: unknown) => Stats;
+  readdirSync: (path: Path) => string[];
+  cpSync: (from: Path, to: Path, options?: object) => void;
   existsSync: (path: Path) => boolean;
   openSync: (path: Path, flags?: unknown, mode?: unknown) => number;
   readSync: (fd: number, into: ArrayBufferView, offset?: number, length?: number, position?: number) => number;
@@ -49,11 +52,27 @@ const pour = async (to: Path | number, pieces: Pieces, given: string | PourOptio
   }
 };
 
+type CopyOptions = { recursive?: boolean; dereference?: boolean; filter: (from: string, to: string) => unknown };
+/** `cp` with a filter that may take its time: it is asked about everything first, and what it let through is copied then. */
+const copyAsked = async (from: string, to: string, options: CopyOptions): Promise<void> => {
+  const passed = new Set<string>();
+  const ask = async (one: string, there: string): Promise<void> => {
+    if (!(await options.filter(one, there))) return;
+    passed.add(one);
+    const stat = (options.dereference ? _fs.statSync : _fs.lstatSync)(one, { throwIfNoEntry: false }) as Stats | undefined;
+    if (!options.recursive || !stat?.isDirectory()) return;
+    for (const name of _fs.readdirSync(one)) await ask(below(one, name), below(there, name));
+  };
+  const below = (path: string, name: string) => (path.endsWith("/") ? path + name : `${path}/${name}`);
+  await ask(from, to);
+  _fs.cpSync(from, to, { ...options, filter: (one: string) => passed.has(one) });
+};
+
 const _fs = __ps_lib("node/fs", undefined, {
   file: __bless_file, process: __bless_process, watch: loader.events.watch, unwatch: loader.events.unwatch,
   setInterval, clearInterval, later: setImmediate, cwd: () => process.cwd(), bufferPrototype: Buffer.prototype, EventEmitter,
   constants: process.arch === "arm64" ? { O_DIRECTORY: 0o40000, O_NOFOLLOW: 0o100000, O_DIRECT: 0o200000 } : {},
-  pour,
+  pour, copyAsked,
   lines: (file: FileHandle, options?: object) => createInterface({ input: file.createReadStream({ encoding: "utf8", ...options }), crlfDelay: Infinity }),
   webStream: (file: FileHandle, options?: object) => (Readable as unknown as { toWeb: Any }).toWeb(file.createReadStream(options) as never),
 }) as unknown as Fs & Streams & { promises: Record<string, Any>; constants: Record<string, number>; Stats: Any; Dirent: Any; Dir: Any };
