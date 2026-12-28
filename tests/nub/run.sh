@@ -20,6 +20,8 @@ all() {
     "$nub" child.ts
     "$nub" run --silent start
     "$nub" -p '1 + 1 as number'
+    # As tsx starts its programs.
+    NODE_OPTIONS="--import ./lib/first.mjs" "$nub" child.ts
 }
 if [[ ${1-} == --update ]]; then (all) >expected.txt; else (all) 2>&1 | diff expected.txt -; fi
 [[ ${1-} == --update ]] || NODE_EXECUTABLE=$node ../command/watch.sh "$nub" watch

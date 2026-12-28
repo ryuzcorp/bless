@@ -79,8 +79,8 @@ nub install
 nub run dev
 ```
 
-We ran 53 programs of npm that make projects or do such work on Bless in December 2026, and compared them with Node: 51 did the
-same. The others are `create-payload-app`, which needs a native addon, and Storybook.
+In December 2026 we ran 55 programs of npm that make projects or do such work, on Bless and on Node. Five fail on Node too. Of the
+other 50, 48 did the same on Bless; `create-payload-app` and Storybook need native addons.
 
 ## Build tools
 
