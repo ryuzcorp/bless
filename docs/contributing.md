@@ -5,7 +5,7 @@ group: Project
 order: 5
 ---
 
-Needs Blood 0.0.22, clang, git, Node 24 and [Nub](https://nubjs.com).
+Needs Blood 0.0.25, clang, git, Node 24 and [Nub](https://nubjs.com).
 
 ```sh
 ./scripts/check.sh          # check and lint every package

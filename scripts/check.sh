@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks and lints every package. Needs Blood 0.0.22 and clang.
+# Checks and lints every package. Needs Blood 0.0.25 and clang.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Nothing here may say where it was made.
