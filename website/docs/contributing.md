@@ -54,6 +54,7 @@ It is made with [Blume](https://useblume.dev) and [Nub](https://nubjs.com), and 
 
 ```sh
 cd website
-nub install
+nub run bless                            # the release of Bless that makes the site
+nub install --cpu wasm32 --os linux
 nub run dev
 ```
