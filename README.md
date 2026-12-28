@@ -36,6 +36,8 @@ With [Nub](https://nubjs.com), which has the packages and scripts, name it in `n
 { "nodeExecutable": "$(which bless)" }
 ```
 
+or for your shell: `export NODE_EXECUTABLE=$(which bless)`.
+
 ## Conformance
 
 | | |

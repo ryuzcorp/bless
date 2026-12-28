@@ -1,24 +1,45 @@
 ---
 title: Use it with Nub
-description: Nub brings scripts and packages. One line in nub.jsonc makes it run them on Bless.
+description: Nub brings scripts and packages. One line in nub.jsonc, or one variable, makes it run them on Bless.
 ---
 
 [Nub](https://nubjs.com) installs packages and runs files and scripts on the Node that you have. Its setting
-[`nodeExecutable`](https://nubjs.com/docs/config#nodeexecutable) can name Bless instead.
+[`nodeExecutable`](https://nubjs.com/docs/config#nodeexecutable) can name Bless instead, and so can the variable
+`NODE_EXECUTABLE`. Both need `bless` in your `PATH`.
 
-## Set it up
+## For a project
 
-With `bless` in your `PATH`, put this next to `package.json`:
+Put this next to `package.json`:
 
 ```jsonc title="nub.jsonc"
 { "nodeExecutable": "$(which bless)" }
 ```
 
-It names no path of your machine, so commit it. For all of your projects, put it into `~/.config/nub/nub.jsonc`. To
-check it:
+It names no path of your machine, so commit it. For all of your projects, put it into `~/.config/nub/nub.jsonc`.
+
+## For your shell
+
+To develop on Bless without a file in the project, set the variable instead:
 
 ```sh
-nub -p process.versions.bless
+export NODE_EXECUTABLE=$(which bless)
+nub server.ts
+nub run dev
+```
+
+It holds for every project until you close the shell or `unset NODE_EXECUTABLE`. In `~/.bashrc` or `~/.zshrc` it holds for
+every new one. For one command, put it in front:
+
+```sh
+NODE_EXECUTABLE=$(which bless) nub run test
+```
+
+The variable comes before every `nub.jsonc`. Nobody else gets it, so a project that is meant to run on Bless wants the file.
+
+## Check it
+
+```sh
+nub -p process.versions.bless      # 0.1.0-beta.3, or undefined on Node
 ```
 
 ## A server
@@ -65,7 +86,7 @@ Rollup and Lightning CSS have theirs under another name. In `package.json`:
 ```
 
 Bless has no compiler for machine code, so builds take longer than on Node: this site takes a minute and a half instead of
-eight seconds. For a tool that needs Node, name it for that one command. The variable comes before `nub.jsonc`:
+eight seconds. For a tool that needs Node, name it for that one command:
 
 ```sh
 NODE_EXECUTABLE=$(which node) nub run lint
@@ -74,4 +95,6 @@ NODE_EXECUTABLE=$(which node) nub run lint
 ## Good to know
 
 - To Nub and to programs, Bless is Node 22. If the project pins another version, Nub warns and uses Bless.
+- In GitHub Actions, `nubjs/setup-nub` sets `NODE_EXECUTABLE` to Node when you give it a `node-version`. Leave that out, or
+  `nub.jsonc` has no say.
 - Nub installs native addons for the Node that it runs on, and installs again when that changes.
