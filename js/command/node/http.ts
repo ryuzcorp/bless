@@ -11,6 +11,7 @@ type Class = new (...args: unknown[]) => Record<string, unknown>;
 interface Native extends Record<string, unknown> {
   Agent: Class; ClientRequest: Class; IncomingMessage: Class; OutgoingMessage: Class; Server: Class; ServerResponse: Class;
   request: Function; get: Function; validateHeaderName: Function; validateHeaderValue: Function;
+  isValidHeaderName: (name: unknown) => boolean; isValidHeaderValue: (value: unknown) => boolean;
   METHODS: string[]; STATUS_CODES: Record<string, string>;
 }
 
@@ -23,7 +24,7 @@ export const native = __ps_lib("http", undefined, Object.assign(host, {
   urlOptions: (url: string | URL) => urlToHttpOptions(typeof url === "string" ? new URL(url) : url),
 })) as Native;
 
-export const { Agent, ClientRequest, IncomingMessage, OutgoingMessage, Server, ServerResponse, request, get, METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue } = native;
+export const { Agent, ClientRequest, IncomingMessage, OutgoingMessage, Server, ServerResponse, request, get, METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue, isValidHeaderName, isValidHeaderValue } = native;
 export const createServer = (...args: unknown[]): unknown => new Server(...args);
 export const maxHeaderSize = 16384;
 export const setMaxIdleHTTPParsers = (max: number): void => {
@@ -35,7 +36,7 @@ export { CloseEvent, MessageEvent };
 
 const module = {
   Agent, ClientRequest, IncomingMessage, OutgoingMessage, Server, ServerResponse, request, get, METHODS, STATUS_CODES, validateHeaderName, validateHeaderValue,
-  createServer, maxHeaderSize, setMaxIdleHTTPParsers, CloseEvent, MessageEvent,
+  isValidHeaderName, isValidHeaderValue, createServer, maxHeaderSize, setMaxIdleHTTPParsers, CloseEvent, MessageEvent,
   get globalAgent(): unknown { return _agent ??= new Agent({ keepAlive: true, scheduling: "lifo", timeout: 5000 }); },
   set globalAgent(agent: unknown) { _agent = agent; },
 };

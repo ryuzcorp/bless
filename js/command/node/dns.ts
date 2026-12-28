@@ -14,7 +14,7 @@ Object.assign(dns.promises, codes);
 export const promises = dns.promises;
 export const {
   getDefaultResultOrder, getServers, lookup, lookupService, resolve, resolve4, resolve6, resolveAny, resolveCaa, resolveCname, resolveMx, resolveNaptr,
-  resolveNs, resolvePtr, resolveSoa, resolveSrv, resolveTxt, Resolver, reverse, setDefaultResultOrder, setServers,
+  resolveNs, resolvePtr, resolveSoa, resolveSrv, resolveTlsa, resolveTxt, Resolver, reverse, setDefaultResultOrder, setServers,
 } = dns;
 export const ADDRCONFIG = 1024, V4MAPPED = 2048, ALL = 256;
 export const {

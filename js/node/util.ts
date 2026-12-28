@@ -22,6 +22,8 @@ interface Native {
   debug: (section: string, callback?: (fn: (message: string, ...args: unknown[]) => void) => void) => (message: string, ...args: unknown[]) => void;
   log: (...args: unknown[]) => void;
   isDeepStrictEqual: (a: unknown, b: unknown) => boolean;
+  isPartialDeepStrictEqual: (a: unknown, b: unknown) => boolean;
+  markPromiseAsHandled: (promise: Promise<unknown>) => void;
   isBoolean: (v: unknown) => boolean; isNull: (v: unknown) => boolean; isNullOrUndefined: (v: unknown) => boolean;
   isNumber: (v: unknown) => boolean; isObject: (v: unknown) => boolean; isPrimitive: (v: unknown) => boolean;
   isString: (v: unknown) => boolean; isSymbol: (v: unknown) => boolean; isUndefined: (v: unknown) => boolean;
@@ -54,7 +56,7 @@ const _TextDecoder = TextDecoder;
 export { format, formatWithOptions, inspect, stripVTControlCharacters, types };
 export { _TextEncoder as TextEncoder, _TextDecoder as TextDecoder };
 export const {
-  promisify, callbackify, inherits, deprecate, debuglog, debug, log, isDeepStrictEqual,
+  promisify, callbackify, inherits, deprecate, debuglog, debug, log, isDeepStrictEqual, isPartialDeepStrictEqual, markPromiseAsHandled,
   isBoolean, isNull, isNullOrUndefined, isNumber, isObject, isPrimitive, isString, isSymbol,
   isUndefined, isFunction, isDate, isError, isRegExp, isBuffer, _errnoException,
   _exceptionWithHostPort, getCallSite, toUSVString, styleText, aborted, _extend,
