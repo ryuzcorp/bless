@@ -3,4 +3,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ./scripts/prepare.sh
-blood build command.main -o bin/bless
+# Blood links by itself otherwise, without the wrapper.
+BLOOD_CC=$PWD/scripts/cc/clang-bless BLOOD_DIRECT_LD=0 blood build command.main -o bin/bless

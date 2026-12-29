@@ -12,6 +12,7 @@ for tool in clang ld.lld llvm-profdata; do
 done
 [[ $PWD != "$bless" ]] || ./scripts/prepare.sh
 
+export BLOOD_CC=$bless/scripts/cc/clang-bless
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/counts"
