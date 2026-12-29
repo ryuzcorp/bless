@@ -12,13 +12,13 @@ if [[ ! -d $suite ]]; then
     git init -q "$work/spec"
     git -C "$work/spec" fetch -q --depth 1 https://github.com/WebAssembly/spec "$spec"
     git -C "$work/spec" checkout -q FETCH_HEAD
-    curl -fsSL -o "$work/spec/test/core/atomic.wast" "https://raw.githubusercontent.com/WebAssembly/threads/$threads/test/core/threads/atomic.wast"
+    curl -fsSL --retry 5 --retry-all-errors -o "$work/spec/test/core/atomic.wast" "https://raw.githubusercontent.com/WebAssembly/threads/$threads/test/core/threads/atomic.wast"
     case $(uname -m) in
         x86_64) tools=wasm-tools-1.264.0-x86_64-linux sha256=cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1 ;;
         aarch64) tools=wasm-tools-1.264.0-aarch64-linux sha256=1646cc35fb7c740c466595608588ee82e98b09f46b3976c6c79340c942df5bda ;;
         *) echo "no wasm-tools for $(uname -m)"; exit 1 ;;
     esac
-    curl -fsSL -o "$work/tools.tar.gz" "https://github.com/bytecodealliance/wasm-tools/releases/download/v1.264.0/$tools.tar.gz"
+    curl -fsSL --retry 5 --retry-all-errors -o "$work/tools.tar.gz" "https://github.com/bytecodealliance/wasm-tools/releases/download/v1.264.0/$tools.tar.gz"
     echo "$sha256  $work/tools.tar.gz" | sha256sum -c - >/dev/null
     tar -xzf "$work/tools.tar.gz" -C "$work"
     for test in "$work"/spec/test/core/*.wast "$work"/spec/test/core/simd/*.wast; do

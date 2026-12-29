@@ -24,7 +24,7 @@ if [[ ! -d $suite/node ]]; then
 fi
 if [[ ! -d $suite/headers ]]; then
     mkdir -p "$suite/headers"
-    curl -sSfL "https://nodejs.org/dist/v$version/node-v$version-headers.tar.gz" | tar xz -C "$suite/headers" --strip-components=2
+    curl -sSfL --retry 5 --retry-all-errors "https://nodejs.org/dist/v$version/node-v$version-headers.tar.gz" | tar xz -C "$suite/headers" --strip-components=2
 fi
 
 # Builds one target of a binding.gyp: the directory, the name, the definitions and the sources.
