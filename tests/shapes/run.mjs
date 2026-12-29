@@ -62,6 +62,23 @@ function choice(inner) {
     return `switch (${pick("i", "j", "n", "i - 3", "j * 2", "-0", "1.5", "'1'", "NaN", "1e10", value(1))}) { ${cases.join(" ")} }`;
 }
 
+const KINDS = 16;
+
+// Each way to call, with fewer and more arguments than are taken, on each kind of function: they share instructions.
+function call(name) {
+    const args = Array.from({ length: below(4) }, () => value(below(2))).join(", ");
+    return pick(
+        () => `${name}(${args});`,
+        () => `out.push(${name}(${args}));`,
+        () => `(() => { ${name}(${args}); })();`,
+        () => `out.push((() => ${name}(${args}))());`,
+        () => `out.push({ v: 3, ${name} }.${name}(${args}));`,
+        () => `out.push(${name}.call(o${args && ", "}${args}), ${name}(...[${args}]));`,
+        () => `out.push([1, 2].map(${name}));`,
+        () => `{ const later = ${name}.bind(null, ${args || "i"}); out.push(later(j)); }`,
+    )();
+}
+
 function statement(depth) {
     const inner = () => (depth > 0 ? statement(depth - 1) : "n++;");
     return pick(
@@ -74,6 +91,8 @@ function statement(depth) {
         () => `t += 'e' + ${pick("i", "j", "n")};`,
         () => `o.p = ${value(2)};`,
         () => `out.push(${value(3)}, ${value(2)});`,
+        () => `{ const q = kinds[${below(KINDS)}]; ${call("q")} ${call("q")} }`,
+        () => `for (const q of [kinds[${below(KINDS)}], kinds[${below(KINDS)}]]) { ${call("q")} }`,
         () => `try { out.push(g(i, j), m.add(i, n)); } catch (e) { out.push(e.constructor.name); }`,
     )();
 }
@@ -85,12 +104,39 @@ const programs = Array.from({ length: COUNT }, (_, at) => {
     const f = (a, b) => [b, a], s = "hey", h = [], o = { p: 0 }, out = [];
     const g = (a, b) => { if (a === 7) throw new RangeError("boom"); return (a ?? 0) - (b ?? 0); };
     const m = { add(x, y) { return (x ?? 0) + (y ?? 0); }, id(z) { return z; } };
+    const kinds = functions(out);
     let i = ${below(4)}, j = ${below(4)}, n = ${below(3)}, t = "";
     ${Array.from({ length: 5 }, () => statement(2)).join("\n    ")}
     return [out, i, j, n, t, h.slice(0, 20), o, rows, u8];
 });`;
 });
-const show = `function show(program) {
+const show = `function functions(out) {
+    class Above { constructor() { this.v = 1; } over(a) { return [this.v, a]; } }
+    class Below extends Above {
+        #own = 2;
+        constructor(more) {
+            super();
+            this.none = () => { out.push(this.v); };
+            this.one = (a) => { const b = a, c = b; out.push(c, this.#own); return c; };
+            this.two = (a, b = 7) => [this.v, a, b];
+            this.within = (a) => ((b) => { let c = b; return [this.v, a, c]; })(a);
+            this.rest = (a, ...b) => { this.v++; return [a, b]; };
+            this.more = (a) => super.over(a);
+            this.kept = (a) => [a, more];
+        }
+        method(a) { return [this?.v, a]; }
+    }
+    const it = new Below(4);
+    let count = 0;
+    return [
+        it.none, it.one, it.two, it.within, it.rest, it.more, it.kept, it.method,
+        () => { count++; }, (a) => { const b = a, c = b; return [c, count]; }, (a, b, c) => [c, b, a],
+        function (a) { return [this?.v, a, arguments.length]; }, function (a, b) { const c = [a, b]; return c; },
+        ({ p } = { p: 5 }, [q] = [6]) => [p, q], (a) => { try { return a.x; } catch { return "none"; } finally { count += 2; } },
+        (a) => [...(function* (b) { const c = yield b; yield c ?? count; })(a)],
+    ];
+}
+function show(program) {
     const seen = new Set();
     const plain = (_, v) => {
         if (typeof v === "object" && v) { if (seen.has(v)) return "#"; seen.add(v); }
