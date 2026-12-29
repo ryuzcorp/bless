@@ -25,7 +25,8 @@ priv const MR_NAMESPACE_CELL: u64 = 19
 priv const MR_LATE: u64 = 20
 priv const MR_IMPORTS: u64 = 21
 priv const MR_REQUEST_SPECS: u64 = 22
-priv const MR_FIELDS: u64 = 23
+priv const MR_REQUIRED: u64 = 23
+priv const MR_FIELDS: u64 = 24
 
 priv const MS_NEW: i32 = 0
 priv const MS_LINKING: i32 = 1
@@ -278,7 +279,20 @@ priv fn gr_push_unique(mut list: Vec<str>, name: str) {
 }
 
 priv fn gr_namespace_of(mut vm: Vm, rec: Slot) -> Option<Slot> needs { Js } {
-    let existing = gr_get(mut vm, rec, MR_NAMESPACE)
+    gr_namespace_in(mut vm, rec, MR_NAMESPACE)
+}
+
+/// What `require` answers with: the namespace, and if it has a default export another one that says `__esModule`, by
+/// which transpiled code knows that it is not the default export itself.
+priv fn gr_required_of(mut vm: Vm, rec: Slot) -> Option<Slot> needs { Js } {
+    let names = gr_namespace_of(mut vm, rec)?
+    let (has_default, says_so) = (js_text(mut vm, "default"), js_text(mut vm, "__esModule"))
+    if !ops_in(mut vm, has_default, names)? || ops_in(mut vm, says_so, names)? { return .Some(names) }
+    gr_namespace_in(mut vm, rec, MR_REQUIRED)
+}
+
+priv fn gr_namespace_in(mut vm: Vm, rec: Slot, field: u64) -> Option<Slot> needs { Js } {
+    let existing = gr_get(mut vm, rec, field)
     if val_is_obj(existing) { return .Some(existing) }
     let cells = val_obj(heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32()))
     let target = val_obj(bi_core_new_object(mut vm, -1))
@@ -295,10 +309,11 @@ priv fn gr_namespace_of(mut vm: Vm, rec: Slot) -> Option<Slot> needs { Js } {
     lib_put_function(mut vm, handler, "getPrototypeOf", gr_data(GR_NS_GET_PROTO, 0), 0u8)
     lib_put_function(mut vm, handler, "setPrototypeOf", gr_data(GR_NS_SET_PROTO, 0), 2u8)
     let proxy = val_obj(heap_alloc_proxy(mut vm.heap, -1, target, val_obj(handler)))
-    gr_set(mut vm, rec, MR_NAMESPACE, proxy)
+    gr_set(mut vm, rec, field, proxy)
     let seen: Vec<u64> = []
     let names: Vec<str> = []
     gr_collect_export_names(mut vm, rec, mut seen, mut names)
+    if field == MR_REQUIRED { names.push("__esModule") }
     let name_slots: Vec<Slot> = []
     for n in names { name_slots.push(js_text(mut vm, n)) }
     if !bi_arr_sort_vec(mut vm, mut name_slots, SLOT_UNDEF, "sort") { return .None }
@@ -307,7 +322,11 @@ priv fn gr_namespace_of(mut vm: Vm, rec: Slot) -> Option<Slot> needs { Js } {
         let name = lib_text(vm, name_slot)
         let (status, cell) = gr_find(mut vm, rec, name)
         if status == 3 { return .None }
-        if status != 1 { continue }
+        if field == MR_REQUIRED && name == "__esModule" {
+            let own_cell = ldr_alloc_cells(mut vm, 1)
+            let _ = ldr_cell_set(mut vm, own_cell, 0, SLOT_TRUE)
+            cell = js_array(mut vm, [own_cell, val_int(0)])
+        } else if status != 1 { continue }
         let cm = vm.heap.objs[val_as_id(cells)].payload
         omap_set(mut vm.heap.maps[cm], vm.strs, vm.heap, name_slot, cell)
         obj_define_prop(mut vm.heap, tid, js_key(mut vm, name), false, SLOT_UNDEF, PROP_ENUM | PROP_WRIT | PROP_FIXED)
