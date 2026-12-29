@@ -46,6 +46,8 @@ priv const KIND_WASM_INSTANCE: u8 = 32u8
 priv const KIND_WASM_MEMORY: u8 = 33u8
 priv const KIND_WASM_TABLE: u8 = 34u8
 priv const KIND_WASM_GLOBAL: u8 = 35u8
+/// A WebAssembly run parked on a promise: the interpreter state of one suspension.
+priv const KIND_WASM_PARKED: u8 = 37u8
 /// An object of a class that `lib/` defines: `Heap.records` has its private fields.
 priv const KIND_RECORD: u8 = 36u8
 
@@ -120,6 +122,8 @@ priv const REACT_RESOLVE: u8 = 7u8
 priv const REACT_RELABEL: u8 = 8u8
 priv const REACT_AWAIT_GEN: u8 = 9u8
 priv const REACT_GEN_RETURN: u8 = 10u8
+/// Resumes a parked WebAssembly run: `aux_id` is its object, `child_promise` the promise it settles.
+priv const REACT_WASM_RESUME: u8 = 11u8
 
 priv const GEN_SUSPENDED_START: u8 = 0u8
 priv const GEN_SUSPENDED_YIELD: u8 = 1u8
@@ -212,6 +216,27 @@ priv struct WasmFuncCache {
     func_idx: u32,
     slot: Slot,
 }
+
+/// One WebAssembly run parked on a promise. `parked` waits for the values `results` names;
+/// `inner` is the promise its resume waits for, or `WASM_PARK_NONE` once the resume is queued;
+/// `outer` is the promise the outermost run settles; `waker` is the parked run waiting for this
+/// one's results, or `WASM_PARK_NONE`. The instance's memory and tables stay in the heap while
+/// parked, so JavaScript keeps seeing them.
+priv struct WasmParkedObj {
+    inst_oid: u32,
+    func_idx: u32,
+    parked: wasm.Parked,
+    results: Vec<u8>,
+    inner: u32,
+    outer: u32,
+    waker: u32,
+    /// Expected compiled-code fingerprint after a restore: 0 in a live run, the snapshot's
+    /// hash after one, refused on mismatch so a run never wakes in other code.
+    fp: u64,
+}
+
+/// No parked run waits for this one's results.
+priv const WASM_PARK_NONE: u32 = 0xffff_ffffu32
 
 /// One `WebAssembly.Instance` object.
 priv struct WasmInstanceObj {
@@ -617,6 +642,7 @@ priv struct Heap {
     wasm_memories: Vec<WasmMemoryObj>,
     wasm_tables: Vec<WasmTableObj>,
     wasm_globals: Vec<WasmGlobalObj>,
+    wasm_parked: Vec<WasmParkedObj>,
     records: Vec<RecordObj>,
     /// The ids of every live `KIND_WEAKREF` object, so the sweeper can clear the ones whose
     /// target died without scanning the whole arena. Rebuilt after every collection and every
@@ -710,6 +736,7 @@ priv fn heap_new() -> Heap {
         wasm_memories: [],
         wasm_tables: [],
         wasm_globals: [],
+        wasm_parked: [],
         records: [],
         weak_ids: [],
         builtin_watermark: 0u32,
@@ -1106,7 +1133,7 @@ priv fn heap_saved_frame_blank() -> SavedFrame {
 // -- side arenas ---------------------------------------------------------------------------
 
 /// One past the largest object kind.
-priv const HEAP_KINDS: u64 = 37u64
+priv const HEAP_KINDS: u64 = 38u64
 
 /// The kind that stands for the side arena `kind` keeps its payload in, or `KIND_ORDINARY` for a
 /// kind whose arena is not recycled here: a promise's is, on its own list; the others are used by
@@ -1117,7 +1144,7 @@ priv fn heap_arena(kind: u8) -> u8 {
     if kind == KIND_ASYNC_GENERATOR { return KIND_GENERATOR }
     if kind == KIND_PROMISE || kind == KIND_COMBINATOR || kind == KIND_NAMESPACE || kind == KIND_LABELED || kind == KIND_HOST_ITEMS { return KIND_ORDINARY }
     if kind == KIND_FINREG { return KIND_FINREG }
-    if kind >= KIND_WASM_MODULE && kind <= KIND_WASM_GLOBAL { return kind }
+    if kind >= KIND_WASM_MODULE && kind <= KIND_WASM_PARKED { return kind }
     kind
 }
 
@@ -1147,6 +1174,7 @@ priv fn heap_arena_len(heap: Heap, arena: u8) -> u64 {
         KIND_WASM_MEMORY => heap.wasm_memories.len()
         KIND_WASM_TABLE => heap.wasm_tables.len()
         KIND_WASM_GLOBAL => heap.wasm_globals.len()
+        KIND_WASM_PARKED => heap.wasm_parked.len()
         KIND_RECORD => heap.records.len()
         _ => 0u64
     }

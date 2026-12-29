@@ -1,7 +1,13 @@
-/// WebAssembly host glue over `pkg/wasm` (native id 920).
+/// WebAssembly host glue over `pkg/wasm` (native ids 920-921).
 namespace bless
 
 priv const BI_WASM_CALL_EXPORT: u32 = 920u32
+/// A `WebAssembly.promising` wrapper: `data` packs its export like `BI_WASM_CALL_EXPORT` does.
+priv const BI_WASM_CALL_PROMISING: u32 = 921u32
+
+/// What one `wasm_run_loop` pass ends with: values, a thrown error, or a parked run.
+/// `Parked` carries the innermost parked object, so an outer run parks on top of it.
+priv enum WasmOut { Done(Vec<u64>), Fail, Parked(u32) }
 
 /// Fuel for all calls together until the next limit check: some 10 us of work.
 priv const WASM_FUEL_BATCH: u64 = 10_000u64
@@ -126,17 +132,44 @@ priv fn wasm_throw_link(mut vm: Vm, msg: str) needs { bless.Host, bless.Secrets,
     wasm_throw_error(mut vm, "LinkError", msg)
 }
 
-priv fn wasm_is_exported_func(vm: Vm, s: Slot) -> Option<(u32, u32)> {
+/// The export a function object calls: an exported function, or a `promising` wrapper of one.
+/// Both run the same code; the wrapper only adds the suspending machinery around it.
+priv fn wasm_export_target(vm: Vm, s: Slot) -> Option<(u32, u32)> {
     if !val_is_obj(s) { return .None }
     let oid: u32 = val_as_id(s)
     if vm.heap.objs[oid.to_u64()].kind != KIND_NATIVE { return .None }
     let np: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
     let nat: NativeObj = heap_native_get(vm.heap, np)
-    if nat.native_id != BI_WASM_CALL_EXPORT { return .None }
+    if nat.native_id != BI_WASM_CALL_EXPORT && nat.native_id != BI_WASM_CALL_PROMISING { return .None }
     let data: u64 = nat.data.to_u64()
     let inst_oid: u32 = ((data >> 32u64) & 0x3fff_ffffu64).to_u32()
     let func_idx: u32 = (data & 0xffff_ffffu64).to_u32()
     .Some((inst_oid, func_idx))
+}
+
+/// The function a `WebAssembly.Suspending` object wraps, if `s` is one.
+priv fn wasm_suspending_wrapped(vm: Vm, s: Slot) -> Option<Slot> {
+    if !val_is_obj(s) { return .None }
+    if vm.heap.objs[val_as_id(s).to_u64()].kind != KIND_RECORD { return .None }
+    let at = js_record(vm, s, CLASS_SUSPENDING) ?? return .None
+    .Some(vm.heap.records[at].fields[0])
+}
+
+/// Throws the `SuspendError` of a suspending import outside its promising call: without one when
+/// no promising call runs, for the JavaScript frames when one does but not above this call.
+priv fn wasm_throw_suspend(mut vm: Vm, past_frames: bool) needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
+    if past_frames {
+        wasm_throw_error(mut vm, "SuspendError", "trying to suspend JS frames")
+    } else {
+        wasm_throw_error(mut vm, "SuspendError", "trying to suspend without WebAssembly.promising")
+    }
+}
+
+/// The valtype codes of `types`: what a parked run waits for, and what resumes it.
+priv fn wasm_result_codes(types: [wasm.ValType]) -> Vec<u8> {
+    let codes: Vec<u8> = Vec.with_capacity(types.len())
+    for i in 0..types.len() { codes.push(wasm_vt_code(types[i])) }
+    codes
 }
 
 /// Converts a JS value to `u64` according to WebAssembly `ToWebAssemblyValue`.
@@ -147,7 +180,7 @@ priv fn wasm_plain_to_val(vm: Vm, s: Slot, vt: u8) -> Option<u64> {
     if vt == 2u8 && val_is_num(s) { return .Some(val_as_num(s).to_f32().to_bits().to_u64()) }
     if vt == 3u8 && val_is_num(s) { return .Some(val_as_num(s).to_bits()) }
     if vt == 4u8 && val_is_null(s) { return .Some(wasm.REF_NULL) }
-    if vt == 4u8 && wasm_is_exported_func(vm, s) is .Some((inst_oid, func_idx)) { return .Some(wasm.ref_func(inst_oid, func_idx)) }
+    if vt == 4u8 && wasm_export_target(vm, s) is .Some((inst_oid, func_idx)) { return .Some(wasm.ref_func(inst_oid, func_idx)) }
     if vt == 5u8 { .Some(wasm_extern_encode(s)) } else { .None }
 }
 
@@ -611,7 +644,7 @@ priv fn bi_wasm_tbl_set(mut vm: Vm, args: Vec<Slot>) -> Slot needs { bless.Host,
     }
     let vt: u8 = if vm.heap.wasm_tables[tp].elem == 0u8 { 4u8 } else { 5u8 }
     let val_s = if args.len() > 2u64 { args[2u64] } else { SLOT_NULL }
-    if vt == 4u8 && !val_is_null(val_s) && wasm_is_exported_func(vm, val_s) is .None {
+    if vt == 4u8 && !val_is_null(val_s) && wasm_export_target(vm, val_s) is .None {
         vm_throw_type(mut vm, "WebAssembly.Table.set(): Argument 1 is invalid for table: function-typed object must be null (if nullable) or a Wasm function object")
         return SLOT_UNDEF
     }
@@ -847,10 +880,27 @@ priv fn wasm_sync_out(mut vm: Vm, inst_oid: u32, move st: wasm.State, taken: Was
     vm.heap.wasm_instances[ip].state = move st
 }
 
+/// A direct call of one export: nothing below it may suspend, so a parked run coming back up
+/// throws for the JavaScript frames. That arm cannot happen; the error is what it would mean.
 priv fn wasm_exec_func(mut vm: Vm, inst_oid: u32, func_idx: u32, raw_args: [u64]) -> Option<Vec<u64>> needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
+    match wasm_exec_inner(mut vm, inst_oid, func_idx, raw_args, .None) {
+        .Done(vals) => .Some(vals),
+        .Fail => .None,
+        // Without a promising call the suspending import throws instead of parking.
+        .Parked(_) => {
+            assert false
+            .None
+        },
+    }
+}
+
+/// Runs one export, suspending under `susp` when an import asks for it. `susp` is the outer
+/// promise, or nothing for a direct call. Every exit leaves the instance synced out and the run
+/// pooled or parked; the stack push and depth below stay with the caller.
+priv fn wasm_exec_inner(mut vm: Vm, inst_oid: u32, func_idx: u32, raw_args: [u64], susp: Option<u32>) -> WasmOut needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
     if vm.native_depth >= vm.limits.max_native_depth {
         vm_throw_range(mut vm, "Maximum call stack size exceeded")
-        return .None
+        return .Fail
     }
     vm.native_depth += 1u32
     // Keep the executing instance rooted across any GC triggered by callbacks or allocations.
@@ -867,16 +917,25 @@ priv fn wasm_exec_func(mut vm: Vm, inst_oid: u32, func_idx: u32, raw_args: [u64]
         bi_wasm_pop_stack(mut vm)
         vm.native_depth -= 1u32
         wasm_throw_runtime(mut vm, why)
-        return .None
+        return .Fail
     }
     let (state, taken) = wasm_sync_in(mut vm, inst_oid)
-    let out_opt: Option<Vec<u64>> = .None
+    let out = wasm_run_loop(mut vm, inst_oid, mi, func_idx, move run, move state, mut taken, susp, .None)
+    bi_wasm_pop_stack(mut vm)
+    vm.native_depth -= 1u32
+    out
+}
+
+/// The execution loop one export runs in: `repark` reuses that parked object when the resumed run
+/// suspends again, or nothing when this pass starts fresh. `susp` allows the suspension.
+priv fn wasm_run_loop(mut vm: Vm, inst_oid: u32, mi: u64, func_idx: u32, move run: wasm.Run, move state: wasm.State, mut taken: WasmTaken, susp: Option<u32>, repark: Option<u32>) -> WasmOut needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
     loop {
         let outcome = run.go(vm.wasm_modules[mi], mut state, mut vm.wasm_fuel)
         match outcome {
             .Done(vals) => {
-                out_opt = .Some(vals)
-                break
+                wasm_sync_out(mut vm, inst_oid, move state, taken)
+                vm.wasm_run_pool.push(move run)
+                return .Done(vals)
             },
             .Trap(why) => {
                 let name = vm.wasm_modules[mi].source_name
@@ -885,27 +944,21 @@ priv fn wasm_exec_func(mut vm: Vm, inst_oid: u32, func_idx: u32, raw_args: [u64]
                 }
                 wasm_sync_out(mut vm, inst_oid, move state, taken)
                 vm.wasm_run_pool.push(move run)
-                bi_wasm_pop_stack(mut vm)
-                vm.native_depth -= 1u32
                 wasm_throw_runtime(mut vm, why)
-                return .None
+                return .Fail
             },
             .OutOfFuel => {
                 vm.wasm_fuel = WASM_FUEL_BATCH
                 if !vm_check_limits(mut vm, WASM_STEPS_PER_BATCH) {
                     wasm_sync_out(mut vm, inst_oid, move state, taken)
                     vm.wasm_run_pool.push(move run)
-                    bi_wasm_pop_stack(mut vm)
-                    vm.native_depth -= 1u32
-                    return .None
+                    return .Fail
                 }
                 if vm.threads.is_on && OsAbi.threads_wanted() {
                     wasm_sync_out(mut vm, inst_oid, move state, taken)
                     if threads_pause(mut vm, .Turn) is .None {
                         vm.wasm_run_pool.push(move run)
-                        bi_wasm_pop_stack(mut vm)
-                        vm.native_depth -= 1u32
-                        return .None
+                        return .Fail
                     }
                     let (again, now) = wasm_sync_in(mut vm, inst_oid)
                     state = move again
@@ -924,9 +977,7 @@ priv fn wasm_exec_func(mut vm: Vm, inst_oid: u32, func_idx: u32, raw_args: [u64]
                 }
                 let .Some(woken) = is_woken else {
                     vm.wasm_run_pool.push(move run)
-                    bi_wasm_pop_stack(mut vm)
-                    vm.native_depth -= 1u32
-                    return .None
+                    return .Fail
                 }
                 let (again, now) = wasm_sync_in(mut vm, inst_oid)
                 state = move again
@@ -937,10 +988,8 @@ priv fn wasm_exec_func(mut vm: Vm, inst_oid: u32, func_idx: u32, raw_args: [u64]
                 if timeout_ns < 0 {
                     wasm_sync_out(mut vm, inst_oid, move state, taken)
                     vm.wasm_run_pool.push(move run)
-                    bi_wasm_pop_stack(mut vm)
-                    vm.native_depth -= 1u32
                     wasm_throw_runtime(mut vm, "memory.atomic.wait would wait forever: there is no other thread")
-                    return .None
+                    return .Fail
                 }
                 let _ = try run.resume([2u64])
             },
@@ -948,30 +997,78 @@ priv fn wasm_exec_func(mut vm: Vm, inst_oid: u32, func_idx: u32, raw_args: [u64]
                 wasm_sync_out(mut vm, inst_oid, move state, taken)
                 let cur_ip: u64 = vm.heap.objs[inst_oid.to_u64()].payload.to_u64()
                 let callee: Slot = vm.heap.wasm_instances[cur_ip].import_funcs[import.to_u64()]
+                if wasm_suspending_wrapped(vm, callee) is .Some(wrapped) {
+                    match susp {
+                        .Some(outer) => {
+                            let ft = wasm.func_type(vm.wasm_modules[mi], import)
+                            if wasm_sig_has_v128(ft.params) || wasm_sig_has_v128(ft.results) {
+                                vm.wasm_run_pool.push(move run)
+                                vm_throw_type(mut vm, "type incompatibility when transforming from/to JS")
+                                return .Fail
+                            }
+                            let js_args: Vec<Slot> = Vec.with_capacity(cargs.len())
+                            for i in 0..cargs.len() {
+                                js_args.push(wasm_val_to_js(mut vm, cargs[i], wasm_vt_code(ft.params[i])))
+                            }
+                            // What a native function costs is not known here.
+                            if !vm_check_limits(mut vm, 1u64) {
+                                vm.wasm_run_pool.push(move run)
+                                return .Fail
+                            }
+                            let res = vm_call(mut vm, wrapped, SLOT_UNDEF, js_args)
+                            let ret = match res {
+                                .Some(v) => v,
+                                .None => {
+                                    vm.wasm_run_pool.push(move run)
+                                    return .Fail
+                                },
+                            }
+                            // Looked up again, as the function may have added modules.
+                            let codes = wasm_result_codes(wasm.func_type(vm.wasm_modules[mi], import).results)
+                            return wasm_park_suspended(mut vm, inst_oid, func_idx, move run, move codes, outer, repark, ret)
+                        },
+                        .None => {
+                            vm.wasm_run_pool.push(move run)
+                            wasm_throw_suspend(mut vm, vm.wasm_promising > 0u32)
+                            return .Fail
+                        },
+                    }
+                }
                 // Park `run` in `wasm_active_runs` so GC traces its value stack conservatively across the callback.
                 vm.wasm_active_runs.push(move run)
-                let res_opt = wasm_invoke_import(mut vm, callee, mi, import, cargs)
+                let invoked = wasm_invoke_import(mut vm, callee, mi, import, cargs, susp)
                 run = vm.wasm_active_runs.pop() ?? wasm.Run.idle()
-                let res_vals = match res_opt {
-                    .Some(rv) => rv,
-                    .None => {
+                match invoked {
+                    .Done(res_vals) => {
+                        let rr = try run.resume(res_vals)
+                        if rr is .Err(wasm.CallError { why }) {
+                            vm.wasm_run_pool.push(move run)
+                            wasm_throw_runtime(mut vm, why)
+                            return .Fail
+                        }
+                        let (again, now) = wasm_sync_in(mut vm, inst_oid)
+                        state = move again
+                        taken = now
+                    },
+                    .Fail => {
                         vm.wasm_run_pool.push(move run)
-                        bi_wasm_pop_stack(mut vm)
-                        vm.native_depth -= 1u32
-                        return .None
+                        return .Fail
+                    },
+                        .Parked(inner) => {
+                            match susp {
+                                .Some(outer) => {
+                                    let ft = wasm.func_type(vm.wasm_modules[mi], import)
+                                    let oid = wasm_park_outer(mut vm, inst_oid, func_idx, move run, wasm_result_codes(ft.results), outer, repark, inner)
+                                    return .Parked(oid)
+                                },
+                            .None => {
+                                vm.wasm_run_pool.push(move run)
+                                wasm_throw_suspend(mut vm, true)
+                                return .Fail
+                            },
+                        }
                     },
                 }
-                let rr = try run.resume(res_vals)
-                if rr is .Err(wasm.CallError { why }) {
-                    vm.wasm_run_pool.push(move run)
-                    bi_wasm_pop_stack(mut vm)
-                    vm.native_depth -= 1u32
-                    wasm_throw_runtime(mut vm, why)
-                    return .None
-                }
-                let (again, now) = wasm_sync_in(mut vm, inst_oid)
-                state = move again
-                taken = now
             },
             .CallForeign { entry, type_idx, args: cargs } => {
                 wasm_sync_out(mut vm, inst_oid, move state, taken)
@@ -983,53 +1080,295 @@ priv fn wasm_exec_func(mut vm: Vm, inst_oid: u32, func_idx: u32, raw_args: [u64]
                 let actual = wasm.func_type(vm.wasm_modules[tmi], target_fidx)
                 if !wasm.func_type_eq(expected, actual) {
                     vm.wasm_run_pool.push(move run)
-                    bi_wasm_pop_stack(mut vm)
-                    vm.native_depth -= 1u32
                     wasm_throw_runtime(mut vm, "function signature mismatch")
-                    return .None
+                    return .Fail
                 }
                 vm.wasm_active_runs.push(move run)
-                let res_opt = wasm_exec_func(mut vm, target_oid, target_fidx, cargs)
+                let nested = wasm_exec_inner(mut vm, target_oid, target_fidx, cargs, susp)
                 run = vm.wasm_active_runs.pop() ?? wasm.Run.idle()
-                let res_vals = match res_opt {
-                    .Some(rv) => rv,
-                    .None => {
+                match nested {
+                    .Done(res_vals) => {
+                        let rr = try run.resume(res_vals)
+                        if rr is .Err(wasm.CallError { why }) {
+                            vm.wasm_run_pool.push(move run)
+                            wasm_throw_runtime(mut vm, why)
+                            return .Fail
+                        }
+                        let (again, now) = wasm_sync_in(mut vm, inst_oid)
+                        state = move again
+                        taken = now
+                    },
+                    .Fail => {
                         vm.wasm_run_pool.push(move run)
-                        bi_wasm_pop_stack(mut vm)
-                        vm.native_depth -= 1u32
-                        return .None
+                        return .Fail
+                    },
+                        .Parked(inner) => {
+                            match susp {
+                                .Some(outer) => {
+                                    let oid = wasm_park_outer(mut vm, inst_oid, func_idx, move run, wasm_result_codes(vm.wasm_modules[mi].types[type_idx.to_u64()].results), outer, repark, inner)
+                                    return .Parked(oid)
+                                },
+                            .None => {
+                                vm.wasm_run_pool.push(move run)
+                                wasm_throw_suspend(mut vm, true)
+                                return .Fail
+                            },
+                        }
                     },
                 }
-                let rr = try run.resume(res_vals)
-                if rr is .Err(wasm.CallError { why }) {
-                    vm.wasm_run_pool.push(move run)
-                    bi_wasm_pop_stack(mut vm)
-                    vm.native_depth -= 1u32
-                    wasm_throw_runtime(mut vm, why)
-                    return .None
-                }
-                let (again, now) = wasm_sync_in(mut vm, inst_oid)
-                state = move again
-                taken = now
             },
         }
     }
-    wasm_sync_out(mut vm, inst_oid, move state, taken)
-    vm.wasm_run_pool.push(move run)
-    bi_wasm_pop_stack(mut vm)
-    vm.native_depth -= 1u32
-    out_opt
 }
 
-priv fn wasm_invoke_import(mut vm: Vm, callee: Slot, caller_mi: u64, import_idx: u32, cargs: Vec<u64>) -> Option<Vec<u64>> needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
-    // Direct wasm-to-wasm call when the import is itself an exported wasm function.
-    if wasm_is_exported_func(vm, callee) is .Some((target_oid, target_fidx)) {
-        return wasm_exec_func(mut vm, target_oid, target_fidx, cargs)
+/// Holds `run`'s interpreter state as a parked object waiting for `outer`. The fingerprint is
+/// snapshot-only: a live run parks with 0 and the restore writes what it expects.
+priv fn wasm_park_new(mut vm: Vm, inst_oid: u32, func_idx: u32, move run: wasm.Run, move codes: Vec<u8>, outer: u32) -> u32 {
+    let p: u32 = heap_place(mut vm.heap.wasm_parked, mut vm.heap.free_slots, KIND_WASM_PARKED, WasmParkedObj {
+        inst_oid,
+        parked: wasm.Run.park(mut run, codes.len().to_u32()),
+        results: move codes,
+        inner: WASM_PARK_NONE,
+        outer,
+        waker: WASM_PARK_NONE,
+        func_idx,
+        fp: 0u64,
+    })
+    heap_alloc_obj(mut vm.heap, KIND_WASM_PARKED, -1i32, p)
+}
+
+/// Parks `run` (its instance already synced out) as waiting for the values `codes` names: a plain
+/// value resumes on the microtask queue, a promise or thenable when it settles. Answers the parked
+/// object, reusing `repark` when the resumed run suspends again.
+priv fn wasm_park_suspended(mut vm: Vm, inst_oid: u32, func_idx: u32, move run: wasm.Run, move codes: Vec<u8>, outer: u32, repark: Option<u32>, ret: Slot) -> WasmOut needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
+    // The stack of a parked run counts like any memory of the instance.
+    wasm_count_bytes(mut vm, run.active_stack().len() * 8u64 + codes.len())
+    let oid: u32 = match repark {
+        .Some(o) => {
+            let p: u64 = vm.heap.objs[o.to_u64()].payload.to_u64()
+            vm.heap.wasm_parked[p].parked = wasm.Run.park(mut run, codes.len().to_u32())
+            vm.heap.wasm_parked[p].results = move codes
+            vm.heap.wasm_parked[p].inner = WASM_PARK_NONE
+            o
+        },
+        .None => wasm_park_new(mut vm, inst_oid, func_idx, move run, move codes, outer),
+    }
+    let at: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+    let reaction = Reaction {
+        kind: REACT_WASM_RESUME,
+        on_fulfill: SLOT_UNDEF,
+        on_reject: SLOT_UNDEF,
+        child_promise: outer.to_i32(),
+        aux_id: oid,
+        aux_idx: 0u32,
+        ctx: SLOT_UNDEF,
+    }
+    if !val_is_lbl(ret) && !val_is_obj(ret) {
+        // A value that is no promise needs no adoption: the resume waits on the queue itself,
+        // which is the one microtask turn a suspension always costs.
+        vm.jobs.push(Job {
+            kind: JOB_REACTION,
+            reaction,
+            is_reject: false,
+            value: ret,
+            promise_id: outer,
+            thenable: SLOT_UNDEF,
+            then_fn: SLOT_UNDEF,
+        })
+        let _ = gc_meter_charge(mut vm.meter, VM_JOB_SIZE)
+    } else if prom_is_promise(vm, ret) {
+        vm.heap.wasm_parked[at].inner = val_as_id(ret)
+        prom_attach_reaction(mut vm, val_as_id(ret), reaction)
+    } else {
+        // A thenable is adopted as resolving a promise is: the resume waits on that promise.
+        let q: u32 = prom_new(mut vm)
+        vm.heap.wasm_parked[at].inner = q
+        prom_resolve(mut vm, q, ret)
+        prom_attach_reaction(mut vm, q, reaction)
+    }
+    .Parked(oid)
+}
+
+/// Parks `run` on top of the parked `inner` one: the outer waits for the inner's results, and the
+/// inner wakes it. Reuses `repark` when the resumed run suspends through another call. Answers the
+/// outer's object, which the run loop unwinds with.
+priv fn wasm_park_outer(mut vm: Vm, inst_oid: u32, func_idx: u32, move run: wasm.Run, move codes: Vec<u8>, outer: u32, repark: Option<u32>, inner: u32) -> u32 {
+    wasm_count_bytes(mut vm, run.active_stack().len() * 8u64 + codes.len())
+    let oid: u32 = match repark {
+        .Some(o) => {
+            let p: u64 = vm.heap.objs[o.to_u64()].payload.to_u64()
+            vm.heap.wasm_parked[p].parked = wasm.Run.park(mut run, codes.len().to_u32())
+            vm.heap.wasm_parked[p].results = move codes
+            o
+        },
+        .None => wasm_park_new(mut vm, inst_oid, func_idx, move run, move codes, outer),
+    }
+    let ip: u64 = vm.heap.objs[inner.to_u64()].payload.to_u64()
+    vm.heap.wasm_parked[ip].waker = oid
+    oid
+}
+
+/// Rejects `pid` with the pending exception, if there is one.
+priv fn wasm_reject_pending(mut vm: Vm, pid: u32) {
+    if vm.has_exception {
+        let err = vm.exception
+        vm.has_exception = false
+        vm.exception = SLOT_UNDEF
+        prom_reject(mut vm, pid, err)
+    }
+}
+
+/// Empties a finished run's payload, at most: the collector frees the object itself. Anything the
+/// snapshot validates arrives validated, and every id below is one the run just parked.
+priv fn wasm_park_free(mut vm: Vm, oid: u32) {
+    let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+    vm.heap.wasm_parked[p].parked = wasm.Parked.blank()
+    vm.heap.wasm_parked[p].results = []
+}
+
+/// Drops a parked run and every outer one waiting on it: none of them can complete any more.
+priv fn wasm_park_free_chain(mut vm: Vm, oid: u32) {
+    let cur: u32 = oid
+    loop {
+        let waker: u32 = vm.heap.wasm_parked[vm.heap.objs[cur.to_u64()].payload.to_u64()].waker
+        wasm_park_free(mut vm, cur)
+        if waker == WASM_PARK_NONE { return }
+        cur = waker
+    }
+}
+
+/// The raw values `codes` names for a JS value: none for no types, one direct conversion for one
+/// type, and the iterated values for many. What an import answers and what a suspension resumes
+/// with convert the same way. Answers `None` when the value does not convert.
+priv fn wasm_js_values(mut vm: Vm, value: Slot, codes: [u8]) -> Option<Vec<u64>> needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
+    if codes.is_empty() { return .Some([]) }
+    if codes.len() == 1u64 {
+        let v = match wasm_js_to_val(mut vm, value, codes[0u64]) { .Some(x) => x, .None => return .None }
+        return .Some([v])
+    }
+    let iter = iter_get(mut vm, value) ?? return .None
+    let flags = if val_is_obj(iter) { iter_hold(mut vm, val_as_id(iter)) } else { 0u8 }
+    let out: Vec<u64> = Vec.with_capacity(codes.len())
+    loop {
+        let (val, done) = iter_next(mut vm, iter, SLOT_UNINIT) ?? {
+            if val_is_obj(iter) { iter_unhold(mut vm, val_as_id(iter), flags) }
+            return .None
+        }
+        if done && out.len() == codes.len() {
+            if val_is_obj(iter) { iter_unhold(mut vm, val_as_id(iter), flags) }
+            return .Some(out)
+        }
+        if done || out.len() == codes.len() {
+            if val_is_obj(iter) { iter_unhold(mut vm, val_as_id(iter), flags) }
+            vm_throw_type(mut vm, "multi-return length mismatch")
+            return .None
+        }
+        out.push(wasm_js_to_val(mut vm, val, codes[out.len()]) ?? {
+            if val_is_obj(iter) { iter_unhold(mut vm, val_as_id(iter), flags) }
+            return .None
+        })
+    }
+}
+
+/// Runs what a settled promise wakes: the parked run `oid` goes on with the settled value, and
+/// every outer run it waited on goes on with its results. A rejection ends the outermost run and
+/// rejects its promise with the reason.
+priv fn wasm_resume_run(mut vm: Vm, oid: u32, is_reject: bool, value: Slot) needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
+    let cur: u32 = oid
+    let rej: bool = is_reject
+    let val: Slot = value
+    let raw: Option<Vec<u64>> = .None
+    loop {
+        let p: u64 = vm.heap.objs[cur.to_u64()].payload.to_u64()
+        let outer: u32 = vm.heap.wasm_parked[p].outer
+        let inst_oid: u32 = vm.heap.wasm_parked[p].inst_oid
+        let func_idx: u32 = vm.heap.wasm_parked[p].func_idx
+        if rej {
+            wasm_park_free_chain(mut vm, cur)
+            prom_reject(mut vm, outer, val)
+            return
+        }
+        let vals: Vec<u64> = match move raw {
+            .Some(v) => v,
+            .None => {
+                let codes = vm.heap.wasm_parked[p].results.clone()
+                match wasm_js_values(mut vm, val, codes) {
+                    .Some(v) => v,
+                    .None => {
+                        wasm_park_free_chain(mut vm, cur)
+                        wasm_reject_pending(mut vm, outer)
+                        return
+                    },
+                }
+            },
+        }
+        let run = wasm.Run.unpark(std.mem.replace(mut vm.heap.wasm_parked[p].parked, wasm.Parked.blank()))
+        let rr = try run.resume(vals)
+        if rr is .Err(wasm.CallError { why }) {
+            wasm_park_free_chain(mut vm, cur)
+            wasm_throw_runtime(mut vm, why)
+            let err = vm.exception
+            vm.has_exception = false
+            vm.exception = SLOT_UNDEF
+            prom_reject(mut vm, outer, err)
+            return
+        }
+        if vm.native_depth >= vm.limits.max_native_depth {
+            wasm_park_free_chain(mut vm, cur)
+            vm_throw_range(mut vm, "Maximum call stack size exceeded")
+            wasm_reject_pending(mut vm, outer)
+            return
+        }
+        vm.native_depth += 1u32
+        vm.stack.push(val_obj(inst_oid))
+        vm.wasm_promising += 1u32
+        let ip: u64 = vm.heap.objs[inst_oid.to_u64()].payload.to_u64()
+        let mi: u64 = vm.heap.wasm_instances[ip].mod_idx.to_u64()
+        let (state, taken) = wasm_sync_in(mut vm, inst_oid)
+        let out = wasm_run_loop(mut vm, inst_oid, mi, func_idx, move run, move state, mut taken, .Some(outer), .Some(cur))
+        vm.wasm_promising -= 1u32
+        bi_wasm_pop_stack(mut vm)
+        vm.native_depth -= 1u32
+        match out {
+            .Done(done_vals) => {
+                let waker: u32 = vm.heap.wasm_parked[vm.heap.objs[cur.to_u64()].payload.to_u64()].waker
+                if waker == WASM_PARK_NONE {
+                    let settled = wasm_export_values(mut vm, mi, func_idx, done_vals)
+                    wasm_park_free(mut vm, cur)
+                    if vm.has_exception {
+                        wasm_reject_pending(mut vm, outer)
+                    } else {
+                        prom_resolve(mut vm, outer, settled)
+                    }
+                    return
+                }
+                wasm_park_free(mut vm, cur)
+                cur = waker
+                raw = .Some(done_vals)
+                rej = false
+            },
+            .Fail => {
+                wasm_park_free_chain(mut vm, cur)
+                wasm_reject_pending(mut vm, outer)
+                return
+            },
+            .Parked(_) => {
+                return
+            },
+        }
+    }
+}
+
+priv fn wasm_invoke_import(mut vm: Vm, callee: Slot, caller_mi: u64, import_idx: u32, cargs: Vec<u64>, susp: Option<u32>) -> WasmOut needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
+    // Direct wasm-to-wasm call when the import is itself an exported wasm function. A promising
+    // wrapper unwraps to its export and suspends like any call under the promising call.
+    if wasm_export_target(vm, callee) is .Some((target_oid, target_fidx)) {
+        return wasm_exec_inner(mut vm, target_oid, target_fidx, cargs, susp)
     }
     let ft = wasm.func_type(vm.wasm_modules[caller_mi], import_idx)
     if wasm_sig_has_v128(ft.params) || wasm_sig_has_v128(ft.results) {
         vm_throw_type(mut vm, "type incompatibility when transforming from/to JS")
-        return .None
+        return .Fail
     }
     let js_args: Vec<Slot> = Vec.with_capacity(cargs.len())
     for i in 0..cargs.len() {
@@ -1037,50 +1376,27 @@ priv fn wasm_invoke_import(mut vm: Vm, callee: Slot, caller_mi: u64, import_idx:
         js_args.push(wasm_val_to_js(mut vm, cargs[i], vt))
     }
     // What a native function costs is not known here.
-    if !vm_check_limits(mut vm, 1u64) { return .None }
+    if !vm_check_limits(mut vm, 1u64) { return .Fail }
     let res_opt = vm_call(mut vm, callee, SLOT_UNDEF, js_args)
-    let res = match res_opt { .Some(v) => v, .None => return .None }
+    let res = match res_opt { .Some(v) => v, .None => return .Fail }
     // Looked up again, as the function may have added modules.
     let types = wasm.func_type(vm.wasm_modules[caller_mi], import_idx).results
-    let rcount: u64 = types.len()
-    if rcount == 0u64 { return .Some([]) }
-    if rcount == 1u64 {
-        let vt = wasm_vt_code(types[0u64])
-        let v = match wasm_js_to_val(mut vm, res, vt) { .Some(x) => x, .None => return .None }
-        return .Some([v])
+    let codes: Vec<u8> = Vec.with_capacity(types.len())
+    for i in 0..types.len() {
+        codes.push(wasm_vt_code(types[i]))
     }
-    let expected = types.clone()
-    let iter = iter_get(mut vm, res) ?? return .None
-    let flags = if val_is_obj(iter) { iter_hold(mut vm, val_as_id(iter)) } else { 0u8 }
-    let out = wasm_take_results(mut vm, iter, expected)
-    if val_is_obj(iter) { iter_unhold(mut vm, val_as_id(iter), flags) }
-    out
-}
-
-/// The results of a function that has more than one, from the iterable it returned.
-priv fn wasm_take_results(mut vm: Vm, iter: Slot, types: [wasm.ValType]) -> Option<Vec<u64>> needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
-    let out: Vec<u64> = Vec.with_capacity(types.len())
-    loop {
-        let (val, done) = iter_next(mut vm, iter, SLOT_UNINIT) ?? return .None
-        if done && out.len() == types.len() { return .Some(out) }
-        if done || out.len() == types.len() {
-            vm_throw_type(mut vm, "multi-return length mismatch")
-            return .None
-        }
-        out.push(wasm_js_to_val(mut vm, val, wasm_vt_code(types[out.len()])) ?? return .None)
+    match wasm_js_values(mut vm, res, codes) {
+        .Some(vals) => .Done(vals),
+        .None => .Fail,
     }
 }
 
-priv fn bi_wasm_call_export(mut vm: Vm, data: i64, args: Vec<Slot>) -> Slot needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
-    let packed: u64 = data.to_u64()
-    let inst_oid: u32 = ((packed >> 32u64) & 0x3fff_ffffu64).to_u32()
-    let func_idx: u32 = (packed & 0xffff_ffffu64).to_u32()
-    let ip: u64 = vm.heap.objs[inst_oid.to_u64()].payload.to_u64()
-    let mi: u64 = vm.heap.wasm_instances[ip].mod_idx.to_u64()
+/// The arguments of an export call as raw values, converted as a direct call converts them.
+priv fn wasm_export_args(mut vm: Vm, mi: u64, func_idx: u32, args: Vec<Slot>) -> Option<Vec<u64>> needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
     let ft = wasm.func_type(vm.wasm_modules[mi], func_idx)
     if wasm_sig_has_v128(ft.params) || wasm_sig_has_v128(ft.results) {
         vm_throw_type(mut vm, "type incompatibility when transforming from/to JS")
-        return SLOT_UNDEF
+        return .None
     }
     let pcount: u64 = ft.params.len()
     let raw_args: Vec<u64> = Vec.with_capacity(pcount)
@@ -1088,11 +1404,14 @@ priv fn bi_wasm_call_export(mut vm: Vm, data: i64, args: Vec<Slot>) -> Slot need
         // Looked up again each time, as the conversion runs code, which may add modules.
         let vt: u8 = wasm_vt_code(wasm.func_type(vm.wasm_modules[mi], func_idx).params[i])
         let s: Slot = if i < args.len() { args[i] } else { SLOT_UNDEF }
-        let v = match wasm_js_to_val(mut vm, s, vt) { .Some(x) => x, .None => return SLOT_UNDEF }
+        let v = match wasm_js_to_val(mut vm, s, vt) { .Some(x) => x, .None => return .None }
         raw_args.push(v)
     }
-    let out_opt = wasm_exec_func(mut vm, inst_oid, func_idx, raw_args)
-    let out = match out_opt { .Some(v) => v, .None => return SLOT_UNDEF }
+    .Some(raw_args)
+}
+
+/// The raw results of an export call as one value, or as an array of them.
+priv fn wasm_export_values(mut vm: Vm, mi: u64, func_idx: u32, out: Vec<u64>) -> Slot {
     let ft = wasm.func_type(vm.wasm_modules[mi], func_idx)
     let rcount: u64 = ft.results.len()
     if rcount == 0u64 { return SLOT_UNDEF }
@@ -1104,6 +1423,51 @@ priv fn bi_wasm_call_export(mut vm: Vm, data: i64, args: Vec<Slot>) -> Slot need
         items.push(wasm_val_to_js(mut vm, out[i], wasm_vt_code(ft.results[i])))
     }
     val_obj(bi_wasm_alloc_array(mut vm, move items))
+}
+
+priv fn bi_wasm_call_export(mut vm: Vm, data: i64, args: Vec<Slot>) -> Slot needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
+    let packed: u64 = data.to_u64()
+    let inst_oid: u32 = ((packed >> 32u64) & 0x3fff_ffffu64).to_u32()
+    let func_idx: u32 = (packed & 0xffff_ffffu64).to_u32()
+    let ip: u64 = vm.heap.objs[inst_oid.to_u64()].payload.to_u64()
+    let mi: u64 = vm.heap.wasm_instances[ip].mod_idx.to_u64()
+    let raw_args = wasm_export_args(mut vm, mi, func_idx, args) ?? return SLOT_UNDEF
+    let out = wasm_exec_func(mut vm, inst_oid, func_idx, raw_args) ?? return SLOT_UNDEF
+    wasm_export_values(mut vm, mi, func_idx, out)
+}
+
+/// A `WebAssembly.promising` call of one export: answers a promise, and suspends the run whenever
+/// an import wrapped in `WebAssembly.Suspending` asks for a value. A trap rejects with its
+/// `RuntimeError`; a rejection ends the run and rejects with its reason.
+priv fn bi_wasm_call_promising(mut vm: Vm, data: i64, args: Vec<Slot>) -> Slot needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
+    let packed: u64 = data.to_u64()
+    let inst_oid: u32 = ((packed >> 32u64) & 0x3fff_ffffu64).to_u32()
+    let func_idx: u32 = (packed & 0xffff_ffffu64).to_u32()
+    let ip: u64 = vm.heap.objs[inst_oid.to_u64()].payload.to_u64()
+    let mi: u64 = vm.heap.wasm_instances[ip].mod_idx.to_u64()
+    let raw_args = wasm_export_args(mut vm, mi, func_idx, args) ?? return SLOT_UNDEF
+    let pid: u32 = prom_new(mut vm)
+    // The promise stays reachable through the synchronous pass below: nothing refers to it yet.
+    vm.stack.push(val_obj(pid))
+    vm.wasm_promising += 1u32
+    let out = wasm_exec_inner(mut vm, inst_oid, func_idx, raw_args, .Some(pid))
+    vm.wasm_promising -= 1u32
+    bi_wasm_pop_stack(mut vm)
+    match out {
+        .Done(vals) => {
+            let settled = wasm_export_values(mut vm, mi, func_idx, vals)
+            if vm.has_exception {
+                wasm_reject_pending(mut vm, pid)
+            } else {
+                prom_resolve(mut vm, pid, settled)
+            }
+        },
+        .Fail => {
+            wasm_reject_pending(mut vm, pid)
+        },
+        .Parked(_) => {},
+    }
+    val_obj(pid)
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,7 +1521,9 @@ priv fn bi_wasm_instantiate(mut vm: Vm, args: Vec<Slot>) -> Slot needs { bless.H
         let val = values[i]
         match imp.kind {
             .Func(_) => {
-                if !ops_is_callable(vm, val) {
+                // A suspending import is no callable, but the module may still take it: calling it
+                // suspends the run under `WebAssembly.promising`, and throws outside of one.
+                if !ops_is_callable(vm, val) && wasm_suspending_wrapped(vm, val) is .None {
                     wasm_throw_link(mut vm, "WebAssembly.Instance(): Import #${i} \"${imp.module}\" \"${imp.name}\": function import requires a callable")
                     return SLOT_UNDEF
                 }
@@ -1454,5 +1820,11 @@ priv fn bi_wasm_instantiate_body(mut vm: Vm, mi: u64, inst_oid: u32, inst_payloa
 // ---------------------------------------------------------------------------
 
 priv fn bi_wasm_dispatch(mut vm: Vm, native_id: u32, data: i64, _this_val: Slot, args: Vec<Slot>, _is_ctor: bool) -> Slot needs { bless.Host, bless.Secrets, bless.OsAbi, bless.CodeStore, std.sys.Clock } {
-    if native_id == BI_WASM_CALL_EXPORT { bi_wasm_call_export(mut vm, data, args) } else { SLOT_UNDEF }
+    if native_id == BI_WASM_CALL_EXPORT {
+        bi_wasm_call_export(mut vm, data, args)
+    } else if native_id == BI_WASM_CALL_PROMISING {
+        bi_wasm_call_promising(mut vm, data, args)
+    } else {
+        SLOT_UNDEF
+    }
 }

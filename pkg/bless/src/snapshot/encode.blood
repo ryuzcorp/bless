@@ -718,6 +718,65 @@ priv fn snap_w_one_obj(mut b: std.bytes.Bytes, vm: Vm, id: u64) {
     b.push_byte(0x7du8)
 }
 
+/// FNV-1a over the compiled code a parked run resumes in: the instruction stream, branch
+/// targets, function boundaries and types. The snapshot carries neither the module's bytes nor
+/// its code: the modules are lent by the host (the same program image), and the heap only names
+/// them by index. When a newer compiler lowers the module differently, a parked run must not
+/// wake in the middle of other code: the fingerprint refuses the snapshot instead.
+@overflow(wrap)
+priv fn snap_wasm_code_fp(m: wasm.Module) -> u64 {
+    let h: u64 = SNAP_FNV_OFFSET
+    for i in 0..m.code.len() {
+        h = snap_fp_word(h, m.code[i].op.to_u64())
+        h = snap_fp_word(h, m.code[i].aux.to_u64())
+        h = snap_fp_word(h, m.code[i].imm)
+    }
+    for i in 0..m.br_targets.len() {
+        h = snap_fp_word(h, m.br_targets[i].pc.to_u64())
+        h = snap_fp_word(h, m.br_targets[i].keep.to_u64())
+        h = snap_fp_word(h, m.br_targets[i].drop.to_u64())
+    }
+    for i in 0..m.funcs.len() {
+        h = snap_fp_word(h, m.funcs[i].type_idx.to_u64())
+        h = snap_fp_word(h, m.funcs[i].params.to_u64())
+        h = snap_fp_word(h, m.funcs[i].non_param_locals.to_u64())
+        h = snap_fp_word(h, m.funcs[i].results.to_u64())
+        h = snap_fp_word(h, m.funcs[i].max_operands.to_u64())
+        h = snap_fp_word(h, m.funcs[i].code_start.to_u64())
+        h = snap_fp_word(h, m.funcs[i].code_len.to_u64())
+    }
+    for i in 0..m.func_types.len() {
+        h = snap_fp_word(h, m.func_types[i].to_u64())
+    }
+    for i in 0..m.types.len() {
+        for p in 0..m.types[i].params.len() {
+            h = snap_fp_word(h, snap_wasm_valtype_code(m.types[i].params[p]).to_u64())
+        }
+        for r in 0..m.types[i].results.len() {
+            h = snap_fp_word(h, snap_wasm_valtype_code(m.types[i].results[r]).to_u64())
+        }
+    }
+    for i in 0..m.global_slots.len() {
+        h = snap_fp_word(h, m.global_slots[i].to_u64())
+    }
+    for i in 0..m.simd_consts.len() {
+        h = snap_fp_word(h, m.simd_consts[i])
+    }
+    h
+}
+
+/// One FNV-1a word folded in little-endian order.
+@overflow(wrap)
+priv fn snap_fp_word(h: u64, v: u64) -> u64 {
+    let x: u64 = h
+    let b: u64 = 0u64
+    while b < 8u64 {
+        x = (x ^ ((v >> (b * 8u64)) & 0xffu64)) * SNAP_FNV_PRIME
+        b += 1u64
+    }
+    x
+}
+
 priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u32) {
     let at: u64 = payload.to_u64()
     if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
@@ -1272,6 +1331,48 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         }
         b.push_str("],\"hs\":")
         snap_w_bool(mut b, vm.heap.wasm_instances[at].has_sync_globals)
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_WASM_PARKED {
+        if at >= vm.heap.wasm_parked.len() { return }
+        let wip: u64 = vm.heap.objs[vm.heap.wasm_parked[at].inst_oid.to_u64()].payload.to_u64()
+        b.push_str(",\"wpark\":{\"io\":")
+        b.push_u64(vm.heap.wasm_parked[at].inst_oid.to_u64())
+        b.push_str(",\"fn\":")
+        b.push_u64(vm.heap.wasm_parked[at].func_idx.to_u64())
+        b.push_str(",\"fp\":")
+        b.push_u64(snap_wasm_code_fp(vm.wasm_modules[vm.heap.wasm_instances[wip].mod_idx.to_u64()]))
+        b.push_str(",\"st\":")
+        snap_w_u64s(mut b, vm.heap.wasm_parked[at].parked.stack.clone())
+        b.push_str(",\"sp\":")
+        b.push_u64(vm.heap.wasm_parked[at].parked.sp)
+        b.push_str(",\"bp\":")
+        b.push_u64(vm.heap.wasm_parked[at].parked.bp)
+        b.push_str(",\"pc\":")
+        b.push_u64(vm.heap.wasm_parked[at].parked.pc)
+        b.push_str(",\"fr\":[")
+        for j in 0..vm.heap.wasm_parked[at].parked.frames.len() {
+            if j > 0u64 { b.push_byte(0x2cu8) }
+            b.push_byte(0x5bu8)
+            b.push_u64(vm.heap.wasm_parked[at].parked.frames[j].ret_pc.to_u64())
+            b.push_byte(0x2cu8)
+            b.push_u64(vm.heap.wasm_parked[at].parked.frames[j].caller_bp.to_u64())
+            b.push_byte(0x5du8)
+        }
+        b.push_str("],\"tl\":")
+        snap_w_bool(mut b, vm.heap.wasm_parked[at].parked.tail)
+        b.push_str(",\"rc\":[")
+        for j in 0..vm.heap.wasm_parked[at].results.len() {
+            if j > 0u64 { b.push_byte(0x2cu8) }
+            b.push_u64(vm.heap.wasm_parked[at].results[j].to_u64())
+        }
+        b.push_str("],\"in\":")
+        b.push_u64(vm.heap.wasm_parked[at].inner.to_u64())
+        b.push_str(",\"ou\":")
+        b.push_u64(vm.heap.wasm_parked[at].outer.to_u64())
+        b.push_str(",\"wk\":")
+        b.push_u64(vm.heap.wasm_parked[at].waker.to_u64())
         b.push_byte(0x7du8)
         return
     }

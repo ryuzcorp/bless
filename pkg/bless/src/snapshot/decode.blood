@@ -2466,6 +2466,72 @@ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payloa
         if !snap_place_wasm_instance(mut vm.heap, at, cap, move inst) { r.ok = false }
         return
     }
+    if kind == KIND_WASM_PARKED {
+        if !snap_r_key(mut r, "wpark") || !snap_r_obj_open(mut r) { return }
+        if !snap_r_key(mut r, "io") { return }
+        let park_inst: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "fn") { return }
+        let park_func: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "fp") { return }
+        let park_fp: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "st") { return }
+        let park_stack: Vec<u64> = snap_r_u64s(mut r, wasm.MAX_VALUE_STACK)
+        if !snap_r_key(mut r, "sp") { return }
+        let park_sp: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "bp") { return }
+        let park_bp: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "pc") { return }
+        let park_pc: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "fr") { return }
+        let park_frames: Vec<wasm.Frame> = []
+        if snap_r_arr_open(mut r) {
+            while snap_r_arr_more(mut r) {
+                if park_frames.len() >= wasm.MAX_CALL_DEPTH { r.ok = false; return }
+                if !snap_r_arr_open(mut r) { return }
+                let fret: u32 = snap_r_uint(mut r).to_u32()
+                snap_r_comma(mut r)
+                let fbp: u32 = snap_r_uint(mut r).to_u32()
+                if !snap_r_close_arr(mut r) { return }
+                park_frames.push(wasm.Frame { ret_pc: fret, caller_bp: fbp })
+            }
+        }
+        if !snap_r_key(mut r, "tl") { return }
+        let park_tail: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "rc") { return }
+        let park_codes: Vec<u64> = snap_r_u64s(mut r, wasm.MAX_RESULTS)
+        if !snap_r_key(mut r, "in") { return }
+        let park_inner: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "ou") { return }
+        let park_outer: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "wk") { return }
+        let park_waker: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_obj_close(mut r) { return }
+        if park_sp > park_stack.len() { r.ok = false; return }
+        let park_results: Vec<u8> = []
+        for c in park_codes {
+            if c > 6u64 { r.ok = false; return }
+            park_results.push(c.to_u8())
+        }
+        if !snap_place_wasm_parked(mut vm.heap, at, cap, WasmParkedObj {
+            inst_oid: park_inst,
+            func_idx: park_func,
+            parked: wasm.Parked {
+                stack: park_stack,
+                sp: park_sp,
+                bp: park_bp,
+                pc: park_pc,
+                frames: park_frames,
+                tail: park_tail,
+                results: park_results.len().to_u32(),
+            },
+            results: park_results,
+            inner: park_inner,
+            outer: park_outer,
+            waker: park_waker,
+            fp: park_fp,
+        }) { r.ok = false }
+        return
+    }
 }
 
 /// Restores one `FinalizationRegistry` entry list at arena index `idx`. Every target must name an
@@ -3326,6 +3392,7 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
     if kind == KIND_WASM_MEMORY { return p < vm.heap.wasm_memories.len() && vm.heap.wasm_memories[p].buffer_obj.to_u64() < vm.heap.objs.len() }
     if kind == KIND_WASM_TABLE { return p < vm.heap.wasm_tables.len() && vm.heap.wasm_tables[p].elem <= 1u8 }
     if kind == KIND_WASM_GLOBAL { return p < vm.heap.wasm_globals.len() && vm.heap.wasm_globals[p].val_type <= 6u8 }
+    if kind == KIND_WASM_PARKED { return p < vm.heap.wasm_parked.len() }
     if kind == KIND_WASM_INSTANCE { return p < vm.heap.wasm_instances.len() }
     true
 }
@@ -3355,6 +3422,24 @@ priv fn snap_place_wasm_global(mut heap: Heap, idx: u64, cap: u64, val: WasmGlob
     if idx > cap { return false }
     while heap.wasm_globals.len() <= idx { heap.wasm_globals.push(WasmGlobalObj { val_type: 0u8, mutable: false, val: 0u64, val_hi: 0u64 }) }
     heap.wasm_globals[idx] = val
+    true
+}
+
+priv fn snap_place_wasm_parked(mut heap: Heap, idx: u64, cap: u64, move val: WasmParkedObj) -> bool {
+    if idx > cap { return false }
+    while heap.wasm_parked.len() <= idx {
+        heap.wasm_parked.push(WasmParkedObj {
+            inst_oid: 0u32,
+            func_idx: 0u32,
+            parked: wasm.Parked.blank(),
+            results: [],
+            inner: WASM_PARK_NONE,
+            outer: 0u32,
+            waker: WASM_PARK_NONE,
+            fp: 0u64,
+        })
+    }
+    heap.wasm_parked[idx] = move val
     true
 }
 
@@ -3422,9 +3507,55 @@ priv fn snap_validate_wasm(mut vm: Vm) -> Option<str> {
     for oid in 0..n {
         if !vm.heap.objs[oid].alive { continue }
         let kind: u8 = vm.heap.objs[oid].kind
-        if kind < KIND_WASM_MODULE || kind > KIND_WASM_GLOBAL { continue }
+        if kind < KIND_WASM_MODULE || kind > KIND_WASM_PARKED { continue }
         let p: u64 = vm.heap.objs[oid].payload.to_u64()
-        if kind == KIND_WASM_MODULE {
+        if kind == KIND_WASM_PARKED {
+            if p >= vm.heap.wasm_parked.len() { return .Some("invalid wasm parked payload") }
+            let parked = vm.heap.wasm_parked[p]
+            let io: u64 = parked.inst_oid.to_u64()
+            if io >= n || !vm.heap.objs[io].alive || vm.heap.objs[io].kind != KIND_WASM_INSTANCE {
+                return .Some("invalid wasm parked instance")
+            }
+            let ip: u64 = vm.heap.objs[io].payload.to_u64()
+            if ip >= vm.heap.wasm_instances.len() { return .Some("invalid wasm parked instance payload") }
+            let mi: u64 = vm.heap.wasm_instances[ip].mod_idx.to_u64()
+            if mi >= vm.wasm_modules.len() { return .Some("invalid wasm parked module") }
+            if parked.func_idx.to_u64() >= vm.wasm_modules[mi].func_types.len() {
+                return .Some("invalid wasm parked function")
+            }
+            if parked.fp != snap_wasm_code_fp(vm.wasm_modules[mi]) {
+                return .Some("wasm parked code mismatch")
+            }
+            let code_len: u64 = vm.wasm_modules[mi].code.len()
+            if parked.parked.pc > code_len { return .Some("invalid wasm parked pc") }
+            if parked.parked.sp > parked.parked.stack.len() { return .Some("invalid wasm parked sp") }
+            if parked.parked.bp > parked.parked.sp { return .Some("invalid wasm parked bp") }
+            if parked.parked.frames.len() > wasm.MAX_CALL_DEPTH { return .Some("invalid wasm parked frames") }
+            for f in parked.parked.frames {
+                if f.ret_pc.to_u64() > code_len { return .Some("invalid wasm parked return") }
+                if f.caller_bp.to_u64() > parked.parked.sp { return .Some("invalid wasm parked base") }
+            }
+            if parked.results.len() > wasm.MAX_RESULTS { return .Some("invalid wasm parked result count") }
+            for c in parked.results {
+                if c > 6u8 { return .Some("invalid wasm parked result type") }
+            }
+            let ou: u64 = parked.outer.to_u64()
+            if ou >= n || !vm.heap.objs[ou].alive || vm.heap.objs[ou].kind != KIND_PROMISE {
+                return .Some("invalid wasm parked promise")
+            }
+            if parked.inner != WASM_PARK_NONE {
+                let qi: u64 = parked.inner.to_u64()
+                if qi >= n || !vm.heap.objs[qi].alive || vm.heap.objs[qi].kind != KIND_PROMISE {
+                    return .Some("invalid wasm parked waiter")
+                }
+            }
+            if parked.waker != WASM_PARK_NONE {
+                let wo: u64 = parked.waker.to_u64()
+                if wo >= n || !vm.heap.objs[wo].alive || vm.heap.objs[wo].kind != KIND_WASM_PARKED {
+                    return .Some("invalid wasm parked waker")
+                }
+            }
+        } else if kind == KIND_WASM_MODULE {
             if p >= vm.heap.wasm_modules.len() { return .Some("invalid wasm module payload") }
             if vm.heap.wasm_modules[p].mod_idx.to_u64() >= vm.wasm_modules.len() { return .Some("invalid wasm module index") }
         } else if kind == KIND_WASM_MEMORY {
@@ -3619,6 +3750,10 @@ priv fn snap_reaction_ok(vm: Vm, rx: Reaction) -> bool {
     }
     if rx.kind == REACT_AWAIT_GEN || rx.kind == REACT_GEN_RETURN {
         return snap_obj_is_kind(vm, rx.aux_id, KIND_ASYNC_GENERATOR)
+    }
+    if rx.kind == REACT_WASM_RESUME {
+        if rx.aux_idx != 0u32 { return false }
+        return snap_obj_is_kind(vm, rx.aux_id, KIND_WASM_PARKED)
     }
     if rx.kind == REACT_COMB_ALL || rx.kind == REACT_COMB_SETTLED || rx.kind == REACT_COMB_ANY || rx.kind == REACT_COMB_RACE {
         let cid: u64 = rx.aux_id.to_u64()

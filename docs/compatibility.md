@@ -43,6 +43,7 @@ newer decorators, and `Temporal`. What is missing says so when a program calls i
 | [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), without those of modules that Bless leaves out | 1,498 of 2,752 pass; `tests/node/passing.txt` lists them |
 | [TypeScript's own tests](https://github.com/microsoft/TypeScript/tree/v5.9.3/tests/cases), for its compiler | 11,856 of 12,068 files become what TypeScript makes of them; most of the others are no valid programs |
 | [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |
+| [JavaScript Promise Integration](https://github.com/WebAssembly/js-promise-integration) | `WebAssembly.Suspending`, `WebAssembly.promising` and `WebAssembly.SuspendError`; `tests/command/programs/wasm_jspi.mjs` checks them against Node |
 
 About 12,000 files of test262 are not run: `Temporal`, shared memory and a few
 proposals. `tests/test262/run.mjs` says which.

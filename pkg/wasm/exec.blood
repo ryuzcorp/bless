@@ -8,9 +8,34 @@ priv const TRAP_SIG_MISMATCH: str = "function signature mismatch"
 priv const TRAP_UNREACHABLE: str = "unreachable"
 
 @derive(Copy)
-priv struct Frame {
-    ret_pc: u32
-    caller_bp: u32
+pub struct Frame {
+    pub ret_pc: u32
+    pub caller_bp: u32
+}
+
+/// The middle of a `Run` that stopped at an import: plain data the host keeps while it waits.
+/// `tail` says the export itself was that import, so the waited-for values are its own results.
+pub struct Parked {
+    pub stack: Vec<u64>
+    pub sp: u64
+    pub bp: u64
+    pub pc: u64
+    pub frames: Vec<Frame>
+    pub tail: bool
+    pub results: u32
+}
+
+/// A `Parked` with nothing in it: the shape a resumed or freed run leaves behind.
+pub fn Parked.blank() -> Parked {
+    Parked {
+        stack: [],
+        sp: 0u64,
+        bp: 0u64,
+        pc: 0u64,
+        frames: [],
+        tail: false,
+        results: 0u32,
+    }
 }
 
 /// Resumable execution state for one WebAssembly invocation.
@@ -175,6 +200,53 @@ pub fn Run.active_stack(run: Run) -> [u64] {
 /// Returns the live slice of `Run.pending_done` if any (unused externally once `Run.go` returns).
 pub fn Run.is_done(run: Run) -> bool {
     run.done
+}
+
+/// The live slice of a parked run's value stack (`0..sp`) for conservative GC tracing.
+pub fn Parked.active(p: Parked) -> [u64] {
+    if p.sp == 0 || p.stack.is_empty() {
+        return p.stack[0..0]
+    }
+    let n = if p.sp <= p.stack.len() { p.sp } else { p.stack.len() }
+    p.stack[0..n]
+}
+
+/// Puts aside a `Run` that `Run.go` stopped at an import: the host resumes it with `Run.resume`
+/// once it has the `results` values. The run keeps waiting for a call, so resuming never fails
+/// for a count the import's own type gave.
+pub fn Run.park(mut run: Run, results: u32) -> Parked {
+    let stack = std.mem.replace(mut run.stack, [])
+    let frames = std.mem.replace(mut run.frames, [])
+    // Only the live prefix travels: past `sp` lies slack from calls that returned.
+    let live = if run.sp <= stack.len() { run.sp } else { stack.len() }
+    stack.truncate(live)
+    Parked {
+        stack,
+        sp: run.sp,
+        bp: run.bp,
+        pc: run.pc,
+        frames,
+        tail: run.pending_tail,
+        results,
+    }
+}
+
+/// Wakes what `Run.park` put aside: a run waiting for the `results` values of its import.
+pub fn Run.unpark(move p: Parked) -> Run {
+    Run {
+        stack: p.stack,
+        sp: p.sp,
+        bp: p.bp,
+        pc: p.pc,
+        frames: p.frames,
+        done: false,
+        credit: 0,
+        pending_call: true,
+        pending_tail: p.tail,
+        pending_results: p.results,
+        initial_import: .None,
+        pending_done: .None,
+    }
 }
 
 /// Supplies the return values for the preceding `Outcome.Call` or `Outcome.CallForeign`.
