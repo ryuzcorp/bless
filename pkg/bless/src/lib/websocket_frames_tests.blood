@@ -1,0 +1,129 @@
+/// Blood tests of the WebSocket wire: heads, rules, close bodies, UTF-8, the answer.
+namespace bless
+
+test "heads are 2, 4 or 10 bytes long" {
+    assert ws_head_len(0) == 2
+    assert ws_head_len(125) == 2
+    assert ws_head_len(126) == 4
+    assert ws_head_len(65535) == 4
+    assert ws_head_len(65536) == 10
+    assert ws_head_len(2147483647) == 10
+}
+
+test "a client head is masked and short" {
+    assert ws_frame_head(true, 2, 5) == [0x82u8, 0x85u8]
+    assert ws_frame_head(false, 1, 126) == [0x01u8, 0xfeu8, 0x00u8, 0x7eu8]
+    assert ws_frame_head(true, 8, 65536) == [0x88u8, 0xffu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8]
+}
+
+test "heads parse, short and long" {
+    let parsed = ws_parse_head([0x82u8, 0x05u8])
+    if parsed is .Head(head) {
+        assert head.fin && head.rsv == 0 && head.opcode == 2 && head.length == 5 && head.head == 2
+    } else {
+        assert false
+    }
+    let parsed = ws_parse_head([0xc1u8, 0x7eu8, 0x00u8, 0x05u8])
+    if parsed is .Head(head) {
+        assert head.fin && head.rsv == 4 && head.opcode == 1 && head.length == 5 && head.head == 4
+    } else {
+        assert false
+    }
+    let parsed = ws_parse_head([0xaau8, 0x7fu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8])
+    if parsed is .Head(head) {
+        assert head.fin && head.rsv == 2 && head.opcode == 10 && head.length == 65536 && head.head == 10
+    } else {
+        assert false
+    }
+}
+
+test "cut heads want more, huge ones are too big" {
+    assert ws_parse_head([]) is .NeedMore
+    assert ws_parse_head([0x82u8]) is .NeedMore
+    assert ws_parse_head([0x82u8, 0x7eu8, 0x00u8]) is .NeedMore
+    assert ws_parse_head([0x82u8, 0x7fu8, 0x00u8, 0x00u8]) is .NeedMore
+    assert ws_parse_head([0x82u8, 0x7fu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]) is .Head(_)
+    assert ws_parse_head([0x82u8, 0x7fu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]) is .TooBig
+}
+
+test "bad heads fail with the code and the reason" {
+    let bad = ws_head_fails(3, true, false, 0, 5, false, false)
+    if bad is .Some((code, reason)) { assert code == 1002 && reason == "Invalid opcode received" } else { assert false }
+    let bad = ws_head_fails(2, true, true, 0, 5, false, false)
+    if bad is .Some((code, reason)) { assert code == 1002 && reason == "Frame cannot be masked" } else { assert false }
+    let bad = ws_head_fails(2, true, false, 4, 5, false, false)
+    if bad is .Some((code, reason)) { assert code == 1002 && reason == "Expected RSV1 to be clear." } else { assert false }
+    assert ws_head_fails(2, true, false, 4, 5, false, true) is .None
+    let bad = ws_head_fails(2, true, false, 2, 5, false, false)
+    if bad is .Some((code, reason)) { assert code == 1002 && reason == "RSV1, RSV2, RSV3 must be clear" } else { assert false }
+    let bad = ws_head_fails(9, false, false, 0, 5, false, false)
+    if bad is .Some((code, reason)) { assert code == 1002 && reason == "Invalid frame type was fragmented." } else { assert false }
+    let bad = ws_head_fails(9, true, false, 0, 126, false, false)
+    if bad is .Some((code, reason)) { assert code == 1002 && reason == "Control frame either too large or fragmented" } else { assert false }
+    assert ws_head_fails(9, true, false, 0, 125, false, false) is .None
+    let bad = ws_head_fails(1, true, false, 0, 5, true, false)
+    if bad is .Some((code, reason)) { assert code == 1002 && reason == "Expected continuation frame" } else { assert false }
+    let bad = ws_head_fails(0, true, false, 0, 5, false, false)
+    if bad is .Some((code, reason)) { assert code == 1002 && reason == "Unexpected continuation frame" } else { assert false }
+    assert ws_head_fails(0, true, false, 4, 5, true, true) is .None
+    assert ws_head_fails(2, false, false, 0, 5, false, false) is .None
+    assert ws_head_fails(10, true, false, 0, 0, false, false) is .None
+}
+
+test "close bodies parse, and only valid codes pass" {
+    let shut = ws_parse_close([])
+    if shut is .Shut(code, reason) { assert code == -1 && reason.is_empty() } else { assert false }
+    let shut = ws_parse_close([0x03u8, 0xe8u8])
+    if shut is .Shut(code, reason) { assert code == 1000 && reason.is_empty() } else { assert false }
+    assert ws_parse_close([0x00u8]) is .BadLen
+    assert ws_parse_close([0x03u8, 0xe7u8]) is .BadCode
+    assert ws_parse_close([0x03u8, 0xecu8]) is .BadCode
+    assert ws_parse_close([0x03u8, 0xedu8]) is .BadCode
+    assert ws_parse_close([0x03u8, 0xeeu8]) is .BadCode
+    let shut = ws_parse_close([0x0bu8, 0xb8u8])
+    if shut is .Shut(code, _) { assert code == 3000 } else { assert false }
+    let shut = ws_parse_close([0x03u8, 0xe8u8, 0xefu8, 0xbbu8, 0xbfu8, 0x68u8, 0x69u8])
+    if shut is .Shut(code, reason) { assert code == 1000 && reason == [0x68u8, 0x69u8] } else { assert false }
+}
+
+test "UTF-8 accepts whole text and refuses the rest" {
+    assert ws_utf8_valid(std.bytes.of_str("héllo"))
+    assert ws_utf8_valid([0x68u8])
+    assert !ws_utf8_valid([0xc3u8])
+    assert !ws_utf8_valid([0x28u8, 0xa9u8])
+    assert !ws_utf8_valid([0xc0u8, 0xafu8])
+    assert !ws_utf8_valid([0xe2u8, 0x82u8])
+    assert !ws_utf8_valid([0xedu8, 0xa0u8, 0x80u8])
+    assert !ws_utf8_valid([0xf4u8, 0x90u8, 0x80u8, 0x80u8])
+    assert !ws_utf8_valid([0xf5u8, 0x80u8, 0x80u8, 0x80u8])
+    assert ws_utf8_valid([0x68u8, 0xc3u8, 0xa9u8])
+}
+
+test "extensions split into names and values" {
+    assert ws_extension_params("permessage-deflate; server_max_window_bits=12") == [("permessage-deflate", ""), ("server_max_window_bits", "12")]
+}
+
+test "an answer with everything opens" {
+    let bytes = std.bytes.of_str("HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: good\r\nSec-WebSocket-Protocol: chat\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\nrest")
+    let answer = ws_validate_answer(bytes, "good", ["chat"])
+    if answer is .Open(protocol, extensions) { assert protocol == "chat" && extensions == "permessage-deflate" } else { assert false }
+    let bytes = std.bytes.of_str("HTTP/1.0 101 x\r\nUpgrade: WEBSOCKET\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: good\r\n\r\n")
+    let answer = ws_validate_answer(bytes, "good", [])
+    if answer is .Open(protocol, extensions) { assert protocol == "" && extensions == "" } else { assert false }
+}
+
+test "a bad answer fails" {
+    let good = std.bytes.of_str("HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: good\r\n\r\n")
+    assert ws_validate_answer(good, "bad", []) is .Fail
+    assert ws_validate_answer(std.bytes.of_str("HTTP/1.1 400 x\r\n\r\n"), "good", []) is .Fail
+    assert ws_validate_answer(std.bytes.of_str("HTTP/2 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: good\r\n\r\n"), "good", []) is .Fail
+    assert ws_validate_answer(std.bytes.of_str("xyz\r\n\r\n"), "good", []) is .Fail
+    assert ws_validate_answer(std.bytes.of_str("HTTP/1.1 101 x\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: good\r\n\r\n"), "good", []) is .Fail
+    assert ws_validate_answer(std.bytes.of_str("HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Accept: good\r\n\r\n"), "good", []) is .Fail
+    assert ws_validate_answer(std.bytes.of_str("HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: good\r\n\r\n"), "good", ["chat"]) is .Fail
+    assert ws_validate_answer(std.bytes.of_str("HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: good\r\nSec-WebSocket-Protocol: evil\r\n\r\n"), "good", ["chat"]) is .Fail
+    assert ws_validate_answer(std.bytes.of_str("HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: good\r\nSec-WebSocket-Protocol: evil\r\n\r\n"), "good", []) is .Fail
+    assert ws_validate_answer(std.bytes.of_str("HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: good\r\nSec-WebSocket-Extensions: foo\r\n\r\n"), "good", []) is .Fail
+    assert ws_validate_answer(std.bytes.of_str("HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: good\r\nSec-WebSocket-Extensions: foo, permessage-deflate\r\n\r\n"), "good", []) is .Fail
+    assert ws_validate_answer(std.bytes.of_str("HTTP/1.1 101 x"), "good", []) is .Fail
+}

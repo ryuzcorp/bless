@@ -1,0 +1,1168 @@
+/// `WebSocket` of the command: a client of RFC 6455 over the sockets of `node:net` and `node:tls`, with the
+/// events of `events.blood` and inflate of `__bless_compress`. What it sends and when matches undici, whose rules are
+/// in the comments where they are not obvious. Only the command has it, lazily, so starting stays as fast as it is.
+///
+/// The wire itself — frame heads, close bodies, the answer to the handshake and the limits — is pure Blood in
+/// `websocket_frames.blood`, with tests of its own. This file holds the object: the handshake, the socket and
+/// the events.
+namespace bless
+
+// Ops of LIB_WS.
+priv const WS_NEW: i64 = 0
+priv const WS_SEND: i64 = 1
+priv const WS_CLOSE: i64 = 2
+priv const WS_GET: i64 = 3
+priv const WS_SET_BINARY: i64 = 4
+priv const WS_HANDLER: i64 = 5
+priv const WS_DATA: i64 = 6
+priv const WS_SOCK_CLOSE: i64 = 7
+priv const WS_SOCK_ERROR: i64 = 8
+priv const WS_WRITTEN: i64 = 9
+priv const WS_DEFER: i64 = 10
+priv const WS_DRAIN: i64 = 11
+
+// What `WS_GET` gets.
+priv const WS_READY_STATE: i64 = 0
+priv const WS_BUFFERED: i64 = 1
+priv const WS_URL_GET: i64 = 2
+priv const WS_EXTENSIONS_GET: i64 = 3
+priv const WS_PROTOCOL_GET: i64 = 4
+priv const WS_BINARY_GET: i64 = 5
+
+// Fields of a socket. The first is the listeners of `CLASS_EVENT_TARGET`; `WSF_IN` holds what
+// came and is not parsed yet, from `WSF_INAT` on. `WSF_MORE` holds the chunks after that, as long as they
+// do not complete the frame, which takes `WSF_NEED` bytes: so a large one is joined once.
+priv const WSF_READY: u64 = 1
+priv const WSF_URL: u64 = 2
+priv const WSF_ORIGIN: u64 = 3
+priv const WSF_PROTOCOL: u64 = 4
+priv const WSF_EXTENSIONS: u64 = 5
+priv const WSF_BINARY: u64 = 6
+priv const WSF_SOCKET: u64 = 7
+priv const WSF_QUEUE: u64 = 8
+priv const WSF_QAT: u64 = 9
+priv const WSF_WRITING: u64 = 10
+priv const WSF_BUFFERED: u64 = 11
+priv const WSF_IN: u64 = 12
+priv const WSF_INAT: u64 = 13
+priv const WSF_PHASE: u64 = 14
+priv const WSF_OFFERED: u64 = 15
+priv const WSF_KEY: u64 = 16
+priv const WSF_DEFLATE: u64 = 17
+priv const WSF_INFLATE: u64 = 18
+priv const WSF_MSGOP: u64 = 19
+priv const WSF_MSGCOMP: u64 = 20
+priv const WSF_PARTS: u64 = 21
+priv const WSF_PARTLEN: u64 = 22
+priv const WSF_SENT: u64 = 23
+priv const WSF_GOT: u64 = 24
+priv const WSF_CCODE: u64 = 25
+priv const WSF_CREASON: u64 = 26
+priv const WSF_FIRED: u64 = 27
+priv const WSF_MORE: u64 = 28
+priv const WSF_MORELEN: u64 = 29
+priv const WSF_NEED: u64 = 30
+priv const WSF_FIELDS: u64 = 31
+
+priv const WS_CONNECTING: i32 = 0
+priv const WS_OPEN: i32 = 1
+priv const WS_CLOSING: i32 = 2
+priv const WS_CLOSED: i32 = 3
+
+priv const WS_PHASE_HEAD: i32 = 0
+priv const WS_PHASE_FRAMES: i32 = 1
+
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+priv const WS_DEFLATE_OFFER: str = "permessage-deflate; client_max_window_bits"
+
+priv fn ws_data(op: i64, detail: i64) -> i64 { lib_data(LIB_WS, op, detail) }
+
+/// Makes the class and answers what the module holds: `WebSocket`.
+priv fn lib_ws_open(mut vm: Vm, bridge: Slot) -> Slot needs { Js } {
+    js_keep(mut vm, "ws host", js_own(mut vm, bridge, "host") ?? SLOT_UNDEF)
+    js_keep(mut vm, "ws normalize", js_own(mut vm, bridge, "normalizeHeaders") ?? SLOT_UNDEF)
+    js_keep(mut vm, "ws encoder", vm_global_prop(mut vm, js_key(mut vm, "TextEncoder")) ?? SLOT_UNDEF)
+    let above = vm_global_prop(mut vm, js_key(mut vm, "EventTarget")) ?? SLOT_UNDEF
+    let (ctor, proto) = js_class(mut vm, "WebSocket", CLASS_WEBSOCKET, ws_data(WS_NEW, 0), 1u8, above)
+    js_method(mut vm, proto, "send", ws_data(WS_SEND, 0), 1u8, true)
+    js_method(mut vm, proto, "close", ws_data(WS_CLOSE, 0), 0u8, true)
+    for (name, detail) in [
+        ("readyState", WS_READY_STATE), ("bufferedAmount", WS_BUFFERED), ("url", WS_URL_GET),
+        ("extensions", WS_EXTENSIONS_GET), ("protocol", WS_PROTOCOL_GET),
+    ] { js_accessor(mut vm, proto, name, ws_data(WS_GET, detail), 0, true) }
+    js_accessor(mut vm, proto, "binaryType", ws_data(WS_GET, WS_BINARY_GET), ws_data(WS_SET_BINARY, 0), true)
+    for (name, which) in [("open", 0i64), ("message", 1i64), ("error", 2i64), ("close", 3i64)] {
+        js_accessor(mut vm, proto, "on${name}", ws_data(WS_HANDLER, which * 2), ws_data(WS_HANDLER, which * 2 + 1), true)
+    }
+    for id in [val_as_id(ctor), proto] {
+        for (name, value) in [("CONNECTING", 0i32), ("OPEN", 1i32), ("CLOSING", 2i32), ("CLOSED", 3i32)] {
+            js_constant(mut vm, id, name, val_int(value))
+        }
+    }
+    let out = js_object(mut vm)
+    lib_put(mut vm, out, "WebSocket", ctor)
+    val_obj(out)
+}
+
+priv fn lib_ws(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    let first = bi_core_arg(args, 0)
+    match op {
+        WS_NEW => ws_new(mut vm, args, is_new),
+        WS_SEND => ws_send_op(mut vm, this_val, args),
+        WS_CLOSE => ws_close_op(mut vm, this_val, first, bi_core_arg(args, 1)),
+        WS_GET => ws_get_op(mut vm, this_val, detail),
+        WS_SET_BINARY => ws_set_binary_op(mut vm, this_val, first),
+        WS_HANDLER => ws_handler_op(mut vm, this_val, detail, first),
+        WS_DATA => { ws_feed(mut vm, first, bi_core_arg(args, 1)); SLOT_UNDEF },
+        WS_SOCK_CLOSE => { ws_socket_closed(mut vm, first); SLOT_UNDEF },
+        WS_SOCK_ERROR => { ws_socket_failed(mut vm, first); SLOT_UNDEF },
+        WS_WRITTEN => { ws_written(mut vm, first, bi_core_arg(args, 1)); SLOT_UNDEF },
+        WS_DEFER => { ws_deferred(mut vm, first); SLOT_UNDEF },
+        WS_DRAIN => { ws_drained(mut vm, first); SLOT_UNDEF },
+        _ => SLOT_UNDEF,
+    }
+}
+
+priv fn ws_at(mut vm: Vm, this_val: Slot) -> Option<u64> needs { Js } {
+    .Some(js_this(mut vm, this_val, CLASS_WEBSOCKET) ?? return .None)
+}
+
+/// Throws a `DOMException` of this name and message.
+priv fn ws_dom_error(mut vm: Vm, name: str, message: str) -> Slot {
+    vm_throw(mut vm, js_dom_error(mut vm, name, message))
+    SLOT_UNDEF
+}
+
+/// The bytes of a value for the wire: `TextEncoder` makes lone surrogates whole, as `USVString` does.
+priv fn ws_utf8(mut vm: Vm, value: Slot) -> Option<Vec<u8>> needs { Js } {
+    let encoder = js_construct(mut vm, js_kept(mut vm, "ws encoder"), []) ?? return .None
+    let text = js_string_of(mut vm, value) ?? return .None
+    let made = js_call_method(mut vm, encoder, "encode", [text]) ?? return .None
+    let range = buf_range(mut vm, made) ?? return .None
+    .Some(buf_view(vm, range).to_vec())
+}
+
+/// The text of a value for the wire, with lone surrogates made whole.
+priv fn ws_usv(mut vm: Vm, value: Slot) -> Option<str> needs { Js } {
+    .Some(std.text.from_utf8_lossy(ws_utf8(mut vm, value) ?? return .None))
+}
+
+// ---------------------------------------------------------------------------
+// The constructor
+// ---------------------------------------------------------------------------
+
+/// The protocols and headers of the second argument: a string, a list, or `{ protocols, headers }`.
+priv fn ws_parse_options(mut vm: Vm, given: Slot) -> Option<(Vec<str>, Slot)> needs { Js } {
+    if val_is_undef(given) { return .Some(([], SLOT_UNDEF)) }
+    if bi_arr_is_array(vm, given) {
+        let items = js_array_items(mut vm, given) ?? return .None
+        let out: Vec<str> = []
+        for item in items { out.push(ws_usv(mut vm, item) ?? return .None) }
+        return .Some((out, SLOT_UNDEF))
+    }
+    if val_is_obj(given) {
+        let iter = js_get_key(mut vm, given, SYM_ITERATOR, true) ?? return .None
+        if !val_is_undef(iter) {
+            if val_is_null(iter) {
+                vm_throw_type(mut vm, "undefined: undefined is not iterable.")
+                return .None
+            }
+            if !js_is_function(vm, iter) {
+                vm_throw_type(mut vm, "V?.[Symbol.iterator] is not a function")
+                return .None
+            }
+            let it = js_call(mut vm, iter, given, []) ?? return .None
+            let out: Vec<str> = []
+            while true {
+                if !vm_check_limits(mut vm, 8) { return .None }
+                let step = js_call_method(mut vm, it, "next", []) ?? return .None
+                let done = js_get(mut vm, step, "done") ?? return .None
+                if ops_truthy(vm, done) { break }
+                out.push(ws_usv(mut vm, js_get(mut vm, step, "value") ?? return .None) ?? return .None)
+            }
+            return .Some((out, SLOT_UNDEF))
+        }
+        let protocols: Vec<str> = []
+        let list = js_get(mut vm, given, "protocols") ?? return .None
+        if !val_is_undef(list) {
+            if bi_arr_is_array(vm, list) {
+                for item in js_array_items(mut vm, list) ?? return .None { protocols.push(ws_usv(mut vm, item) ?? return .None) }
+            } else {
+                protocols.push(ws_usv(mut vm, list) ?? return .None)
+            }
+        }
+        let headers = js_get(mut vm, given, "headers") ?? return .None
+        if val_is_undef(headers) { return .Some((protocols, SLOT_UNDEF)) }
+        let normalize = js_kept(mut vm, "ws normalize")
+        if !val_is_undef(normalize) {
+            let pairs = js_call(mut vm, normalize, SLOT_UNDEF, [headers]) ?? return .None
+            return .Some((protocols, pairs))
+        }
+        return .Some((protocols, SLOT_UNDEF))
+    }
+    .Some(([ws_usv(mut vm, given) ?? return .None], SLOT_UNDEF))
+}
+
+/// Asks the bridge to make the headers list of `HeadersInit`: an array of pairs, as `new Headers` has them.
+priv fn ws_header_pairs(mut vm: Vm, headers: Slot) -> Option<Vec<(str, str)>> needs { Js } {
+    if val_is_undef(headers) { return .Some([]) }
+    let items = js_array_items(mut vm, headers) ?? return .None
+    let out: Vec<(str, str)> = []
+    for pair in items {
+        let pair_items = js_array_items(mut vm, pair) ?? return .None
+        if pair_items.len() < 2 { continue }
+        out.push((js_to_text(mut vm, pair_items[0]) ?? return .None, js_to_text(mut vm, pair_items[1]) ?? return .None))
+    }
+    .Some(out)
+}
+
+/// `new WebSocket(url, protocols)`.
+priv fn ws_new(mut vm: Vm, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if !js_is_new(mut vm, is_new, "WebSocket") { return SLOT_UNDEF }
+    if args.is_empty() {
+        vm_throw_type(mut vm, "WebSocket constructor: 1 argument required, but 0 found.")
+        return SLOT_UNDEF
+    }
+    let (protocols, headers) = ws_parse_options(mut vm, bi_core_arg(args, 1)) ?? return SLOT_UNDEF
+    for i in 0..protocols.len() {
+        for j in i + 1..protocols.len() {
+            if bi_web_lower_ascii(protocols[i]) == bi_web_lower_ascii(protocols[j]) {
+                return ws_dom_error(mut vm, "SyntaxError", "Invalid Sec-WebSocket-Protocol value")
+            }
+        }
+        if protocols[i] == "" {
+            return ws_dom_error(mut vm, "SyntaxError", "Invalid Sec-WebSocket-Protocol value")
+        }
+        for b in std.bytes.of_str(protocols[i]) {
+            if !http_is_token(b) {
+                return ws_dom_error(mut vm, "SyntaxError", "Invalid Sec-WebSocket-Protocol value")
+            }
+        }
+    }
+    let pairs = ws_header_pairs(mut vm, headers) ?? return SLOT_UNDEF
+    let address = ws_usv(mut vm, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
+    let swapped = if address.starts_with("http://") { "ws://${address[7..address.len()]}" } else if address.starts_with("https://") { "wss://${address[8..address.len()]}" } else { address.clone() }
+    let url_ctor = vm_global_prop(mut vm, js_key(mut vm, "URL")) ?? SLOT_UNDEF
+    let url = js_construct(mut vm, url_ctor, [js_text(mut vm, swapped)]) ?? {
+        let thrown = js_catch(mut vm) ?? return SLOT_UNDEF
+        let name = lib_text(vm, js_get(mut vm, thrown, "name") ?? SLOT_UNDEF)
+        let message = lib_text(vm, js_get(mut vm, thrown, "message") ?? SLOT_UNDEF)
+        return ws_dom_error(mut vm, "SyntaxError", "${name}: ${message}")
+    }
+    let scheme = lib_text(vm, js_get(mut vm, url, "protocol") ?? return SLOT_UNDEF)
+    if scheme != "ws:" && scheme != "wss:" {
+        return ws_dom_error(mut vm, "SyntaxError", "expected a ws: or wss: url")
+    }
+    let hash = lib_text(vm, js_get(mut vm, url, "hash") ?? return SLOT_UNDEF)
+    let href = lib_text(vm, js_get(mut vm, url, "href") ?? return SLOT_UNDEF)
+    if hash != "" || href.ends_with("#") {
+        return ws_dom_error(mut vm, "SyntaxError", "hash")
+    }
+    let is_secure = scheme == "wss:"
+    let hostname = lib_text(vm, js_get(mut vm, url, "hostname") ?? return SLOT_UNDEF)
+    let port_text = lib_text(vm, js_get(mut vm, url, "port") ?? return SLOT_UNDEF)
+    let port = if port_text == "" { if is_secure { 443u64 } else { 80u64 } } else { std.num.parse_u64(port_text) ?? 80u64 }
+    let path = lib_text(vm, js_get(mut vm, url, "pathname") ?? return SLOT_UNDEF)
+    let search = lib_text(vm, js_get(mut vm, url, "search") ?? return SLOT_UNDEF)
+    let origin = lib_text(vm, js_get(mut vm, url, "origin") ?? return SLOT_UNDEF)
+    let key_bytes = crypto_random_bytes(mut vm, 16) ?? return SLOT_UNDEF
+    let key = bi_typed_b64_encode(key_bytes, false, true)
+    let fields: Vec<Slot> = std.Vec.filled<Slot>(WSF_FIELDS, SLOT_UNDEF)
+    fields[TARGET_LISTENERS] = js_array(mut vm, [])
+    fields[WSF_READY] = val_int(WS_CONNECTING)
+    fields[WSF_URL] = js_text(mut vm, href)
+    fields[WSF_ORIGIN] = js_text(mut vm, origin)
+    fields[WSF_PROTOCOL] = js_text(mut vm, "")
+    fields[WSF_EXTENSIONS] = js_text(mut vm, "")
+    fields[WSF_BINARY] = val_int(0)
+    fields[WSF_QUEUE] = js_array(mut vm, [])
+    fields[WSF_QAT] = val_num(0.0)
+    fields[WSF_WRITING] = SLOT_FALSE
+    fields[WSF_BUFFERED] = val_num(0.0)
+    fields[WSF_IN] = SLOT_UNDEF
+    fields[WSF_INAT] = val_num(0.0)
+    fields[WSF_PHASE] = val_int(WS_PHASE_HEAD)
+    fields[WSF_OFFERED] = js_array(mut vm, [])
+    fields[WSF_KEY] = js_text(mut vm, key)
+    fields[WSF_DEFLATE] = SLOT_FALSE
+    fields[WSF_INFLATE] = SLOT_UNDEF
+    fields[WSF_MSGOP] = val_int(-1)
+    fields[WSF_MSGCOMP] = SLOT_FALSE
+    fields[WSF_PARTS] = js_array(mut vm, [])
+    fields[WSF_PARTLEN] = val_num(0.0)
+    fields[WSF_SENT] = SLOT_FALSE
+    fields[WSF_GOT] = SLOT_FALSE
+    fields[WSF_CCODE] = val_int(-1)
+    fields[WSF_CREASON] = js_text(mut vm, "")
+    fields[WSF_FIRED] = SLOT_FALSE
+    fields[WSF_MORE] = js_array(mut vm, [])
+    fields[WSF_MORELEN] = val_num(0.0)
+    fields[WSF_NEED] = val_num(0.0)
+    let made = js_new(mut vm, CLASS_WEBSOCKET, true, fields) ?? return SLOT_UNDEF
+    vm_hold(mut vm, made)
+    let at = vm.heap.objs[val_as_id(made)].payload.to_u64()
+    let protos = js_array(mut vm, [])
+    for protocol in protocols { vm.heap.arrays[vm.heap.objs[val_as_id(protos)].payload.to_u64()].push(js_text(mut vm, protocol)) }
+    js_set_field(mut vm, at, WSF_OFFERED, protos)
+    ws_start(mut vm, made, at, hostname, port, is_secure, "${path}${search}", pairs)
+    made
+}
+
+/// Pushes ASCII text: the request line, and header names and values, which are tokens and Latin-1.
+priv fn ws_push_ascii(mut out: Vec<u8>, text: str) {
+    for b in std.bytes.of_str(text) { out.push(b) }
+}
+
+/// Writes the handshake and listens on the socket. The request is one buffer, sent at once.
+priv fn ws_start(mut vm: Vm, ws: Slot, at: u64, hostname: str, port: u64, is_secure: bool, path: str, pairs: Vec<(str, str)>) -> bool needs { Js } {
+    let module = ldr_builtin_exports(mut vm, if is_secure { "tls" } else { "net" }) ?? return false
+    let options = js_object(mut vm)
+    vm_hold(mut vm, val_obj(options))
+    // The URL has an IPv6 address in brackets, a socket has it without.
+    let host = if hostname.starts_with("[") { hostname[1..hostname.len() - 1].clone() } else { hostname.clone() }
+    lib_put(mut vm, options, "host", js_text(mut vm, host))
+    lib_put(mut vm, options, "port", val_num(port.to_f64()))
+    if is_secure && ip_version(host) == 0 { lib_put(mut vm, options, "servername", js_text(mut vm, hostname)) }
+    let socket = js_call_method(mut vm, module, "connect", [val_obj(options)]) ?? return false
+    vm_hold(mut vm, socket)
+    for (event, op) in [("data", WS_DATA), ("close", WS_SOCK_CLOSE), ("error", WS_SOCK_ERROR), ("drain", WS_DRAIN)] {
+        let listener = js_closure(mut vm, "", ws_data(op, 0), [ws], 1u8)
+        vm_hold(mut vm, listener)
+        let _ = js_call_method(mut vm, socket, "on", [val_str(js_key(mut vm, event)), listener]) ?? return false
+    }
+    js_set_field(mut vm, at, WSF_SOCKET, socket)
+    let key = lib_text(vm, js_field(mut vm, at, WSF_KEY))
+    let out: Vec<u8> = []
+    ws_push_ascii(mut out, "GET ${path} HTTP/1.1\r\nHost: ${hostname}")
+    if (is_secure && port != 443u64 || !is_secure && port != 80u64) { ws_push_ascii(mut out, ":${port}") }
+    ws_push_ascii(mut out, "\r\n")
+    for (name, value) in pairs {
+        ws_push_ascii(mut out, "${name}: ${value}\r\n")
+    }
+    ws_push_ascii(mut out, "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n")
+    let offered = js_field(mut vm, at, WSF_OFFERED)
+    if array_length(vm, offered) > 0 {
+        ws_push_ascii(mut out, "Sec-WebSocket-Protocol: ")
+        for i in 0..array_length(vm, offered) {
+            if i > 0 { ws_push_ascii(mut out, ", ") }
+            ws_push_ascii(mut out, lib_text(vm, array_item(mut vm, offered, i)))
+        }
+        ws_push_ascii(mut out, "\r\n")
+    }
+    ws_push_ascii(mut out, "Sec-WebSocket-Extensions: ${WS_DEFLATE_OFFER}\r\n\r\n")
+    let head = bytes_made(mut vm, move out)
+    if js_call_method(mut vm, socket, "write", [head]) is .None {
+        let _ = js_catch(mut vm)
+        ws_defer_fail(mut vm, ws, at)
+    }
+    true
+}
+
+/// Fails a socket that never got its connection: `error` and `close` on the next tick, as refused ones do.
+priv fn ws_defer_fail(mut vm: Vm, ws: Slot, at: u64) needs { Js } {
+    js_set_field(mut vm, at, WSF_SOCKET, SLOT_UNDEF)
+    ws_later(mut vm, ws)
+}
+
+// ---------------------------------------------------------------------------
+// `send`, `close` and the properties
+// ---------------------------------------------------------------------------
+
+/// What `send` carries: the bytes and the opcode of a text or binary message. A detached buffer
+/// throws, as `new Uint8Array` on it does; a shared one is text, as it is no `BufferSource`.
+priv fn ws_send_data(mut vm: Vm, at: u64, data: Slot) -> Option<(Vec<u8>, u8)> needs { Js } {
+    if js_record(vm, data, CLASS_BLOB) is .Some(blob_at) {
+        let range = buf_range(mut vm, js_field(mut vm, blob_at, BLOB_BYTES)) ?? return .None
+        return .Some((buf_view(vm, range).to_vec(), 2u8))
+    }
+    if val_is_obj(data) {
+        if bi_typed_view_of(vm, val_as_id(data)) is .Some(view) {
+            if !bi_typed_view_fits(vm, view) {
+                vm_throw_type(mut vm, "Cannot perform Construct on a detached ArrayBuffer")
+                return .None
+            }
+            let backing = if view.buffer_obj >= 0i32 { val_obj(view.buffer_obj.to_u32()) } else { SLOT_UNDEF }
+            if val_is_undef(backing) || !ws_is_shared(mut vm, backing) {
+                let range = buf_range(mut vm, data) ?? return .None
+                return .Some((buf_view(vm, range).to_vec(), 2u8))
+            }
+        }
+        if bi_typed_array_buffer_of(vm, data) is .Some(id) {
+            if vm.heap.storages[vm.heap.objs[id.to_u64()].payload.to_u64()].detached {
+                vm_throw_type(mut vm, "Cannot perform Construct on a detached ArrayBuffer")
+                return .None
+            }
+            if !ws_is_shared(mut vm, data) {
+                let range = buf_range(mut vm, data) ?? return .None
+                return .Some((buf_view(vm, range).to_vec(), 2u8))
+            }
+        }
+    }
+    .Some((ws_utf8(mut vm, data) ?? return .None, 1u8))
+}
+
+/// Whether this is a `SharedArrayBuffer`, which `send` strings as text.
+priv fn ws_is_shared(mut vm: Vm, data: Slot) -> bool needs { Js } {
+    let ctor = vm_global_prop(mut vm, js_key(mut vm, "SharedArrayBuffer")) ?? return false
+    if val_is_undef(ctor) { return false }
+    ops_instanceof(mut vm, data, ctor) is .Some(true)
+}
+
+/// `send(data)`.
+priv fn ws_send_op(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { Js } {
+    if args.is_empty() {
+        vm_throw_type(mut vm, "WebSocket.send: 1 argument required, but 0 found.")
+        return SLOT_UNDEF
+    }
+    let at = ws_at(mut vm, this_val) ?? return SLOT_UNDEF
+    let ready = val_as_num(js_field(mut vm, at, WSF_READY)).to_i32()
+    if ready == WS_CONNECTING {
+        return ws_dom_error(mut vm, "InvalidStateError", "Sent before connected.")
+    }
+    if ready != WS_OPEN { return SLOT_UNDEF }
+    let (bytes, opcode) = ws_send_data(mut vm, at, bi_core_arg(args, 0)) ?? return SLOT_UNDEF
+    let length = bytes.len()
+    ws_queue_frame(mut vm, this_val, at, ws_mask_frame(mut vm, bytes, opcode, true), length)
+    SLOT_UNDEF
+}
+
+/// A frame with a fresh mask, hiding eight bytes at once: what a client sends.
+priv fn ws_mask_frame(mut vm: Vm, payload: Vec<u8>, opcode: u8, fin: bool) -> Vec<u8> needs { Js } {
+    let mask = crypto_random_bytes(mut vm, 4) ?? return []
+    let masked = ws_frame_head(fin, opcode, payload.len())
+    for b in mask { masked.push(b) }
+    let m0 = mask[0].to_u64() | mask[1].to_u64() << 8 | mask[2].to_u64() << 16 | mask[3].to_u64() << 24
+    let m64 = m0 | m0 << 32
+    let length = payload.len()
+    let i = 0u64
+    while i + 8 <= length {
+        if !vm_check_limits(mut vm, 64) { break }
+        let words = payload[i].to_u64() | payload[i + 1].to_u64() << 8 | payload[i + 2].to_u64() << 16 | payload[i + 3].to_u64() << 24 | payload[i + 4].to_u64() << 32 | payload[i + 5].to_u64() << 40 | payload[i + 6].to_u64() << 48 | payload[i + 7].to_u64() << 56
+        let xored = words ^ m64
+        for k in 0..8 { masked.push(((xored >> (k * 8)) & 0xff).to_u8()) }
+        i += 8
+    }
+    while i < length {
+        if !vm_check_limits(mut vm, 8) { break }
+        masked.push(payload[i] ^ mask[i % 4])
+        i += 1
+    }
+    masked
+}
+
+/// Queues a frame and counts its payload in `bufferedAmount`.
+priv fn ws_queue_frame(mut vm: Vm, ws: Slot, at: u64, move frame: Vec<u8>, length: u64) needs { Js } {
+    if frame.is_empty() { return }
+    let queue = js_field(mut vm, at, WSF_QUEUE)
+    let slot = bytes_made(mut vm, move frame)
+    vm_hold(mut vm, slot)
+    vm.heap.arrays[vm.heap.objs[val_as_id(queue)].payload.to_u64()].push(slot)
+    vm.heap.arrays[vm.heap.objs[val_as_id(queue)].payload.to_u64()].push(val_num(length.to_f64()))
+    let buffered = val_as_num(js_field(mut vm, at, WSF_BUFFERED)) + length.to_f64()
+    js_set_field(mut vm, at, WSF_BUFFERED, val_num(buffered))
+    ws_pump(mut vm, ws, at)
+}
+
+/// Writes the next queued frame unless one is on its way.
+priv fn ws_pump(mut vm: Vm, ws: Slot, at: u64) needs { Js } {
+    if js_field(mut vm, at, WSF_WRITING) == SLOT_TRUE { return }
+    let queue = js_field(mut vm, at, WSF_QUEUE)
+    let from = val_as_num(js_field(mut vm, at, WSF_QAT)).to_u64()
+    let count = array_length(vm, queue)
+    if from + 1 >= count { return }
+    let socket = js_field(mut vm, at, WSF_SOCKET)
+    if val_is_undef(socket) { return }
+    let frame = array_item(mut vm, queue, from)
+    let done = js_closure(mut vm, "", ws_data(WS_WRITTEN, 0), [ws, frame], 1u8)
+    js_set_field(mut vm, at, WSF_WRITING, SLOT_TRUE)
+    let wrote = js_call_method(mut vm, socket, "write", [frame, done])
+    if wrote is .None {
+        let _ = js_catch(mut vm)
+        js_set_field(mut vm, at, WSF_WRITING, SLOT_FALSE)
+        return
+    }
+    // The kernel holds the rest: stop reading until it drains, as streams do.
+    if !ops_truthy(vm, wrote ?? SLOT_FALSE) {
+        let _ = js_call_method(mut vm, socket, "pause", [])
+    }
+}
+
+/// The socket drains: read and write again.
+priv fn ws_drained(mut vm: Vm, ws: Slot) needs { Js } {
+    let at = js_record(vm, ws, CLASS_WEBSOCKET) ?? return
+    let socket = js_field(mut vm, at, WSF_SOCKET)
+    if val_is_undef(socket) { return }
+    let _ = js_call_method(mut vm, socket, "resume", [])
+    ws_pump(mut vm, ws, at)
+}
+
+/// A frame left the socket: count it out of `bufferedAmount` and write the next.
+priv fn ws_written(mut vm: Vm, ws: Slot, frame: Slot) needs { Js } {
+    let at = ws_at(mut vm, ws) ?? return
+    js_set_field(mut vm, at, WSF_WRITING, SLOT_FALSE)
+    let queue = js_field(mut vm, at, WSF_QUEUE)
+    let from = val_as_num(js_field(mut vm, at, WSF_QAT)).to_u64()
+    if from + 1 < array_length(vm, queue) && ops_strict_eq(vm, array_item(mut vm, queue, from), frame) {
+        let length = val_as_num(array_item(mut vm, queue, from + 1))
+        let buffered = val_as_num(js_field(mut vm, at, WSF_BUFFERED)) - length
+        js_set_field(mut vm, at, WSF_BUFFERED, val_num(if buffered < 0.0 { 0.0 } else { buffered }))
+        js_set_field(mut vm, at, WSF_QAT, val_num(from.to_f64() + 2.0))
+        if from + 2 >= array_length(vm, queue) {
+            js_set_field(mut vm, at, WSF_QUEUE, js_array(mut vm, []))
+            js_set_field(mut vm, at, WSF_QAT, val_num(0.0))
+            let socket = js_field(mut vm, at, WSF_SOCKET)
+            if !val_is_undef(socket) {
+                let _ = js_call_method(mut vm, socket, "resume", [])
+            }
+        }
+    }
+    ws_pump(mut vm, ws, at)
+}
+
+/// `close(code, reason)`.
+priv fn ws_close_op(mut vm: Vm, this_val: Slot, code: Slot, reason: Slot) -> Slot needs { Js } {
+    let at = ws_at(mut vm, this_val) ?? return SLOT_UNDEF
+    let number: Option<f64> = if val_is_undef(code) { .None } else {
+        let n = ops_to_number(mut vm, code) ?? return SLOT_UNDEF
+        if vm.has_exception { return SLOT_UNDEF }
+        let whole = if n != n { 0.0 } else { n.trunc() }
+        .Some(if whole < 0.0 { 0.0 } else if whole > 65535.0 { 65535.0 } else { whole })
+    }
+    let bytes = if val_is_undef(reason) || val_is_null(reason) { [] } else { ws_utf8(mut vm, reason) ?? return SLOT_UNDEF }
+    if vm.has_exception { return SLOT_UNDEF }
+    if number is .Some(n) && n != 1000.0 && (n < 3000.0 || n > 4999.0) {
+        return ws_dom_error(mut vm, "InvalidAccessError", "invalid code")
+    }
+    if bytes.len() > 123 {
+        return ws_dom_error(mut vm, "SyntaxError", "Reason must be less than 123 bytes; received ${bytes.len()}")
+    }
+    let ready = val_as_num(js_field(mut vm, at, WSF_READY)).to_i32()
+    if ready == WS_CLOSING || ready == WS_CLOSED { return SLOT_UNDEF }
+    if ready != WS_OPEN {
+        ws_close_connecting(mut vm, this_val, at)
+        return SLOT_UNDEF
+    }
+    if js_field(mut vm, at, WSF_SENT) == SLOT_TRUE || js_field(mut vm, at, WSF_GOT) == SLOT_TRUE { return SLOT_UNDEF }
+    let body: Vec<u8> = []
+    if number is .Some(_) || !bytes.is_empty() {
+        let code = if number is .Some(n) { n.to_i32() } else { 1000i32 }
+        body.push(((code >> 8) & 0xff).to_u8())
+        body.push((code & 0xff).to_u8())
+        for b in bytes { body.push(b) }
+    }
+    let length = body.len()
+    js_set_field(mut vm, at, WSF_SENT, SLOT_TRUE)
+    js_set_field(mut vm, at, WSF_READY, val_int(WS_CLOSING))
+    ws_queue_frame(mut vm, this_val, at, ws_mask_frame(mut vm, body, 8u8, true), length)
+    SLOT_UNDEF
+}
+
+/// `close` before the connection is open: fail at once, with `error` and `close`.
+priv fn ws_close_connecting(mut vm: Vm, ws: Slot, at: u64) needs { Js } {
+    ws_fire_fail(mut vm, ws, at)
+    js_set_field(mut vm, at, WSF_READY, val_int(WS_CLOSING))
+    ws_destroy(mut vm, at)
+}
+
+/// Gets one of the properties.
+priv fn ws_get_op(mut vm: Vm, this_val: Slot, detail: i64) -> Slot needs { Js } {
+    let at = ws_at(mut vm, this_val) ?? return SLOT_UNDEF
+    match detail {
+        WS_READY_STATE => val_int(val_as_num(js_field(mut vm, at, WSF_READY)).to_i32()),
+        WS_BUFFERED => js_field(mut vm, at, WSF_BUFFERED),
+        WS_URL_GET => js_field(mut vm, at, WSF_URL),
+        WS_EXTENSIONS_GET => js_field(mut vm, at, WSF_EXTENSIONS),
+        WS_PROTOCOL_GET => js_field(mut vm, at, WSF_PROTOCOL),
+        WS_BINARY_GET => js_text(mut vm, if js_field(mut vm, at, WSF_BINARY) == val_int(1) { "arraybuffer" } else { "blob" }),
+        _ => SLOT_UNDEF,
+    }
+}
+
+/// `binaryType`: `blob` or `arraybuffer`, and `blob` for anything else.
+priv fn ws_set_binary_op(mut vm: Vm, this_val: Slot, given: Slot) -> Slot needs { Js } {
+    let at = ws_at(mut vm, this_val) ?? return SLOT_UNDEF
+    js_set_field(mut vm, at, WSF_BINARY, val_int(if lib_text(vm, given) == "arraybuffer" { 1 } else { 0 }))
+    SLOT_UNDEF
+}
+
+/// `onopen`, `onmessage`, `onerror` and `onclose`: the handler, or another one. Anything but a
+/// function or an object with `handleEvent` counts as none, as undici's converter says.
+priv fn ws_handler_op(mut vm: Vm, this_val: Slot, detail: i64, given: Slot) -> Slot needs { Js } {
+    if js_this(mut vm, this_val, CLASS_EVENT_TARGET) is .None { return SLOT_UNDEF }
+    let kind = match detail / 2 {
+        0 => "open",
+        1 => "message",
+        2 => "error",
+        _ => "close",
+    }
+    if detail % 2 == 0 {
+        return target_handler(mut vm, this_val, val_str(js_key(mut vm, kind)), .None)
+    }
+    if js_is_function(vm, given) {
+        target_handler(mut vm, this_val, val_str(js_key(mut vm, kind)), .Some(given))
+    } else if val_is_obj(given) && js_is_function(vm, js_get(mut vm, given, "handleEvent") ?? SLOT_UNDEF) {
+        target_handler(mut vm, this_val, val_str(js_key(mut vm, kind)), .Some(given))
+    } else {
+        target_handler(mut vm, this_val, val_str(js_key(mut vm, kind)), .Some(SLOT_NULL))
+    }
+    SLOT_UNDEF
+}
+
+/// Runs `WS_DEFER` on the next tick, to fail a socket that never got its connection.
+priv fn ws_later(mut vm: Vm, ws: Slot) needs { Js } {
+    let host = js_kept(mut vm, "ws host")
+    let next = js_own(mut vm, host, "nextTick") ?? return
+    let run = js_closure(mut vm, "", ws_data(WS_DEFER, 0), [ws], 0u8)
+    let _ = js_call(mut vm, next, SLOT_UNDEF, [run])
+}
+
+/// `error` and `close` for a socket that never got its connection.
+priv fn ws_deferred(mut vm: Vm, ws: Slot) needs { Js } {
+    let at = js_record(vm, ws, CLASS_WEBSOCKET) ?? return
+    if val_as_num(js_field(mut vm, at, WSF_READY)).to_i32() != WS_CONNECTING { return }
+    ws_fire_fail(mut vm, ws, at)
+    ws_destroy(mut vm, at)
+}
+
+// ---------------------------------------------------------------------------
+// The socket and what comes over it
+// ---------------------------------------------------------------------------
+
+/// Destroys the socket and lets go of it.
+priv fn ws_destroy(mut vm: Vm, at: u64) needs { Js } {
+    let socket = js_field(mut vm, at, WSF_SOCKET)
+    js_set_field(mut vm, at, WSF_SOCKET, SLOT_UNDEF)
+    if val_is_undef(socket) { return }
+    if js_call_method(mut vm, socket, "destroy", []) is .None { let _ = js_catch(mut vm) }
+}
+
+/// The socket errored: close it, whose `close` then says what happened.
+priv fn ws_socket_failed(mut vm: Vm, ws: Slot) needs { Js } {
+    let at = js_record(vm, ws, CLASS_WEBSOCKET) ?? return
+    if js_field(mut vm, at, WSF_FIRED) == SLOT_TRUE { return }
+    if val_as_num(js_field(mut vm, at, WSF_READY)).to_i32() == WS_CLOSED { return }
+    js_set_field(mut vm, at, WSF_READY, val_int(WS_CLOSING))
+    ws_destroy(mut vm, at)
+}
+
+/// The socket closed: `error` unless a close frame came, then `close`.
+priv fn ws_socket_closed(mut vm: Vm, ws: Slot) needs { Js } {
+    let at = js_record(vm, ws, CLASS_WEBSOCKET) ?? return
+    if js_field(mut vm, at, WSF_FIRED) == SLOT_TRUE { return }
+    js_set_field(mut vm, at, WSF_FIRED, SLOT_TRUE)
+    js_set_field(mut vm, at, WSF_READY, val_int(WS_CLOSED))
+    js_set_field(mut vm, at, WSF_SOCKET, SLOT_UNDEF)
+    let inflate = js_field(mut vm, at, WSF_INFLATE)
+    if !val_is_undef(inflate) { ws_compress_close(mut vm, inflate) }
+    js_set_field(mut vm, at, WSF_INFLATE, SLOT_UNDEF)
+    let was_clean = js_field(mut vm, at, WSF_SENT) == SLOT_TRUE && js_field(mut vm, at, WSF_GOT) == SLOT_TRUE
+    let code = val_as_num(js_field(mut vm, at, WSF_CCODE)).to_i32()
+    let reason = lib_text(vm, js_field(mut vm, at, WSF_CREASON))
+    if js_field(mut vm, at, WSF_GOT) != SLOT_TRUE {
+        code = 1006
+        ws_fire_event(mut vm, ws, ws_error_event(mut vm) ?? return)
+    }
+    ws_fire_event(mut vm, ws, ws_close_event(mut vm, code, reason, was_clean) ?? return)
+}
+
+/// Makes `new ErrorEvent("error", { error })`, as undici fires it: no message, the cause.
+priv fn ws_error_event(mut vm: Vm) -> Option<Slot> needs { Js } {
+    let cause = error_make(mut vm, vm.protos.error_proto, "", "Error")
+    let init = js_object(mut vm)
+    lib_put(mut vm, init, "error", val_obj(cause))
+    .Some(event_new(mut vm, CLASS_ERROR_EVENT, [js_text(mut vm, "error"), val_obj(init)], true))
+}
+
+/// Makes `new CloseEvent("close", { code, reason, wasClean })`.
+priv fn ws_close_event(mut vm: Vm, code: i32, reason: str, was_clean: bool) -> Option<Slot> needs { Js } {
+    let init = js_object(mut vm)
+    lib_put(mut vm, init, "code", val_int(code))
+    lib_put(mut vm, init, "reason", js_text(mut vm, reason))
+    lib_put(mut vm, init, "wasClean", val_bool(was_clean))
+    .Some(event_new(mut vm, CLASS_CLOSE_EVENT, [js_text(mut vm, "close"), val_obj(init)], true))
+}
+
+/// Makes `new MessageEvent("message", { data, origin })`.
+priv fn ws_message_event(mut vm: Vm, data: Slot, origin: str) -> Option<Slot> needs { Js } {
+    let init = js_object(mut vm)
+    lib_put(mut vm, init, "data", data)
+    lib_put(mut vm, init, "origin", js_text(mut vm, origin))
+    .Some(event_new(mut vm, CLASS_MESSAGE_EVENT, [js_text(mut vm, "message"), val_obj(init)], true))
+}
+
+/// Dispatches an event at the socket.
+priv fn ws_fire_event(mut vm: Vm, ws: Slot, event: Slot) needs { Js } {
+    let record = js_record(vm, event, CLASS_EVENT) ?? return
+    let _ = target_dispatch(mut vm, ws, event, record)
+}
+
+// ---------------------------------------------------------------------------
+// What comes over the socket
+// ---------------------------------------------------------------------------
+
+/// Fails the connection with `error` and `close`, once: no close frame came.
+priv fn ws_fire_fail(mut vm: Vm, ws: Slot, at: u64) needs { Js } {
+    if js_field(mut vm, at, WSF_FIRED) == SLOT_TRUE { return }
+    js_set_field(mut vm, at, WSF_FIRED, SLOT_TRUE)
+    js_set_field(mut vm, at, WSF_READY, val_int(WS_CLOSED))
+    ws_fire_event(mut vm, ws, ws_error_event(mut vm) ?? return)
+    ws_fire_event(mut vm, ws, ws_close_event(mut vm, 1006, "", false) ?? return)
+}
+
+/// Keeps a chunk of the socket, and parses once a frame can be complete.
+priv fn ws_feed(mut vm: Vm, ws: Slot, chunk: Slot) needs { Js } {
+    let at = js_record(vm, ws, CLASS_WEBSOCKET) ?? return
+    if val_as_num(js_field(mut vm, at, WSF_READY)).to_i32() == WS_CLOSED { return }
+    let range = buf_range(mut vm, chunk) ?? return
+    if range.to == range.from { return }
+    let more = js_field(mut vm, at, WSF_MORE)
+    vm.heap.arrays[vm.heap.objs[val_as_id(more)].payload.to_u64()].push(chunk)
+    let more_len = val_as_num(js_field(mut vm, at, WSF_MORELEN)).to_u64() + (range.to - range.from)
+    let kept = js_field(mut vm, at, WSF_IN)
+    let off = val_as_num(js_field(mut vm, at, WSF_INAT)).to_u64()
+    let rest: Option<Bytes> = if val_is_undef(kept) { .None } else { .Some(buf_range(mut vm, kept) ?? return) }
+    let rest_len = if rest is .Some(r) { r.to - r.from - off } else { 0u64 }
+    if rest_len + more_len < val_as_num(js_field(mut vm, at, WSF_NEED)).to_u64() {
+        js_set_field(mut vm, at, WSF_MORELEN, val_num(more_len.to_f64()))
+        return
+    }
+    let count = array_length(vm, more)
+    if rest_len == 0 && count == 1 {
+        js_set_field(mut vm, at, WSF_IN, chunk)
+    } else {
+        let whole: Vec<u8> = Vec.with_capacity(rest_len + more_len)
+        if rest is .Some(r) { whole.push_bytes(buf_view(vm, r)[off..r.to - r.from]) }
+        for i in 0..count {
+            let part = buf_range(mut vm, array_item(mut vm, more, i)) ?? return
+            whole.push_bytes(buf_view(vm, part))
+        }
+        js_set_field(mut vm, at, WSF_IN, buf_made(mut vm, move whole))
+    }
+    js_set_field(mut vm, at, WSF_INAT, val_num(0.0))
+    js_set_field(mut vm, at, WSF_MORE, js_array(mut vm, []))
+    js_set_field(mut vm, at, WSF_MORELEN, val_num(0.0))
+    js_set_field(mut vm, at, WSF_NEED, val_num(0.0))
+    ws_run(mut vm, ws, at)
+}
+
+/// Moves past `n` buffered bytes, letting go of the buffer when it is spent.
+priv fn ws_advance(mut vm: Vm, at: u64, n: u64, total: u64, off: u64) needs { Js } {
+    if off + n >= total {
+        js_set_field(mut vm, at, WSF_IN, SLOT_UNDEF)
+        js_set_field(mut vm, at, WSF_INAT, val_num(0.0))
+    } else {
+        js_set_field(mut vm, at, WSF_INAT, val_num(off.to_f64() + n.to_f64()))
+    }
+}
+
+/// Parses what is buffered: the handshake, then frames.
+priv fn ws_run(mut vm: Vm, ws: Slot, at: u64) needs { Js } {
+    while true {
+        if !vm_check_limits(mut vm, 64) { return }
+        if js_field(mut vm, at, WSF_FIRED) == SLOT_TRUE { return }
+        let ready = val_as_num(js_field(mut vm, at, WSF_READY)).to_i32()
+        if ready == WS_CLOSED || ready == WS_CLOSING && val_as_num(js_field(mut vm, at, WSF_PHASE)).to_i32() == WS_PHASE_HEAD { return }
+        if val_as_num(js_field(mut vm, at, WSF_PHASE)).to_i32() == WS_PHASE_HEAD {
+            if !ws_run_head(mut vm, ws, at) { return }
+        } else if !ws_run_frames(mut vm, ws, at) {
+            return
+        }
+    }
+}
+
+/// Parses the handshake once it has come: `false` when there is nothing more to do now.
+priv fn ws_run_head(mut vm: Vm, ws: Slot, at: u64) -> bool needs { Js } {
+    let kept = js_field(mut vm, at, WSF_IN)
+    if val_is_undef(kept) { return false }
+    let off = val_as_num(js_field(mut vm, at, WSF_INAT)).to_u64()
+    let total = {
+        let range = buf_range(mut vm, kept) ?? return false
+        buf_view(vm, range).len()
+    }
+    if total - off < 4 { return false }
+    let found = {
+        let range = buf_range(mut vm, kept) ?? return false
+        http_head_end(buf_view(vm, range), off)
+    }
+    let end = found ?? {
+        if total - off > WS_HEAD_AT_MOST { ws_fail_head(mut vm, ws, at) }
+        return false
+    }
+    let head_bytes = {
+        let range = buf_range(mut vm, kept) ?? return false
+        buf_view(vm, range)[off..end].to_vec()
+    }
+    let key = lib_text(vm, js_field(mut vm, at, WSF_KEY))
+    let sum = std.slice.to_vec(std.crypto.sha1(std.bytes.of_str("${key}${WS_GUID}")))
+    let want = bi_typed_b64_encode(sum, false, true)
+    let given = js_field(mut vm, at, WSF_OFFERED)
+    let offered: Vec<str> = []
+    for i in 0..array_length(vm, given) { offered.push(lib_text(vm, array_item(mut vm, given, i))) }
+    let answer = ws_validate_answer(head_bytes, want, offered)
+    if answer is .Fail {
+        ws_fail_head(mut vm, ws, at)
+        return false
+    }
+    let protocol = ""
+    let extensions = ""
+    if answer is .Open(p, e) { protocol = p; extensions = e }
+    js_set_field(mut vm, at, WSF_SENT, SLOT_FALSE)
+    if protocol != "" { js_set_field(mut vm, at, WSF_PROTOCOL, js_text(mut vm, protocol)) }
+    if extensions != "" {
+        js_set_field(mut vm, at, WSF_EXTENSIONS, js_text(mut vm, extensions))
+        js_set_field(mut vm, at, WSF_DEFLATE, SLOT_TRUE)
+    }
+    ws_advance(mut vm, at, end - off, total, off)
+    js_set_field(mut vm, at, WSF_READY, val_int(WS_OPEN))
+    js_set_field(mut vm, at, WSF_PHASE, val_int(WS_PHASE_FRAMES))
+    ws_fire_event(mut vm, ws, event_new(mut vm, CLASS_EVENT, [js_text(mut vm, "open")], true))
+    true
+}
+
+/// Fails a handshake that is no upgrade: `error` and `close`, at once.
+priv fn ws_fail_head(mut vm: Vm, ws: Slot, at: u64) needs { Js } {
+    ws_fire_fail(mut vm, ws, at)
+    ws_destroy(mut vm, at)
+}
+
+// ---------------------------------------------------------------------------
+// Frames
+// ---------------------------------------------------------------------------
+
+/// Fails the connection over a frame: a close frame goes out, then `error` and `close` do.
+priv fn ws_fail(mut vm: Vm, ws: Slot, at: u64, code: i32, reason: str) -> bool needs { Js } {
+    if js_field(mut vm, at, WSF_FIRED) == SLOT_TRUE { return false }
+    let ready = val_as_num(js_field(mut vm, at, WSF_READY)).to_i32()
+    if ready == WS_CLOSED { return false }
+    if js_field(mut vm, at, WSF_SENT) != SLOT_TRUE && js_field(mut vm, at, WSF_GOT) != SLOT_TRUE && ready == WS_OPEN {
+        let body: Vec<u8> = [((code >> 8) & 0xff).to_u8(), (code & 0xff).to_u8()]
+        for b in std.bytes.of_str(reason) { body.push(b) }
+        let length = body.len()
+        js_set_field(mut vm, at, WSF_SENT, SLOT_TRUE)
+        js_set_field(mut vm, at, WSF_READY, val_int(WS_CLOSING))
+        ws_queue_frame(mut vm, ws, at, ws_mask_frame(mut vm, body, 8u8, true), length)
+    }
+    ws_destroy(mut vm, at)
+    true
+}
+
+/// Parses frames while whole ones are buffered: `false` when it waits for more or stops.
+priv fn ws_run_frames(mut vm: Vm, ws: Slot, at: u64) -> bool needs { Js } {
+    while true {
+        if !vm_check_limits(mut vm, 64) { return false }
+        if js_field(mut vm, at, WSF_FIRED) == SLOT_TRUE { return false }
+        let ready = val_as_num(js_field(mut vm, at, WSF_READY)).to_i32()
+        if ready == WS_CLOSED { return false }
+        let kept = js_field(mut vm, at, WSF_IN)
+        if val_is_undef(kept) { return false }
+        let off = val_as_num(js_field(mut vm, at, WSF_INAT)).to_u64()
+        // The head and what it says, owned: the view ends here, before anything fails.
+        let range = buf_range(mut vm, kept) ?? return false
+        let total = range.to - range.from
+        if total - off < 2 { return false }
+        // The parsed head, owned: the view ends here, before anything fails.
+        let parsed = {
+            let bytes = buf_view(vm, range)
+            ws_parse_head(bytes[off..std.num.min(off + 10, total)])
+        }
+        let head = match parsed {
+            .NeedMore => return false,
+            .TooBig => {
+                ws_fail(mut vm, ws, at, 1009, "Received payload length > 2^31 bytes.")
+                return false
+            },
+            .Head(h) => h,
+        }
+        let masked = {
+            let bytes = buf_view(vm, range)
+            bytes[off + 1] & 0x80 != 0u8
+        }
+        let tiny = if head.head == 2u64 { head.length } else { 126u64 }
+        let (opcode, fin, rsv, length, headlen) = (head.opcode, head.fin, head.rsv, head.length, head.head)
+        let from = off
+        let part_len = val_as_num(js_field(mut vm, at, WSF_PARTLEN)).to_u64()
+        let in_message = val_as_num(js_field(mut vm, at, WSF_MSGOP)).to_i32() >= 0
+        if ws_head_fails(opcode, fin, masked, rsv, tiny, in_message, js_field(mut vm, at, WSF_DEFLATE) == SLOT_TRUE) is .Some((code, reason)) {
+            ws_fail(mut vm, ws, at, code, reason)
+            return false
+        }
+        if opcode < 8 && length + part_len > WS_MAX_PAYLOAD {
+            ws_fail(mut vm, ws, at, 1009, "Payload size exceeds maximum allowed size")
+            return false
+        }
+        if total - from < headlen + length {
+            js_set_field(mut vm, at, WSF_NEED, val_num((headlen + length).to_f64()))
+            return false
+        }
+        let start = range.from + from + headlen
+        let payload = Bytes { store: range.store, from: start, to: start + length }
+        ws_advance(mut vm, at, headlen + length, total, from)
+        if opcode >= 8 {
+            if !ws_control(mut vm, ws, at, opcode, payload) { return false }
+        } else if !ws_data_frame(mut vm, ws, at, opcode, fin, rsv & 0x04u8 != 0u8, payload) {
+            return false
+        }
+    }
+    true
+}
+
+/// One control frame: a ping is answered, a pong ignored, a close ends the talking.
+priv fn ws_control(mut vm: Vm, ws: Slot, at: u64, opcode: u8, payload: Bytes) -> bool needs { Js } {
+    if opcode == 10 || opcode == 9 && js_field(mut vm, at, WSF_GOT) == SLOT_TRUE {
+        return true
+    }
+    if opcode == 9 {
+        ws_queue_raw(mut vm, ws, at, ws_mask_frame(mut vm, buf_view(vm, payload).to_vec(), 10u8, true))
+        return true
+    }
+    let shut = ws_parse_close(buf_view(vm, payload))
+    if shut is .BadLen {
+        ws_fail(mut vm, ws, at, 1002, "Received close frame with a 1-byte body.")
+        return false
+    }
+    if shut is .BadCode {
+        ws_fail(mut vm, ws, at, 1002, "Invalid status code")
+        return false
+    }
+    let code = -1i32
+    let reason = ""
+    if shut is .Shut(c, body) {
+        code = c
+        if !ws_utf8_valid(body) {
+            ws_fail(mut vm, ws, at, 1007, "Invalid UTF-8")
+            return false
+        }
+        reason = std.text.from_utf8_lossy(body).clone()
+    }
+    if js_field(mut vm, at, WSF_SENT) != SLOT_TRUE && js_field(mut vm, at, WSF_GOT) != SLOT_TRUE {
+        let echo: Vec<u8> = []
+        if code >= 0 {
+            echo.push(((code >> 8) & 0xff).to_u8())
+            echo.push((code & 0xff).to_u8())
+        }
+        ws_queue_raw(mut vm, ws, at, ws_mask_frame(mut vm, echo, 8u8, true))
+    }
+    js_set_field(mut vm, at, WSF_SENT, SLOT_TRUE)
+    js_set_field(mut vm, at, WSF_READY, val_int(WS_CLOSING))
+    js_set_field(mut vm, at, WSF_GOT, SLOT_TRUE)
+    js_set_field(mut vm, at, WSF_CCODE, val_int(if code >= 0 { code } else { 1005 }))
+    js_set_field(mut vm, at, WSF_CREASON, js_text(mut vm, reason))
+    true
+}
+
+/// Queues a frame that `bufferedAmount` does not count: a pong, or the echo of a close.
+priv fn ws_queue_raw(mut vm: Vm, ws: Slot, at: u64, move frame: Vec<u8>) needs { Js } {
+    if frame.is_empty() { return }
+    let queue = js_field(mut vm, at, WSF_QUEUE)
+    let slot = bytes_made(mut vm, move frame)
+    vm_hold(mut vm, slot)
+    vm.heap.arrays[vm.heap.objs[val_as_id(queue)].payload.to_u64()].push(slot)
+    vm.heap.arrays[vm.heap.objs[val_as_id(queue)].payload.to_u64()].push(val_num(0.0))
+    ws_pump(mut vm, ws, at)
+}
+
+/// One text, binary or continuation frame: collected, and dispatched when the message is whole.
+priv fn ws_data_frame(mut vm: Vm, ws: Slot, at: u64, opcode: u8, fin: bool, compressed: bool, payload: Bytes) -> bool needs { Js } {
+    let kind = opcode
+    let comp = compressed
+    if opcode == 0 {
+        kind = val_as_num(js_field(mut vm, at, WSF_MSGOP)).to_u64().to_u8()
+        comp = js_field(mut vm, at, WSF_MSGCOMP) == SLOT_TRUE
+    } else {
+        js_set_field(mut vm, at, WSF_MSGOP, val_int(opcode.to_i32()))
+        js_set_field(mut vm, at, WSF_MSGCOMP, val_bool(compressed))
+        if compressed && !ws_inflate_begin(mut vm, ws, at) { return false }
+    }
+    let had = js_field(mut vm, at, WSF_PARTS)
+    if array_length(vm, had) >= WS_MAX_FRAGMENTS {
+        ws_fail(mut vm, ws, at, 1008, "Too many message fragments")
+        return false
+    }
+    // A whole message in one frame goes straight to the program: no collecting, no copy.
+    if fin && !comp && val_as_num(js_field(mut vm, at, WSF_PARTLEN)) == 0.0 {
+        js_set_field(mut vm, at, WSF_MSGOP, val_int(-1))
+        ws_dispatch_message(mut vm, ws, at, kind, payload)
+        return true
+    }
+    let part = buf_view(vm, payload).to_vec()
+    if comp {
+        let out = ws_inflate_part(mut vm, ws, at, part, fin) ?? return false
+        part = out
+        if val_as_num(js_field(mut vm, at, WSF_PARTLEN)) + part.len().to_f64() > WS_MAX_PAYLOAD.to_f64() {
+            ws_fail(mut vm, ws, at, 1009, "Max decompressed message size exceeded")
+            return false
+        }
+    }
+    if !part.is_empty() || fin {
+        let parts = js_field(mut vm, at, WSF_PARTS)
+        let grown = val_as_num(js_field(mut vm, at, WSF_PARTLEN)) + part.len().to_f64()
+        let slot = bytes_made(mut vm, move part)
+        vm_hold(mut vm, slot)
+        vm.heap.arrays[vm.heap.objs[val_as_id(parts)].payload.to_u64()].push(slot)
+        js_set_field(mut vm, at, WSF_PARTLEN, val_num(grown))
+    }
+    if !fin { return true }
+    let done = ws_assemble(mut vm, at) ?? return false
+    ws_dispatch_message(mut vm, ws, at, kind, Bytes { store: done.store, from: done.from, to: done.to })
+    true
+}
+
+/// The bytes of a fragmented message: all of its parts, joined once.
+priv fn ws_assemble(mut vm: Vm, at: u64) -> Option<Bytes> needs { Js } {
+    let parts = js_field(mut vm, at, WSF_PARTS)
+    let out: Vec<u8> = []
+    for i in 0..array_length(vm, parts) {
+        if !vm_check_limits(mut vm, 64) { return .None }
+        let range = buf_range(mut vm, array_item(mut vm, parts, i)) ?? return .None
+        out.push_bytes(buf_view(vm, range))
+    }
+    js_set_field(mut vm, at, WSF_MSGOP, val_int(-1))
+    js_set_field(mut vm, at, WSF_MSGCOMP, SLOT_FALSE)
+    js_set_field(mut vm, at, WSF_PARTS, js_array(mut vm, []))
+    js_set_field(mut vm, at, WSF_PARTLEN, val_num(0.0))
+    let made = bytes_made(mut vm, move out)
+    vm_hold(mut vm, made)
+    buf_range(mut vm, made)
+}
+
+/// Fires `message` for whole bytes.
+priv fn ws_dispatch_message(mut vm: Vm, ws: Slot, at: u64, kind: u8, bytes: Bytes) -> bool needs { Js } {
+    if val_as_num(js_field(mut vm, at, WSF_READY)).to_i32() != WS_OPEN { return true }
+    let origin = lib_text(vm, js_field(mut vm, at, WSF_ORIGIN))
+    if kind == 1 {
+        if !ws_utf8_valid(buf_view(vm, bytes)) {
+            ws_fail(mut vm, ws, at, 1007, "Received invalid UTF-8 in text frame.")
+            return false
+        }
+        let event = ws_message_event(mut vm, js_text(mut vm, std.text.from_utf8_lossy(buf_view(vm, bytes))), origin) ?? return false
+        ws_fire_event(mut vm, ws, event)
+        return true
+    }
+    let data = if val_as_num(js_field(mut vm, at, WSF_BINARY)).to_i32() == 1 {
+        ws_array_buffer(mut vm, buf_view(vm, bytes).to_vec()) ?? return false
+    } else {
+        let slot = bytes_made(mut vm, buf_view(vm, bytes).to_vec())
+        vm_hold(mut vm, slot)
+        js_new(mut vm, CLASS_BLOB, true, [slot, js_text(mut vm, "")]) ?? return false
+    }
+    let event = ws_message_event(mut vm, data, origin) ?? return false
+    ws_fire_event(mut vm, ws, event)
+    true
+}
+
+/// An `ArrayBuffer` with these bytes.
+priv fn ws_array_buffer(mut vm: Vm, move bytes: Vec<u8>) -> Option<Slot> needs { Js } {
+    let length = bytes.len()
+    let buffer = vm_global_prop(mut vm, js_key(mut vm, "ArrayBuffer")) ?? return .None
+    let made = js_construct(mut vm, buffer, [val_num(length.to_f64())]) ?? return .None
+    vm_hold(mut vm, made)
+    let view = vm_global_prop(mut vm, js_key(mut vm, "Uint8Array")) ?? return .None
+    let wrapped = js_construct(mut vm, view, [made]) ?? return .None
+    let _ = js_call_method(mut vm, wrapped, "set", [bytes_made(mut vm, move bytes)]) ?? return .None
+    .Some(made)
+}
+
+// ---------------------------------------------------------------------------
+// permessage-deflate: inflate of `__bless_compress`, one stream for the socket
+// ---------------------------------------------------------------------------
+
+/// Calls the host that `node:zlib` runs on: `__bless_compress(data, op, a, b)`.
+priv fn ws_compress_call(mut vm: Vm, data: Slot, op: str, a: str, b: str) -> Option<Slot> needs { Js } {
+    let key = js_key(mut vm, "__bless_compress")
+    let f = match vm.globals.lookup(key) {
+        .Some(v) => v,
+        _ => match vm_global_prop(mut vm, key) {
+            .Some(v) => v,
+            _ => return .None,
+        },
+    }
+    let args: Vec<Slot> = [data, js_text(mut vm, op), js_text(mut vm, a)]
+    if b != "" { args.push(js_text(mut vm, b)) }
+    let raw = js_call(mut vm, f, SLOT_UNDEF, args) ?? return .None
+    let answer = if val_is_str(raw) {
+        let json = vm_global_prop(mut vm, js_key(mut vm, "JSON")) ?? return .None
+        js_call_method(mut vm, json, "parse", [raw]) ?? return .None
+    } else { raw }
+    if val_is_obj(answer) {
+        if js_own(mut vm, answer, "e") is .Some(_) {
+            let words = js_get(mut vm, answer, "m") ?? SLOT_UNDEF
+            js_keep(mut vm, "ws error", words)
+            return .None
+        }
+    }
+    .Some(answer)
+}
+
+/// Opens the inflate stream of the socket: raw deflate, with context taken over.
+priv fn ws_compress_open(mut vm: Vm) -> Option<str> needs { Js } {
+    let empty = bytes_made(mut vm, [])
+    vm_hold(mut vm, empty)
+    let answer = ws_compress_call(mut vm, empty, "open", "inflate", "deflate-raw") ?? return .None
+    let text = js_string_of(mut vm, answer) ?? return .None
+    .Some(lib_text(vm, text))
+}
+
+/// Pushes bytes through the stream, answering what came out: at most `most` bytes, for a deflate bomb.
+priv fn ws_compress_push(mut vm: Vm, id: str, bytes: Vec<u8>, most: u64) -> Option<Vec<u8>> needs { Js } {
+    let pieces: Vec<u8> = []
+    let rest = bytes.len()
+    let from = 0u64
+    while true {
+        if !vm_check_limits(mut vm, 64) { return .None }
+        let take = std.num.min(rest - from, 32768u64)
+        let data = if take == 0 { bytes_made(mut vm, []) } else { bytes_made(mut vm, bytes[from..from + take].to_vec()) }
+        vm_hold(mut vm, data)
+        let answer = ws_compress_call(mut vm, data, "push", id, "") ?? return .None
+        let text = js_to_text(mut vm, js_get(mut vm, answer, "d") ?? return .None) ?? return .None
+        for b in buf_from_base64(std.bytes.of_str(text)) { pieces.push(b) }
+        if pieces.len() > most {
+            js_keep(mut vm, "ws error", js_text(mut vm, "Max decompressed message size exceeded"))
+            return .None
+        }
+        let more = js_get(mut vm, answer, "m") ?? return .None
+        from += take
+        if from >= rest && !ops_truthy(vm, more) { break }
+    }
+    .Some(pieces)
+}
+
+/// Closes the stream.
+priv fn ws_compress_close(mut vm: Vm, id: Slot) needs { Js } {
+    let empty = bytes_made(mut vm, [])
+    vm_hold(mut vm, empty)
+    let _ = ws_compress_call(mut vm, empty, "close", lib_text(vm, id), "")
+}
+
+/// Opens the stream for the first compressed frame of a message.
+priv fn ws_inflate_begin(mut vm: Vm, ws: Slot, at: u64) -> bool needs { Js } {
+    if !val_is_undef(js_field(mut vm, at, WSF_INFLATE)) { return true }
+    let id = ws_compress_open(mut vm) ?? {
+        ws_fail(mut vm, ws, at, 1007, "Decompression failed.")
+        return false
+    }
+    js_set_field(mut vm, at, WSF_INFLATE, js_text(mut vm, id))
+    true
+}
+
+/// Inflates one frame of a message, with the tail that ends it when it is the last.
+priv fn ws_inflate_part(mut vm: Vm, ws: Slot, at: u64, move part: Vec<u8>, fin: bool) -> Option<Vec<u8>> needs { Js } {
+    let id = lib_text(vm, js_field(mut vm, at, WSF_INFLATE))
+    let bytes = part
+    if fin {
+        bytes.push(0u8)
+        bytes.push(0u8)
+        bytes.push(0xffu8)
+        bytes.push(0xffu8)
+    }
+    let left = WS_MAX_PAYLOAD - std.num.min(val_as_num(js_field(mut vm, at, WSF_PARTLEN)).to_u64(), WS_MAX_PAYLOAD)
+    let out = ws_compress_push(mut vm, id, bytes, left) ?? {
+        let words = lib_text(vm, js_kept(mut vm, "ws error"))
+        if words == "Max decompressed message size exceeded" {
+            ws_fail(mut vm, ws, at, 1009, words)
+        } else {
+            ws_fail(mut vm, ws, at, 1007, if words == "" { "Decompression failed." } else { words })
+        }
+        return .None
+    }
+    .Some(out)
+}

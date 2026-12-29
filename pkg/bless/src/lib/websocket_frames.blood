@@ -1,0 +1,260 @@
+/// The wire of `WebSocket`: frame heads, close bodies, the answer to the handshake and the limits.
+/// Nothing here touches the VM, so Blood tests of its own check it.
+namespace bless
+
+// How much a message may hold, whole or being built; what undici allows.
+priv const WS_MAX_PAYLOAD: u64 = 134_217_728
+// How many frames a message may have; what undici allows.
+priv const WS_MAX_FRAGMENTS: u64 = 131_072
+// How much the answer to the handshake may hold before it is no upgrade.
+priv const WS_HEAD_AT_MOST: u64 = 16_384
+
+/// How long the head of a frame is for this payload length: 2, 4 or 10 bytes.
+priv fn ws_head_len(length: u64) -> u64 {
+    if length < 126 { 2 } else if length <= 65535 { 4 } else { 10 }
+}
+
+/// The head of a frame the client sends, without the mask: the mask goes after it.
+priv fn ws_frame_head(fin: bool, opcode: u8, length: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(if fin { 0x80u8 | opcode } else { opcode })
+    if length < 126 {
+        out.push(0x80u8 | length.to_u8())
+    } else if length <= 65535 {
+        out.push(0x80u8 | 126u8)
+        out.push((length >> 8).to_u8())
+        out.push((length & 0xff).to_u8())
+    } else {
+        out.push(0x80u8 | 127u8)
+        let high = length >> 32
+        out.push(((high >> 24) & 0xff).to_u8())
+        out.push(((high >> 16) & 0xff).to_u8())
+        out.push(((high >> 8) & 0xff).to_u8())
+        out.push((high & 0xff).to_u8())
+        out.push(((length >> 24) & 0xff).to_u8())
+        out.push(((length >> 16) & 0xff).to_u8())
+        out.push(((length >> 8) & 0xff).to_u8())
+        out.push((length & 0xff).to_u8())
+    }
+    out
+}
+
+/// What a frame head in bytes is: `rsv` holds the three reserved bits.
+priv struct WsHead { fin: bool, rsv: u8, opcode: u8, length: u64, head: u64 }
+
+/// The head of a frame: more when it is cut, too big when over 2^31.
+priv enum WsParsed { NeedMore, TooBig, Head(WsHead) }
+
+/// The head of the frame at the start of these bytes.
+priv fn ws_parse_head(bytes: [u8]) -> WsParsed {
+    if bytes.len() < 2 { return .NeedMore }
+    let rsv = (bytes[0] >> 4) & 0x07u8
+    let opcode = bytes[0] & 0x0f
+    let tiny = bytes[1] & 0x7f
+    if tiny <= 125 {
+        return .Head(WsHead { fin: bytes[0] & 0x80 != 0u8, rsv, opcode, length: tiny.to_u64(), head: 2 })
+    }
+    if tiny == 126 {
+        if bytes.len() < 4 { return .NeedMore }
+        return .Head(WsHead { fin: bytes[0] & 0x80 != 0u8, rsv, opcode, length: bytes[2].to_u64() << 8 | bytes[3].to_u64(), head: 4 })
+    }
+    if bytes.len() < 10 { return .NeedMore }
+    let high = bytes[2].to_u64() << 56 | bytes[3].to_u64() << 48 | bytes[4].to_u64() << 40 | bytes[5].to_u64() << 32 | bytes[6].to_u64() << 24 | bytes[7].to_u64() << 16 | bytes[8].to_u64() << 8 | bytes[9].to_u64()
+    if high > 2147483647u64 { return .TooBig }
+    .Head(WsHead { fin: bytes[0] & 0x80 != 0u8, rsv, opcode, length: high, head: 10 })
+}
+
+/// Why this head ends the connection: the code and the reason, if it does. `in_message` says
+/// whether a message is open, even of empty fragments only; undici fails the same frames the same way.
+priv fn ws_head_fails(opcode: u8, fin: bool, masked: bool, rsv: u8, tiny: u64, in_message: bool, deflate: bool) -> Option<(i32, str)> {
+    if opcode != 0 && opcode != 1 && opcode != 2 && opcode != 8 && opcode != 9 && opcode != 10 {
+        return .Some((1002, "Invalid opcode received"))
+    }
+    if masked {
+        return .Some((1002, "Frame cannot be masked"))
+    }
+    if rsv & 0x04u8 != 0u8 && !deflate {
+        return .Some((1002, "Expected RSV1 to be clear."))
+    }
+    if rsv & 0x03u8 != 0u8 {
+        return .Some((1002, "RSV1, RSV2, RSV3 must be clear"))
+    }
+    let fragmented = !fin && opcode != 0
+    if fragmented && opcode != 1 && opcode != 2 {
+        return .Some((1002, "Invalid frame type was fragmented."))
+    }
+    if (opcode == 1 || opcode == 2) && in_message {
+        return .Some((1002, "Expected continuation frame"))
+    }
+    if (tiny > 125 || fragmented) && opcode >= 8 {
+        return .Some((1002, "Control frame either too large or fragmented"))
+    }
+    if opcode == 0 && !in_message {
+        return .Some((1002, "Unexpected continuation frame"))
+    }
+    .None
+}
+
+/// Whether these bytes are valid UTF-8: no overlongs, no surrogates, nothing past U+10FFFF, nothing cut.
+priv fn ws_utf8_valid(bytes: [u8]) -> bool {
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            i += 1
+            continue
+        }
+        let (need, least, most, bits) = if b >= 0xc2u8 && b <= 0xdfu8 {
+            (1u64, 0x80u32, 0x7ffu32, (b & 0x1f).to_u32())
+        } else if b >= 0xe0u8 && b <= 0xefu8 {
+            (2u64, 0x800u32, 0xffffu32, (b & 0x0f).to_u32())
+        } else if b >= 0xf0u8 && b <= 0xf4u8 {
+            (3u64, 0x10000u32, 0x10ffffu32, (b & 0x07).to_u32())
+        } else {
+            return false
+        }
+        if i + need >= bytes.len() {
+            return false
+        }
+        let code = bits
+        for j in 1..need + 1 {
+            let d = bytes[i + j]
+            if d < 0x80u8 || d > 0xbfu8 {
+                return false
+            }
+            code = code << 6 | (d & 0x3f).to_u32()
+        }
+        if code < least || code > most || code >= 0xd800u32 && code <= 0xdfffu32 {
+            return false
+        }
+        i += need + 1
+    }
+    true
+}
+
+/// A close body, parsed.
+priv enum WsClose { Shut(i32, Vec<u8>), BadLen, BadCode }
+
+/// The code and the reason of a close frame body; the code is -1 when it has none.
+/// A leading BOM goes, as undici drops it.
+priv fn ws_parse_close(body: [u8]) -> WsClose {
+    if body.len() == 1 {
+        return .BadLen
+    }
+    if body.is_empty() {
+        return .Shut(-1, [])
+    }
+    let code = body[0].to_i32() << 8 | body[1].to_i32()
+    if !(code == 1000 || code >= 3000 && code <= 4999 || code >= 1000 && code < 1015 && code != 1004 && code != 1005 && code != 1006) {
+        return .BadCode
+    }
+    let reason = body[2..body.len()].to_vec()
+    if reason.len() >= 3 && reason[0] == 0xefu8 && reason[1] == 0xbbu8 && reason[2] == 0xbfu8 {
+        reason = reason[3..reason.len()].to_vec()
+    }
+    .Shut(code, reason)
+}
+
+/// Latin-1 bytes as text: what header values are.
+priv fn ws_latin(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for b in bytes {
+        if b < 0x80 { out.push(b) } else {
+            out.push(0xc0u8 | (b >> 6))
+            out.push(0x80u8 | (b & 0x3f))
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The extensions of an answer: names and values, in order.
+priv fn ws_extension_params(answer: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in answer.split(";") {
+        let cut = part.len()
+        let k = 0u64
+        while k < part.len() {
+            if part.byte(k) == 61u8 { cut = k; break }
+            k += 1
+        }
+        if cut < part.len() {
+            out.push((std.text.trim(part[0..cut].clone()), std.text.trim(part[cut + 1..part.len()].clone())))
+        } else {
+            out.push((std.text.trim(part.clone()), ""))
+        }
+    }
+    out
+}
+
+/// What the answer to the handshake says: the protocol and the extensions when it opens.
+priv enum WsAnswer { Open(str, str), Fail }
+
+/// Whether this answer opens the socket, against what was asked: the status, the version, the
+/// upgrade and connection headers, the accept against `want_accept`, the protocol against what
+/// was offered, and only `permessage-deflate` for extensions, as undici asks.
+priv fn ws_validate_answer(bytes: [u8], want_accept: str, offered: Vec<str>) -> WsAnswer {
+    let end = http_head_end(bytes, 0) ?? return .Fail
+    let head = try { http_head(bytes[0..end], false)? } catch { fault => return .Fail }
+    if head.major != 1 || head.status != 101 {
+        return .Fail
+    }
+    let value = ""
+    for i in 0..head.names.len() {
+        if http_same(bytes, head.names[i], "upgrade") {
+            value = if value == "" { ws_latin(bytes[head.values[i].from..head.values[i].to].to_vec()) } else { "${value}, ${ws_latin(bytes[head.values[i].from..head.values[i].to].to_vec())}" }
+        }
+    }
+    if bi_web_lower_ascii(value) != "websocket" {
+        return .Fail
+    }
+    value = ""
+    for i in 0..head.names.len() {
+        if http_same(bytes, head.names[i], "connection") {
+            value = if value == "" { ws_latin(bytes[head.values[i].from..head.values[i].to].to_vec()) } else { "${value}, ${ws_latin(bytes[head.values[i].from..head.values[i].to].to_vec())}" }
+        }
+    }
+    if bi_web_lower_ascii(value) != "upgrade" {
+        return .Fail
+    }
+    value = ""
+    for i in 0..head.names.len() {
+        if http_same(bytes, head.names[i], "sec-websocket-accept") {
+            value = ws_latin(bytes[head.values[i].from..head.values[i].to].to_vec())
+        }
+    }
+    if value != want_accept {
+        return .Fail
+    }
+    let protocol = ""
+    for i in 0..head.names.len() {
+        if http_same(bytes, head.names[i], "sec-websocket-protocol") {
+            protocol = ws_latin(bytes[head.values[i].from..head.values[i].to].to_vec())
+        }
+    }
+    if !offered.is_empty() && protocol == "" {
+        return .Fail
+    }
+    if protocol != "" {
+        let known = false
+        for one in offered {
+            if one == protocol { known = true }
+        }
+        if !known {
+            return .Fail
+        }
+    }
+    let extensions = ""
+    for i in 0..head.names.len() {
+        if http_same(bytes, head.names[i], "sec-websocket-extensions") {
+            extensions = ws_latin(bytes[head.values[i].from..head.values[i].to].to_vec())
+        }
+    }
+    if extensions != "" {
+        for (name, _) in ws_extension_params(extensions) {
+            if name != "permessage-deflate" {
+                return .Fail
+            }
+        }
+    }
+    .Open(protocol, extensions)
+}
