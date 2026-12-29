@@ -90,7 +90,7 @@ nub run dev
 ```
 
 In December 2026 we ran 55 programs of npm that make projects or do such work, on Bless and on Node. Five fail on Node too. Of the
-other 50, 48 did the same on Bless; `create-payload-app` and Storybook need native addons.
+other 50, 48 did the same on Bless, without native addons. The last two, `create-payload-app` and Storybook, need them, and work on glibc now.
 
 ## Build tools
 
@@ -111,8 +111,18 @@ native binding, or `@rolldown/binding-wasm32-wasi`, the lines are missing, or `n
 |---|---|---|
 | `tsc`, `vue-tsc`, ESLint, Prettier, esbuild, tsx, `npm`, `pnpm` | Vite 8 with React, Vue or Svelte, React Router, Astro, SvelteKit, Hono on Cloudflare, Vitest, Rollup, Tailwind CSS | Next.js, oxlint, Prisma, sharp, better-sqlite3 |
 
-Bless has no compiler for machine code, so builds take longer than on Node: a site of ten pages with Blume took a minute and a half
-instead of eight seconds. For a tool that needs Node, name it for that one command:
+Native tools run as fast as on Node. JavaScript does not, because Bless has no compiler for machine code. On glibc, with small
+projects:
+
+| | Bless | Node |
+|---|---|---|
+| `next build` | 1.4 s | 1.2 s |
+| `vite build`, React | 0.5 s | 0.3 s |
+| `astro build` | 0.9 s | 0.5 s |
+| `oxlint`, 200 files | 0.03 s | 0.05 s |
+| `next dev`, one request | 150 ms | 11 ms |
+
+If something needs Node, name it for that one command:
 
 ```sh
 NODE_EXECUTABLE=$(which node) nub run lint
