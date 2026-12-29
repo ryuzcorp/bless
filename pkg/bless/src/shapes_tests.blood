@@ -64,6 +64,78 @@ test "shapes: caps at 4096 shapes and 20 properties, and tracks proto_epoch" {
     }
 }
 
+test "shapes: wide objects cache reads and writes without shapes" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        assert tvm_value("""
+const o = {};
+for (let i = 0; i < 30; i++) o["p" + i] = i;
+let s = 0;
+for (let i = 0; i < 100; i++) s += o.p29 + o.p0;
+s
+""") == "2900"
+        let rt: Runtime = tvm_session("""
+const o = {};
+for (let i = 0; i < 30; i++) o["p" + i] = i;
+const reader = (n) => { let s = 0; for (let i = 0; i < n; i++) s += o.p29; return s; };
+const writer = (v) => { o.p0 = v; return o.p0 + o.p29; };
+const proto = {};
+for (let i = 0; i < 30; i++) proto["m" + i] = function () { return this.q + i; };
+const w = { q: 5 };
+for (let i = 0; i < 30; i++) w["w" + i] = i;
+Object.setPrototypeOf(w, proto);
+const call = () => w.m7();
+({ reader, writer, call })
+""")
+        assert rt_session_call(mut rt, "reader", "[50]").value_json == "1450"
+        assert rt_session_call(mut rt, "writer", "[7]").value_json == "36"
+        assert rt_session_call(mut rt, "call", "[]").value_json == "12"
+        // The reads cached without shapes: a shapeless own-data entry and a shapeless
+        // prototype entry sit in the table next to the shaped ones.
+        let wide_own: bool = false
+        let wide_proto: bool = false
+        for e in rt.active_vm.ic_entries {
+            if e.kind == IC_OWN_DATA && e.shape == 0u32 { wide_own = true }
+            if e.kind == IC_PROTO_DATA && e.shape == 0u32 { wide_proto = true }
+        }
+        assert wide_own
+        assert wide_proto
+        // A delete and a redefinition miss and re-cache with the right answer.
+        assert rt_session_call(mut rt, "reader", "[1]").value_json == "29"
+    }
+}
+
+/// The length of the longest list of shapes that a site has, and whether a site gave up on having one.
+priv fn tsh_longest(rt: Runtime) -> (u32, bool) {
+    let longest: u32 = 0u32
+    let gave_up: bool = false
+    for first in rt.active_vm.ic {
+        let count: u32 = 0u32
+        let cur: u16 = first
+        while cur < OPS_IC_MANY {
+            count += 1u32
+            cur = rt.active_vm.ic_entries[cur.to_u64()].next
+        }
+        if count > longest { longest = count }
+        if cur == OPS_IC_MANY { gave_up = true }
+    }
+    (longest, gave_up)
+}
+
+test "shapes: a site remembers four shapes, and only the last one once it saw more" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("""
+const make = (count) => { const o = { tag: count }; for (let k = 0; k < count; k++) o["e" + k] = k; return o; };
+const read = (o) => o.tag;
+const sum = (shapes) => { let n = 0; for (let r = 0; r < 5; r++) for (let i = 0; i < shapes; i++) n += read(make(i)); return n; };
+({ sum })
+""")
+        assert rt_session_call(mut rt, "sum", "[4]").value_json == "30"
+        assert tsh_longest(rt) == (4u32, false)
+        assert rt_session_call(mut rt, "sum", "[6]").value_json == "75"
+        assert tsh_longest(rt).1
+    }
+}
+
 test "shapes: caches survive rt_fork isolation and clear on snapshot restore" {
     provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
         let rt: Runtime = tvm_session("""
