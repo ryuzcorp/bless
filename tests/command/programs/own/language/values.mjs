@@ -179,4 +179,5 @@ export const checks = {
       dblBefore.length === 50 && dbl.length === 100 && dbl.slice(50) === dblBefore &&
       reOk && jsonOk;
   },
+  "nothing is an instance through itself": () => { function F() {} const o = {}; F.prototype = o; return !(o instanceof F) && Object.create(o) instanceof F && !(Object.prototype instanceof Object); },
 };

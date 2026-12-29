@@ -2066,9 +2066,19 @@ priv fn ops_was_refused(mut vm: Vm) -> bool {
     refused
 }
 
-priv fn ops_throw_readonly(mut vm: Vm, key: u32, is_sym: bool) {
+/// What V8 calls an object in its messages.
+priv fn ops_object_text(mut vm: Vm, on: Slot) -> str needs { Js } {
+    if vm_obj_kind(vm, val_as_id(on)) == KIND_ARRAY { "[object Array]" } else { "#<${js_class_name(mut vm, on, "Object")}>" }
+}
+
+priv fn ops_throw_readonly(mut vm: Vm, on: Slot, key: u32, is_sym: bool) needs { Js } {
     let name: str = ops_key_text(vm, key, is_sym)
-    ops_refuse(mut vm, "Cannot assign to read only property '${name}'.")
+    let of = if !val_is_obj(on) || ops_is_callable(vm, on) { "" } else { " of object '${ops_object_text(mut vm, on)}'" }
+    ops_refuse(mut vm, "Cannot assign to read only property '${name}'${of}")
+}
+
+priv fn ops_throw_fixed(mut vm: Vm, key: u32, is_sym: bool) {
+    ops_refuse(mut vm, "Cannot add property ${ops_key_text(vm, key, is_sym)}, object is not extensible")
 }
 
 /// `delete` answered false. Only a proxy's trap does that without throwing, but strict code throws.
@@ -2079,10 +2089,10 @@ priv fn ops_throw_undeleted(mut vm: Vm, obj: Slot, key: Slot) {
 }
 
 /// The TypeError for a write that reached a getter-only accessor.
-priv fn ops_throw_getter_only(mut vm: Vm, key: u32, is_sym: bool, recv: Slot) {
+priv fn ops_throw_getter_only(mut vm: Vm, key: u32, is_sym: bool, recv: Slot) needs { Js } {
     let name: str = ops_key_text(vm, key, is_sym)
-    let desc: str = ops_describe(vm, recv)
-    ops_refuse(mut vm, "Cannot set property '${name}' of ${desc} which has only a getter.")
+    let desc: str = if val_is_obj(recv) { ops_object_text(mut vm, recv) } else { ops_describe(vm, recv) }
+    ops_refuse(mut vm, "Cannot set property ${name} of ${desc} which has only a getter")
 }
 
 /// Runs a property's setter with `recv` as `this`, or reports a getter-only accessor.
@@ -2113,18 +2123,18 @@ priv fn ops_sparse_index_write(mut vm: Vm, id: u32, recv: Slot, idx: u64, val: S
             return ops_run_setter(mut vm, prop, recv, val, k, false)
         }
         if (prop.flags & PROP_WRIT) == 0u8 {
-            ops_throw_readonly(mut vm, k, false)
+            ops_throw_readonly(mut vm, recv, k, false)
             return false
         }
         let r: i32 = obj_set_prop_val(mut vm.heap, id, k, false, val)
         if r < 0 {
-            ops_throw_readonly(mut vm, k, false)
+            ops_throw_readonly(mut vm, recv, k, false)
             return false
         }
     } else {
         let flags: u8 = vm.heap.objs[id.to_u64()].flags
         if (flags & (OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 || (idx >= ops_arr_len(vm, id) && ops_arr_len_fixed(vm, id)) {
-            ops_throw_readonly(mut vm, k, false)
+            ops_throw_readonly(mut vm, recv, k, false)
             return false
         }
         obj_define_prop(mut vm.heap, id, k, false, val, PROP_DEFAULT)
@@ -2138,9 +2148,9 @@ priv fn ops_sparse_index_write(mut vm: Vm, id: u32, recv: Slot, idx: u64, val: S
 
 /// Sets a sparse array's length, dropping the indices at or past it: from the end, and only down to one that cannot be
 /// deleted.
-priv fn ops_sparse_set_len(mut vm: Vm, id: u32, want: u64) -> bool {
+priv fn ops_sparse_set_len(mut vm: Vm, id: u32, want: u64) -> bool needs { Js } {
     if ops_arr_len_fixed(vm, id) {
-        ops_throw_readonly(mut vm, ATOM_LENGTH, false)
+        ops_throw_readonly(mut vm, val_obj(id), ATOM_LENGTH, false)
         return false
     }
     let len: u64 = want
@@ -2188,7 +2198,7 @@ priv fn ops_set_above(mut vm: Vm, id: u32, recv: Slot, key: u32, val: Slot) -> i
         if obj_get_own(vm.heap, at.to_u32(), key, false) is .Some(prop) {
             if (prop.flags & PROP_ACCESSOR) != 0u8 { return if ops_run_setter(mut vm, prop, recv, val, key, false) { OPS_SET_OK } else { OPS_SET_BAD } }
             if (prop.flags & PROP_WRIT) != 0u8 { return OPS_SET_NONE }
-            ops_throw_readonly(mut vm, key, false)
+            ops_throw_readonly(mut vm, recv, key, false)
             return OPS_SET_BAD
         }
         at = vm.heap.objs[at.to_u64()].proto
@@ -2203,7 +2213,7 @@ priv fn ops_set_exotic(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_s
         let sparse: bool = ops_arr_sparse(vm, id)
         if !is_sym && key == ATOM_LENGTH {
             if (vm.heap.objs[id.to_u64()].flags & OBJ_FROZEN) != 0u8 {
-                ops_throw_readonly(mut vm, key, is_sym)
+                ops_throw_readonly(mut vm, recv, key, is_sym)
                 return OPS_SET_BAD
             }
             let want_opt: Option<u64> = ops_array_len_value(mut vm, val)
@@ -2229,11 +2239,11 @@ priv fn ops_set_exotic(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_s
                 let ofl_a: u8 = vm.heap.objs[id.to_u64()].flags
                 let has_el_a: bool = if sparse { obj_get_own(vm.heap, id, key, false) is .Some(_) } else { ops_dense_has(vm, id, idx) }
                 if !has_el_a && (ofl_a & (OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 {
-                    ops_refuse(mut vm, "Cannot add property ${x}, object is not extensible.")
+                    ops_refuse(mut vm, "Cannot add property ${x}, object is not extensible")
                     return OPS_SET_BAD
                 }
                 if (ofl_a & OBJ_FROZEN) != 0u8 {
-                    ops_throw_readonly(mut vm, key, is_sym)
+                    ops_throw_readonly(mut vm, recv, key, is_sym)
                     return OPS_SET_BAD
                 }
                 let now_sparse: bool = sparse || (idx >= len && idx - len > OPS_SPARSE_GAP)
@@ -2257,7 +2267,7 @@ priv fn ops_set_exotic(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_s
             if at is .Some(x) {
                 if x.to_u64() < ops_args_len(vm, id) && ops_dense_has(vm, id, x.to_u64()) {
                     if (flags & OBJ_FROZEN) != 0u8 {
-                        ops_throw_readonly(mut vm, key, is_sym)
+                        ops_throw_readonly(mut vm, recv, key, is_sym)
                         return OPS_SET_BAD
                     }
                     if !ops_dense_write(mut vm, id, x.to_u64(), val) { return OPS_SET_BAD }
@@ -2296,13 +2306,13 @@ priv fn ops_set_exotic(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_s
         let inner: Slot = ops_boxed_inner(vm, id)
         if !is_sym && val_is_str(inner) {
             if key == ATOM_LENGTH {
-                ops_throw_readonly(mut vm, key, is_sym)
+                ops_throw_readonly(mut vm, recv, key, is_sym)
                 return OPS_SET_BAD
             }
             let at: Option<u32> = str_parse_array_index(vm.strs, key)
             if at is .Some(x) {
                 if x.to_u64() < str_len_utf16(vm.strs, val_as_id(inner)) {
-                    ops_throw_readonly(mut vm, key, is_sym)
+                    ops_throw_readonly(mut vm, recv, key, is_sym)
                     return OPS_SET_BAD
                 }
             }
@@ -2321,12 +2331,12 @@ priv fn ops_set_own(mut vm: Vm, id: u32, recv: Slot, key: u32, is_sym: bool, val
             return ops_run_setter(mut vm, prop, recv, val, key, is_sym)
         }
         if (prop.flags & PROP_WRIT) == 0u8 {
-            ops_throw_readonly(mut vm, key, is_sym)
+            ops_throw_readonly(mut vm, recv, key, is_sym)
             return false
         }
         let r: i32 = obj_set_prop_val(mut vm.heap, id, key, is_sym, val)
         if r < 0 {
-            ops_throw_readonly(mut vm, key, is_sym)
+            ops_throw_readonly(mut vm, recv, key, is_sym)
             return false
         }
         if (prop.flags & PROP_PENDING_STACK) != 0u8 {
@@ -2340,7 +2350,7 @@ priv fn ops_set_own(mut vm: Vm, id: u32, recv: Slot, key: u32, is_sym: bool, val
     }
     let flags: u8 = vm.heap.objs[id.to_u64()].flags
     if (flags & (OBJ_NON_EXTENSIBLE | OBJ_SEALED | OBJ_FROZEN)) != 0u8 {
-        ops_throw_readonly(mut vm, key, is_sym)
+        ops_throw_fixed(mut vm, key, is_sym)
         return false
     }
     obj_define_prop(mut vm.heap, id, key, is_sym, val, PROP_DEFAULT)
@@ -2387,7 +2397,7 @@ priv fn ops_set_on(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: 
         return false
     }
     if !is_sym && ops_is_callable_kind(kind) && (key == ATOM_NAME || key == ATOM_LENGTH) {
-        ops_throw_readonly(mut vm, key, false)
+        ops_throw_readonly(mut vm, recv, key, false)
         return false
     }
     if kind == KIND_ARRAY && !is_sym && !vm_array_takes(mut vm, val_obj(id)) && str_parse_array_index(vm.strs, key) is .Some(at) {
@@ -2404,12 +2414,12 @@ priv fn ops_set_on(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: 
             return ops_run_setter(mut vm, prop, recv, val, key, is_sym)
         }
         if (prop.flags & PROP_WRIT) == 0u8 {
-            ops_throw_readonly(mut vm, key, is_sym)
+            ops_throw_readonly(mut vm, recv, key, is_sym)
             return false
         }
         let r: i32 = obj_set_prop_val(mut vm.heap, id, key, is_sym, val)
         if r < 0 {
-            ops_throw_readonly(mut vm, key, is_sym)
+            ops_throw_readonly(mut vm, recv, key, is_sym)
             return false
         }
         if (prop.flags & PROP_PENDING_STACK) != 0u8 {
@@ -2441,7 +2451,7 @@ priv fn ops_set_on(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: 
                     return ops_run_setter(mut vm, sp, recv, val, key, is_sym)
                 }
                 if !d.writable {
-                    ops_throw_readonly(mut vm, key, is_sym)
+                    ops_throw_readonly(mut vm, recv, key, is_sym)
                     return false
                 }
                 return ops_set_own(mut vm, id, recv, key, is_sym, val)
@@ -2464,7 +2474,7 @@ priv fn ops_set_on(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: 
                 return ops_run_setter(mut vm, prop, recv, val, key, is_sym)
             }
             if (prop.flags & PROP_WRIT) == 0u8 {
-                ops_throw_readonly(mut vm, key, is_sym)
+                ops_throw_readonly(mut vm, recv, key, is_sym)
                 return false
             }
             return ops_set_new_own(mut vm, id, recv, key, is_sym, val)
@@ -2487,7 +2497,7 @@ priv fn ops_prim_set(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -
                 return ops_run_setter(mut vm, prop, obj, val, key, is_sym)
             }
             if (prop.flags & PROP_WRIT) == 0u8 {
-                ops_throw_readonly(mut vm, key, is_sym)
+                ops_throw_readonly(mut vm, obj, key, is_sym)
                 return false
             }
             break
@@ -2877,7 +2887,7 @@ priv fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bo
         if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
             if kind == KIND_ARRAY && key == ATOM_LENGTH {
                 let name: str = ops_key_text(vm, key, is_sym)
-                ops_refuse(mut vm, "Cannot delete property '${name}'.")
+                ops_refuse(mut vm, "Cannot delete property '${name}' of ${ops_object_text(mut vm, val_obj(id))}")
                 return .None
             }
             let at: Option<u32> = str_parse_array_index(vm.strs, key)
@@ -2887,7 +2897,7 @@ priv fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bo
                     let r: i32 = obj_delete_prop(mut vm.heap, id, key, false)
                     if r < 0 {
                         let name: str = ops_key_text(vm, key, is_sym)
-                        ops_refuse(mut vm, "Cannot delete property '${name}'.")
+                        ops_refuse(mut vm, "Cannot delete property '${name}' of ${ops_object_text(mut vm, val_obj(id))}")
                         return .None
                     }
                     return .Some(true)
@@ -2897,19 +2907,19 @@ priv fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bo
                 let flags: u8 = vm.heap.objs[id.to_u64()].flags
                 if (flags & OBJ_FROZEN) != 0u8 && ops_dense_has(vm, id, idx) {
                     let name: str = ops_key_text(vm, key, is_sym)
-                    ops_refuse(mut vm, "Cannot delete property '${name}'.")
+                    ops_refuse(mut vm, "Cannot delete property '${name}' of ${ops_object_text(mut vm, val_obj(id))}")
                     return .None
                 }
                 if (flags & OBJ_SEALED) != 0u8 && ops_dense_has(vm, id, idx) {
                     let name: str = ops_key_text(vm, key, is_sym)
-                    ops_refuse(mut vm, "Cannot delete property '${name}'.")
+                    ops_refuse(mut vm, "Cannot delete property '${name}' of ${ops_object_text(mut vm, val_obj(id))}")
                     return .None
                 }
                 if kind == KIND_ARGUMENTS && idx >= ops_args_len(vm, id) {
                     let r_arg: i32 = obj_delete_prop(mut vm.heap, id, key, false)
                     if r_arg < 0 {
                         let name: str = ops_key_text(vm, key, is_sym)
-                        ops_refuse(mut vm, "Cannot delete property '${name}'.")
+                        ops_refuse(mut vm, "Cannot delete property '${name}' of ${ops_object_text(mut vm, val_obj(id))}")
                         return .None
                     }
                     return .Some(true)
@@ -2925,7 +2935,7 @@ priv fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bo
                 if ni != IDX_NOT_NUMERIC {
                     if ni >= 0i64 && bi_typed_view_fits(vm, v) && ni.to_u64() < v.elem_len {
                         let name: str = ops_key_text(vm, key, is_sym)
-                        ops_refuse(mut vm, "Cannot delete property '${name}'.")
+                        ops_refuse(mut vm, "Cannot delete property '${name}' of ${ops_object_text(mut vm, val_obj(id))}")
                         return .None
                     }
                     return .Some(true)
@@ -2943,7 +2953,7 @@ priv fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bo
                 if at is .Some(x) {
                     if x.to_u64() < str_len_utf16(vm.strs, val_as_id(inner)) {
                         let name: str = ops_key_text(vm, key, is_sym)
-                        ops_refuse(mut vm, "Cannot delete property '${name}'.")
+                        ops_refuse(mut vm, "Cannot delete property '${name}' of ${ops_object_text(mut vm, val_obj(id))}")
                         return .None
                     }
                 }
@@ -2953,7 +2963,7 @@ priv fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bo
     let r: i32 = obj_delete_prop(mut vm.heap, id, key, is_sym)
     if r < 0 {
         let name: str = ops_key_text(vm, key, is_sym)
-        ops_refuse(mut vm, "Cannot delete property '${name}'.")
+        ops_refuse(mut vm, "Cannot delete property '${name}' of ${ops_object_text(mut vm, val_obj(id))}")
         return .None
     }
     .Some(true)
@@ -3096,7 +3106,7 @@ priv fn ops_set_super(mut vm: Vm, home: Slot, recv: Slot, key: Slot, val: Slot) 
                     return ops_run_setter(mut vm, sp, recv, val, k.key, k.is_sym)
                 }
                 if !d.writable {
-                    ops_throw_readonly(mut vm, k.key, k.is_sym)
+                    ops_throw_readonly(mut vm, recv, k.key, k.is_sym)
                     return false
                 }
                 break
@@ -3117,7 +3127,7 @@ priv fn ops_set_super(mut vm: Vm, home: Slot, recv: Slot, key: Slot, val: Slot) 
                 return ops_run_setter(mut vm, prop, recv, val, k.key, k.is_sym)
             }
             if (prop.flags & PROP_WRIT) == 0u8 {
-                ops_throw_readonly(mut vm, k.key, k.is_sym)
+                ops_throw_readonly(mut vm, recv, k.key, k.is_sym)
                 return false
             }
             break
@@ -3754,11 +3764,11 @@ priv fn ops_ordinary_has_instance(mut vm: Vm, lhs: Slot, rhs: Slot) -> Option<bo
     }
     if ops_obj_kind(vm, val_as_id(lhs)) == KIND_NAMESPACE { return .Some(false) }
     let wanted: i32 = val_as_id(proto).to_i32()
-    let at: i32 = val_as_id(lhs).to_i32()
-    let mut_at: i32 = at
+    let mut_at: i32 = val_as_id(lhs).to_i32()
     let guard: u32 = 0u32
     while mut_at >= 0i32 {
-        if mut_at == wanted { return .Some(true) }
+        // The object itself is no instance, even when it is the prototype.
+        if mut_at == wanted && guard > 0u32 { return .Some(true) }
         if guard > OPS_PROTO_HOPS { return .Some(false) }
         guard += 1u32
         let cid: u32 = mut_at.to_u32()
