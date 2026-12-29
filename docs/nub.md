@@ -53,7 +53,7 @@ The variable comes before every `nub.jsonc`. Nobody else gets it, so a project t
 ## Check it
 
 ```sh
-nub -p process.versions.bless      # 0.1.0-beta.7, or undefined on Node
+nub -p process.versions.bless      # 0.1.0-beta.8, or undefined on Node
 ```
 
 ## A server
