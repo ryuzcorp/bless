@@ -19,7 +19,11 @@ curl -fsSL https://raw.githubusercontent.com/ryuzcorp/bless/main/scripts/install
 
 Both check the download against the release's `SHA256SUMS`. `gh attestation verify FILE --repo ryuzcorp/bless` shows that a
 file was built here. There are only betas so far; both commands ask for the newest. mise takes a release a day after it
-came out, unless you name it: `'github:ryuzcorp/bless[prerelease=true]@0.1.0-beta.6'`.
+came out, unless you name it: `'github:ryuzcorp/bless[prerelease=true]@0.1.0-beta.6`.
+
+There are two files for Linux: `bless-VERSION-linux-ARCH.tar.gz` needs glibc 2.31 or newer, which is Debian 11, Ubuntu 20.04
+and everything newer; `bless-VERSION-linux-ARCH-musl.tar.gz` is statically linked and runs anywhere, including Alpine and
+older systems. Both the script and mise take the first on glibc and the second everywhere else.
 
 ## Run a program
 

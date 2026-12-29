@@ -18,6 +18,18 @@ releases=https://github.com/ryuzcorp/bless/releases
 die() { echo "install: $*" >&2; exit 1; }
 get() { curl -fsSL --proto '=https' --proto-redir '=https' "$@"; }
 
+glibc_version() {
+    # The version of glibc, or nothing when the C library is not glibc.
+    ldd --version 2>/dev/null | sed -n '1s/^.* \([0-9][0-9]*\)\.\([0-9][0-9]*\)[^0-9]*$/\1.\2/p'
+}
+
+glibc_new_enough() {
+    # True for glibc 2.31 or newer.
+    # shellcheck disable=SC2046 # into major and minor
+    set -- $(glibc_version | tr . ' ')
+    [ $# -eq 2 ] && { [ "$1" -gt 2 ] || { [ "$1" -eq 2 ] && [ "$2" -ge 31 ]; }; }
+}
+
 newest() {
     # Redirects to the page of the release.
     page=$(get -o /dev/null -w '%{url_effective}' "$releases/latest") || die "there is no stable release yet; try --beta"
@@ -53,7 +65,17 @@ main() {
         '' | *[!0-9A-Za-z.-]*) die "'$version' is not a version" ;;
     esac
 
-    name=bless-$version-linux-$arch.tar.gz
+    # glibc 2.31 or newer runs the glibc build; anything else, the static one.
+    name=bless-$version-linux-$arch-musl.tar.gz
+    glibc=$(glibc_version)
+    if glibc_new_enough; then
+        name=bless-$version-linux-$arch.tar.gz
+        echo "install: glibc $glibc, taking $name" >&2
+    elif [ -n "$glibc" ]; then
+        echo "install: glibc $glibc is older than 2.31, taking $name" >&2
+    else
+        echo "install: no glibc 2.31 or newer, taking $name" >&2
+    fi
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     echo "install: downloading bless $version" >&2
