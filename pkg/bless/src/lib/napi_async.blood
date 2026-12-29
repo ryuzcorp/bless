@@ -1,0 +1,216 @@
+/// Promises of native addons, and what their other threads bring to the event loop: work that is done, and calls of thread-safe
+/// functions. Both are pointers of native.c, whose queue says through a descriptor that there is something. The process stays
+/// while work is out or a thread-safe function counts.
+namespace bless
+
+// What `native_next` says is next.
+priv const NAPI_NEXT_WORK: i64 = 1
+priv const NAPI_NEXT_ITEM: i64 = 2
+priv const NAPI_NEXT_CLOSE: i64 = 3
+
+/// As many threads as Node has for work, and so much that comes in one turn of the event loop.
+priv const NAPI_WORK_THREADS: u64 = 4
+priv const NAPI_MOST_AT_ONCE: u64 = 1000
+
+/// `async_ctx` is that of the code which made it, for `AsyncLocalStorage`.
+@derive(Copy)
+priv struct NapiWork { env: u64, complete: u64, data: u64, async_ctx: Slot, is_out: bool }
+
+/// Without `call` the program's function is called with nothing.
+@derive(Copy)
+priv struct NapiThreadsafe { env: u64, func: Slot, call: u64, context: u64, finalize: u64, finalize_data: u64, async_ctx: Slot, counts: bool }
+
+priv struct NapiLoop {
+    works: Map<u64, NapiWork>,
+    threadsafe: Map<u64, NapiThreadsafe>,
+    /// How much work is out, and how many thread-safe functions count.
+    works_out: u64,
+    counting: u64,
+    is_watching: bool,
+    is_holding: bool,
+}
+
+priv fn napi_loop_new() -> NapiLoop {
+    NapiLoop { works: Map.new<u64, NapiWork>(), threadsafe: Map.new<u64, NapiThreadsafe>(), works_out: 0, counting: 0, is_watching: false, is_holding: false }
+}
+
+priv fn napi_loop_roots(loops: NapiLoop, mut roots: Vec<Slot>) {
+    for w in loops.works.values() { roots.push(w.async_ctx) }
+    for t in loops.threadsafe.values() { roots.push(t.func); roots.push(t.async_ctx) }
+}
+
+/// Watches the descriptor while something may come. The process stays for it only while it has to.
+priv fn napi_watch(mut vm: Vm) needs { Js } {
+    let watches = vm.napi.loops.works_out > 0 || vm.napi.loops.threadsafe.len() > 0
+    let holds = vm.napi.loops.works_out > 0 || vm.napi.loops.counting > 0
+    if watches == vm.napi.loops.is_watching && holds == vm.napi.loops.is_holding { return }
+    vm.napi.loops.is_watching = watches
+    vm.napi.loops.is_holding = holds
+    let run = bi_core_new_native(mut vm, "", BI_NAPI, NAPI_LOOP, 0u8, false)
+    let _ = cev_watch_op(mut vm, val_int(OsAbi.native_wake()), val_bool(watches), SLOT_FALSE, val_bool(holds), run)
+}
+
+/// Runs what other threads brought. After each, what waits for it goes on.
+priv fn napi_drain(mut vm: Vm) needs { Js } {
+    for _ in 0..NAPI_MOST_AT_ONCE {
+        let next: [u64; 3] = [0, 0, 0]
+        let kind = OsAbi.native_next(mut next)
+        if kind == 0 { break }
+        let before = vm.async_ctx
+        match kind {
+            NAPI_NEXT_WORK => napi_work_done(mut vm, next[0], next[1] != 0),
+            NAPI_NEXT_ITEM => napi_threadsafe_item(mut vm, next[0], next[1]),
+            NAPI_NEXT_CLOSE => napi_threadsafe_close(mut vm, next[0]),
+            _ => {}
+        }
+        vm.async_ctx = before
+        while true {
+            prom_drain_jobs(mut vm)
+            if !prg_run_ticks(mut vm) { break }
+        }
+        if vm.has_exception || vm.has_fatal { break }
+    }
+    napi_watch(mut vm)
+}
+
+/// The program is over: nothing comes any more, and threads that still call are told so.
+priv fn napi_end_loop(mut vm: Vm) needs { Js } {
+    for queue in vm.napi.loops.threadsafe.keys() { napi_threadsafe_close(mut vm, queue) }
+}
+
+// ---------------------------------------------------------------------------
+// Promises and calls
+// ---------------------------------------------------------------------------
+
+priv fn napi_create_promise(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    if a[1] == 0 || a[2] == 0 { return NAPI_INVALID_ARG }
+    let promise = val_obj(js_promise(mut vm))
+    napi_put(a[1], napi_ref_add(mut vm, NAPI_IS_REFERENCE, promise, 1, a[0], 0, 0, 0, true))
+    napi_give(mut vm, a[2], promise)
+}
+
+/// `napi_resolve_deferred` and `napi_reject_deferred`.
+priv fn napi_settle(mut vm: Vm, a: [u64], is_resolved: bool) -> u64 needs { Js } {
+    let value = napi_at(vm, a[2]) ?? return NAPI_INVALID_ARG
+    let at = napi_ref_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+    let promise = val_as_id(vm.napi.refs.all[at].value)
+    if is_resolved { prom_resolve(mut vm, promise, value) } else { prom_reject(mut vm, promise, value) }
+    napi_ref_drop(mut vm, at)
+    NAPI_OK
+}
+
+/// `napi_make_callback`: a call where the context of `napi_async_init` counts.
+priv fn napi_make_callback(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let before = vm.async_ctx
+    if napi_ref_at(vm, a[1]) is .Some(at) { vm.async_ctx = vm.napi.refs.all[at].value }
+    let status = napi_call(mut vm, a[2], a[3], a[4], a[5], a[6])
+    vm.async_ctx = before
+    status
+}
+
+priv fn napi_run_script(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let script = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+    if a[2] == 0 { return NAPI_INVALID_ARG }
+    if !val_is_str(script) { return NAPI_STRING_EXPECTED }
+    let compiled = node_vm_compile(mut vm, lib_text(vm, script), SLOT_UNDEF) ?? return napi_threw(mut vm)
+    let made = node_vm_run(mut vm, compiled)
+    napi_give_made(mut vm, a[2], .Some(made))
+}
+
+// ---------------------------------------------------------------------------
+// Work for other threads
+// ---------------------------------------------------------------------------
+
+priv fn napi_create_work(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    if a[3] == 0 || a[6] == 0 { return NAPI_INVALID_ARG }
+    let work = napi_run(mut vm, NAPI_HELP_MAKE_WORK, a[3], a[0], a[5], 0)
+    if work == 0 { return NAPI_GENERIC_FAILURE }
+    vm.napi.loops.works.insert(work, NapiWork { env: a[0], complete: a[4], data: a[5], async_ctx: vm.async_ctx, is_out: false })
+    napi_put(a[6], work)
+}
+
+priv fn napi_queue_work(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let w = vm.napi.loops.works.lookup(a[1]) ?? return NAPI_INVALID_ARG
+    if w.is_out { return NAPI_GENERIC_FAILURE }
+    w.is_out = true
+    vm.napi.loops.works.insert(a[1], w)
+    vm.napi.loops.works_out += 1
+    let _ = napi_run(mut vm, NAPI_HELP_QUEUE_WORK, a[1], NAPI_WORK_THREADS, 0, 0)
+    napi_watch(mut vm)
+    NAPI_OK
+}
+
+priv fn napi_delete_work(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let w = vm.napi.loops.works.lookup(a[1]) ?? return NAPI_INVALID_ARG
+    if w.is_out { return NAPI_GENERIC_FAILURE }
+    let _ = vm.napi.loops.works.remove(a[1])
+    let _ = napi_run(mut vm, NAPI_HELP_FREE, a[1], 0, 0, 0)
+    NAPI_OK
+}
+
+priv fn napi_work_done(mut vm: Vm, work: u64, is_cancelled: bool) needs { Js } {
+    let w = vm.napi.loops.works.lookup(work) ?? return
+    // The addon may delete it, or queue it again, from its own function.
+    w.is_out = false
+    vm.napi.loops.works.insert(work, w)
+    vm.napi.loops.works_out -= 1
+    vm.async_ctx = w.async_ctx
+    if w.complete != 0 { napi_run_alone(mut vm, 0, w.complete, w.env, if is_cancelled { NAPI_CANCELLED } else { NAPI_OK }, w.data, 0) }
+}
+
+// ---------------------------------------------------------------------------
+// Thread-safe functions
+// ---------------------------------------------------------------------------
+
+priv fn napi_create_threadsafe(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let (func, call) = (a[1], a[9])
+    if a[3] == 0 || a[5] == 0 || a[10] == 0 || func == 0 && call == 0 { return NAPI_INVALID_ARG }
+    let callee = if func == 0 { SLOT_UNDEF } else { napi_at(vm, func) ?? return NAPI_INVALID_ARG }
+    if func != 0 && !ops_is_callable(vm, callee) { return NAPI_FUNCTION_EXPECTED }
+    let queue = napi_run(mut vm, NAPI_HELP_MAKE_QUEUE, a[4], a[5], a[8], 0)
+    if queue == 0 { return NAPI_GENERIC_FAILURE }
+    vm.napi.loops.threadsafe.insert(queue, NapiThreadsafe {
+        env: a[0], func: callee, call, context: a[8], finalize: a[7], finalize_data: a[6], async_ctx: vm.async_ctx, counts: true,
+    })
+    vm.napi.loops.counting += 1
+    napi_watch(mut vm)
+    napi_put(a[10], queue)
+}
+
+/// `napi_ref_threadsafe_function` and `napi_unref_threadsafe_function`.
+priv fn napi_count_threadsafe(mut vm: Vm, queue: u64, counts: bool) -> u64 needs { Js } {
+    let t = vm.napi.loops.threadsafe.lookup(queue) ?? return NAPI_INVALID_ARG
+    if t.counts == counts { return NAPI_OK }
+    t.counts = counts
+    vm.napi.loops.threadsafe.insert(queue, t)
+    if counts { vm.napi.loops.counting += 1 } else { vm.napi.loops.counting -= 1 }
+    napi_watch(mut vm)
+    NAPI_OK
+}
+
+priv fn napi_threadsafe_item(mut vm: Vm, queue: u64, item: u64) needs { Js } {
+    let t = vm.napi.loops.threadsafe.lookup(queue) ?? return
+    vm.async_ctx = t.async_ctx
+    napi_open(mut vm)
+    if t.call != 0 {
+        let _ = napi_run(mut vm, t.call, t.env, if val_is_undef(t.func) { 0 } else { napi_hold(mut vm, t.func) }, t.context, item)
+    } else if js_call(mut vm, t.func, SLOT_UNDEF, []) is .None {
+        napi_threw(mut vm)
+    }
+    napi_close(mut vm)
+    napi_uncaught(mut vm, t.env)
+}
+
+/// Nobody uses it any more, or somebody aborted it. What it still has the addon gets without itself, to free it.
+priv fn napi_threadsafe_close(mut vm: Vm, queue: u64) needs { Js } {
+    let t = vm.napi.loops.threadsafe.lookup(queue) ?? return
+    let _ = vm.napi.loops.threadsafe.remove(queue)
+    if t.counts { vm.napi.loops.counting -= 1 }
+    vm.async_ctx = t.async_ctx
+    for _ in 0..napi_run(mut vm, NAPI_HELP_CLOSE_QUEUE, queue, 0, 0, 0) {
+        let item = napi_run(mut vm, NAPI_HELP_DRAIN, queue, 0, 0, 0)
+        if t.call != 0 { napi_run_alone(mut vm, 0, t.call, 0, 0, t.context, item) }
+    }
+    if t.finalize != 0 { napi_run_alone(mut vm, t.env, t.finalize, t.env, t.finalize_data, t.context, 0) }
+    let _ = napi_run(mut vm, NAPI_HELP_END_QUEUE, queue, 0, 0, 0)
+}

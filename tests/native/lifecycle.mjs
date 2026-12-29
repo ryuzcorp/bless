@@ -1,0 +1,10 @@
+import { createRequire } from "module";
+const m = createRequire(import.meta.url)("./lifecycle.node");
+console.log(m.refs(), m.weak(), m.wrap(), m.tags(), m.external(), m.instance());
+console.log(await m.promise());
+m.tsfn();
+m.fire();
+for (let i = 0; i < 500 && (m.seen() !== 42 || m.counts() !== 5); i++) await new Promise((r) => setImmediate(r));
+console.log(m.seen(), m.counts());
+await new Promise((resolve) => m.async(resolve));
+console.log("async-ok");

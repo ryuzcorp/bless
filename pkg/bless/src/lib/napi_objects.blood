@@ -1,0 +1,228 @@
+/// Properties, functions and classes for native addons. Keys and descriptors go the way that those of programs go.
+namespace bless
+
+priv fn napi_type_of(vm: Vm, value: Slot) -> u64 {
+    if val_is_undef(value) { return NAPI_TYPE_UNDEFINED }
+    if val_is_null(value) { return NAPI_TYPE_NULL }
+    if val_is_bool(value) { return NAPI_TYPE_BOOLEAN }
+    if val_is_num(value) { return NAPI_TYPE_NUMBER }
+    if val_is_str(value) { return NAPI_TYPE_STRING }
+    if val_is_sym(value) { return NAPI_TYPE_SYMBOL }
+    if val_is_big(value) { return NAPI_TYPE_BIGINT }
+    if ops_is_callable(vm, value) { return NAPI_TYPE_FUNCTION }
+    if vm.napi.refs.externals.lookup(val_as_id(value)) is .Some(_) { return NAPI_TYPE_EXTERNAL }
+    NAPI_TYPE_OBJECT
+}
+
+priv fn napi_is_instance(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+    let class = napi_at(vm, a[2]) ?? return NAPI_INVALID_ARG
+    if a[3] == 0 { return NAPI_INVALID_ARG }
+    if !ops_is_callable(vm, class) { return napi_fail(mut vm, "TypeError", "ERR_NAPI_CONS_FUNCTION", "Constructor must be a function", NAPI_FUNCTION_EXPECTED) }
+    let is_so = ops_instanceof(mut vm, value, class)
+    napi_tell(mut vm, a[3], is_so)
+}
+
+// ---------------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------------
+
+/// A key from native text, which counts as the same as equal text of the program.
+priv fn napi_name(mut vm: Vm, at: u64) -> Option<Slot> needs { Js } {
+    if at == 0 { return .None }
+    .Some(val_str(js_key(mut vm, napi_text(at, NAPI_AUTO_LENGTH))))
+}
+
+priv fn napi_index(index: u64) -> Slot { val_num((index & 0xffff_ffff).to_f64()) }
+
+/// What the property is looked for on: anything but `undefined` and `null`.
+priv fn napi_receiver(vm: Vm, handle: u64) -> Result<Slot, u64> {
+    let value = napi_at(vm, handle) ?? return .Err(NAPI_INVALID_ARG)
+    if val_is_nullish(value) { .Err(NAPI_OBJECT_EXPECTED) } else { .Ok(value) }
+}
+
+priv fn napi_get(mut vm: Vm, object: u64, key: Option<Slot>, to: u64) -> u64 needs { Js } {
+    let name = key ?? return NAPI_INVALID_ARG
+    if to == 0 { return NAPI_INVALID_ARG }
+    match napi_receiver(vm, object) {
+        .Err(status) => status,
+        .Ok(on) => {
+            let found = ops_get_elem(mut vm, on, name)
+            napi_give_made(mut vm, to, found)
+        }
+    }
+}
+
+priv fn napi_set(mut vm: Vm, object: u64, key: Option<Slot>, handle: u64) -> u64 needs { Js } {
+    let name = key ?? return NAPI_INVALID_ARG
+    let value = napi_at(vm, handle) ?? return NAPI_INVALID_ARG
+    match napi_receiver(vm, object) {
+        .Err(status) => status,
+        .Ok(on) => {
+            // Without strict code nothing is wrong with a property that cannot be written.
+            let _ = ops_set_elem(mut vm, on, name, value)
+            if ops_was_refused(mut vm) || !vm.has_exception && !vm.has_fatal { NAPI_OK } else { napi_threw(mut vm) }
+        }
+    }
+}
+
+priv fn napi_has(mut vm: Vm, object: u64, key: Option<Slot>, to: u64) -> u64 needs { Js } {
+    let name = key ?? return NAPI_INVALID_ARG
+    if to == 0 { return NAPI_INVALID_ARG }
+    match napi_receiver(vm, object) {
+        .Err(status) => status,
+        .Ok(on) => {
+            let id = ops_to_object(mut vm, on) ?? return napi_threw(mut vm)
+            let is_so = ops_in(mut vm, name, val_obj(id))
+            napi_tell(mut vm, to, is_so)
+        }
+    }
+}
+
+priv fn napi_has_own(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let key = napi_at(vm, a[2]) ?? return NAPI_INVALID_ARG
+    if a[3] == 0 { return NAPI_INVALID_ARG }
+    if !val_is_str(key) && !val_is_sym(key) { return NAPI_NAME_EXPECTED }
+    match napi_receiver(vm, a[1]) {
+        .Err(status) => status,
+        .Ok(on) => {
+            let id = ops_to_object(mut vm, on) ?? return napi_threw(mut vm)
+            let name = ops_to_prop_key(mut vm, key) ?? return napi_threw(mut vm)
+            let found = ops_get_own_desc(mut vm, val_obj(id), name.key, name.is_sym) ?? return napi_threw(mut vm)
+            napi_put_bool(a[3], found is .Some(_))
+        }
+    }
+}
+
+priv fn napi_delete(mut vm: Vm, object: u64, key: Option<Slot>, to: u64) -> u64 needs { Js } {
+    let name = key ?? return NAPI_INVALID_ARG
+    match napi_receiver(vm, object) {
+        .Err(status) => status,
+        .Ok(on) => {
+            let gone = ops_del_elem(mut vm, on, name)
+            // Only strict code minds a property that stays.
+            let is_gone = if ops_was_refused(mut vm) { false } else { gone ?? return napi_threw(mut vm) }
+            if to == 0 { NAPI_OK } else { napi_put_bool(to, is_gone) }
+        }
+    }
+}
+
+/// The names that a filter lets through, on the object and maybe on those above it. One that hides another counts once.
+priv fn napi_keys(mut vm: Vm, object: u64, mode: u64, filter: u64, numbers: u64, to: u64) -> u64 needs { Js } {
+    let value = napi_at(vm, object) ?? return NAPI_INVALID_ARG
+    if to == 0 || mode > 1 || numbers > 1 { return NAPI_INVALID_ARG }
+    if val_is_nullish(value) { return NAPI_OBJECT_EXPECTED }
+    let on = val_obj(ops_to_object(mut vm, value) ?? return napi_threw(mut vm))
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    let out: Vec<Slot> = []
+    while true {
+        for k in bi_core_own_keys_vec(mut vm, on, true, true) ?? return napi_threw(mut vm) {
+            let mark = k.key.to_u64() << 1 | if k.is_sym { 1 } else { 0 }
+            if seen.lookup(mark) is .Some(_) { continue }
+            seen.insert(mark, true)
+            if filter & if k.is_sym { NAPI_SKIP_SYMBOLS } else { NAPI_SKIP_STRINGS } != 0 { continue }
+            if filter & (NAPI_WRITABLE | NAPI_ENUMERABLE | NAPI_CONFIGURABLE) != 0 {
+                let about = ops_get_own_desc(mut vm, on, k.key, k.is_sym) ?? return napi_threw(mut vm)
+                let d = about ?? continue
+                if filter & NAPI_WRITABLE != 0 && !d.writable && !d.is_accessor { continue }
+                if filter & NAPI_ENUMERABLE != 0 && !d.enumerable { continue }
+                if filter & NAPI_CONFIGURABLE != 0 && !d.configurable { continue }
+            }
+            if k.is_sym { out.push(val_sym(k.key)); continue }
+            let index: Option<u32> = if numbers == NAPI_NUMBERS_AS_NUMBERS { str_parse_array_index(vm.strs, k.key) } else { .None }
+            out.push(if index is .Some(i) { val_num(i.to_f64()) } else { val_str(k.key) })
+        }
+        if mode != NAPI_KEYS_OF_ALL { break }
+        let above = ops_get_prototype_of(mut vm, on) ?? return napi_threw(mut vm)
+        if !val_is_obj(above) { break }
+        on = above
+    }
+    napi_give(mut vm, to, js_array(mut vm, out))
+}
+
+/// `napi_object_freeze` and `napi_object_seal`.
+priv fn napi_fix(mut vm: Vm, object: u64, how: u64) -> u64 needs { Js } {
+    match napi_receiver(vm, object) {
+        .Err(status) => status,
+        .Ok(on) => {
+            let _ = bi_core_object_static(mut vm, how, [on])
+            if vm.has_exception || vm.has_fatal { napi_threw(mut vm) } else { NAPI_OK }
+        }
+    }
+}
+
+/// `node_api_create_object_with_properties`: a prototype, then the handles of names and of values.
+priv fn napi_create_filled(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let names = napi_values(vm, a[2], a[4]) ?? return NAPI_INVALID_ARG
+    let values = napi_values(vm, a[3], a[4]) ?? return NAPI_INVALID_ARG
+    if a[5] == 0 { return NAPI_INVALID_ARG }
+    let above = if a[1] == 0 { SLOT_NULL } else { napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG }
+    let made = val_obj(bi_core_new_object(mut vm, if val_is_obj(above) { val_as_id(above).to_i32() } else { -1i32 }))
+    let handle = napi_hold(mut vm, made)
+    for i in 0..names.len() {
+        if !val_is_str(names[i]) && !val_is_sym(names[i]) { return NAPI_NAME_EXPECTED }
+        if !ops_set_elem(mut vm, made, names[i], values[i]) { return napi_threw(mut vm) }
+    }
+    napi_put(a[5], handle)
+}
+
+// ---------------------------------------------------------------------------
+// Functions and classes
+// ---------------------------------------------------------------------------
+
+/// `napi_create_function`. `new` works on it, as on one of the program.
+priv fn napi_create_function(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    if a[3] == 0 || a[5] == 0 { return NAPI_INVALID_ARG }
+    if a[2] != NAPI_AUTO_LENGTH && a[2] > NAPI_INT_MAX { return NAPI_INVALID_ARG }
+    let made = napi_constructor(mut vm, a[0], napi_text(a[1], a[2]), a[3], a[4]).0
+    napi_give(mut vm, a[5], made)
+}
+
+/// A function that `new` works on, and the object that what it constructs has above it.
+priv fn napi_constructor(mut vm: Vm, env: u64, name: str, run: u64, data: u64) -> (Slot, Slot) needs { Js } {
+    let constructor = napi_function(mut vm, env, name, run, data, true)
+    let proto = val_obj(js_object(mut vm))
+    obj_define_prop(mut vm.heap, val_as_id(constructor), ATOM_PROTOTYPE, false, proto, PROP_WRIT | PROP_FIXED)
+    obj_define_prop(mut vm.heap, val_as_id(proto), ATOM_CONSTRUCTOR, false, constructor, PROP_HIDDEN)
+    (constructor, proto)
+}
+
+priv fn napi_define_class(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    if a[1] == 0 || a[3] == 0 || a[7] == 0 || a[5] != 0 && a[6] == 0 { return NAPI_INVALID_ARG }
+    if a[2] != NAPI_AUTO_LENGTH && a[2] > NAPI_INT_MAX { return NAPI_INVALID_ARG }
+    let (class, proto) = napi_constructor(mut vm, a[0], napi_text(a[1], a[2]), a[3], a[4])
+    let handle = napi_hold(mut vm, class)
+    let status = napi_define(mut vm, a[0], proto, class, a[5], a[6])
+    if status == NAPI_OK { napi_put(a[7], handle) } else { status }
+}
+
+/// Defines properties from their descriptors, of eight words each. Those for the class itself go to `for_static`.
+priv fn napi_define(mut vm: Vm, env: u64, object: Slot, for_static: Slot, count: u64, at: u64) -> u64 needs { Js } {
+    if count > 0 && at == 0 { return NAPI_INVALID_ARG }
+    for i in 0..count {
+        let d: [u64; 8] = [0; 8]
+        for k in 0..8 { d[k] = OsAbi.native_get(at + i * 64 + k * 8) }
+        let (text, name, method, getter, setter, value, attributes, data) = (d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7])
+        let key = if text != 0 { napi_name(mut vm, text) ?? return NAPI_INVALID_ARG } else { napi_at(vm, name) ?? return NAPI_INVALID_ARG }
+        if !val_is_str(key) && !val_is_sym(key) { return NAPI_NAME_EXPECTED }
+        let called = if val_is_str(key) { lib_text(vm, key) } else { "" }
+        let how = js_object(mut vm)
+        lib_put(mut vm, how, "enumerable", val_bool(attributes & NAPI_ENUMERABLE != 0))
+        lib_put(mut vm, how, "configurable", val_bool(attributes & NAPI_CONFIGURABLE != 0))
+        if getter != 0 || setter != 0 {
+            if getter != 0 { lib_put(mut vm, how, "get", napi_function(mut vm, env, called, getter, data, false)) }
+            if setter != 0 { lib_put(mut vm, how, "set", napi_function(mut vm, env, called, setter, data, false)) }
+        } else {
+            let is = if method != 0 { napi_constructor(mut vm, env, called, method, data).0 } else { napi_at(vm, value) ?? return NAPI_INVALID_ARG }
+            lib_put(mut vm, how, "value", is)
+            lib_put(mut vm, how, "writable", val_bool(attributes & NAPI_WRITABLE != 0))
+        }
+        let on = if attributes & NAPI_STATIC != 0 { for_static } else { object }
+        let _ = bi_core_define_property(mut vm, [on, key, val_obj(how)])
+        if val_is_obj(on) && vm_obj_kind(vm, val_as_id(on)) == KIND_PROXY && vm.has_exception { return napi_threw(mut vm) }
+        // Why it cannot be defined is not said.
+        if js_catch(mut vm) is .Some(_) { return NAPI_INVALID_ARG }
+        if vm.has_fatal { return NAPI_PENDING_EXCEPTION }
+    }
+    NAPI_OK
+}

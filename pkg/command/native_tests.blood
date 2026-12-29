@@ -1,0 +1,67 @@
+/// Native code runs on a stack of its own: libraries open, their functions run, and bytes move both ways.
+namespace command
+
+/// Runs a function, or a helper of native.c by its number.
+priv fn run_native(func: u64, a0: u64, a1: u64) -> u64 needs { Native } {
+    let frame: [u64; 14] = [1, func, a0, a1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert Native.run(mut frame) == 0
+    frame[1]
+}
+
+priv fn zero_ended(of: str) -> Vec<u8> {
+    let out = std.bytes.of_str(of)
+    out.push(0u8)
+    out
+}
+
+test "native: a function of a library runs, and failures say what happened" {
+    provide { Native } {
+        // Only glibc loads libraries.
+        if !native_supported() { return }
+        let (libc, strlen, none, hello) = (zero_ended("libc.so.6"), zero_ended("strlen"), zero_ended("no_such_thing"), zero_ended("hello"))
+        let library = run_native(1, Native.address(libc), 0)
+        assert library != 0
+        let func = run_native(2, library, Native.address(strlen))
+        assert func != 0 && run_native(func, Native.address(hello), 0) == 5
+        assert run_native(2, library, Native.address(none)) == 0
+        assert run_native(1, Native.address(none), 0) == 0 && run_native(3, 0, 0) != 0
+        // They have to be there until here.
+        assert libc.len() + strlen.len() + none.len() + hello.len() == 37
+    }
+}
+
+test "native: bytes and words move both ways" {
+    provide { Native } {
+        if !native_supported() { return }
+        let at = run_native(5, 24, 0)
+        assert at != 0
+        let (from, back) = ([1u8, 2, 3, 4, 5, 6, 7, 8], [0u8; 8])
+        Native.write(at, from)
+        Native.read(at, mut back)
+        assert back == from
+        assert Native.get(at) == 0x0807_0605_0403_0201
+        Native.put(at + 8, 0xffff_0102, 2)
+        assert Native.get(at + 8) == 0x0102
+        let _ = run_native(6, at, 0)
+    }
+}
+
+test "native: nothing of other threads waits" {
+    provide { Native } {
+        if !native_supported() { return }
+        let into: [u64; 3] = [0, 0, 0]
+        assert Native.wake() >= 0 && Native.next(mut into) == 0
+    }
+}
+
+test "native: the bytes of a vector stay where they are while it has room" {
+    provide { Native } {
+        let v = Vec.filled<u8>(16, 7u8)
+        v.reserve(1024)
+        let at = Native.address(v)
+        v.resize_u8(512, 0u8)
+        assert Native.address(v) == at
+        v.resize_u8(8, 0u8)
+        assert Native.address(v) == at && v[7] == 7u8
+    }
+}

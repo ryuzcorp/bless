@@ -44,6 +44,7 @@ priv const PRG_CS_METHOD: i64 = 18
 priv const PRG_HAPPENED: i64 = 19
 priv const PRG_PRELOAD_RUN: i64 = 20
 priv const PRG_PATH_CWD: i64 = 21
+priv const PRG_GC: i64 = 22
 
 priv fn prg_data(op: i64, detail: i64) -> i64 { lib_data(LIB_PROGRAM, op, detail) }
 
@@ -106,6 +107,7 @@ priv fn prg_exit(mut vm: Vm, code: Slot) -> Slot needs { Js } {
     if !prg_flag(mut vm, "prg exiting") {
         prg_set_flag(mut vm, "prg exiting", true)
         let _ = js_emit(mut vm, proc, "exit", [val_int(ec)])
+        napi_end(mut vm)
     }
     let ec2 = prg_exit_code(mut vm)
     let _ = prg_system_call(mut vm, "exit", [val_int(ec2)])
@@ -249,6 +251,7 @@ priv fn prg_run_ticks(mut vm: Vm) -> bool needs { Js } {
 }
 
 priv fn prg_settle(mut vm: Vm) -> Slot needs { Js } {
+    napi_finalize(mut vm)
     if prg_run_ticks(mut vm) { return SLOT_TRUE }
     let rej_slot = bi_unit_rejections(mut vm)
     let count = array_len(vm, rej_slot)
@@ -305,6 +308,7 @@ priv fn prg_idle(mut vm: Vm) -> Slot needs { Js } {
     if js_call_method(mut vm, proc, "emit", [js_text(mut vm, "exit"), val_int(ec)]) is .None {
         if js_catch(mut vm) is .Some(e) { prg_uncaught(mut vm, e, "uncaughtException") }
     }
+    napi_end(mut vm)
     val_int(prg_exit_code(mut vm))
 }
 
@@ -372,6 +376,7 @@ priv struct PrgOptions {
     is_watched: bool
     watch_paths: Vec<str>
     keeps_output: bool
+    exposes_gc: bool
     own: Vec<str>
     rest: Vec<str>
 }
@@ -405,6 +410,7 @@ priv fn prg_apply_option(mut vm: Vm, mut opts: PrgOptions, wanted_id: u32, name:
     else if name == "--watch" { opts.is_watched = true }
     else if name == "--watch-path" { opts.is_watched = true; opts.watch_paths.push(val.clone()) }
     else if name == "--watch-preserve-output" { opts.keeps_output = true }
+    else if name == "--expose-gc" { opts.exposes_gc = true }
     else if name == "--no-warnings" { lib_put(mut vm, wanted_id, "noWarnings", SLOT_TRUE) }
     else if name == "--no-deprecation" { lib_put(mut vm, wanted_id, "noDeprecation", SLOT_TRUE) }
     else if name == "--trace-warnings" { lib_put(mut vm, wanted_id, "traceWarnings", SLOT_TRUE) }
@@ -417,7 +423,7 @@ priv fn prg_apply_option(mut vm: Vm, mut opts: PrgOptions, wanted_id: u32, name:
 }
 
 priv fn prg_options_of(mut vm: Vm, args: Vec<str>, is_node: bool, from_env: bool) -> Option<PrgOptions> needs { Js } {
-    let opts = PrgOptions { has_code: false, code: "", is_printed: false, input_type: "", preloads: [], imports: [], is_watched: false, watch_paths: [], keeps_output: false, own: [], rest: args.clone() }
+    let opts = PrgOptions { has_code: false, code: "", is_printed: false, input_type: "", preloads: [], imports: [], is_watched: false, watch_paths: [], keeps_output: false, exposes_gc: false, own: [], rest: args.clone() }
     let wanted = js_kept(mut vm, "prg wanted")
     let wanted_id = if val_is_obj(wanted) { val_as_id(wanted) } else {
         let obj = js_object(mut vm)
@@ -787,6 +793,10 @@ priv fn prg_start_inner(mut vm: Vm, started: Slot) -> Option<()> needs { Js } {
     let worker_link = js_get(mut vm, env, "BLESS_WORKER")?
     if !is_node && !opts.is_printed && val_is_undef(worker_link) && opts.input_type == "" { opts.input_type = "module" }
     prc_prepare(mut vm, env, exec_path, argv0, arch, pid)?
+    if opts.exposes_gc {
+        let gc = bi_core_new_native(mut vm, "gc", BI_LIB, prg_data(PRG_GC, 0), 0u8, false)
+        vm_define_global(mut vm, "gc", gc)
+    }
     let proc = js_kept(mut vm, "prg process")
     let where_obj = js_get(mut vm, ldr_builtin_exports(mut vm, "internal/path")?, "where")?
     let _ = js_set(mut vm, where_obj, "cwd", bi_core_new_native(mut vm, "cwd", BI_LIB, prg_data(PRG_PATH_CWD, 0), 0u8, false))
@@ -1060,6 +1070,7 @@ priv fn lib_program(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<
         PRG_STACK_HOOK => prg_stack_hook(mut vm, first, bi_core_arg(args, 1))
         PRG_CS_METHOD => prg_cs_method(mut vm, detail, this_val)
         PRG_PATH_CWD => js_kept(mut vm, "prg cwd")
+        PRG_GC => { vm_gc_force(mut vm); napi_finalize(mut vm); SLOT_UNDEF }
         _ => SLOT_UNDEF,
     }
 }

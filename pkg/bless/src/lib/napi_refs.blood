@@ -1,0 +1,281 @@
+/// What native addons keep past a call: references, data on objects, finalizers and hooks for the end.
+///
+/// All of it is in one table. An entry keeps its value while its count is not zero. After a collection
+/// `napi_after_collection` looks at the others: when the object of one is gone, its finalizer is due, which runs once no
+/// native code is in the middle of something.
+namespace bless
+
+// What an entry is.
+priv const NAPI_IS_REFERENCE: u8 = 0
+priv const NAPI_IS_WRAP: u8 = 1
+priv const NAPI_IS_EXTERNAL: u8 = 2
+/// Its data is the place of a callback.
+priv const NAPI_IS_FUNCTION: u8 = 3
+/// Its data and hint are the two words of the tag.
+priv const NAPI_IS_TAG: u8 = 4
+
+@derive(Copy)
+priv struct NapiRef {
+    is: u8,
+    is_used: bool,
+    /// The addon has its number and deletes it. Any other goes with its object.
+    is_owned: bool,
+    count: u32,
+    /// How often the place was used before.
+    round: u32,
+    /// Uninitialized when it is gone.
+    value: Slot,
+    env: u64, data: u64, finalize: u64, hint: u64,
+}
+
+/// A function to call with `data` and `hint`, for something that is gone.
+@derive(Copy)
+priv struct NapiFinal { env: u64, run: u64, data: u64, hint: u64 }
+
+/// Something to call when the program ends. An asynchronous one has a number, which it gets too.
+@derive(Copy)
+priv struct NapiHook { number: u64, run: u64, data: u64 }
+
+priv struct NapiRefs {
+    all: Vec<NapiRef>,
+    free: Vec<u64>,
+    /// The places of data, externals and tags by the id of their object.
+    wraps: Map<u32, u64>,
+    externals: Map<u32, u64>,
+    tags: Map<u32, u64>,
+    due: Vec<NapiFinal>,
+    hooks: Vec<NapiHook>,
+    hooks_made: u64,
+}
+
+priv fn napi_refs_new() -> NapiRefs {
+    NapiRefs {
+        all: [], free: [], wraps: Map.new<u32, u64>(), externals: Map.new<u32, u64>(), tags: Map.new<u32, u64>(),
+        due: [], hooks: [], hooks_made: 0,
+    }
+}
+
+/// Whether the collector has to keep the value of an entry. It never tells when a symbol is gone.
+priv fn napi_keeps(r: NapiRef) -> bool { r.is_used && (r.count > 0 || val_is_sym(r.value)) }
+
+/// Adds an entry and answers its number.
+priv fn napi_ref_add(mut vm: Vm, is: u8, value: Slot, count: u32, env: u64, data: u64, finalize: u64, hint: u64, is_owned: bool) -> u64 {
+    let at = (try vm.napi.refs.free.pop()).ok() ?? vm.napi.refs.all.len()
+    if at == vm.napi.refs.all.len() {
+        vm.napi.refs.all.push(NapiRef { is, is_used: false, is_owned, count, round: 0, value, env, data, finalize, hint })
+    }
+    let round = vm.napi.refs.all[at].round
+    vm.napi.refs.all[at] = NapiRef { is, is_used: true, is_owned, count, round, value, env, data, finalize, hint }
+    round.to_u64() << 32 | at + 1
+}
+
+priv fn napi_ref_at(vm: Vm, number: u64) -> Option<u64> {
+    let place = number & 0xffff_ffff
+    if place == 0 || place > vm.napi.refs.all.len() { return .None }
+    let r = vm.napi.refs.all[place - 1]
+    if r.is_used && r.round.to_u64() == number >> 32 { .Some(place - 1) } else { .None }
+}
+
+@overflow(wrap)
+priv fn napi_ref_drop(mut vm: Vm, at: u64) {
+    vm.napi.refs.all[at].is_used = false
+    vm.napi.refs.all[at].value = SLOT_UNINIT
+    vm.napi.refs.all[at].round += 1
+    vm.napi.refs.free.push(at)
+}
+
+/// Looks for what the collector took, right after it did: no id has another object yet.
+priv fn napi_after_collection(mut vm: Vm) {
+    for at in 0..vm.napi.refs.all.len() {
+        let r = vm.napi.refs.all[at]
+        if !r.is_used || r.count > 0 || !val_is_obj(r.value) || vm_obj_alive(vm, val_as_id(r.value)) { continue }
+        let id = val_as_id(r.value)
+        match r.is {
+            NAPI_IS_WRAP => { let _ = vm.napi.refs.wraps.remove(id) }
+            NAPI_IS_EXTERNAL => { let _ = vm.napi.refs.externals.remove(id) }
+            NAPI_IS_TAG => { let _ = vm.napi.refs.tags.remove(id) }
+            NAPI_IS_FUNCTION => vm.napi.free_callbacks.push(r.data),
+            _ => {}
+        }
+        if r.finalize != 0 { vm.napi.refs.due.push(NapiFinal { env: r.env, run: r.finalize, data: r.data, hint: r.hint }) }
+        vm.napi.refs.all[at].value = SLOT_UNINIT
+        vm.napi.refs.all[at].finalize = 0
+        if !r.is_owned { napi_ref_drop(mut vm, at) }
+    }
+}
+
+/// Runs the finalizers that are due, and what those make due.
+priv fn napi_finalize(mut vm: Vm) needs { Js } {
+    while !vm.napi.refs.due.is_empty() {
+        for f in std.mem.replace(mut vm.napi.refs.due, []) { napi_run_alone(mut vm, 0, f.run, f.env, f.data, f.hint, 0) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// References
+// ---------------------------------------------------------------------------
+
+priv fn napi_create_reference(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+    if a[3] == 0 { return NAPI_INVALID_ARG }
+    let can_be_weak = val_is_obj(value) || val_is_sym(value)
+    if !can_be_weak && vm.napi.envs[a[0] - 1].version < 10 { return NAPI_INVALID_ARG }
+    let count = (a[2] & 0xffff_ffff).to_u32()
+    napi_put(a[3], napi_ref_add(mut vm, NAPI_IS_REFERENCE, if count == 0 && !can_be_weak { SLOT_UNINIT } else { value }, count, a[0], 0, 0, 0, true))
+}
+
+/// `napi_delete_reference`. That of a wrap leaves the data on its object.
+priv fn napi_delete_reference(mut vm: Vm, a: [u64]) -> u64 {
+    let at = napi_ref_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+    let r = vm.napi.refs.all[at]
+    if r.is == NAPI_IS_REFERENCE || val_is_uninit(r.value) {
+        napi_ref_drop(mut vm, at)
+    } else {
+        vm.napi.refs.all[at].is_owned = false
+        vm.napi.refs.all[at].count = 0
+        vm.napi.refs.all[at].finalize = 0
+    }
+    NAPI_OK
+}
+
+/// `napi_reference_ref` and `napi_reference_unref`. What is gone stays gone.
+priv fn napi_count_reference(mut vm: Vm, a: [u64], is_more: bool) -> u64 needs { Js } {
+    let at = napi_ref_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+    let r = vm.napi.refs.all[at]
+    let count = r.count
+    if val_is_uninit(r.value) { count = 0 } else if is_more { count += 1 } else {
+        if count == 0 { return NAPI_GENERIC_FAILURE }
+        count -= 1
+        if count == 0 && !val_is_obj(r.value) && !val_is_sym(r.value) { vm.napi.refs.all[at].value = SLOT_UNINIT }
+    }
+    vm.napi.refs.all[at].count = count
+    if a[2] == 0 { NAPI_OK } else { napi_put_part(a[2], count.to_u64(), 4) }
+}
+
+// ---------------------------------------------------------------------------
+// Data on objects
+// ---------------------------------------------------------------------------
+
+priv fn napi_wrap(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+    if !val_is_obj(value) { return NAPI_OBJECT_EXPECTED }
+    if vm.napi.refs.wraps.lookup(val_as_id(value)) is .Some(_) { return NAPI_INVALID_ARG }
+    let number = napi_ref_add(mut vm, NAPI_IS_WRAP, value, 0, a[0], a[2], a[3], a[4], a[5] != 0)
+    vm.napi.refs.wraps.insert(val_as_id(value), (number & 0xffff_ffff) - 1)
+    if a[5] == 0 { NAPI_OK } else { napi_put(a[5], number) }
+}
+
+/// `napi_unwrap` and `napi_remove_wrap`, after which its finalizer never runs.
+priv fn napi_unwrap(mut vm: Vm, a: [u64], is_removed: bool) -> u64 needs { Js } {
+    let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+    if !val_is_obj(value) { return NAPI_OBJECT_EXPECTED }
+    if a[2] == 0 && !is_removed { return NAPI_INVALID_ARG }
+    let at = vm.napi.refs.wraps.lookup(val_as_id(value)) ?? return NAPI_INVALID_ARG
+    if a[2] != 0 { napi_put(a[2], vm.napi.refs.all[at].data) }
+    if !is_removed { return NAPI_OK }
+    let _ = vm.napi.refs.wraps.remove(val_as_id(value))
+    if vm.napi.refs.all[at].is_owned {
+        vm.napi.refs.all[at].is = NAPI_IS_REFERENCE
+        vm.napi.refs.all[at].finalize = 0
+    } else {
+        napi_ref_drop(mut vm, at)
+    }
+    NAPI_OK
+}
+
+/// An object without anything above it that has data, which `typeof` of Node-API tells from others.
+priv fn napi_create_external(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    if a[4] == 0 { return NAPI_INVALID_ARG }
+    let id = bi_core_new_object(mut vm, -1i32)
+    let number = napi_ref_add(mut vm, NAPI_IS_EXTERNAL, val_obj(id), 0, a[0], a[1], a[2], a[3], false)
+    vm.napi.refs.externals.insert(id, (number & 0xffff_ffff) - 1)
+    napi_give(mut vm, a[4], val_obj(id))
+}
+
+priv fn napi_add_finalizer(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+    if a[3] == 0 { return NAPI_INVALID_ARG }
+    if !val_is_obj(value) { return NAPI_OBJECT_EXPECTED }
+    let number = napi_ref_add(mut vm, NAPI_IS_REFERENCE, value, 0, a[0], a[2], a[3], a[4], a[5] != 0)
+    if a[5] == 0 { NAPI_OK } else { napi_put(a[5], number) }
+}
+
+priv fn napi_tag(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+    if a[2] == 0 { return NAPI_INVALID_ARG }
+    if !val_is_obj(value) { return NAPI_OBJECT_EXPECTED }
+    if vm.napi.refs.tags.lookup(val_as_id(value)) is .Some(_) { return NAPI_INVALID_ARG }
+    let number = napi_ref_add(mut vm, NAPI_IS_TAG, value, 0, a[0], OsAbi.native_get(a[2]), 0, OsAbi.native_get(a[2] + 8), false)
+    vm.napi.refs.tags.insert(val_as_id(value), (number & 0xffff_ffff) - 1)
+    NAPI_OK
+}
+
+priv fn napi_has_tag(vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+    if a[2] == 0 || a[3] == 0 { return NAPI_INVALID_ARG }
+    if !val_is_obj(value) { return NAPI_OBJECT_EXPECTED }
+    let at = vm.napi.refs.tags.lookup(val_as_id(value)) ?? return napi_put_bool(a[3], false)
+    let r = vm.napi.refs.all[at]
+    napi_put_bool(a[3], r.data == OsAbi.native_get(a[2]) && r.hint == OsAbi.native_get(a[2] + 8))
+}
+
+/// `napi_adjust_external_memory`: more of it brings the next collection nearer.
+priv fn napi_adjust_memory(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    if a[2] == 0 { return NAPI_INVALID_ARG }
+    let change = a[1].to_i64()
+    vm.napi.external_bytes += change
+    if change > 0 { let _ = gc_meter_charge(mut vm.meter, change.to_u64()) }
+    napi_put(a[2], vm.napi.external_bytes.to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// The end
+// ---------------------------------------------------------------------------
+
+/// `napi_add_env_cleanup_hook`, and `napi_add_async_cleanup_hook`, whose hook gets a number that the addon removes it by.
+priv fn napi_add_hook(mut vm: Vm, run: u64, data: u64, number_to: Option<u64>) -> u64 needs { Js } {
+    if run == 0 { return NAPI_INVALID_ARG }
+    let number = 0u64
+    if number_to is .Some(to) {
+        vm.napi.refs.hooks_made += 1
+        number = vm.napi.refs.hooks_made
+        if to != 0 { napi_put(to, number) }
+    }
+    vm.napi.refs.hooks.push(NapiHook { number, run, data })
+    NAPI_OK
+}
+
+priv fn napi_remove_hook(mut vm: Vm, number: Option<u64>, run: u64, data: u64) -> u64 {
+    for i in 0..vm.napi.refs.hooks.len() {
+        let h = vm.napi.refs.hooks[i]
+        if if number is .Some(n) { h.number == n } else { h.number == 0 && h.run == run && h.data == data } {
+            let _ = try vm.napi.refs.hooks.remove(i)
+            break
+        }
+    }
+    // One that ran already is not there any more, and may be removed.
+    if number is .Some(0) { NAPI_INVALID_ARG } else { NAPI_OK }
+}
+
+/// The program is over: runs what addons want to run then, the last first, and every finalizer.
+priv fn napi_end(mut vm: Vm) needs { Js } {
+    if vm.napi.envs.is_empty() { return }
+    napi_end_loop(mut vm)
+    while (try vm.napi.refs.hooks.pop()) is .Ok(h) {
+        if h.number == 0 { napi_run_alone(mut vm, 0, h.run, h.data, 0, 0, 0) } else { napi_run_alone(mut vm, 0, h.run, h.number, h.data, 0, 0) }
+    }
+    napi_finalize(mut vm)
+    let at = vm.napi.refs.all.len()
+    while at > 0 {
+        at -= 1
+        let r = vm.napi.refs.all[at]
+        if !r.is_used || r.finalize == 0 { continue }
+        vm.napi.refs.all[at].finalize = 0
+        napi_run_alone(mut vm, 0, r.finalize, r.env, r.data, r.hint, 0)
+    }
+    napi_finalize(mut vm)
+    for i in 0..vm.napi.envs.len() {
+        let finalize = std.mem.replace(mut vm.napi.envs[i].data_finalize, 0)
+        if finalize != 0 { napi_run_alone(mut vm, 0, finalize, i + 1, vm.napi.envs[i].data, vm.napi.envs[i].data_hint, 0) }
+    }
+}

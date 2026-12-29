@@ -16,6 +16,9 @@ bin/bless tests/shapes/run.mjs  # random programs of what the compiler fuses, ag
 ./tests/node/run.sh         # Node's own tests; --update rewrites the list of what passes
 ./tests/nub/run.sh          # Nub, with Bless in the place of Node
 ./tests/typescript/run.sh   # programs and TypeScript's own tests, against its compiler; --update rewrites the list of what differs
+./tests/native/run.sh       # native addons: the C under sanitizers
+./tests/native/node.sh      # Node's own tests of Node-API; --update rewrites the list of what passes
+./tests/native/packages.sh  # native addons of the registry, against Node
 ./scripts/wasm.sh           # bin/bless.wasm; needs wasm-ld, which is part of lld
 ./tests/guest/run.sh        # programs in that, in Node and in Bless itself
 ./tests/wasm/run.sh         # WebAssembly's

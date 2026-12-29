@@ -1,0 +1,787 @@
+/// Native addons, which speak Node-API. Their code runs on a stack of its own (`pkg/command/native.c`): to run it is a loop here,
+/// `native_run`, answer what it asks, `native_run`, until it is done. So everything that a function of Node-API does is in Blood.
+///
+/// What native code has of the engine are numbers. A value is its place in `handles`, from one; zero is none. A reference, a
+/// wrapped object and a promise that is still to be settled are places in `refs`, with the round of that place above them,
+/// so that a number which is used after its end finds nothing.
+///
+/// `napi_numbers` has the numbers of the functions, `napi_objects` those for properties and classes, `napi_data` for text, numbers
+/// and bytes, `napi_refs` for what outlives a call, and `napi_async` for promises, threads and the event loop.
+namespace bless
+
+/// The native id of functions that addons make. Their data is the place in `callbacks`, or -1 for what the event loop runs.
+priv const BI_NAPI: u32 = 1000u32
+priv const NAPI_LOOP: i64 = -1i64
+
+// What a frame starts with, and what `native_run` answers.
+priv const NAPI_CALL: u64 = 1
+priv const NAPI_REPLY: u64 = 2
+priv const NAPI_ASKS: i64 = 1
+
+// Helpers of native.c, which take the place of a function: `tests/native/run.sh` compares them with the C.
+priv const NAPI_HELP_OPEN: u64 = 1
+priv const NAPI_HELP_SYMBOL: u64 = 2
+priv const NAPI_HELP_ERROR: u64 = 3
+priv const NAPI_HELP_START: u64 = 4
+priv const NAPI_HELP_ALLOCATE: u64 = 5
+priv const NAPI_HELP_FREE: u64 = 6
+priv const NAPI_HELP_MAKE_QUEUE: u64 = 7
+priv const NAPI_HELP_CLOSE_QUEUE: u64 = 8
+priv const NAPI_HELP_DRAIN: u64 = 9
+priv const NAPI_HELP_END_QUEUE: u64 = 10
+priv const NAPI_HELP_MAKE_WORK: u64 = 11
+priv const NAPI_HELP_QUEUE_WORK: u64 = 12
+priv const NAPI_HELP_CANCEL_WORK: u64 = 13
+
+/// The version of Node-API that Bless has, and the one of an addon that names none.
+priv const NAPI_VERSION: u64 = 10
+priv const NAPI_VERSION_UNNAMED: u64 = 8
+
+/// One loaded addon.
+priv struct NapiEnv { file: str, file_url_at: u64, version: u64, data: u64, data_finalize: u64, data_hint: u64 }
+
+/// A function that an addon made: what to call, for which addon, with what.
+@derive(Copy)
+priv struct NapiCallback { func: u64, env: u64, data: u64 }
+
+/// A call of one: the handle of its first argument and how many there are, those of `this` and `new.target`, and its data.
+@derive(Copy)
+priv struct NapiCall { first: u64, argc: u64, this: u64, target: u64, data: u64 }
+
+/// How many handles there were when a scope began, and what was held.
+@derive(Copy)
+priv struct NapiScope { handles: u64, held: (u64, u64), escape: u64, has_escaped: bool }
+
+/// All that addons keep in a VM. The collector follows what `napi_roots` gives it, and tells `napi_after_collection`.
+priv struct NapiState {
+    envs: Vec<NapiEnv>,
+    handles: Vec<Slot>,
+    scopes: Vec<NapiScope>,
+    calls: Vec<NapiCall>,
+    callbacks: Vec<NapiCallback>,
+    free_callbacks: Vec<u64>,
+    /// What was thrown and not caught yet.
+    pending: Option<Slot>,
+    refs: NapiRefs,
+    loops: NapiLoop,
+    /// Bytes that addons said their objects take, and the struct with the version of Node once somebody asked.
+    external_bytes: i64,
+    node_version_at: u64,
+}
+
+priv fn napi_state_new() -> NapiState {
+    NapiState {
+        envs: [], handles: [], scopes: [], calls: [], callbacks: [], free_callbacks: [], pending: .None,
+        refs: napi_refs_new(), loops: napi_loop_new(), external_bytes: 0, node_version_at: 0,
+    }
+}
+
+/// What the collector has to keep for native code.
+priv fn napi_roots(napi: NapiState, mut roots: Vec<Slot>) {
+    for value in napi.handles { roots.push(value) }
+    if napi.pending is .Some(value) { roots.push(value) }
+    for r in napi.refs.all { if napi_keeps(r) { roots.push(r.value) } }
+    napi_loop_roots(napi.loops, mut roots)
+}
+
+// ---------------------------------------------------------------------------
+// Handles and their scopes
+// ---------------------------------------------------------------------------
+
+priv fn napi_hold(mut vm: Vm, value: Slot) -> u64 {
+    vm.napi.handles.push(value)
+    vm.napi.handles.len()
+}
+
+priv fn napi_at(vm: Vm, handle: u64) -> Option<Slot> {
+    if handle == 0 || handle > vm.napi.handles.len() { return .None }
+    .Some(vm.napi.handles[handle - 1])
+}
+
+priv fn napi_object_at(vm: Vm, handle: u64) -> Option<u32> {
+    let value = napi_at(vm, handle)?
+    if val_is_obj(value) { .Some(val_as_id(value)) } else { .None }
+}
+
+priv fn napi_open(mut vm: Vm) {
+    vm.napi.scopes.push(NapiScope { handles: vm.napi.handles.len(), held: vm_held(vm), escape: 0, has_escaped: false })
+}
+
+/// Handles of the scope end with it, and so does what the engine held for them.
+priv fn napi_close(mut vm: Vm) {
+    let scope = (try vm.napi.scopes.pop()).ok() ?? return
+    vm.napi.handles.truncate(scope.handles)
+    vm_release(mut vm, scope.held)
+}
+
+/// `napi_open_handle_scope` and `napi_open_escapable_handle_scope`. The place of what escapes is outside of the scope.
+priv fn napi_open_scope(mut vm: Vm, a: [u64], is_escapable: bool) -> u64 needs { Js } {
+    if a[1] == 0 { return NAPI_INVALID_ARG }
+    let escape = if is_escapable { napi_hold(mut vm, SLOT_UNDEF) } else { 0 }
+    napi_open(mut vm)
+    let last = vm.napi.scopes.len()
+    vm.napi.scopes[last - 1].escape = escape
+    napi_put(a[1], last)
+}
+
+priv fn napi_close_scope(mut vm: Vm, a: [u64]) -> u64 {
+    if a[1] == 0 { return NAPI_INVALID_ARG }
+    if a[1] != vm.napi.scopes.len() { return NAPI_HANDLE_SCOPE_MISMATCH }
+    napi_close(mut vm)
+    NAPI_OK
+}
+
+priv fn napi_escape_handle(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let value = napi_at(vm, a[2]) ?? return NAPI_INVALID_ARG
+    if a[1] == 0 || a[1] > vm.napi.scopes.len() || a[3] == 0 { return NAPI_INVALID_ARG }
+    let scope = vm.napi.scopes[a[1] - 1]
+    if scope.escape == 0 { return NAPI_INVALID_ARG }
+    if scope.has_escaped { return NAPI_ESCAPE_CALLED_TWICE }
+    vm.napi.scopes[a[1] - 1].has_escaped = true
+    vm.napi.handles[scope.escape - 1] = value
+    napi_put(a[3], scope.escape)
+}
+
+// ---------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------
+
+/// Writes a word, or a part of one, where native code wants it.
+priv fn napi_put(to: u64, value: u64) -> u64 needs { Js } { napi_put_part(to, value, 8) }
+
+priv fn napi_put_part(to: u64, value: u64, bytes: u32) -> u64 needs { Js } {
+    if to == 0 { return NAPI_INVALID_ARG }
+    OsAbi.native_put(to, value, bytes)
+    NAPI_OK
+}
+
+priv fn napi_put_bool(to: u64, value: bool) -> u64 needs { Js } { napi_put_part(to, if value { 1 } else { 0 }, 1) }
+
+/// Writes the handle of a value.
+priv fn napi_give(mut vm: Vm, to: u64, value: Slot) -> u64 needs { Js } {
+    if to == 0 { return NAPI_INVALID_ARG }
+    napi_put(to, napi_hold(mut vm, value))
+}
+
+/// Writes the handle of what the engine answered, unless that threw.
+priv fn napi_give_made(mut vm: Vm, to: u64, made: Option<Slot>) -> u64 needs { Js } {
+    if vm.has_exception || vm.has_fatal { return napi_threw(mut vm) }
+    napi_give(mut vm, to, made ?? return napi_threw(mut vm))
+}
+
+/// Like it for a condition.
+priv fn napi_tell(mut vm: Vm, to: u64, is_so: Option<bool>) -> u64 needs { Js } {
+    let value = is_so ?? return napi_threw(mut vm)
+    napi_put_bool(to, value)
+}
+
+/// What the engine threw is native code's to handle now.
+priv fn napi_threw(mut vm: Vm) -> u64 {
+    if js_catch(mut vm) is .Some(error) { vm.napi.pending = .Some(error) }
+    NAPI_PENDING_EXCEPTION
+}
+
+priv fn napi_fail(mut vm: Vm, kind: str, code: str, message: str, status: u64) -> u64 needs { Js } {
+    vm.napi.pending = .Some(napi_error(mut vm, kind, code, message))
+    status
+}
+
+priv fn napi_error(mut vm: Vm, kind: str, code: str, message: str) -> Slot needs { Js } {
+    let error = vm_make_error(mut vm, kind, message)
+    if code != "" { let _ = js_set(mut vm, error, "code", js_text(mut vm, code)) }
+    error
+}
+
+/// Bytes of native memory.
+priv fn napi_bytes(at: u64, count: u64) -> Vec<u8> needs { Js } {
+    let bytes = Vec.filled<u8>(count, 0)
+    if count > 0 { OsAbi.native_read(at, mut bytes) }
+    bytes
+}
+
+/// Text of native memory, which may end with a zero instead of having a length.
+priv fn napi_text(at: u64, length: u64) -> str needs { Js } {
+    if at == 0 { return "" }
+    std.text.from_utf8_lossy(napi_bytes(at, if length == NAPI_AUTO_LENGTH { OsAbi.native_length(at, 1) } else { length }))
+}
+
+/// Values whose handles are in native memory.
+priv fn napi_values(vm: Vm, at: u64, count: u64) -> Option<Vec<Slot>> needs { Js } {
+    if count > 0 && at == 0 { return .None }
+    let out: Vec<Slot> = []
+    for i in 0..count { out.push(napi_at(vm, OsAbi.native_get(at + i * 8))?) }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Running native code
+// ---------------------------------------------------------------------------
+
+/// Runs a function of an addon, or a helper, and answers what it asks on the way.
+priv fn napi_run(mut vm: Vm, func: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 needs { Js } {
+    let frame: [u64; 14] = [NAPI_CALL, func, a0, a1, a2, a3, 0, 0, 0, 0, 0, 0, 0, 0]
+    while OsAbi.native_run(mut frame) == NAPI_ASKS {
+        let status = napi_answer(mut vm, frame[1], frame[2..14])
+        frame[0] = NAPI_REPLY
+        frame[1] = status
+    }
+    if frame[0] == NAPI_CALL { 0 } else { frame[1] }
+}
+
+/// Runs native code that no program called: what it throws, nobody catches. See `napi_uncaught` about `env`.
+priv fn napi_run_alone(mut vm: Vm, env: u64, func: u64, a0: u64, a1: u64, a2: u64, a3: u64) needs { Js } {
+    napi_open(mut vm)
+    let _ = napi_run(mut vm, func, a0, a1, a2, a3)
+    napi_close(mut vm)
+    napi_uncaught(mut vm, env)
+}
+
+/// What a thread-safe function throws is only a warning for an addon of an older version, as in Node: `env` is that addon.
+priv fn napi_uncaught(mut vm: Vm, env: u64) needs { Js } {
+    let error = std.mem.replace(mut vm.napi.pending, .None) ?? return
+    if env == 0 || vm.napi.envs[env - 1].version >= 10 {
+        prg_uncaught(mut vm, error, "uncaughtException")
+        return
+    }
+    let warning = "Uncaught N-API callback exception detected, please run node with option --force-node-api-uncaught-exceptions-policy=true to handle those exceptions properly."
+    let _ = js_call_method(mut vm, js_kept(mut vm, "prg process"), "emitWarning", [js_text(mut vm, warning), js_text(mut vm, "DeprecationWarning"), js_text(mut vm, "DEP0168")])
+}
+
+/// A function for programs that runs native code.
+priv fn napi_function(mut vm: Vm, env: u64, name: str, func: u64, data: u64, is_constructor: bool) -> Slot {
+    let place = (try vm.napi.free_callbacks.pop()).ok() ?? {
+        vm.napi.callbacks.push(NapiCallback { func: 0, env: 0, data: 0 })
+        vm.napi.callbacks.len() - 1
+    }
+    vm.napi.callbacks[place] = NapiCallback { func, env, data }
+    let made = bi_core_new_native(mut vm, name, BI_NAPI, place.to_i64(), 0u8, is_constructor)
+    // Its place is free again when the function is gone.
+    let _ = napi_ref_add(mut vm, NAPI_IS_FUNCTION, made, 0, env, place, 0, 0, false)
+    made
+}
+
+/// Runs a function that `napi_function` made.
+priv fn napi_dispatch(mut vm: Vm, data: i64, this_val: Slot, args: Vec<Slot>, is_new: bool) -> Slot needs { Js } {
+    if data == NAPI_LOOP {
+        napi_drain(mut vm)
+        return SLOT_UNDEF
+    }
+    let cb = vm.napi.callbacks[data.to_u64()]
+    let this = this_val
+    let target = SLOT_UNDEF
+    if is_new {
+        let own = val_obj(vm.native_callee)
+        target = if val_is_obj(vm.pending_new_target) { vm.pending_new_target } else { own }
+        let above = js_get(mut vm, own, "prototype") ?? return SLOT_UNDEF
+        let proto = ops_take_new_target_proto(mut vm, if val_is_obj(above) { val_as_id(above) } else { vm.protos.object_proto }) ?? return SLOT_UNDEF
+        this = val_obj(bi_core_new_object(mut vm, proto.to_i32()))
+    }
+    napi_open(mut vm)
+    let first = vm.napi.handles.len() + 1
+    for arg in args { vm.napi.handles.push(arg) }
+    vm.napi.calls.push(NapiCall {
+        first, argc: args.len(), this: napi_hold(mut vm, this), target: if is_new { napi_hold(mut vm, target) } else { 0 }, data: cb.data,
+    })
+    let result = napi_run(mut vm, cb.func, cb.env, vm.napi.calls.len(), 0, 0)
+    let _ = try vm.napi.calls.pop()
+    let made = napi_at(vm, result) ?? SLOT_UNDEF
+    napi_close(mut vm)
+    if std.mem.replace(mut vm.napi.pending, .None) is .Some(error) {
+        vm.exception = error
+        vm.has_exception = true
+        return SLOT_UNDEF
+    }
+    if is_new && !val_is_obj(made) { made = this }
+    // The caller has it now.
+    vm_hold(mut vm, made)
+    made
+}
+
+/// `napi_get_cb_info`: missing arguments are `undefined`, and the count says how many there were.
+priv fn napi_get_call(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    if a[1] == 0 || a[1] > vm.napi.calls.len() { return NAPI_INVALID_ARG }
+    let call = vm.napi.calls[a[1] - 1]
+    if a[2] != 0 {
+        if a[3] != 0 {
+            let room = OsAbi.native_get(a[2])
+            let none = if room > call.argc { napi_hold(mut vm, SLOT_UNDEF) } else { 0 }
+            for i in 0..room { napi_put(a[3] + i * 8, if i < call.argc { call.first + i } else { none }) }
+        }
+        napi_put(a[2], call.argc)
+    }
+    if a[4] != 0 { napi_put(a[4], call.this) }
+    if a[5] != 0 { napi_put(a[5], call.data) }
+    NAPI_OK
+}
+
+/// `napi_call_function`, and `napi_make_callback` after its context.
+priv fn napi_call(mut vm: Vm, this: u64, func: u64, argc: u64, argv: u64, to: u64) -> u64 needs { Js } {
+    let this_val = napi_at(vm, this) ?? return NAPI_INVALID_ARG
+    let callee = napi_at(vm, func) ?? return NAPI_INVALID_ARG
+    if !ops_is_callable(vm, callee) { return NAPI_FUNCTION_EXPECTED }
+    let args = napi_values(vm, argv, argc) ?? return NAPI_INVALID_ARG
+    let made = js_call(mut vm, callee, this_val, args) ?? return napi_threw(mut vm)
+    if to == 0 { NAPI_OK } else { napi_give(mut vm, to, made) }
+}
+
+priv fn napi_construct(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    let constructor = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+    if a[4] == 0 { return NAPI_INVALID_ARG }
+    if !ops_is_callable(vm, constructor) { return NAPI_FUNCTION_EXPECTED }
+    let args = napi_values(vm, a[3], a[2]) ?? return NAPI_INVALID_ARG
+    let made = js_construct(mut vm, constructor, args)
+    napi_give_made(mut vm, a[4], made)
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+priv fn napi_error_kind(number: u64) -> str {
+    match number {
+        NF_NAPI_CREATE_TYPE_ERROR => "TypeError",
+        NF_NAPI_THROW_TYPE_ERROR => "TypeError",
+        NF_NAPI_CREATE_RANGE_ERROR => "RangeError",
+        NF_NAPI_THROW_RANGE_ERROR => "RangeError",
+        NF_NODE_API_CREATE_SYNTAX_ERROR => "SyntaxError",
+        NF_NODE_API_THROW_SYNTAX_ERROR => "SyntaxError",
+        _ => "Error",
+    }
+}
+
+/// `napi_create_error` and those of other kinds, whose code and message are values.
+priv fn napi_create_error(mut vm: Vm, kind: str, a: [u64]) -> u64 needs { Js } {
+    let message = napi_at(vm, a[2]) ?? return NAPI_INVALID_ARG
+    if a[3] == 0 { return NAPI_INVALID_ARG }
+    let code = if a[1] == 0 { SLOT_UNDEF } else { napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG }
+    if !val_is_str(message) || a[1] != 0 && !val_is_str(code) { return NAPI_STRING_EXPECTED }
+    let error = vm_make_error(mut vm, kind, lib_text(vm, message))
+    if a[1] != 0 { let _ = js_set(mut vm, error, "code", code) }
+    napi_give(mut vm, a[3], error)
+}
+
+/// `napi_get_and_clear_last_exception`.
+priv fn napi_catch(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    if a[1] == 0 { return NAPI_INVALID_ARG }
+    let error = std.mem.replace(mut vm.napi.pending, .None)
+    napi_give(mut vm, a[1], error ?? SLOT_UNDEF)
+}
+
+// ---------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------
+
+/// A helper that takes text as its last argument, which has to stay in place until it is done.
+priv fn napi_help_with(mut vm: Vm, helper: u64, handle: Option<u64>, text: str) -> u64 needs { Js } {
+    let bytes = std.bytes.of_str(text)
+    bytes.push(0u8)
+    let at = OsAbi.native_address(bytes)
+    let out = if handle is .Some(library) { napi_run(mut vm, helper, library, at, 0, 0) } else { napi_run(mut vm, helper, at, 0, 0, 0) }
+    // Without a use after the call the bytes could be gone during it.
+    if bytes.is_empty() { 0 } else { out }
+}
+
+/// The version of the glibc that this program runs with, or nothing.
+priv fn napi_glibc_version(mut vm: Vm) -> str needs { Js } {
+    let asks = napi_help_with(mut vm, NAPI_HELP_SYMBOL, .Some(0), "gnu_get_libc_version")
+    if asks == 0 { "" } else { napi_text(napi_run(mut vm, asks, 0, 0, 0, 0), NAPI_AUTO_LENGTH) }
+}
+
+/// What the addon in this file exports, or nothing with the error thrown.
+priv fn napi_load(mut vm: Vm, file: str) -> Option<Slot> needs { Js } {
+    let library = napi_help_with(mut vm, NAPI_HELP_OPEN, .None, file)
+    if library == 0 {
+        let at = napi_run(mut vm, NAPI_HELP_ERROR, 0, 0, 0, 0)
+        ldr_throw_coded(mut vm, "Error", "ERR_DLOPEN_FAILED", if at == 0 {
+            "${file}: this build of Bless does not load native addons. Many have a build in WebAssembly too. To get those, run `bless --setup-nub` once and `nub install` again. See https://bless.bloodpkgs.org/nub/"
+        } else { napi_text(at, NAPI_AUTO_LENGTH) })
+        return .None
+    }
+    let start = napi_help_with(mut vm, NAPI_HELP_SYMBOL, .Some(library), "napi_register_module_v1")
+    // An old addon said where it starts while it was loaded.
+    if start == 0 { start = napi_run(mut vm, NAPI_HELP_START, library, 0, 0, 0) }
+    if start <= 1 {
+        ldr_throw_coded(mut vm, "Error", "ERR_DLOPEN_FAILED", if start == 1 { "Module has no declared entry point." } else { "Module did not self-register: '${file}'." })
+        return .None
+    }
+    let says = napi_help_with(mut vm, NAPI_HELP_SYMBOL, .Some(library), "node_api_module_get_api_version_v1")
+    let version = if says == 0 { NAPI_VERSION_UNNAMED } else { napi_run(mut vm, says, 0, 0, 0, 0) & 0xffff_ffff }
+    vm.napi.envs.push(NapiEnv { file: file.clone(), file_url_at: 0, version, data: 0, data_finalize: 0, data_hint: 0 })
+    napi_open(mut vm)
+    let empty = val_obj(js_object(mut vm))
+    let result = napi_run(mut vm, start, vm.napi.envs.len(), napi_hold(mut vm, empty), 0, 0)
+    let exports = napi_at(vm, result) ?? empty
+    napi_close(mut vm)
+    if std.mem.replace(mut vm.napi.pending, .None) is .Some(error) {
+        vm.exception = error
+        vm.has_exception = true
+        return .None
+    }
+    vm_hold(mut vm, exports)
+    .Some(exports)
+}
+
+// ---------------------------------------------------------------------------
+// What native code asks
+// ---------------------------------------------------------------------------
+
+/// Whether the function still answers when something was thrown and not caught. Those that could run a program do not.
+priv fn napi_answers_after_throw(number: u64) -> bool {
+    match number {
+        NF_NAPI_CREATE_FUNCTION => false, NF_NAPI_DEFINE_CLASS => false, NF_NAPI_DEFINE_PROPERTIES => false,
+        NF_NAPI_GET_PROPERTY_NAMES => false, NF_NAPI_GET_ALL_PROPERTY_NAMES => false,
+        NF_NAPI_SET_PROPERTY => false, NF_NAPI_HAS_PROPERTY => false, NF_NAPI_GET_PROPERTY => false,
+        NF_NAPI_DELETE_PROPERTY => false, NF_NAPI_HAS_OWN_PROPERTY => false, NF_NAPI_SET_NAMED_PROPERTY => false,
+        NF_NAPI_HAS_NAMED_PROPERTY => false, NF_NAPI_GET_NAMED_PROPERTY => false, NF_NAPI_SET_ELEMENT => false,
+        NF_NAPI_HAS_ELEMENT => false, NF_NAPI_GET_ELEMENT => false, NF_NAPI_DELETE_ELEMENT => false,
+        NF_NAPI_OBJECT_FREEZE => false, NF_NAPI_OBJECT_SEAL => false, NF_NODE_API_SET_PROTOTYPE => false,
+        NF_NODE_API_CREATE_OBJECT_WITH_PROPERTIES => false,
+        NF_NAPI_CALL_FUNCTION => false, NF_NAPI_NEW_INSTANCE => false, NF_NAPI_MAKE_CALLBACK => false, NF_NAPI_RUN_SCRIPT => false,
+        NF_NAPI_THROW => false, NF_NAPI_THROW_ERROR => false, NF_NAPI_THROW_TYPE_ERROR => false,
+        NF_NAPI_THROW_RANGE_ERROR => false, NF_NODE_API_THROW_SYNTAX_ERROR => false,
+        NF_NAPI_COERCE_TO_BOOL => false, NF_NAPI_COERCE_TO_NUMBER => false, NF_NAPI_COERCE_TO_STRING => false, NF_NAPI_COERCE_TO_OBJECT => false,
+        NF_NAPI_WRAP => false, NF_NAPI_UNWRAP => false, NF_NAPI_REMOVE_WRAP => false, NF_NAPI_CREATE_EXTERNAL => false,
+        NF_NAPI_TYPE_TAG_OBJECT => false, NF_NAPI_CHECK_OBJECT_TYPE_TAG => false,
+        NF_NAPI_INSTANCEOF => false, NF_NAPI_STRICT_EQUALS => false,
+        NF_NAPI_CREATE_ARRAYBUFFER => false, NF_NAPI_CREATE_TYPEDARRAY => false, NF_NAPI_CREATE_DATAVIEW => false,
+        NF_NODE_API_CREATE_SHAREDARRAYBUFFER => false, NF_NODE_API_CREATE_BUFFER_FROM_ARRAYBUFFER => false,
+        NF_NAPI_CREATE_BUFFER => false, NF_NAPI_CREATE_BUFFER_COPY => false, NF_NAPI_CREATE_DATE => false, NF_NAPI_CREATE_BIGINT_WORDS => false,
+        NF_NAPI_CREATE_PROMISE => false, NF_NAPI_RESOLVE_DEFERRED => false, NF_NAPI_REJECT_DEFERRED => false,
+        _ => true,
+    }
+}
+
+/// Answers one function of Node-API with its status. `a` has eleven words, the first of which is the addon, and a double.
+priv fn napi_answer(mut vm: Vm, number: u64, a: [u64]) -> u64 needs { Js } {
+    // The only one that does not say which addon asks.
+    if number == NF_NAPI_REMOVE_ASYNC_CLEANUP_HOOK { return napi_remove_hook(mut vm, .Some(a[0]), 0, 0) }
+    if a[0] == 0 || a[0] > vm.napi.envs.len() { return NAPI_INVALID_ARG }
+    if vm.napi.pending is .Some(_) && !napi_answers_after_throw(number) { return NAPI_PENDING_EXCEPTION }
+    match number {
+        // Scopes and calls.
+        NF_NAPI_OPEN_HANDLE_SCOPE => napi_open_scope(mut vm, a, false),
+        NF_NAPI_OPEN_ESCAPABLE_HANDLE_SCOPE => napi_open_scope(mut vm, a, true),
+        NF_NAPI_CLOSE_HANDLE_SCOPE => napi_close_scope(mut vm, a),
+        NF_NAPI_CLOSE_ESCAPABLE_HANDLE_SCOPE => napi_close_scope(mut vm, a),
+        NF_NAPI_ESCAPE_HANDLE => napi_escape_handle(mut vm, a),
+        NF_NAPI_GET_CB_INFO => napi_get_call(mut vm, a),
+        NF_NAPI_GET_NEW_TARGET => {
+            if a[1] == 0 || a[1] > vm.napi.calls.len() { NAPI_INVALID_ARG } else { napi_put(a[2], vm.napi.calls[a[1] - 1].target) }
+        }
+        NF_NAPI_CALL_FUNCTION => napi_call(mut vm, a[1], a[2], a[3], a[4], a[5]),
+        NF_NAPI_NEW_INSTANCE => napi_construct(mut vm, a),
+        NF_NAPI_CREATE_FUNCTION => napi_create_function(mut vm, a),
+        NF_NAPI_RUN_SCRIPT => napi_run_script(mut vm, a),
+
+        // Errors.
+        NF_NAPI_CREATE_ERROR => napi_create_error(mut vm, napi_error_kind(number), a),
+        NF_NAPI_CREATE_TYPE_ERROR => napi_create_error(mut vm, napi_error_kind(number), a),
+        NF_NAPI_CREATE_RANGE_ERROR => napi_create_error(mut vm, napi_error_kind(number), a),
+        NF_NODE_API_CREATE_SYNTAX_ERROR => napi_create_error(mut vm, napi_error_kind(number), a),
+        NF_NAPI_THROW_ERROR => napi_fail(mut vm, napi_error_kind(number), napi_text(a[1], NAPI_AUTO_LENGTH), napi_text(a[2], NAPI_AUTO_LENGTH), NAPI_OK),
+        NF_NAPI_THROW_TYPE_ERROR => napi_fail(mut vm, napi_error_kind(number), napi_text(a[1], NAPI_AUTO_LENGTH), napi_text(a[2], NAPI_AUTO_LENGTH), NAPI_OK),
+        NF_NAPI_THROW_RANGE_ERROR => napi_fail(mut vm, napi_error_kind(number), napi_text(a[1], NAPI_AUTO_LENGTH), napi_text(a[2], NAPI_AUTO_LENGTH), NAPI_OK),
+        NF_NODE_API_THROW_SYNTAX_ERROR => napi_fail(mut vm, napi_error_kind(number), napi_text(a[1], NAPI_AUTO_LENGTH), napi_text(a[2], NAPI_AUTO_LENGTH), NAPI_OK),
+        NF_NAPI_THROW => {
+            vm.napi.pending = .Some(napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG)
+            NAPI_OK
+        }
+        NF_NAPI_IS_EXCEPTION_PENDING => napi_put_bool(a[1], vm.napi.pending is .Some(_)),
+        NF_NAPI_GET_AND_CLEAR_LAST_EXCEPTION => napi_catch(mut vm, a),
+        NF_NAPI_FATAL_EXCEPTION => {
+            let error = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            prg_uncaught(mut vm, error, "uncaughtException")
+            NAPI_OK
+        }
+
+        // Values, their types and their properties: `napi_objects`.
+        NF_NAPI_GET_UNDEFINED => napi_give(mut vm, a[1], SLOT_UNDEF),
+        NF_NAPI_GET_NULL => napi_give(mut vm, a[1], SLOT_NULL),
+        NF_NAPI_GET_BOOLEAN => napi_give(mut vm, a[2], val_bool(a[1] & 0xff != 0)),
+        NF_NAPI_GET_GLOBAL => napi_give(mut vm, a[1], val_obj(vm.global_obj)),
+        NF_NAPI_TYPEOF => {
+            let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            napi_put_part(a[2], napi_type_of(vm, value), 4)
+        }
+        NF_NAPI_STRICT_EQUALS => {
+            let left = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            let right = napi_at(vm, a[2]) ?? return NAPI_INVALID_ARG
+            napi_put_bool(a[3], ops_strict_eq(vm, left, right))
+        }
+        NF_NAPI_INSTANCEOF => napi_is_instance(mut vm, a),
+        NF_NAPI_IS_ERROR => {
+            let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            let is_so: Option<bool> = if val_is_obj(value) { ops_instanceof(mut vm, value, error_class(vm, "Error")) } else { .Some(false) }
+            napi_tell(mut vm, a[2], is_so)
+        }
+        NF_NAPI_IS_ARRAY => {
+            let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            napi_put_bool(a[2], bi_arr_is_array(vm, value))
+        }
+        NF_NAPI_COERCE_TO_BOOL => {
+            let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            napi_give(mut vm, a[2], val_bool(ops_truthy(vm, value)))
+        }
+        NF_NAPI_COERCE_TO_NUMBER => {
+            let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            if a[2] == 0 { return NAPI_INVALID_ARG }
+            let made = ops_to_number(mut vm, value) ?? return napi_threw(mut vm)
+            napi_give(mut vm, a[2], val_num(made))
+        }
+        NF_NAPI_COERCE_TO_STRING => {
+            let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            if a[2] == 0 { return NAPI_INVALID_ARG }
+            let made = ops_to_string(mut vm, value) ?? return napi_threw(mut vm)
+            napi_give(mut vm, a[2], val_str(made))
+        }
+        NF_NAPI_COERCE_TO_OBJECT => {
+            let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            if a[2] == 0 { return NAPI_INVALID_ARG }
+            if val_is_nullish(value) { return NAPI_OBJECT_EXPECTED }
+            napi_give(mut vm, a[2], val_obj(ops_to_object(mut vm, value) ?? return napi_threw(mut vm)))
+        }
+        NF_NAPI_CREATE_OBJECT => napi_give(mut vm, a[1], val_obj(js_object(mut vm))),
+        NF_NODE_API_CREATE_OBJECT_WITH_PROPERTIES => napi_create_filled(mut vm, a),
+        NF_NAPI_CREATE_ARRAY => napi_give(mut vm, a[1], js_array(mut vm, [])),
+        NF_NAPI_CREATE_ARRAY_WITH_LENGTH => {
+            if a[2] == 0 { return NAPI_INVALID_ARG }
+            let made = js_array(mut vm, [])
+            // V8 takes an `int`, and none for a negative one.
+            let length = a[1] & 0xffff_ffff
+            if length <= NAPI_INT_MAX && !js_set(mut vm, made, "length", val_num(length.to_f64())) { return napi_threw(mut vm) }
+            napi_give(mut vm, a[2], made)
+        }
+        NF_NAPI_GET_ARRAY_LENGTH => {
+            let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            if !bi_arr_is_array(vm, value) { return NAPI_ARRAY_EXPECTED }
+            napi_put_part(a[2], ops_arr_len(vm, val_as_id(value)), 4)
+        }
+        NF_NAPI_CREATE_SYMBOL => {
+            let said = if a[1] == 0 { SLOT_UNDEF } else { napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG }
+            if a[1] != 0 && !val_is_str(said) { return NAPI_STRING_EXPECTED }
+            napi_give(mut vm, a[2], bi_core_symbol_new(mut vm, [said]))
+        }
+        NF_NODE_API_SYMBOL_FOR => {
+            if a[1] == 0 && a[2] != 0 || a[3] == 0 { return NAPI_INVALID_ARG }
+            napi_give(mut vm, a[3], bi_core_symbol_for(mut vm, [js_text(mut vm, napi_text(a[1], a[2]))]))
+        }
+        NF_NAPI_GET_PROPERTY => napi_get(mut vm, a[1], napi_at(vm, a[2]), a[3]),
+        NF_NAPI_GET_NAMED_PROPERTY => napi_get(mut vm, a[1], napi_name(mut vm, a[2]), a[3]),
+        NF_NAPI_GET_ELEMENT => napi_get(mut vm, a[1], .Some(napi_index(a[2])), a[3]),
+        NF_NAPI_SET_PROPERTY => napi_set(mut vm, a[1], napi_at(vm, a[2]), a[3]),
+        NF_NAPI_SET_NAMED_PROPERTY => napi_set(mut vm, a[1], napi_name(mut vm, a[2]), a[3]),
+        NF_NAPI_SET_ELEMENT => napi_set(mut vm, a[1], .Some(napi_index(a[2])), a[3]),
+        NF_NAPI_HAS_PROPERTY => napi_has(mut vm, a[1], napi_at(vm, a[2]), a[3]),
+        NF_NAPI_HAS_NAMED_PROPERTY => napi_has(mut vm, a[1], napi_name(mut vm, a[2]), a[3]),
+        NF_NAPI_HAS_ELEMENT => napi_has(mut vm, a[1], .Some(napi_index(a[2])), a[3]),
+        NF_NAPI_HAS_OWN_PROPERTY => napi_has_own(mut vm, a),
+        NF_NAPI_DELETE_PROPERTY => napi_delete(mut vm, a[1], napi_at(vm, a[2]), a[3]),
+        NF_NAPI_DELETE_ELEMENT => napi_delete(mut vm, a[1], .Some(napi_index(a[2])), a[3]),
+        NF_NAPI_GET_PROPERTY_NAMES => napi_keys(mut vm, a[1], NAPI_KEYS_OF_ALL, NAPI_ENUMERABLE | NAPI_SKIP_SYMBOLS, NAPI_NUMBERS_AS_STRINGS, a[2]),
+        NF_NAPI_GET_ALL_PROPERTY_NAMES => napi_keys(mut vm, a[1], a[2] & 0xffff_ffff, a[3] & 0xffff_ffff, a[4] & 0xffff_ffff, a[5]),
+        NF_NAPI_DEFINE_PROPERTIES => {
+            let object = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            if !val_is_obj(object) { return NAPI_OBJECT_EXPECTED }
+            napi_define(mut vm, a[0], object, object, a[2], a[3])
+        }
+        NF_NAPI_DEFINE_CLASS => napi_define_class(mut vm, a),
+        NF_NAPI_GET_PROTOTYPE => {
+            let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            if val_is_nullish(value) { return NAPI_OBJECT_EXPECTED }
+            let object = val_obj(ops_to_object(mut vm, value) ?? return napi_threw(mut vm))
+            let above = ops_get_prototype_of(mut vm, object)
+            napi_give_made(mut vm, a[2], above)
+        }
+        NF_NODE_API_SET_PROTOTYPE => {
+            let object = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            let above = napi_at(vm, a[2]) ?? return NAPI_INVALID_ARG
+            if !val_is_obj(object) { return NAPI_OBJECT_EXPECTED }
+            if ops_set_prototype_of(mut vm, object, above) ?? return napi_threw(mut vm) { NAPI_OK } else { NAPI_GENERIC_FAILURE }
+        }
+        NF_NAPI_OBJECT_FREEZE => napi_fix(mut vm, a[1], BI_OS_FREEZE),
+        NF_NAPI_OBJECT_SEAL => napi_fix(mut vm, a[1], BI_OS_SEAL),
+
+        // Text, numbers, dates and bytes: `napi_data`.
+        NF_NAPI_CREATE_INT32 => napi_give(mut vm, a[2], val_int(val_to_int32((a[1] & 0xffff_ffff).to_f64()))),
+        NF_NAPI_CREATE_UINT32 => napi_give(mut vm, a[2], val_num((a[1] & 0xffff_ffff).to_f64())),
+        NF_NAPI_CREATE_INT64 => napi_give(mut vm, a[2], val_num(a[1].to_i64().to_f64())),
+        NF_NAPI_CREATE_DOUBLE => napi_give(mut vm, a[1], val_num(std.f64.from_bits(a[11]))),
+        NF_NAPI_GET_VALUE_DOUBLE => napi_put(a[2], (napi_number_at(vm, a[1], a[2]) ?? return napi_no_number(vm, a[1], a[2])).to_bits()),
+        NF_NAPI_GET_VALUE_INT32 => {
+            let number = napi_number_at(vm, a[1], a[2]) ?? return napi_no_number(vm, a[1], a[2])
+            napi_put_part(a[2], val_to_uint32(number).to_u64(), 4)
+        }
+        NF_NAPI_GET_VALUE_UINT32 => {
+            let number = napi_number_at(vm, a[1], a[2]) ?? return napi_no_number(vm, a[1], a[2])
+            napi_put_part(a[2], val_to_uint32(number).to_u64(), 4)
+        }
+        NF_NAPI_GET_VALUE_INT64 => napi_put(a[2], napi_int64(napi_number_at(vm, a[1], a[2]) ?? return napi_no_number(vm, a[1], a[2]))),
+        NF_NAPI_GET_VALUE_BOOL => {
+            let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            if a[2] == 0 { return NAPI_INVALID_ARG }
+            if !val_is_bool(value) { return NAPI_BOOLEAN_EXPECTED }
+            napi_put_bool(a[2], val_as_bool(value))
+        }
+        NF_NAPI_CREATE_BIGINT_INT64 => napi_give(mut vm, a[2], val_big(heap_alloc_bigint(mut vm.heap, big_from_i64(a[1].to_i64())))),
+        NF_NAPI_CREATE_BIGINT_UINT64 => napi_give(mut vm, a[2], val_big(heap_alloc_bigint(mut vm.heap, big_from_u64(a[1])))),
+        NF_NAPI_CREATE_BIGINT_WORDS => napi_create_bigint(mut vm, a),
+        NF_NAPI_GET_VALUE_BIGINT_INT64 => napi_get_bigint(vm, a, true),
+        NF_NAPI_GET_VALUE_BIGINT_UINT64 => napi_get_bigint(vm, a, false),
+        NF_NAPI_GET_VALUE_BIGINT_WORDS => napi_get_bigint_words(vm, a),
+        NF_NAPI_CREATE_DATE => napi_give(mut vm, a[1], val_obj(heap_alloc_date(mut vm.heap, vm.protos.date_proto.to_i32(), std.f64.from_bits(a[11])))),
+        NF_NAPI_IS_DATE => {
+            let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            napi_put_bool(a[2], val_is_obj(value) && vm_obj_kind(vm, val_as_id(value)) == KIND_DATE)
+        }
+        NF_NAPI_GET_DATE_VALUE => {
+            let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            if a[2] == 0 { return NAPI_INVALID_ARG }
+            if !val_is_obj(value) || vm_obj_kind(vm, val_as_id(value)) != KIND_DATE { return NAPI_DATE_EXPECTED }
+            napi_put(a[2], vm.heap.dates[vm.heap.objs[val_as_id(value).to_u64()].payload.to_u64()].to_bits())
+        }
+        NF_NAPI_CREATE_STRING_UTF8 => napi_create_string(mut vm, NAPI_UTF8, a[1], a[2], a[3]),
+        NF_NAPI_CREATE_STRING_LATIN1 => napi_create_string(mut vm, NAPI_LATIN1, a[1], a[2], a[3]),
+        NF_NAPI_CREATE_STRING_UTF16 => napi_create_string(mut vm, NAPI_UTF16, a[1], a[2], a[3]),
+        NF_NODE_API_CREATE_PROPERTY_KEY_UTF8 => napi_create_string(mut vm, NAPI_UTF8, a[1], a[2], a[3]),
+        NF_NODE_API_CREATE_PROPERTY_KEY_LATIN1 => napi_create_string(mut vm, NAPI_LATIN1, a[1], a[2], a[3]),
+        NF_NODE_API_CREATE_PROPERTY_KEY_UTF16 => napi_create_string(mut vm, NAPI_UTF16, a[1], a[2], a[3]),
+        NF_NODE_API_CREATE_EXTERNAL_STRING_LATIN1 => napi_take_string(mut vm, NAPI_LATIN1, a),
+        NF_NODE_API_CREATE_EXTERNAL_STRING_UTF16 => napi_take_string(mut vm, NAPI_UTF16, a),
+        NF_NAPI_GET_VALUE_STRING_UTF8 => napi_get_string(vm, NAPI_UTF8, a),
+        NF_NAPI_GET_VALUE_STRING_LATIN1 => napi_get_string(vm, NAPI_LATIN1, a),
+        NF_NAPI_GET_VALUE_STRING_UTF16 => napi_get_string(vm, NAPI_UTF16, a),
+        NF_NAPI_CREATE_ARRAYBUFFER => napi_create_arraybuffer(mut vm, a, false),
+        NF_NODE_API_CREATE_SHAREDARRAYBUFFER => napi_create_arraybuffer(mut vm, a, true),
+        NF_NAPI_GET_ARRAYBUFFER_INFO => napi_arraybuffer_info(mut vm, a),
+        NF_NAPI_IS_ARRAYBUFFER => napi_put_bool(a[2], napi_is_arraybuffer(mut vm, napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG, false)),
+        NF_NODE_API_IS_SHAREDARRAYBUFFER => napi_put_bool(a[2], napi_is_arraybuffer(mut vm, napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG, true)),
+        NF_NAPI_DETACH_ARRAYBUFFER => napi_detach(mut vm, a),
+        NF_NAPI_IS_DETACHED_ARRAYBUFFER => {
+            let value = napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            let store = napi_store(vm, value)
+            napi_put_bool(a[2], store is .Some(at) && vm.heap.storages[at].detached)
+        }
+        NF_NAPI_CREATE_TYPEDARRAY => napi_create_typedarray(mut vm, a),
+        NF_NAPI_CREATE_DATAVIEW => napi_create_dataview(mut vm, a),
+        NF_NAPI_GET_TYPEDARRAY_INFO => napi_typedarray_info(mut vm, a),
+        NF_NAPI_GET_DATAVIEW_INFO => napi_dataview_info(mut vm, a),
+        NF_NAPI_IS_TYPEDARRAY => napi_put_bool(a[2], napi_view(vm, napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG) is .Some(view) && view.elem_kind != ELEM_DATA_VIEW),
+        NF_NAPI_IS_DATAVIEW => napi_put_bool(a[2], napi_view(vm, napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG) is .Some(view) && view.elem_kind == ELEM_DATA_VIEW),
+        NF_NAPI_IS_BUFFER => napi_put_bool(a[2], napi_view(vm, napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG) is .Some(_)),
+        NF_NAPI_CREATE_BUFFER => napi_create_buffer(mut vm, a[1], 0, a[2], a[3]),
+        NF_NAPI_CREATE_BUFFER_COPY => {
+            if a[1] != 0 && a[2] == 0 { return NAPI_INVALID_ARG }
+            napi_create_buffer(mut vm, a[1], a[2], a[3], a[4])
+        }
+        NF_NODE_API_CREATE_BUFFER_FROM_ARRAYBUFFER => napi_buffer_over(mut vm, a),
+        NF_NAPI_GET_BUFFER_INFO => napi_buffer_info(mut vm, a),
+        // The engine's bytes are its own. Addons are told so in advance, and copy.
+        NF_NAPI_CREATE_EXTERNAL_ARRAYBUFFER => if a[5] == 0 { NAPI_INVALID_ARG } else { NAPI_NO_EXTERNAL_BUFFERS_ALLOWED },
+        NF_NAPI_CREATE_EXTERNAL_BUFFER => if a[5] == 0 { NAPI_INVALID_ARG } else { NAPI_NO_EXTERNAL_BUFFERS_ALLOWED },
+        NF_NODE_API_CREATE_EXTERNAL_SHAREDARRAYBUFFER => if a[5] == 0 { NAPI_INVALID_ARG } else { NAPI_NO_EXTERNAL_BUFFERS_ALLOWED },
+        NF_NAPI_ADJUST_EXTERNAL_MEMORY => napi_adjust_memory(mut vm, a),
+
+        // What outlives a call: `napi_refs`.
+        NF_NAPI_CREATE_REFERENCE => napi_create_reference(mut vm, a),
+        NF_NAPI_DELETE_REFERENCE => napi_delete_reference(mut vm, a),
+        NF_NAPI_REFERENCE_REF => napi_count_reference(mut vm, a, true),
+        NF_NAPI_REFERENCE_UNREF => napi_count_reference(mut vm, a, false),
+        NF_NAPI_GET_REFERENCE_VALUE => {
+            let at = napi_ref_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            let value = vm.napi.refs.all[at].value
+            if val_is_uninit(value) { napi_put(a[2], 0) } else { napi_give(mut vm, a[2], value) }
+        }
+        NF_NAPI_WRAP => napi_wrap(mut vm, a),
+        NF_NAPI_UNWRAP => napi_unwrap(mut vm, a, false),
+        NF_NAPI_REMOVE_WRAP => napi_unwrap(mut vm, a, true),
+        NF_NAPI_CREATE_EXTERNAL => napi_create_external(mut vm, a),
+        NF_NAPI_GET_VALUE_EXTERNAL => {
+            let id = napi_object_at(vm, a[1]) ?? return NAPI_INVALID_ARG
+            napi_put(a[2], vm.napi.refs.all[vm.napi.refs.externals.lookup(id) ?? return NAPI_INVALID_ARG].data)
+        }
+        NF_NAPI_ADD_FINALIZER => napi_add_finalizer(mut vm, a),
+        NF_NODE_API_POST_FINALIZER => {
+            if a[1] == 0 { return NAPI_INVALID_ARG }
+            vm.napi.refs.due.push(NapiFinal { env: a[0], run: a[1], data: a[2], hint: a[3] })
+            NAPI_OK
+        }
+        NF_NAPI_TYPE_TAG_OBJECT => napi_tag(mut vm, a),
+        NF_NAPI_CHECK_OBJECT_TYPE_TAG => napi_has_tag(vm, a),
+        NF_NAPI_SET_INSTANCE_DATA => {
+            let at = a[0] - 1
+            vm.napi.envs[at].data = a[1]
+            vm.napi.envs[at].data_finalize = a[2]
+            vm.napi.envs[at].data_hint = a[3]
+            NAPI_OK
+        }
+        NF_NAPI_GET_INSTANCE_DATA => napi_put(a[1], vm.napi.envs[a[0] - 1].data),
+        NF_NAPI_ADD_ENV_CLEANUP_HOOK => napi_add_hook(mut vm, a[1], a[2], .None),
+        NF_NAPI_REMOVE_ENV_CLEANUP_HOOK => napi_remove_hook(mut vm, .None, a[1], a[2]),
+        NF_NAPI_ADD_ASYNC_CLEANUP_HOOK => napi_add_hook(mut vm, a[1], a[2], .Some(a[3])),
+
+        // Promises, threads and the event loop: `napi_async`.
+        NF_NAPI_CREATE_PROMISE => napi_create_promise(mut vm, a),
+        NF_NAPI_RESOLVE_DEFERRED => napi_settle(mut vm, a, true),
+        NF_NAPI_REJECT_DEFERRED => napi_settle(mut vm, a, false),
+        NF_NAPI_IS_PROMISE => napi_put_bool(a[2], prom_is_promise(vm, napi_at(vm, a[1]) ?? return NAPI_INVALID_ARG)),
+        NF_NAPI_ASYNC_INIT => {
+            if a[2] == 0 || a[3] == 0 { return NAPI_INVALID_ARG }
+            napi_put(a[3], napi_ref_add(mut vm, NAPI_IS_REFERENCE, vm.async_ctx, 1, a[0], 0, 0, 0, true))
+        }
+        NF_NAPI_ASYNC_DESTROY => {
+            napi_ref_drop(mut vm, napi_ref_at(vm, a[1]) ?? return NAPI_INVALID_ARG)
+            NAPI_OK
+        }
+        NF_NAPI_OPEN_CALLBACK_SCOPE => napi_put(a[3], 1),
+        NF_NAPI_CLOSE_CALLBACK_SCOPE => NAPI_OK,
+        NF_NAPI_MAKE_CALLBACK => napi_make_callback(mut vm, a),
+        NF_NAPI_CREATE_ASYNC_WORK => napi_create_work(mut vm, a),
+        NF_NAPI_DELETE_ASYNC_WORK => napi_delete_work(mut vm, a),
+        NF_NAPI_QUEUE_ASYNC_WORK => napi_queue_work(mut vm, a),
+        NF_NAPI_CANCEL_ASYNC_WORK => if vm.napi.loops.works.lookup(a[1]) is .Some(_) { napi_run(mut vm, NAPI_HELP_CANCEL_WORK, a[1], 0, 0, 0) } else { NAPI_INVALID_ARG },
+        NF_NAPI_CREATE_THREADSAFE_FUNCTION => napi_create_threadsafe(mut vm, a),
+        NF_NAPI_REF_THREADSAFE_FUNCTION => napi_count_threadsafe(mut vm, a[1], true),
+        NF_NAPI_UNREF_THREADSAFE_FUNCTION => napi_count_threadsafe(mut vm, a[1], false),
+
+        // About Bless itself. It has no loop of libuv.
+        NF_NAPI_GET_VERSION => napi_put_part(a[1], NAPI_VERSION, 4),
+        NF_NAPI_GET_NODE_VERSION => napi_node_version(mut vm, a[1]),
+        NF_NODE_API_GET_MODULE_FILE_NAME => napi_module_file(mut vm, a),
+        NF_NAPI_GET_UV_EVENT_LOOP => NAPI_GENERIC_FAILURE,
+        _ => NAPI_GENERIC_FAILURE,
+    }
+}
+
+/// Native memory that stays, with this text and a zero.
+priv fn napi_text_forever(mut vm: Vm, text: str) -> u64 needs { Js } {
+    let bytes = std.bytes.of_str(text)
+    let at = napi_run(mut vm, NAPI_HELP_ALLOCATE, bytes.len() + 1, 0, 0, 0)
+    if at != 0 { OsAbi.native_write(at, bytes) }
+    at
+}
+
+/// `napi_node_version`: three numbers and the text `node`.
+priv fn napi_node_version(mut vm: Vm, to: u64) -> u64 needs { Js } {
+    if to == 0 { return NAPI_INVALID_ARG }
+    if vm.napi.node_version_at == 0 {
+        let at = napi_run(mut vm, NAPI_HELP_ALLOCATE, 24, 0, 0, 0)
+        let name = napi_text_forever(mut vm, "node")
+        if at == 0 || name == 0 { return NAPI_GENERIC_FAILURE }
+        let parts = NP_VERSION_NUM.split(".")
+        for i in 0..3 { napi_put_part(at + i * 4, std.num.parse_u64(parts[i]) ?? 0, 4) }
+        napi_put(at + 16, name)
+        vm.napi.node_version_at = at
+    }
+    napi_put(to, vm.napi.node_version_at)
+}
+
+/// `node_api_get_module_file_name`, which is a URL.
+priv fn napi_module_file(mut vm: Vm, a: [u64]) -> u64 needs { Js } {
+    if a[1] == 0 { return NAPI_INVALID_ARG }
+    let at = a[0] - 1
+    if vm.napi.envs[at].file_url_at == 0 {
+        let url = ldr_to_url(mut vm, vm.napi.envs[at].file.clone()) ?? return napi_threw(mut vm)
+        vm.napi.envs[at].file_url_at = napi_text_forever(mut vm, url)
+    }
+    napi_put(a[1], vm.napi.envs[at].file_url_at)
+}

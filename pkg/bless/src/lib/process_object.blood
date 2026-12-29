@@ -24,11 +24,13 @@ priv const PRC_BUILTIN_SET: i64 = 78
 /// Bless shows the places of the code that runs, so there is nothing to turn on.
 priv const PRC_SOURCE_MAPS: i64 = 79
 priv const PRC_EXECVE: i64 = 80
+priv const PRC_DLOPEN: i64 = 81
+priv const PRC_REPORT: i64 = 82
 
-priv const PRG_FLAGS: [str; 12] = [
+priv const PRG_FLAGS: [str; 13] = [
     "--require", "-r", "--import", "--conditions", "-C", "--input-type",
     "--no-warnings", "--no-deprecation", "--trace-warnings", "--enable-source-maps",
-    "--disable-warning", "--stack-trace-limit",
+    "--disable-warning", "--stack-trace-limit", "--expose-gc",
 ]
 
 priv const PRG_EXTRA_FLAG: str = "--max-old-space-size"
@@ -157,6 +159,7 @@ priv fn prc_define_process_methods(mut vm: Vm, pid_obj: u32) {
         ("hasUncaughtExceptionCaptureCallback", prc_data(PRC_HAS_CAPTURE, 0), 0u8),
         ("setSourceMapsEnabled", prc_data(PRC_SOURCE_MAPS, 0), 1u8),
         ("execve", prc_data(PRC_EXECVE, 0), 3u8),
+        ("dlopen", prc_data(PRC_DLOPEN, 0), 2u8),
     ] { lib_put_function(mut vm, pid_obj, name, data, len) }
     // Only a process that a `fork` started has these, and programs ask whether they are one by them.
     for name in ["send", "disconnect", "connected"] { let _ = obj_delete_prop(mut vm.heap, pid_obj, js_key(mut vm, name), false) }
@@ -204,7 +207,12 @@ priv fn prc_prepare(mut vm: Vm, env: Slot, exec_path: str, argv0: str, arch: str
     let _ = js_set(mut vm, proc, "title", js_text(mut vm, "bless"))
     prc_define_process_methods(mut vm, val_as_id(proc))
     let versions = js_get(mut vm, proc, "versions")?
-    if val_is_obj(versions) { let _ = js_set(mut vm, versions, "bless", js_text(mut vm, PRG_VERSION)) }
+    if val_is_obj(versions) {
+        let _ = js_set(mut vm, versions, "bless", js_text(mut vm, PRG_VERSION))
+        let _ = js_set(mut vm, versions, "napi", js_text(mut vm, "${NAPI_VERSION}"))
+    }
+    let report = js_get(mut vm, proc, "report")?
+    if val_is_obj(report) { lib_put_function(mut vm, val_as_id(report), "getReport", prc_data(PRC_REPORT, 0), 0u8) }
     prc_define_globals(mut vm, proc)?
     if !prc_copy_descriptors(mut vm, proc, ldr_builtin_exports(mut vm, "internal/stdio")?) { return .None }
     let _ = lib_url_globals_open(mut vm, bi_core_new_native(mut vm, "inspect", BI_LIB, prc_data(PRC_URL_INSPECT, 0), 0u8, false))
@@ -248,6 +256,35 @@ priv fn prc_execve_op(mut vm: Vm, file: Slot, given: Slot, env: Slot) -> Slot ne
     let code = prg_system_call(mut vm, "execve", [file, js_array(mut vm, args), js_array(mut vm, pairs)]) ?? return SLOT_UNDEF
     ldr_throw_coded(mut vm, "Error", lib_text(vm, code), "process.execve failed with error code ${lib_text(vm, code)}")
     SLOT_UNDEF
+}
+
+/// `process.dlopen(module, file)`
+priv fn prc_dlopen_op(mut vm: Vm, module: Slot, file: Slot) -> Slot needs { Js } {
+    if !util_check(mut vm, "validateObject", [module, js_text(mut vm, "module")]) { return SLOT_UNDEF }
+    let path = js_to_text(mut vm, file) ?? return SLOT_UNDEF
+    let exports = napi_load(mut vm, path) ?? return SLOT_UNDEF
+    let _ = js_set(mut vm, module, "exports", exports)
+    SLOT_UNDEF
+}
+
+/// `process.report.getReport()`: only the part about the system, by which packages choose their native build.
+priv fn prc_report_op(mut vm: Vm) -> Slot needs { Js } {
+    let proc = js_kept(mut vm, "prg process")
+    let header = js_object(mut vm)
+    lib_put(mut vm, header, "reportVersion", val_int(3))
+    lib_put(mut vm, header, "event", js_text(mut vm, "JavaScript API"))
+    lib_put(mut vm, header, "trigger", js_text(mut vm, "GetReport"))
+    lib_put(mut vm, header, "filename", SLOT_NULL)
+    for (name, from) in [("processId", "pid"), ("commandLine", "argv"), ("nodejsVersion", "version"), ("arch", "arch"), ("platform", "platform"), ("componentVersions", "versions"), ("release", "release")] {
+        lib_put(mut vm, header, name, js_get(mut vm, proc, from) ?? return SLOT_UNDEF)
+    }
+    lib_put(mut vm, header, "cwd", js_kept(mut vm, "prg cwd"))
+    lib_put(mut vm, header, "wordSize", val_int(64))
+    let glibc = napi_glibc_version(mut vm)
+    if glibc != "" { lib_put(mut vm, header, "glibcVersionRuntime", js_text(mut vm, glibc)) }
+    let report = js_object(mut vm)
+    lib_put(mut vm, report, "header", val_obj(header))
+    val_obj(report)
 }
 
 priv fn prc_kill_op(mut vm: Vm, to: Slot, sig_arg: Slot) -> Slot needs { Js } {
@@ -356,6 +393,8 @@ priv fn lib_process_object(mut vm: Vm, op: i64, _detail: i64, _this_val: Slot, a
         }
         PRC_ABORT => { let _ = prg_system_call(mut vm, "exit", [val_int(134)]); SLOT_UNDEF }
         PRC_EXECVE => prc_execve_op(mut vm, first, bi_core_arg(args, 1), bi_core_arg(args, 2))
+        PRC_DLOPEN => prc_dlopen_op(mut vm, first, bi_core_arg(args, 1))
+        PRC_REPORT => prc_report_op(mut vm)
         PRC_KILL => prc_kill_op(mut vm, first, bi_core_arg(args, 1))
         PRC_GET_BUILTIN => prc_get_builtin_op(mut vm, first)
         PRC_HRTIME => prc_hrtime_op(mut vm, first)
