@@ -17,9 +17,11 @@ priv const UNIT_SCRIPT: u8 = 3u8
 priv const UNIT_EVAL: u8 = 4u8
 /// A direct `eval(...)`: its outer scope is the names around the call, in cells the caller shares.
 priv const UNIT_DIRECT: u8 = 5u8
+/// A script whose global object is another one, which is in the cell after that of `import()`. See `unit_context`.
+priv const UNIT_CONTEXT: u8 = 6u8
 
 /// Whether the names that a unit declares are properties of the global object, and not its own.
-priv fn unit_is_global(c: Comp) -> bool { c.unit.kind == UNIT_SCRIPT || (c.unit.kind == UNIT_EVAL && !c.fns[1].strict) }
+priv fn unit_is_global(c: Comp) -> bool { c.unit.kind == UNIT_SCRIPT || c.unit.kind == UNIT_CONTEXT || (c.unit.kind == UNIT_EVAL && !c.fns[1].strict) }
 
 /// Names that no program can write.
 priv const UNIT_IMPORT: str = "import()"
@@ -48,9 +50,12 @@ priv struct UnitState {
     /// A direct `eval` inherits its caller's strictness, and knows whether the call sits in the program frame.
     direct_strict: bool
     direct_top: bool
+    /// For a context: `UNIT_LANGUAGE`, and `globalThis`.
+    language: Vec<u32>
+    global_this: u32
 }
 
-priv fn unit_none() -> UnitState { UnitState { kind: UNIT_NONE, names: [], withs: [], direct_strict: false, direct_top: false } }
+priv fn unit_none() -> UnitState { UnitState { kind: UNIT_NONE, names: [], withs: [], direct_strict: false, direct_top: false, language: [], global_this: ATOM_EMPTY } }
 
 priv struct UnitImport { request: u64, name: str, cell: u64 }
 priv struct UnitExport { name: str, cell: u64 }
@@ -208,7 +213,7 @@ priv fn unit_body(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len:
     if c.unit.kind == UNIT_MODULE || comp_body_has_use_strict(c, a, start, len) || (c.unit.kind == UNIT_DIRECT && c.unit.direct_strict) { c.fns[c.cur_fn].strict = true }
     if c.unit.kind == UNIT_FUNCTION { comp_arguments_local(mut c, mut strs) }
     if c.unit.kind == UNIT_DIRECT { comp_arguments_local(mut c, mut strs) }
-    let has_value = c.unit.kind == UNIT_SCRIPT || c.unit.kind == UNIT_EVAL || c.unit.kind == UNIT_DIRECT
+    let has_value = c.unit.kind == UNIT_SCRIPT || c.unit.kind == UNIT_CONTEXT || c.unit.kind == UNIT_EVAL || c.unit.kind == UNIT_DIRECT
     comp_hoist_vars_list(mut c, a, mut strs, start, len)
     comp_block_enter(mut c, a, mut strs, start, len)
     if c.unit.kind == UNIT_MODULE {
@@ -222,6 +227,34 @@ priv fn unit_body(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len:
     if !has_value { comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32) }
     comp_emit(mut c, OP_RETURN, 0u32, 0u32, 0u32)
     comp_scope_pop(mut c)
+}
+
+/// What a context has beside its global object: what belongs to the language. These it shares with the program.
+priv const UNIT_LANGUAGE: [str; 63] = [
+    "Object", "Function", "Array", "Number", "parseFloat", "parseInt", "Infinity", "NaN", "undefined", "Boolean", "String", "Symbol", "Date",
+    "Promise", "RegExp", "Error", "AggregateError", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError",
+    "JSON", "Math", "Intl", "ArrayBuffer", "Atomics", "Uint8Array", "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array",
+    "Float16Array", "Float32Array", "Float64Array", "Uint8ClampedArray", "BigUint64Array", "BigInt64Array", "DataView", "Map", "BigInt", "Set",
+    "Iterator", "WeakMap", "WeakSet", "WeakRef", "Proxy", "Reflect", "FinalizationRegistry", "SharedArrayBuffer", "WebAssembly",
+    "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "unescape", "eval", "isFinite", "isNaN", "console",
+]
+
+/// A name that the global object of a context does not have, unless it belongs to the language. Whether that was it.
+priv fn unit_absent(mut c: Comp, name: u32, what: u8, pos: u32) -> bool {
+    if c.unit.kind != UNIT_CONTEXT || c.unit.language.contains(name) { return false }
+    if name == c.unit.global_this && what != WITH_DELETE {
+        comp_load_hit(mut c, c.unit.withs[0], pos)
+        if what == WITH_TYPEOF { comp_emit(mut c, OP_TYPEOF, 0u32, 0u32, pos) }
+    } else if what == WITH_DELETE {
+        comp_emit(mut c, OP_TRUE, 0u32, 0u32, pos)
+    } else if what == WITH_TYPEOF {
+        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+        comp_emit(mut c, OP_TYPEOF, 0u32, 0u32, pos)
+    } else {
+        comp_emit(mut c, OP_THROW_REF, name, 1u32, pos)
+        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -329,7 +362,7 @@ priv fn unit_compile(src: str, file: str, kind: u8, given: Vec<str>, max_source_
     let parsed: ParseResult = ps_parse_unit(src, max_source_bytes, kind == UNIT_MODULE)
     if !parsed.ok { return .Err(parsed.error) }
     let ParseResult { arena, body_start, body_len, .. } = move parsed
-    if arena.guard != AST_NONE && (kind == UNIT_SCRIPT || kind == UNIT_EVAL) { return .Err(diag_parse("'using' is not allowed at the top level of a script", src, arena.stmts[arena.guard].pos)) }
+    if arena.guard != AST_NONE && (kind == UNIT_SCRIPT || kind == UNIT_CONTEXT || kind == UNIT_EVAL) { return .Err(diag_parse("'using' is not allowed at the top level of a script", src, arena.stmts[arena.guard].pos)) }
     let names: Vec<UnitName> = [unit_name(UNIT_IMPORT, COMP_LK_CONST, true)]
     if kind == UNIT_MODULE { names.push(unit_name(UNIT_META, COMP_LK_CONST, true)) }
     for name in given { names.push(unit_name(name, COMP_LK_VAR, false)) }
@@ -379,7 +412,9 @@ priv fn unit_compile_tail(move arena: AstArena, body_start: u32, body_len: u32, 
     for i in 0..names.len() { names[i].id = str_intern(mut strs, names[i].name) }
 
     let c: Comp = comp_empty(src, file, false, MAX_LOCALS, [])
-    c.unit = UnitState { kind, names, withs: [], direct_strict, direct_top }
+    let language: Vec<u32> = []
+    if kind == UNIT_CONTEXT { for name in UNIT_LANGUAGE { language.push(str_intern(mut strs, name)) } }
+    c.unit = UnitState { kind, names, withs: [], direct_strict, direct_top, language, global_this: str_intern(mut strs, "globalThis") }
     comp_scan_program(mut c, arena, mut strs, body_start, body_len)
     let name_id: u32 = str_intern(mut strs, file)
     let _ = comp_fn_begin(mut c, UNIT_OUTER_KEY, name_id, false, false, false, CLASS_NONE, false, 0u32, 0u32)
@@ -393,6 +428,8 @@ priv fn unit_compile_tail(move arena: AstArena, body_start: u32, body_len: u32, 
     let _ = comp_fn_begin(mut c, 0u64, ATOM_EMPTY, false, kind == UNIT_MODULE, false, CLASS_NONE, false, 0u32, src.len().to_u32())
     // So that the cell of a name has the same number in the closure.
     for i in 0..c.unit.names.len() { let _ = comp_upval_for(mut c, 0u32, i.to_u32()) }
+    // All of a context is inside a `with` of its global object.
+    if kind == UNIT_CONTEXT { c.unit.withs.push(RefHit { found: true, level: 0, li: 1 }) }
     unit_body(mut c, arena, mut strs, body_start, body_len)
     let body: u32 = c.cur_proto
     comp_fn_end(mut c)

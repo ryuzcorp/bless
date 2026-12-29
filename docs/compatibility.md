@@ -25,7 +25,10 @@ and `WebSocket` globals.
 
 `assert`, `async_hooks`, `buffer`, `child_process`, `console`, `constants`, `crypto`, `diagnostics_channel`, `dns`, `events`,
 `fs`, `http`, `https`, `module`, `net`, `os`, `path`, `perf_hooks`, `process`, `punycode`, `querystring`, `readline`, `stream`,
-`string_decoder`, `timers`, `tls`, `tty`, `url`, `util`, `vm` without contexts of its own, `wasi`, `worker_threads` and `zlib`.
+`string_decoder`, `timers`, `tls`, `tty`, `url`, `util`, `vm`, `wasi`, `worker_threads` and `zlib`.
+
+A context of `vm` has its own global names, but shares `Array`, `Object` and what else belongs to the language with the program. What
+`let` and `const` declare at the top of a script is not there for the next script in the same context, and there are no timeouts.
 
 ## What is left out
 
@@ -37,7 +40,7 @@ newer decorators, and `Temporal`. What is missing says so when a program calls i
 | | |
 |---|---|
 | [test262](https://github.com/tc39/test262), the language | 39,127 of 42,605 pass; `tests/test262/failing.txt` lists the rest |
-| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), without those of modules that Bless leaves out | 1,442 of 2,683 pass; `tests/node/passing.txt` lists them |
+| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), without those of modules that Bless leaves out | 1,498 of 2,752 pass; `tests/node/passing.txt` lists them |
 | [TypeScript's own tests](https://github.com/microsoft/TypeScript/tree/v5.9.3/tests/cases), for its compiler | 11,856 of 12,068 files become what TypeScript makes of them; most of the others are no valid programs |
 | [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |
 

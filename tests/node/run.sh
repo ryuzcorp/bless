@@ -18,7 +18,7 @@ fi
 
 # What these are about is not there: modules, options of the command and tools that Bless leaves out, and Node's own insides.
 # The last ends before it finds that `v8.serialize` is missing, or after.
-others='cluster|code|compile|coverage|corepack|cppheap|debug|debugger|dgram|domain|eslint|find|freelist|gc|h2|h2leak|heap|heapdump|heapsnapshot|http2|inspector|internal|js|macos|node|npm|openssl|permission|primordials|quic|repl|runner|sea|setproctitle|shadow|snapshot|sqlite|strace|testcfg|trace|tracing|v8|vfs|vm|wasi|watch|webstorage|windows|worker-cleanexit-with-js'
+others='cluster|code|compile|coverage|corepack|cppheap|debug|debugger|dgram|domain|eslint|find|freelist|gc|h2|h2leak|heap|heapdump|heapsnapshot|http2|inspector|internal|js|macos|node|npm|openssl|permission|primordials|quic|repl|runner|sea|setproctitle|shadow|snapshot|sqlite|strace|testcfg|trace|tracing|v8|vfs|vm-measure-memory|vm-module|wasi|watch|webstorage|windows|worker-cleanexit-with-js'
 results=$(mktemp -d)
 # Some tests start processes that outlive them, out of reach of their group. Only ours run from this directory.
 trap 'pkill -KILL -f "^$results/node " || true' EXIT

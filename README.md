@@ -46,7 +46,7 @@ Two uses decide what belongs here:
   reaches another.
 - **Nub.** Close enough to `node` that Nub can drive it, for scripts, workers and TypeScript. Nub has the scripts and the packages.
 
-What neither needs stays out: a package manager, bundler or test runner, HTTP/2, UDP sockets, `node:vm`, `node:test`, ciphers and
+What neither needs stays out: a package manager, bundler or test runner, HTTP/2, UDP sockets, `node:test`, ciphers and
 keys of `node:crypto`, and interfaces of its own that a program could come to depend on.
 
 The command also loads native addons (`.node`), which build tools need. That is its only C, in `pkg/command/native.c`; the library
@@ -57,7 +57,7 @@ has none, and a Durable Object cannot load one.
 | | |
 |---|---|
 | [test262](https://github.com/tc39/test262), the language | 39,127 of 42,605 pass; `tests/test262/failing.txt` lists the rest |
-| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), without those of modules that Bless leaves out | 1,442 of 2,683 pass; `tests/node/passing.txt` lists them |
+| [Node 22's own tests](https://github.com/nodejs/node/tree/v22.23.4/test/parallel), without those of modules that Bless leaves out | 1,498 of 2,752 pass; `tests/node/passing.txt` lists them |
 | [TypeScript's own tests](https://github.com/microsoft/TypeScript/tree/v5.9.3/tests/cases), for its compiler | 11,856 of 12,068 files become what TypeScript makes of them; most of the others are no valid programs |
 | [Node 22's own tests of Node-API](https://github.com/nodejs/node/tree/v22.23.4/test) for native addons | 70 of 96 pass; `tests/native/passing.txt` lists them |
 | [WebAssembly 2.0](https://github.com/WebAssembly/spec) | all of the core tests, with SIMD |

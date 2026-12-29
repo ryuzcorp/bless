@@ -1,4 +1,5 @@
-/// `node:vm`, as far as it goes without a second set of globals: scripts in this context, and functions from text.
+/// `node:vm`: scripts in this context or in another, and functions from text. Another context is an object that takes the place of
+/// the global one for a script. What belongs to the language, like `Array`, it shares with the program, so nothing is safe from it.
 namespace bless
 
 priv const VM_SCRIPT: i64 = 0
@@ -8,11 +9,16 @@ priv const VM_RUN: i64 = 1
 priv const VM_RUN_TEXT: i64 = 2
 priv const VM_FUNCTION: i64 = 3
 priv const VM_IS_CONTEXT: i64 = 4
-/// Everything that needs a context of its own.
 priv const VM_ABSENT: i64 = 5
 priv const VM_CACHED_DATA: i64 = 6
+priv const VM_CREATE_CONTEXT: i64 = 7
+/// `vm.runIn...` and `script.runIn...`. The detail is 1 where the context is a new one.
+priv const VM_IN_CONTEXT: i64 = 8
+priv const VM_SCRIPT_IN_CONTEXT: i64 = 9
+priv const VM_CREATE_SCRIPT: i64 = 10
 
-priv const VM_ABSENT_NAMES: [str; 5] = ["createContext", "runInContext", "runInNewContext", "measureMemory", "createScript"]
+/// Which objects are contexts.
+priv const VM_CONTEXTS: str = "vm contexts"
 
 priv fn node_vm_data(op: i64, detail: i64) -> i64 { lib_data(LIB_VM, op, detail) }
 
@@ -22,11 +28,16 @@ priv fn lib_vm_open(mut vm: Vm) -> Slot {
     lib_put(mut vm, out, "Script", class)
     js_method(mut vm, proto, "runInThisContext", node_vm_data(VM_RUN, 0), 0u8, false)
     js_method(mut vm, proto, "createCachedData", node_vm_data(VM_CACHED_DATA, 0), 0u8, false)
-    for (at, name) in [(1i64, "runInContext"), (2, "runInNewContext")] { js_method(mut vm, proto, name, node_vm_data(VM_ABSENT, at), 1u8, false) }
+    for (at, name) in [(0i64, "runInContext"), (1, "runInNewContext")] {
+        js_method(mut vm, proto, name, node_vm_data(VM_SCRIPT_IN_CONTEXT, at), 2u8, false)
+        lib_put_function(mut vm, out, name, node_vm_data(VM_IN_CONTEXT, at), 3u8)
+    }
+    lib_put_function(mut vm, out, "createContext", node_vm_data(VM_CREATE_CONTEXT, 0), 0u8)
+    lib_put_function(mut vm, out, "createScript", node_vm_data(VM_CREATE_SCRIPT, 0), 2u8)
+    lib_put_function(mut vm, out, "measureMemory", node_vm_data(VM_ABSENT, 0), 0u8)
     lib_put_function(mut vm, out, "runInThisContext", node_vm_data(VM_RUN_TEXT, 0), 2u8)
     lib_put_function(mut vm, out, "compileFunction", node_vm_data(VM_FUNCTION, 0), 2u8)
     lib_put_function(mut vm, out, "isContext", node_vm_data(VM_IS_CONTEXT, 0), 1u8)
-    for i in 0..VM_ABSENT_NAMES.len() { lib_put_function(mut vm, out, VM_ABSENT_NAMES[i], node_vm_data(VM_ABSENT, i.to_i64()), 0u8) }
     let constants = js_object(mut vm)
     for (name, shown) in [("USE_MAIN_CONTEXT_DEFAULT_LOADER", "vm_dynamic_import_main_context_default"), ("DONT_CONTEXTIFY", "vm_context_no_contextify")] {
         let symbol = bi_core_symbol_alloc(mut vm, true, js_key(mut vm, shown))
@@ -43,7 +54,8 @@ priv fn lib_vm(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>
             if !js_is_new(mut vm, is_new, "Script") { return SLOT_UNDEF }
             let code = js_to_text(mut vm, first) ?? return SLOT_UNDEF
             let compiled = node_vm_compile(mut vm, code, second) ?? return SLOT_UNDEF
-            js_new(mut vm, CLASS_VM_SCRIPT, true, [compiled]) ?? SLOT_UNDEF
+            // The text for other contexts, and what that became once it was needed.
+            js_new(mut vm, CLASS_VM_SCRIPT, true, [compiled, js_text(mut vm, code), second, SLOT_UNDEF]) ?? SLOT_UNDEF
         }
         VM_RUN => {
             let at = js_this(mut vm, this_val, CLASS_VM_SCRIPT) ?? return SLOT_UNDEF
@@ -56,12 +68,31 @@ priv fn lib_vm(mut vm: Vm, op: i64, detail: i64, this_val: Slot, args: Vec<Slot>
         }
         VM_FUNCTION => node_vm_function(mut vm, first, second, bi_core_arg(args, 2)) ?? SLOT_UNDEF
         VM_IS_CONTEXT => {
-            let _ = error_check(mut vm, "validateObject", [first, js_text(mut vm, "object")])
-            SLOT_FALSE
+            if !node_vm_is_object(mut vm, first) { return SLOT_UNDEF }
+            val_bool(thr_wm_get(mut vm, VM_CONTEXTS, first) == SLOT_TRUE)
+        }
+        VM_CREATE_CONTEXT => node_vm_context(mut vm, first) ?? SLOT_UNDEF
+        VM_CREATE_SCRIPT => js_construct(mut vm, js_get(mut vm, ldr_builtin_exports(mut vm, "vm") ?? return SLOT_UNDEF, "Script") ?? return SLOT_UNDEF, [first, second]) ?? SLOT_UNDEF
+        VM_IN_CONTEXT => {
+            let global = node_vm_context_of(mut vm, second, detail == 1) ?? return SLOT_UNDEF
+            let code = js_to_text(mut vm, first) ?? return SLOT_UNDEF
+            let compiled = node_vm_compile_for(mut vm, code, bi_core_arg(args, 2), UNIT_CONTEXT) ?? return SLOT_UNDEF
+            node_vm_run_in(mut vm, compiled, global)
+        }
+        VM_SCRIPT_IN_CONTEXT => {
+            let at = js_this(mut vm, this_val, CLASS_VM_SCRIPT) ?? return SLOT_UNDEF
+            let global = node_vm_context_of(mut vm, first, detail == 1) ?? return SLOT_UNDEF
+            if val_is_undef(js_field(mut vm, at, 3)) {
+                let (code, options) = (js_field(mut vm, at, 1), js_field(mut vm, at, 2))
+                let compiled = node_vm_compile_for(mut vm, lib_text(vm, code), options, UNIT_CONTEXT) ?? return SLOT_UNDEF
+                js_set_field(mut vm, at, 3, compiled)
+            }
+            let compiled = js_field(mut vm, at, 3)
+            node_vm_run_in(mut vm, compiled, global)
         }
         VM_CACHED_DATA => buf_made(mut vm, [])
         _ => {
-            ldr_throw_coded(mut vm, "Error", "ERR_NOT_SUPPORTED", "node:vm.${VM_ABSENT_NAMES[detail.to_u64()]} is not supported by Bless: a program has one context")
+            ldr_throw_coded(mut vm, "Error", "ERR_NOT_SUPPORTED", "node:vm.measureMemory is not supported by Bless")
             SLOT_UNDEF
         }
     }
@@ -77,15 +108,55 @@ priv fn node_vm_file(mut vm: Vm, options: Slot, otherwise: str) -> Option<str> n
     if vm.has_exception { .None } else { .Some(lib_text(vm, name)) }
 }
 
-priv fn node_vm_compile(mut vm: Vm, code: str, options: Slot) -> Option<Slot> needs { Js } {
+priv fn node_vm_compile(mut vm: Vm, code: str, options: Slot) -> Option<Slot> needs { Js } { node_vm_compile_for(mut vm, code, options, UNIT_EVAL) }
+
+priv fn node_vm_compile_for(mut vm: Vm, code: str, options: Slot, kind: u8) -> Option<Slot> needs { Js } {
     let file = node_vm_file(mut vm, options, "evalmachine.<anonymous>")?
-    let (id, _) = bi_unit_make(mut vm, code, file, UNIT_EVAL, [])?
+    let (id, _) = bi_unit_make(mut vm, code, file, kind, if kind == UNIT_CONTEXT { ["the global object"] } else { [] })?
     vm_hold(mut vm, val_obj(id))
     if code.contains("import") && ldr_import_for_caller(mut vm) is .Some(load) { bi_unit_imports_by(mut vm, id, load) }
     .Some(val_obj(id))
 }
 
 priv fn node_vm_run(mut vm: Vm, compiled: Slot) -> Slot needs { Js } { vm_call(mut vm, compiled, val_obj(vm.global_obj), []) ?? SLOT_UNDEF }
+
+/// Throws unless it is an object, which may be an array.
+priv fn node_vm_is_object(mut vm: Vm, value: Slot) -> bool needs { Js } {
+    if val_is_obj(value) && !js_is_function(vm, value) { return true }
+    let _ = lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [js_text(mut vm, "object"), js_text(mut vm, "object"), value])
+    false
+}
+
+/// `createContext(object)`: the object itself, which counts as a context from now on.
+priv fn node_vm_context(mut vm: Vm, given: Slot) -> Option<Slot> needs { Js } {
+    // Without an object, or with `DONT_CONTEXTIFY`, it is a new one.
+    let global = if val_is_undef(given) || val_is_sym(given) { val_obj(js_object(mut vm)) } else { given }
+    if !node_vm_is_object(mut vm, global) { return .None }
+    thr_wm_set(mut vm, VM_CONTEXTS, global, SLOT_TRUE)
+    .Some(global)
+}
+
+/// What a script gets as its context, made here if it is to be a new one.
+priv fn node_vm_context_of(mut vm: Vm, given: Slot, is_new: bool) -> Option<Slot> needs { Js } {
+    if is_new { return node_vm_context(mut vm, given) }
+    if !node_vm_is_object(mut vm, given) { return .None }
+    if thr_wm_get(mut vm, VM_CONTEXTS, given) != SLOT_TRUE {
+        let _ = lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [js_text(mut vm, "contextifiedObject"), js_text(mut vm, "vm.Context"), given])
+        return .None
+    }
+    .Some(given)
+}
+
+/// Runs a script with its own copy of the cells: functions that it leaves behind stay with this global object.
+priv fn node_vm_run_in(mut vm: Vm, compiled: Slot, global: Slot) -> Slot needs { Js } {
+    let from = heap_closure(vm.heap, vm.heap.objs[val_as_id(compiled)].payload.to_u64())
+    let load = vm.cells[from.upvals[0]]
+    let id = heap_alloc_closure(mut vm.heap, vm.protos.function_proto.to_i32(), from.proto_id)
+    vm_hold(mut vm, val_obj(id))
+    let at = heap_closure_own(mut vm.heap, id)
+    for value in [load, global] { vm.heap.closures[at].upvals.push(vm_new_cell(mut vm, value)) }
+    vm_call(mut vm, val_obj(id), global, []) ?? SLOT_UNDEF
+}
 
 /// `compileFunction(body, names, options)`.
 priv fn node_vm_function(mut vm: Vm, body: Slot, names: Slot, options: Slot) -> Option<Slot> needs { Js } {
@@ -96,6 +167,17 @@ priv fn node_vm_function(mut vm: Vm, body: Slot, names: Slot, options: Slot) -> 
     if !val_is_undef(names) {
         for name in js_list(mut vm, names)? { list = "${list}${if list == "" { "" } else { "," }}${js_to_text(mut vm, name)?}" }
     }
-    let made = node_vm_compile(mut vm, "(function (${list}) {${lib_text(vm, body)}\n})", js_text(mut vm, file))?
-    vm_call(mut vm, made, SLOT_UNDEF, [])
+    let code = "(function (${list}) {${lib_text(vm, body)}\n})"
+    let context = if val_is_obj(options) { js_get(mut vm, options, "parsingContext")? } else { SLOT_UNDEF }
+    if val_is_undef(context) {
+        let made = node_vm_compile(mut vm, code, js_text(mut vm, file))?
+        return vm_call(mut vm, made, SLOT_UNDEF, [])
+    }
+    if !val_is_obj(context) || val_is_undef(thr_wm_get(mut vm, VM_CONTEXTS, context)) {
+        let _ = lib_fail(mut vm, "ERR_INVALID_ARG_TYPE", [js_text(mut vm, "options.parsingContext"), js_text(mut vm, "Context"), context])
+        return .None
+    }
+    let made = node_vm_compile_for(mut vm, code, js_text(mut vm, file), UNIT_CONTEXT)?
+    let function = node_vm_run_in(mut vm, made, context)
+    if vm.has_exception { .None } else { .Some(function) }
 }
