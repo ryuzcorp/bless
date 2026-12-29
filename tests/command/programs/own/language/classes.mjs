@@ -84,4 +84,13 @@ export const checks = {
   "captureStackTrace nonobject": () => { try { Error.captureStackTrace(5); return "nothrow"; } catch (e) { return e instanceof TypeError; } },
   "captureStackTrace on error": () => { const e = new Error("m"); Error.captureStackTrace(e); return typeof e.stack === "string" && e.stack.includes("Error"); },
   "Function.prototype shape": () => { return typeof Function.prototype === "function" && Function.prototype.prototype === undefined && Function.prototype.length === 0; },
+  "arrows of a derived constructor get their argument": () => {
+    class Below extends Object { constructor() { super(); this.got = []; this.keep = (a) => { const b = a, c = b; this.got.push(c); }; this.clear = () => { this.got.length = 0; }; } }
+    const below = new Below(), { keep, clear } = below;
+    // By a variable of its own, by one of the function around it, and with one argument that nobody takes.
+    keep(1); (() => { keep(2); })(); for (const one of [keep]) one(3);
+    const got = below.got.join();
+    for (const one of [clear, clear]) one(4);
+    return got === "1,2,3" && below.got.length === 0;
+  },
 };
