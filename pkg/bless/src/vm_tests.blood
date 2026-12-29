@@ -548,6 +548,56 @@ for (let i = 0; i < 20000; i++) { hold.push({ i: i }) }
     }
 }
 
+test "vm: slots that a collection freed come back empty" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = tvm_session("""
+let junk = [];
+for (let i = 0; i < 20000; i++) { junk.push({ i: i, neg: -i }); junk.push([i, -i]); }
+({
+  drop: function () { junk = null; return true; },
+  refill: function () {
+    junk = [];
+    for (let i = 0; i < 20000; i++) { junk.push({ i: i, neg: -i }); junk.push([i, -i]); }
+    let bad = 0;
+    for (let i = 0; i < 20000; i++) {
+      let o = junk[2 * i];
+      if (o.i !== i || o.neg !== -i || Object.keys(o).length !== 2) { bad += 1; }
+      let a = junk[2 * i + 1];
+      if (a.length !== 2 || a[0] !== i || a[1] !== -i) { bad += 1; }
+    }
+    junk = null;
+    return bad;
+  }
+})
+""")
+        let dropped: OutcomeData = rt_session_call(mut rt, "drop", "[]")
+        assert dropped.ok
+        // Frees forty thousand objects and arrays, keeping their small buffers on the free slots.
+        let _ = rt_gc_collect(mut rt)
+        let refilled: OutcomeData = rt_session_call(mut rt, "refill", "[]")
+        assert refilled.ok
+        assert refilled.value_json == "0"
+    }
+}
+
+test "vm: objects, arrays and closures churn correctly under a tiny heap" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value_limited("""
+let s = 0;
+let keep = [];
+for (let i = 0; i < 2000; i++) {
+  let o = { x: i, y: -i };
+  let a = [i, i + 1];
+  let f = (n) => n + i;
+  s += o.x + o.y + a[0] + a[1] + f(0);
+  if (i % 100 === 0) { keep.push({ mark: i }); }
+}
+s + keep.length
+""", tvm_heap_limits(10000000u64, 262144u64))
+        assert got == "5999020"
+    }
+}
+
 test "vm: gc ephemerons free values whose weak keys died and keep a live chain" {
     provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
         let rt: Runtime = tvm_session("""

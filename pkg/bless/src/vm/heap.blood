@@ -1278,11 +1278,15 @@ priv fn heap_alloc_obj(mut heap: Heap, kind: u8, proto: i32, payload: u32) -> u3
         heap.props[id.to_u64() - heap.moved.len()].clear()
         heap_drop_prop_idx(mut heap, id.to_u64())
         heap.objs[id] = heap_obj_new(kind, proto, payload)
+        // Held until the dispatch loop around this allocation ends: a fresh object often lives in
+        // a native local while program code runs behind the loop's back, and a nested loop takes
+        // everything held so far as a root.
         heap.held.push(id)
         return id
     }
     let id: u32 = heap.objs.len().to_u32()
     heap_push_obj(mut heap, heap_obj_new(kind, proto, payload), [])
+    // See above: a nested loop takes everything held so far as a root.
     heap.held.push(id)
     id
 }
@@ -1307,15 +1311,29 @@ priv fn heap_free_obj(mut heap: Heap, id: u32) {
     if at >= heap.moved.len() { heap.free_objs.push(id) }
 }
 
+/// A free array slot, or a new one. A reused slot keeps the small element buffer the sweeper left
+/// in it, empty and ready; assigning a fresh vector here would hand that buffer straight back, so
+/// arrays do not go through `heap_place`.
+priv fn heap_array_slot(mut heap: Heap) -> u32 {
+    if !heap.free_slots.is_empty() {
+        if (try heap.free_slots[KIND_ARRAY.to_u64()].pop()) is .Ok(slot) {
+            return slot
+        }
+    }
+    heap_make_room(mut heap.arrays)
+    heap.arrays.push(Vec.new<Slot>())
+    (heap.arrays.len() - 1u64).to_u32()
+}
+
 /// An array whose element list (in `heap.arrays`) is empty.
 priv fn heap_alloc_array(mut heap: Heap, proto: i32) -> u32 {
-    let idx: u32 = heap_place(mut heap.arrays, mut heap.free_slots, KIND_ARRAY, Vec.new<Slot>())
+    let idx: u32 = heap_array_slot(mut heap)
     heap_alloc_obj(mut heap, KIND_ARRAY, proto, idx)
 }
 
 /// An `arguments` object; it keeps its indexed elements in `heap.arrays`, like an array.
 priv fn heap_alloc_arguments(mut heap: Heap, proto: i32) -> u32 {
-    let idx: u32 = heap_place(mut heap.arrays, mut heap.free_slots, KIND_ARRAY, Vec.new<Slot>())
+    let idx: u32 = heap_array_slot(mut heap)
     heap_alloc_obj(mut heap, KIND_ARGUMENTS, proto, idx)
 }
 
@@ -2105,6 +2123,23 @@ priv fn obj_set_prop_val(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: S
     }
     heap.props[heap_own(mut heap, oid)][at].val = val
     1i32
+}
+
+/// Appends `key`/`val` to the object `id`, which must hold no properties yet. A fresh object
+/// cannot have the key, need no index and has no shape to drop, so this is the whole define: one
+/// push, where `obj_define_prop` would search an empty list first. Only for objects the caller has
+/// just allocated; anything else goes through `obj_define_prop`.
+@inline
+priv fn heap_push_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot, flags: u8) {
+    if is_sym && key == SYM_HAS_INSTANCE {
+        heap.has_instance_custom = true
+    }
+    heap.props[heap_own(mut heap, id.to_u64())].push(Prop {
+        key: key,
+        is_sym: is_sym,
+        flags: flags,
+        val: val,
+    })
 }
 
 /// Writes `val` straight into own property `at` of object `id` when that property is a plain

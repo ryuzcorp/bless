@@ -1213,6 +1213,24 @@ priv fn vm_take_args(mut vm: Vm, argc: u64) -> Vec<Slot> {
     out
 }
 
+/// Pops `argc` slots into the array at `payload`, in source order. An array literal's elements
+/// land straight in the array, with no argument vector and no holds in between: nothing here can
+/// run program code or collect, so the stack roots the slots until they are truncated away.
+priv fn vm_take_array_elems(mut vm: Vm, payload: u64, argc: u64) {
+    let n: u64 = vm.stack.len()
+    if argc > n {
+        return
+    }
+    let start: u64 = n - argc
+    vm.heap.arrays[payload].reserve(argc)
+    let i: u64 = start
+    while i < n {
+        vm.heap.arrays[payload].push(vm.stack[i])
+        i += 1u64
+    }
+    vm.stack.truncate(start)
+}
+
 /// Pops one array-or-arguments slot and copies its elements out as call arguments.
 priv fn vm_take_args_array(mut vm: Vm) -> Vec<Slot> needs { bless.Host, bless.OsAbi, std.sys.Clock } {
     let out: Vec<Slot> = []
@@ -5183,8 +5201,11 @@ priv fn vm_make_closure(mut vm: Vm, proto_id: u32, fi: u64) -> Slot {
     if proto_id.to_u64() < vm.program.protos.len() {
         let plen: u32 = vm.program.protos[proto_id.to_u64()].length
         let pname: u32 = vm.program.protos[proto_id.to_u64()].name
-        obj_define_prop(mut vm.heap, id, ATOM_LENGTH, false, val_u32(plen), 0u8)
-        obj_define_prop(mut vm.heap, id, ATOM_NAME, false, val_str(pname), 0u8)
+        // Fresh from the allocator, with no properties yet: both append with no lookup, which is
+        // all the defines above did after searching an empty list each.
+        vm.heap.props[heap_own(mut vm.heap, id.to_u64())].reserve(2u64)
+        heap_push_prop(mut vm.heap, id, ATOM_LENGTH, false, val_u32(plen), 0u8)
+        heap_push_prop(mut vm.heap, id, ATOM_NAME, false, val_str(pname), 0u8)
         if vm.program.protos[proto_id.to_u64()].is_generator {
             let gparent: i32 = if vm.program.protos[proto_id.to_u64()].is_async {
                 vm.protos.async_gen_proto.to_i32()
@@ -5853,8 +5874,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64, held: (u64, u64)) needs { bless.Host
                         vm.heap.arrays[payload].reserve(b.to_u64())
                     }
                 } else {
-                    let vals: Vec<Slot> = vm_take_args(mut vm, a.to_u64())
-                    vm.heap.arrays[payload] = vals
+                    vm_take_array_elems(mut vm, payload, a.to_u64())
                 }
                 vm.stack.push(val_obj(id))
                 continue
@@ -11327,16 +11347,10 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { bl
     } else if op == OP_NEW_ARRAY {
         if !vm_check_obj_limit(mut vm) { return 2u8 }
         let n: u64 = a.to_u64()
-        let vals: Vec<Slot> = vm_take_args(mut vm, n)
         let proto: i32 = vm.protos.array_proto.to_i32()
         let id: u32 = heap_alloc_array(mut vm.heap, proto)
         let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
-        let i: u64 = 0u64
-        let total: u64 = vals.len()
-        while i < total {
-            vm.heap.arrays[payload].push(vals[i])
-            i += 1u64
-        }
+        vm_take_array_elems(mut vm, payload, n)
         vm.stack.push(val_obj(id))
     } else if op == OP_ARRAY_PUSH {
         if a == 1u32 {

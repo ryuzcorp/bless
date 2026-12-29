@@ -113,6 +113,9 @@ priv struct GcState {
     /// How many in a row were quick, and what the last that was not left behind.
     quicks: u64
     left: u64
+    /// The live objects the last full collection found. A heap that shrank to less than half of
+    /// this gives back the buffers its free slots keep.
+    last_live: u64
     /// The coroutines that a reaction resumes, as they are found, and which of them are marked. Only `at_rest`.
     waiting: Vec<u32>
     coro_marked: Vec<u8>
@@ -170,6 +173,7 @@ priv fn gc_new() -> GcState {
         lazy: false
         quicks: 0u64
         left: 0u64
+        last_live: 0u64
         waiting: []
         coro_marked: []
         weak: []
@@ -537,6 +541,7 @@ priv fn gc_marks_for(heap: Heap, strs: StrTable, cells: Vec<Slot>, mut grey: Vec
         lazy: false
         quicks: 0u64
         left: 0u64
+        last_live: 0u64
         waiting: []
         coro_marked: []
         weak: []
@@ -1302,6 +1307,23 @@ priv fn gc_note_store(gc: GcState, heap: Heap, id: u32, mut out: Vec<u32>) {
     if !out.contains(store) { out.push(store) }
 }
 
+/// Frees the retained property buffers of free slots past `keep` plus a floor: after the live
+/// set shrank, only this many slots stay ready for reuse. The oldest slots go first; allocation
+/// takes from the other end, so the hot tail keeps its buffers. Only the property lists go back
+/// here: they are indexed by object id, so a free entry always names its own dead list, while a
+/// side arena's slot may have been recycled by a live object since its owner's id went free.
+priv fn gc_trim_retained(mut heap: Heap, keep: u64) {
+    let n: u64 = heap.free_objs.len()
+    let want: u64 = keep + GC_FLOOR
+    if n <= want { return }
+    let shared: u64 = heap.moved.len()
+    let i: u64 = 0u64
+    while i < n - want {
+        heap.props[heap.free_objs[i].to_u64() - shared] = []
+        i += 1u64
+    }
+}
+
 /// Reclaim every unreachable user object: mark it dead, drop its properties and index, clear its side
 /// arena, and publish its id for reuse. Built-ins and previously freed ids are left alone. Returns
 /// how many objects were freed, and leaves the survivor count in `gc.live_objs`.
@@ -1322,9 +1344,12 @@ priv fn gc_sweep_objs(mut gc: GcState, mut heap: Heap, stores: Vec<u32>) -> u64 
         heap_drop_prop_idx(mut heap, oid)
         heap.objs[oid].is_proto = false
         heap.objs[oid].alive = false
-        // A small object leaves the room for its properties to the next one with its id.
+        // A small property list stays with its slot for the next object with this id: freeing it
+        // here and regrowing it on the next allocation is the churn of short-lived objects. A list
+        // past the linear limit goes back, or one wide object would pin its buffer in the slot
+        // forever. After quick collections the next full one still frees what is left behind.
         let own: u64 = heap_own(mut heap, oid)
-        if !gc.quick || oid < shared || heap.props[own].cap() > OBJ_PROP_LINEAR_MAX { heap.props[own] = [] }
+        if heap.props[own].cap() > OBJ_PROP_LINEAR_MAX { heap.props[own] = [] } else { heap.props[own].clear() }
         gc_release_kind(mut heap, kind, payload, stores)
         if gc.quick { heap_free_slot(mut heap, kind, payload) }
         // Quick collections take for granted what has the id of an object of the program, so no other gets one.
@@ -1339,16 +1364,31 @@ priv fn gc_sweep_objs(mut gc: GcState, mut heap: Heap, stores: Vec<u32>) -> u64 
     } else if gc.lazy {
         for id in heap.free_objs { heap.props[id.to_u64() - shared] = [] }
     }
+    // A heap that shrank gives back the buffers its free slots keep: once live falls below half of
+    // what the last full collection found, only that many slots plus a floor keep theirs, or one
+    // dropped million-object graph would pin its memory in the free list. The oldest slots go
+    // first; reuse takes from the other end, so the hot tail stays ready.
+    if !gc.quick && gc.last_live > 0u64 && gc.live_objs < gc.last_live / 2u64 {
+        gc_trim_retained(mut heap, gc.live_objs)
+    }
+    if !gc.quick {
+        gc.last_live = gc.live_objs
+    }
     gc.lazy = gc.quick
     gc.walk = move walk
     freed
 }
 
 /// Hand a dead object's side arena back. A fresh owner (rather than `.clear()`) is what actually
-/// returns the buffer; `.clear()` would keep the capacity reserved for a value nobody can reach.
+/// returns the buffer; `.clear()` keeps the capacity reserved. Small buffers stay on purpose (see
+/// the array branch): what the next object with the slot writes at once is not cleared first.
 priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
     if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
-        if p < heap.arrays.len() { heap.arrays[p] = Vec.new<Slot>() }
+        // Like the property lists above: a small element buffer stays with its slot for the next
+        // array, a large one goes back.
+        if p < heap.arrays.len() {
+            if heap.arrays[p].cap() > OBJ_PROP_LINEAR_MAX { heap.arrays[p] = Vec.new<Slot>() } else { heap.arrays[p].clear() }
+        }
         return
     }
     if kind == KIND_MAP || kind == KIND_SET || kind == KIND_WEAKMAP || kind == KIND_WEAKSET {
