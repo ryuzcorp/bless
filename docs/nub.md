@@ -109,7 +109,7 @@ native binding, or `@rolldown/binding-wasm32-wasi`, the lines are missing, or `n
 
 | On all systems | With the build in WebAssembly, or native on glibc | Only on glibc |
 |---|---|---|
-| `tsc`, `vue-tsc`, ESLint, Prettier, esbuild, tsx, `npm`, `pnpm` | Vite 8 with React, Vue or Svelte, React Router, Astro, SvelteKit, Hono on Cloudflare, Vitest, Rollup, Tailwind CSS | Next.js, oxlint, Prisma, sharp, better-sqlite3 |
+| `tsc`, `vue-tsc`, ESLint, Prettier, esbuild, tsx, `npm`, `pnpm` | Vite 8 with React, Vue or Svelte, React Router, Astro, SvelteKit, Hono on Cloudflare, Vitest, Jest with jsdom, webpack, Rollup, Tailwind CSS | Next.js, oxlint, Prisma, sharp, better-sqlite3 |
 
 Native tools run as fast as on Node. JavaScript does not, because Bless has no compiler for machine code. On glibc, with small
 projects:
