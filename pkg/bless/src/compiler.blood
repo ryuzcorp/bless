@@ -444,6 +444,34 @@ priv struct Comp {
     no_directive_offsets: Vec<u32>
     /// What is compiled, if it is no program: see `compiler/unit.blood`.
     unit: UnitState
+    /// The hidden local that completion values flow through, and the function it belongs to.
+    /// `cpl_fn` marks the top function of a valued body (`UNIT_SCRIPT`, `UNIT_CONTEXT`,
+    /// `UNIT_EVAL`, `UNIT_DIRECT`, or a program, whose result the host reads); `cpl_slot` is
+    /// the local itself, made on first use so bodies that say nothing pay no slot. Anything
+    /// else compiles exactly as before.
+    cpl_slot: u32
+    cpl_fn: u32
+}
+
+/// Whether `sid` compiles its completion value into the hidden local instead of the stack.
+@inline
+priv fn comp_live(c: Comp) -> bool { c.cpl_fn != COMP_NONE && c.cur_fn == c.cpl_fn }
+
+/// The hidden local of a valued unit, made on first use: a body that never says anything
+/// pays no slot for it, so capped programs keep every slot for their own names.
+priv fn comp_cpl_ensure(mut c: Comp) -> u32 {
+    if c.cpl_slot == COMP_NONE {
+        c.cpl_slot = comp_new_tmp(mut c)
+    }
+    c.cpl_slot
+}
+
+/// Starts the fresh `V = undefined` of an `if`, loop, `switch`, `try` or `with`: whatever the
+/// statement answers replaces the value around it, even when its own body says nothing.
+priv fn comp_cpl_reset(mut c: Comp, pos: u32) {
+    let slot: u32 = comp_cpl_ensure(mut c)
+    comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+    comp_emit(mut c, OP_SET_LOCAL, slot, 0u32, pos)
 }
 
 // ---------------------------------------------------------------------------
@@ -4932,9 +4960,24 @@ priv fn comp_finally_body(mut c: Comp, a: AstArena, mut strs: StrTable, block: u
     if block == AST_NONE { return }
     let start: u32 = a.stmts[block].a
     let len: u32 = a.stmts[block].b
+    // A normal `finally` answers nothing of its own: the value around it is saved across the
+    // block, which then starts its own value, so an abrupt one leaving it carries its own
+    // value while any other exit finds the old one again. The save slot is the `finally`'s
+    // own, since one `finally` may run inside another's.
+    let save: u32 = COMP_NONE
+    if comp_live(c) {
+        save = comp_new_tmp(mut c)
+        comp_emit(mut c, OP_GET_LOCAL, comp_cpl_ensure(mut c), 0u32, a.stmts[block].pos)
+        comp_emit(mut c, OP_SET_LOCAL, save, 0u32, a.stmts[block].pos)
+        comp_cpl_reset(mut c, a.stmts[block].pos)
+    }
     comp_block_enter(mut c, a, mut strs, start, len)
-    comp_stmt_list(mut c, a, mut strs, start, len, false)
+    comp_stmt_list(mut c, a, mut strs, start, len)
     comp_scope_pop(mut c)
+    if save != COMP_NONE {
+        comp_emit(mut c, OP_GET_LOCAL, save, 0u32, a.stmts[block].pos)
+        comp_emit(mut c, OP_SET_LOCAL, c.cpl_slot, 0u32, a.stmts[block].pos)
+    }
 }
 
 /// Leaves every `try` region above `keep_tries`, running each `finally` on the way out.
@@ -4984,20 +5027,12 @@ priv fn comp_unwind(mut c: Comp, a: AstArena, mut strs: StrTable, keep_tries: u3
 // Statement helpers
 // ---------------------------------------------------------------------------
 
-/// Compiles a statement list; with `keep`, the final value stays on the stack.
-priv fn comp_stmt_list(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len: u32, keep: bool) {
-    if len == 0u32 {
-        if keep { comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32) }
-        return
-    }
+/// Compiles a statement list, leaving nothing on the stack: in a valued unit every statement
+/// updates the hidden local with `UpdateEmpty`, anywhere else values are dropped at once.
+priv fn comp_stmt_list(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len: u32) {
     let i: u32 = 0u32
     while i < len {
-        let sid: u32 = a.id_pool[start + i]
-        if i + 1u32 < len || keep == false {
-            comp_stmt_noval(mut c, a, mut strs, sid)
-        } else {
-            comp_stmt(mut c, a, mut strs, sid)
-        }
+        comp_stmt(mut c, a, mut strs, a.id_pool[start + i])
         i = i + 1u32
     }
 }
@@ -5064,95 +5099,6 @@ priv fn comp_return(mut c: Comp, a: AstArena, mut strs: StrTable, v: u32, pos: u
     if comp_return_leaf(mut c, a, mut strs, v, pos) == false {
         comp_return_expr(mut c, a, mut strs, v, pos)
     }
-}
-
-/// `if (test) then [else other]` with both branches' values discarded.
-priv fn comp_stmt_if_noval(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, pos: u32) {
-    let els: Vec<u32> = comp_jump_if_false(mut c, a, mut strs, a.stmts[sid].a, pos)
-    comp_stmt_noval(mut c, a, mut strs, a.stmts[sid].b)
-    if a.stmts[sid].c == AST_NONE {
-        let here: u32 = comp_here(c)
-        comp_patch_jumps(mut c, els, here)
-        return
-    }
-    let end: u32 = comp_jump(mut c, OP_JUMP, pos)
-    let here: u32 = comp_here(c)
-    comp_patch_jumps(mut c, els, here)
-    comp_stmt_noval(mut c, a, mut strs, a.stmts[sid].c)
-    comp_patch_here(mut c, end)
-}
-
-/// Compiles one statement whose completion value is discarded, leaving the operand
-/// stack as it found it. A value wrapper (`OP_UNDEF` plus `OP_POP`) is never emitted:
-/// statements that must produce one are compiled by `comp_stmt_body` and popped.
-priv fn comp_stmt_noval(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
-    if sid == AST_NONE { return }
-    if comp_enter(mut c, a.stmts[sid].pos) == false { return }
-    let k: u8 = a.stmts[sid].kind
-    let pos: u32 = a.stmts[sid].pos
-    if k == STMT_BLOCK {
-        comp_block_enter(mut c, a, mut strs, a.stmts[sid].a, a.stmts[sid].b)
-        comp_stmt_list(mut c, a, mut strs, a.stmts[sid].a, a.stmts[sid].b, false)
-        comp_scope_pop(mut c)
-        comp_leave(mut c)
-        return
-    }
-    if k == STMT_EXPR && comp_expr_drop(mut c, a, mut strs, a.stmts[sid].a) {
-        comp_leave(mut c)
-        return
-    }
-    if k == STMT_IF {
-        comp_stmt_if_noval(mut c, a, mut strs, sid, pos)
-        comp_leave(mut c)
-        return
-    }
-    // A declaration's completion value is not part of the declaration: `comp_stmt_body` adds an
-    // `OP_UNDEF` after `var`/`let`/`const` and after `function` only because every statement has
-    // one, and this position pops it. Skipping both leaves the store, which is the statement.
-    if k == STMT_VAR {
-        comp_var_stmt(mut c, a, mut strs, sid)
-        comp_leave(mut c)
-        return
-    }
-    if k == STMT_FUNC {
-        comp_func_decl(mut c, a, mut strs, sid)
-        comp_leave(mut c)
-        return
-    }
-    if k == STMT_EMPTY {
-        comp_leave(mut c)
-        return
-    }
-    if k == STMT_TRY {
-        comp_try_stmt(mut c, a, mut strs, sid)
-        comp_leave(mut c)
-        return
-    }
-    // A loop's own completion value is the constant `undefined`, so the loop header can leave
-    // none at all instead of this position popping the one `comp_stmt_body` adds.
-    if k == STMT_FOR {
-        comp_for_stmt(mut c, a, mut strs, sid, false)
-        comp_leave(mut c)
-        return
-    }
-    if k == STMT_WHILE {
-        comp_while_stmt(mut c, a, mut strs, sid, false)
-        comp_leave(mut c)
-        return
-    }
-    if k == STMT_DO_WHILE {
-        comp_do_stmt(mut c, a, mut strs, sid, false)
-        comp_leave(mut c)
-        return
-    }
-    if k == STMT_FOR_IN || k == STMT_FOR_OF {
-        comp_for_in_of(mut c, a, mut strs, sid, false)
-        comp_leave(mut c)
-        return
-    }
-    comp_stmt_body(mut c, a, mut strs, sid)
-    comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
-    comp_leave(mut c)
 }
 
 /// True when a local with `slot` already exists.
@@ -5789,7 +5735,7 @@ priv fn comp_fn_body(mut c: Comp, a: AstArena, mut strs: StrTable, ps: u32, pl: 
             comp_emit(mut c, OP_RETURN, 0u32, 0u32, a.exprs[expr_body].pos)
         }
     } else {
-        comp_stmt_list(mut c, a, mut strs, bs, bl, false)
+        comp_stmt_list(mut c, a, mut strs, bs, bl)
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32)
         if ctor_kind == CLASS_NONE {
             comp_emit(mut c, OP_RETURN, 0u32, 0u32, 0u32)
@@ -5918,7 +5864,7 @@ priv fn comp_fast_loop_generic(mut c: Comp, a: AstArena, mut strs: StrTable, sid
     let op: u8 = if a.exprs[test_expr].op == TOK_LE { OP_FOR_LOOP_LE } else { OP_FOR_LOOP_LT }
     let out: u32 = comp_emit_at(mut c, op, fast, COMP_NONE, pos)
     comp_loop_push(mut c, COMP_LOOP_LOOP, labels, COMP_NONE, false, 0u32, COMP_ITER_NONE)
-    comp_stmt_noval(mut c, a, mut strs, body)
+    comp_stmt(mut c, a, mut strs, body)
     comp_loop_set_cont_here(mut c)
     comp_emit(mut c, OP_INC_LOCAL, fast, 0u32, pos)
     comp_emit(mut c, OP_JUMP, top, 0u32, pos)
@@ -6074,7 +6020,8 @@ priv fn comp_sole_append_const_int(mut c: Comp, a: AstArena, mut strs: StrTable,
 /// non-captured local never read in `rhs`, emitting `OP_STR_APPEND_LOCAL` with `b = 1` so the VM
 /// can grow `out`'s private grow buffer in place without allocating a dead `StrEntry` per step.
 priv fn comp_try_sole_append_body(mut c: Comp, a: AstArena, mut strs: StrTable, body: u32, idx_slot: u32) -> bool {
-    if c.labels_enabled || body == AST_NONE { return false }
+    // A valued unit answers the body's value through its hidden local, which the fused append skips.
+    if comp_live(c) || c.labels_enabled || body == AST_NONE { return false }
     let s: u32 = body
     if a.stmts[s].kind == STMT_BLOCK {
         if a.stmts[s].b != 1u32 { return false }
@@ -6106,7 +6053,7 @@ priv fn comp_try_sole_append_body(mut c: Comp, a: AstArena, mut strs: StrTable, 
     true
 }
 /// `for (...) body`, with the counted-loop peephole.
-priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, keep: bool) {
+priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     // Before the head, which may have functions with loops in it.
     let labels: Vec<u32> = comp_take_labels(mut c)
     let pos: u32 = a.stmts[sid].pos
@@ -6172,7 +6119,7 @@ priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, ke
             comp_loop_push(mut c, COMP_LOOP_LOOP, labels, COMP_NONE, false, 0u32, COMP_ITER_NONE)
             let body_pc: u32 = comp_here(c)
             if !comp_try_sole_append_body(mut c, a, mut strs, body, fast) {
-                comp_stmt_noval(mut c, a, mut strs, body)
+                comp_stmt(mut c, a, mut strs, body)
             }
             comp_loop_set_cont_here(mut c)
             let foot: u8 = OP_FOR_LOOP_LT_K
@@ -6203,7 +6150,7 @@ priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, ke
             out = comp_jump_if_false(mut c, a, mut strs, test_expr, pos)
         }
         comp_loop_push(mut c, COMP_LOOP_LOOP, labels, COMP_NONE, false, 0u32, COMP_ITER_NONE)
-        comp_stmt_noval(mut c, a, mut strs, body)
+        comp_stmt(mut c, a, mut strs, body)
         comp_loop_set_cont_here(mut c)
         comp_loop_copy_cells(mut c, copies)
         if update != AST_NONE {
@@ -6220,36 +6167,30 @@ priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, ke
         comp_loop_drop(mut c)
     }
     comp_scope_pop(mut c)
-    if keep {
-        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
-    }
 }
 
 /// `while (test) body`.
-priv fn comp_while_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, keep: bool) {
+priv fn comp_while_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     let lbls: Vec<u32> = comp_take_labels(mut c)
     let pos: u32 = a.stmts[sid].pos
     let top: u32 = comp_here(c)
     let out: Vec<u32> = comp_jump_if_false(mut c, a, mut strs, a.stmts[sid].a, pos)
     comp_loop_push(mut c, COMP_LOOP_LOOP, lbls, top, true, 0u32, COMP_ITER_NONE)
-    comp_stmt_noval(mut c, a, mut strs, a.stmts[sid].b)
+    comp_stmt(mut c, a, mut strs, a.stmts[sid].b)
     comp_emit(mut c, OP_JUMP, top, 0u32, pos)
     let end: u32 = comp_here(c)
     comp_patch_jumps(mut c, out, end)
     comp_loop_patch_breaks(mut c, end)
     comp_loop_drop(mut c)
-    if keep {
-        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
-    }
 }
 
 /// `do body while (test);`
-priv fn comp_do_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, keep: bool) {
+priv fn comp_do_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     let pos: u32 = a.stmts[sid].pos
     let top: u32 = comp_here(c)
     let lbls: Vec<u32> = comp_take_labels(mut c)
     comp_loop_push(mut c, COMP_LOOP_LOOP, lbls, COMP_NONE, false, 0u32, COMP_ITER_NONE)
-    comp_stmt_noval(mut c, a, mut strs, a.stmts[sid].a)
+    comp_stmt(mut c, a, mut strs, a.stmts[sid].a)
     comp_loop_set_cont_here(mut c)
     comp_expr(mut c, a, mut strs, a.stmts[sid].b)
     let back: u32 = comp_jump(mut c, OP_JUMP_IF_TRUE, pos)
@@ -6257,13 +6198,10 @@ priv fn comp_do_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, kee
     let end: u32 = comp_here(c)
     comp_loop_patch_breaks(mut c, end)
     comp_loop_drop(mut c)
-    if keep {
-        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
-    }
 }
 
 /// `for (x of y)`, `for (x in y)`, `for await (x of y)`.
-priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, keep: bool) {
+priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     // Before the head, which may have functions with loops in it.
     let labels: Vec<u32> = comp_take_labels(mut c)
     let pos: u32 = a.stmts[sid].pos
@@ -6369,7 +6307,7 @@ priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, k
     } else {
         comp_bind_loop(mut c, a, mut strs, decl, left_expr, left_pat, pos)
     }
-    comp_stmt_noval(mut c, a, mut strs, body)
+    comp_stmt(mut c, a, mut strs, body)
     comp_loop_set_cont_here(mut c)
     if is_of && is_await {
         comp_emit(mut c, OP_POP_TRY, 0u32, 0u32, pos)
@@ -6430,9 +6368,6 @@ priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, k
         comp_loop_drop(mut c)
     }
     comp_scope_pop(mut c)
-    if keep {
-        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
-    }
 }
 
 /// Binds the value on TOS to a `for..of`/`for..in` head.
@@ -6630,7 +6565,7 @@ priv fn comp_switch_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32)
                 default_pc = here
             }
         }
-        comp_stmt_list(mut c, a, mut strs, a.cases[start + at].stmts_start, a.cases[start + at].stmts_len, false)
+        comp_stmt_list(mut c, a, mut strs, a.cases[start + at].stmts_start, a.cases[start + at].stmts_len)
         at = at + 1u32
     }
     let end: u32 = comp_here(c)
@@ -6653,7 +6588,6 @@ priv fn comp_switch_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32)
         comp_patch(mut c, no_match, end)
     }
     comp_scope_pop(mut c)
-    comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
 }
 
 /// `try { } catch (e) { } finally { }`, one compile level deep.
@@ -6693,7 +6627,7 @@ priv fn comp_try_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u3
     // The statements of a guarded program are in its own scope already.
     let is_guard: bool = sid == a.guard
     if !is_guard { comp_block_enter(mut c, a, mut strs, ts, tl) }
-    comp_stmt_list(mut c, a, mut strs, ts, tl, false)
+    comp_stmt_list(mut c, a, mut strs, ts, tl)
     if !is_guard { comp_scope_pop(mut c) }
     let skip: u32 = COMP_NONE
     if cb != AST_NONE {
@@ -6739,6 +6673,8 @@ priv fn comp_try_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u3
 
 /// The `catch` clause: the thrown value is on the stack.
 priv fn comp_catch_body(mut c: Comp, a: AstArena, mut strs: StrTable, cb: u32, cp: u32, has_param: bool) {
+    // Whatever the `try` block said is gone with the throw: the clause starts its own value.
+    if comp_live(c) { comp_cpl_reset(mut c, a.stmts[cb].pos) }
     comp_scope_push(mut c, COMP_SCOPE_BLOCK)
     if has_param && cp != AST_NONE {
         comp_declare_pat(mut c, a, mut strs, cp, COMP_LK_CATCH, true, false, true)
@@ -6747,7 +6683,7 @@ priv fn comp_catch_body(mut c: Comp, a: AstArena, mut strs: StrTable, cb: u32, c
         comp_emit(mut c, OP_POP, 0u32, 0u32, a.stmts[cb].pos)
     }
     comp_block_enter(mut c, a, mut strs, a.stmts[cb].a, a.stmts[cb].b)
-    comp_stmt_list(mut c, a, mut strs, a.stmts[cb].a, a.stmts[cb].b, false)
+    comp_stmt_list(mut c, a, mut strs, a.stmts[cb].a, a.stmts[cb].b)
     comp_scope_pop(mut c)
     comp_scope_pop(mut c)
 }
@@ -6780,12 +6716,10 @@ priv fn comp_break_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, 
     } else {
         c.fns[f].loops[idx].cont_pcs.push(j)
     }
-    comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
 }
 
-/// `label: statement`.
+/// `label: statement`, leaving nothing on the stack.
 priv fn comp_labelled_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
-    let pos: u32 = a.stmts[sid].pos
     let label: str = a.stmts[sid].str_val.clone()
     let body: u32 = a.stmts[sid].a
     if label.len() == 0u64 {
@@ -6803,11 +6737,9 @@ priv fn comp_labelled_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u3
     let lbls: Vec<u32> = comp_take_labels(mut c)
     comp_loop_push(mut c, COMP_LOOP_LABEL, lbls, COMP_NONE, false, 0u32, COMP_ITER_NONE)
     comp_stmt(mut c, a, mut strs, body)
-    comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
     let end: u32 = comp_here(c)
     comp_loop_patch_breaks(mut c, end)
     comp_loop_drop(mut c)
-    comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
 }
 
 /// Records a numeric literal initializer: the slot can keep a number, and a `const`
@@ -6957,10 +6889,51 @@ priv fn comp_program_imports(mut c: Comp, a: AstArena, mut strs: StrTable, start
 // Statement dispatch
 // ---------------------------------------------------------------------------
 
+/// Whether a statement is `using` machinery: an `EXPR_USING` step itself, or a declaration that
+/// binds one (`const x = <add v to RES>`), which only the `using` desugar makes.
+priv fn comp_stmt_is_using(a: AstArena, sid: u32) -> bool {
+    if sid == AST_NONE { return false }
+    let k: u8 = a.stmts[sid].kind
+    if k == STMT_EXPR {
+        let e: u32 = a.stmts[sid].a
+        return e != AST_NONE && a.exprs[e].kind == EXPR_USING
+    }
+    if k == STMT_VAR {
+        let start: u32 = a.stmts[sid].a
+        let len: u32 = a.stmts[sid].b
+        let i: u32 = 0u32
+        while i < len {
+            let init: u32 = a.var_decls[start + i].init
+            if init != AST_NONE && a.exprs[init].kind == EXPR_USING { return true }
+            i = i + 1u32
+        }
+    }
+    false
+}
+
+/// Whether a `try` is the `using` desugar (`try { ... } catch { } finally { <dispose> }`): its
+/// body holds the rewritten declarations and its `finally` the disposal loop, both directly.
+priv fn comp_try_is_using(a: AstArena, sid: u32) -> bool {
+    let i: u32 = 0u32
+    while i < a.stmts[sid].b {
+        if comp_stmt_is_using(a, a.id_pool[a.stmts[sid].a + i]) { return true }
+        i = i + 1u32
+    }
+    let fb: u32 = a.stmts[sid].e
+    if fb != AST_NONE {
+        let j: u32 = 0u32
+        while j < a.stmts[fb].b {
+            if comp_stmt_is_using(a, a.id_pool[a.stmts[fb].a + j]) { return true }
+            j = j + 1u32
+        }
+    }
+    false
+}
+
 /// Compiles one statement one compile level deep.
 priv fn comp_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     if sid == AST_NONE {
-        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32)
+        if !comp_live(c) { comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32) }
         return
     }
     if comp_enter(mut c, a.stmts[sid].pos) == false { return }
@@ -6968,31 +6941,38 @@ priv fn comp_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     comp_leave(mut c)
 }
 
-/// Compiles one statement, leaving exactly one completion value on the stack.
+/// Compiles one statement, leaving nothing on the stack. In a valued unit the statement
+/// updates the hidden local with `UpdateEmpty`; anywhere else values are dropped at once.
+/// Declarations and empty statements leave the local alone; abrupt statements (`break`,
+/// `continue`, `return`, `throw`) never reach past themselves.
 priv fn comp_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
-    if sid == AST_NONE {
-        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32)
-        return
-    }
+    if sid == AST_NONE { return }
+    let live: bool = comp_live(c)
     let k: u8 = a.stmts[sid].kind
     let pos: u32 = a.stmts[sid].pos
     if k == STMT_EMPTY {
-        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+        return
     } else if k == STMT_EXPR {
-        comp_expr(mut c, a, mut strs, a.stmts[sid].a)
+        if live {
+            comp_expr(mut c, a, mut strs, a.stmts[sid].a)
+            comp_emit(mut c, OP_SET_LOCAL, comp_cpl_ensure(mut c), 0u32, pos)
+        } else if comp_expr_drop(mut c, a, mut strs, a.stmts[sid].a) == false {
+            comp_expr(mut c, a, mut strs, a.stmts[sid].a)
+            comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+        }
     } else if k == STMT_VAR {
         comp_var_stmt(mut c, a, mut strs, sid)
-        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
     } else if k == STMT_FUNC {
         comp_func_decl(mut c, a, mut strs, sid)
-        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
     } else if k == STMT_CLASS {
         comp_class_stmt(mut c, a, mut strs, sid)
+        comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
     } else if k == STMT_BLOCK {
         comp_block_enter(mut c, a, mut strs, a.stmts[sid].a, a.stmts[sid].b)
-        comp_stmt_list(mut c, a, mut strs, a.stmts[sid].a, a.stmts[sid].b, true)
+        comp_stmt_list(mut c, a, mut strs, a.stmts[sid].a, a.stmts[sid].b)
         comp_scope_pop(mut c)
     } else if k == STMT_IF {
+        if live { comp_cpl_reset(mut c, pos) }
         let els: Vec<u32> = comp_jump_if_false(mut c, a, mut strs, a.stmts[sid].a, pos)
         comp_stmt(mut c, a, mut strs, a.stmts[sid].b)
         let end: u32 = comp_jump(mut c, OP_JUMP, pos)
@@ -7000,35 +6980,36 @@ priv fn comp_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
         comp_patch_jumps(mut c, els, here)
         if a.stmts[sid].c != AST_NONE {
             comp_stmt(mut c, a, mut strs, a.stmts[sid].c)
-        } else {
-            comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
         }
         comp_patch_here(mut c, end)
     } else if k == STMT_WHILE {
-        comp_while_stmt(mut c, a, mut strs, sid, true)
+        if live { comp_cpl_reset(mut c, pos) }
+        comp_while_stmt(mut c, a, mut strs, sid)
     } else if k == STMT_DO_WHILE {
-        comp_do_stmt(mut c, a, mut strs, sid, true)
+        if live { comp_cpl_reset(mut c, pos) }
+        comp_do_stmt(mut c, a, mut strs, sid)
     } else if k == STMT_FOR {
-        comp_for_stmt(mut c, a, mut strs, sid, true)
+        if live { comp_cpl_reset(mut c, pos) }
+        comp_for_stmt(mut c, a, mut strs, sid)
     } else if k == STMT_FOR_IN || k == STMT_FOR_OF {
-        comp_for_in_of(mut c, a, mut strs, sid, true)
+        if live { comp_cpl_reset(mut c, pos) }
+        comp_for_in_of(mut c, a, mut strs, sid)
     } else if k == STMT_SWITCH {
+        if live { comp_cpl_reset(mut c, pos) }
         comp_switch_stmt(mut c, a, mut strs, sid)
     } else if k == STMT_TRY {
+        // A `using` block disposes; it answers like any other block.
+        if live && !comp_try_is_using(a, sid) { comp_cpl_reset(mut c, pos) }
         comp_try_stmt(mut c, a, mut strs, sid)
-        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
     } else if k == STMT_THROW {
         comp_expr(mut c, a, mut strs, a.stmts[sid].a)
         comp_emit(mut c, OP_THROW, 0u32, 0u32, pos)
-        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
     } else if k == STMT_RETURN {
         // A direct `eval` is no function body: `return` in it is an early error, as everywhere else.
         if c.unit.kind == UNIT_DIRECT && c.cur_fn == 1u32 {
             comp_set_err(mut c, "Illegal return statement", pos)
-            comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
         } else {
             comp_return(mut c, a, mut strs, a.stmts[sid].a, pos)
-            comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
         }
     } else if k == STMT_BREAK {
         comp_break_stmt(mut c, a, mut strs, sid, true)
@@ -7045,12 +7026,13 @@ priv fn comp_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
             comp_import_stmt(mut c, a, mut strs, sid)
             comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
         }
+        comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
     } else if k == STMT_WITH {
+        if live { comp_cpl_reset(mut c, pos) }
         with_stmt(mut c, a, mut strs, sid)
     } else if k == STMT_UNSUPPORTED {
         comp_throw_unsupported(mut c, mut strs, a.stmts[sid].str_val, pos)
-    } else {
-        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+        if !live { comp_emit(mut c, OP_POP, 0u32, 0u32, pos) }
     }
 }
 
@@ -7058,19 +7040,21 @@ priv fn comp_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
 // Entry points
 // ---------------------------------------------------------------------------
 
-/// The statements of a program or module, which may have `using` among them.
-priv fn comp_top_list(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len: u32, has_value: bool) {
+/// The statements of a program or module, which may have `using` among them. Nothing stays on
+/// the stack: a `using` block at the top disposes, everything else drops its value at once.
+priv fn comp_top_list(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len: u32) {
     if a.guard == AST_NONE {
-        comp_stmt_list(mut c, a, mut strs, start, len, has_value)
+        comp_stmt_list(mut c, a, mut strs, start, len)
         return
     }
     comp_stmt(mut c, a, mut strs, a.id_pool[start + len - 1])
-    comp_emit(mut c, OP_POP, 0u32, 0u32, 0u32)
     comp_stmt(mut c, a, mut strs, a.guard)
-    if !has_value { comp_emit(mut c, OP_POP, 0u32, 0u32, 0u32) }
 }
 
-/// The statements of a program body, with imports at the head.
+/// The statements of a program body, with imports at the head. Like a valued unit, it answers
+/// the completion value of its statements: the host takes it for the session's exports, and a
+/// runner for what the program came to. The hidden local is made on first use, so a body that
+/// never says anything pays no slot for it.
 priv fn comp_program_body(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len: u32) {
     if comp_body_has_use_strict(c, a, start, len) {
         c.fns[c.cur_fn].strict = true
@@ -7078,7 +7062,15 @@ priv fn comp_program_body(mut c: Comp, a: AstArena, mut strs: StrTable, start: u
     comp_program_imports(mut c, a, mut strs, start, len)
     comp_hoist_vars_list(mut c, a, mut strs, start, len)
     comp_block_enter(mut c, a, mut strs, start, len)
-    comp_top_list(mut c, a, mut strs, start, len, true)
+    c.cpl_fn = c.cur_fn
+    comp_top_list(mut c, a, mut strs, start, len)
+    c.cpl_fn = COMP_NONE
+    if c.cpl_slot == COMP_NONE {
+        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32)
+    } else {
+        comp_emit(mut c, OP_GET_LOCAL, c.cpl_slot, 0u32, 0u32)
+        c.cpl_slot = COMP_NONE
+    }
     comp_emit(mut c, OP_RETURN, 0u32, 0u32, 0u32)
     comp_scope_pop(mut c)
 }
@@ -7130,6 +7122,8 @@ priv fn comp_empty(src: str, module_name: str, labels_enabled: bool, max_locals:
         max_locals: max_locals
         no_directive_offsets: no_directive_offsets.clone()
         unit: unit_none()
+        cpl_slot: COMP_NONE
+        cpl_fn: COMP_NONE
     }
 }
 
