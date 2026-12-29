@@ -70,6 +70,8 @@ priv const HTTP_CHECK_VALUE: i64 = 25
 priv const HTTP_IS_VALID_NAME: i64 = 29
 priv const HTTP_IS_VALID_VALUE: i64 = 30
 priv const HTTP_OUT_WRITE_BODY: i64 = 26
+/// `_implicitHeader`, which middleware such as `compression` calls.
+priv const HTTP_IMPLICIT: i64 = 31
 priv const HTTP_WRITE_RAW: i64 = 27
 priv const HTTP_LATE_TIMEOUT: i64 = 28
 
@@ -109,7 +111,7 @@ priv fn http_install_messages(mut vm: Vm, out: u32, host: Slot) {
         ("_write", HTTP_OUT_WRITE, 0i64, 3u8), ("_writev", HTTP_OUT_WRITEV, 0i64, 2u8), ("_final", HTTP_OUT_FINAL, 0i64, 1u8), ("_destroy", HTTP_OUT_DESTROY, 0i64, 2u8), ("end", HTTP_OUT_END, 0i64, 3u8), ("write", HTTP_OUT_WRITE_BODY, 0i64, 3u8), ("_writeRaw", HTTP_WRITE_RAW, 0i64, 2u8), ("_send", HTTP_WRITE_RAW, 1i64, 2u8),
         ("setHeader", HTTP_SET_HEADER, 0i64, 2u8), ("appendHeader", HTTP_SET_HEADER, 1i64, 2u8), ("setHeaders", HTTP_SET_HEADER, 2i64, 1u8), ("getHeader", HTTP_GET_HEADER, 0i64, 1u8), ("getHeaders", HTTP_GET_HEADER, 1i64, 0u8),
         ("getHeaderNames", HTTP_GET_HEADER, 2i64, 0u8), ("getRawHeaderNames", HTTP_GET_HEADER, 3i64, 0u8), ("hasHeader", HTTP_GET_HEADER, 4i64, 1u8), ("removeHeader", HTTP_GET_HEADER, 5i64, 1u8),
-        ("flushHeaders", HTTP_FLUSH, 0i64, 0u8), ("addTrailers", HTTP_TRAILERS, 0i64, 1u8), ("setTimeout", HTTP_SET_TIMEOUT, 0i64, 2u8),
+        ("flushHeaders", HTTP_FLUSH, 0i64, 0u8), ("_implicitHeader", HTTP_IMPLICIT, 0i64, 0u8), ("addTrailers", HTTP_TRAILERS, 0i64, 1u8), ("setTimeout", HTTP_SET_TIMEOUT, 0i64, 2u8),
     ] { js_method(mut vm, proto, name, http_data(op, detail), length, true) }
     for (name, detail) in [("headersSent", 0i64), ("finished", 1), ("_header", 2), ("_headers", 3), ("chunkedEncoding", 4)] { js_accessor(mut vm, proto, name, http_data(HTTP_OUT_GET, detail), 0, true) }
     js_accessor(mut vm, proto, "connection", http_data(HTTP_CONNECTION, 0), http_data(HTTP_SET_CONNECTION, 0), true)
@@ -120,7 +122,7 @@ priv fn http_install_messages(mut vm: Vm, out: u32, host: Slot) {
     lib_put(mut vm, of, "statusCode", val_int(200))
     lib_put(mut vm, of, "statusMessage", SLOT_UNDEF)
     for (name, op, detail, length) in [
-        ("writeHead", HTTP_WRITE_HEAD, 0i64, 1u8), ("writeHeader", HTTP_WRITE_HEAD, 0i64, 1u8), ("writeContinue", HTTP_INFORM, 100i64, 1u8), ("writeProcessing", HTTP_INFORM, 102i64, 1u8), ("writeEarlyHints", HTTP_INFORM, 103i64, 2u8),
+        ("_implicitHeader", HTTP_IMPLICIT, 1i64, 0u8), ("writeHead", HTTP_WRITE_HEAD, 0i64, 1u8), ("writeHeader", HTTP_WRITE_HEAD, 0i64, 1u8), ("writeContinue", HTTP_INFORM, 100i64, 1u8), ("writeProcessing", HTTP_INFORM, 102i64, 1u8), ("writeEarlyHints", HTTP_INFORM, 103i64, 2u8),
         ("assignSocket", HTTP_ASSIGN, 0i64, 1u8), ("detachSocket", HTTP_ASSIGN, 1i64, 1u8),
     ] { js_method(mut vm, of, name, http_data(op, detail), length, true) }
     lib_put(mut vm, out, "ServerResponse", response)
@@ -227,15 +229,20 @@ priv fn http_outgoing(mut vm: Vm, op: i64, detail: i64, this_val: Slot, out: u64
     }
     if op == HTTP_OUT_WRITE_BODY { return outgoing_write_body(mut vm, this_val, out, args) }
     if op == HTTP_WRITE_RAW {
-        if detail == 1 && !(outgoing_make_head(mut vm, this_val, out) && outgoing_send_head(mut vm, this_val, out)) { return SLOT_UNDEF }
+        if detail == 1 && !(outgoing_implicit_head(mut vm, this_val, out) && outgoing_send_head(mut vm, this_val, out)) { return SLOT_UNDEF }
         let socket = own(mut vm, this_val, "socket")
         return if val_is_obj(socket) && !(val_is_str(first) && lib_text(vm, first) == "") { js_call_method(mut vm, socket, "write", args) ?? SLOT_UNDEF } else { SLOT_TRUE }
     }
     if op == HTTP_OUT_END { return outgoing_end(mut vm, this_val, out, args) }
     if op == HTTP_SET_HEADER { return outgoing_set_header(mut vm, this_val, out, detail, args) }
     if op == HTTP_GET_HEADER { return outgoing_get_header(mut vm, this_val, out, detail, first) }
+    if op == HTTP_IMPLICIT {
+        if detail == 0 { return lib_fail(mut vm, "ERR_METHOD_NOT_IMPLEMENTED", [js_text(mut vm, "_implicitHeader()")]) }
+        let _ = outgoing_implicit_head(mut vm, this_val, out)
+        return SLOT_UNDEF
+    }
     if op == HTTP_FLUSH {
-        if !outgoing_make_head(mut vm, this_val, out) { return SLOT_UNDEF }
+        if !outgoing_implicit_head(mut vm, this_val, out) { return SLOT_UNDEF }
         let _ = outgoing_send_head(mut vm, this_val, out)
         return SLOT_UNDEF
     }
@@ -561,6 +568,18 @@ priv fn head_lines(mut vm: Vm, mut head: Vec<u8>, name: Slot, value: Slot) -> bo
     true
 }
 
+/// The head, if there is none yet. That of an answer is made by its `writeHead`: middleware puts its own there, to set
+/// headers as late as it can.
+priv fn outgoing_implicit_head(mut vm: Vm, message: Slot, out: u64) -> bool needs { Js } {
+    if !val_is_undef(js_field(mut vm, out, OUT_HEAD)) { return true }
+    let write_head = js_get(mut vm, message, "writeHead") ?? return false
+    if js_is_function(vm, write_head) {
+        let status = js_get(mut vm, message, "statusCode") ?? return false
+        if js_call(mut vm, write_head, message, [status]) is .None { return false }
+    }
+    outgoing_make_head(mut vm, message, out)
+}
+
 /// Makes the head, if it is not made: what is set, and what follows from it and from the body, in the order of Node.
 priv fn outgoing_make_head(mut vm: Vm, message: Slot, out: u64) -> bool needs { Js } {
     if !val_is_undef(js_field(mut vm, out, OUT_HEAD)) { return true }
@@ -713,7 +732,7 @@ priv fn outgoing_end(mut vm: Vm, message: Slot, out: u64, args: Vec<Slot>) -> Sl
 
 /// Sends a piece of the body, behind the head if that has not gone.
 priv fn outgoing_write(mut vm: Vm, message: Slot, out: u64, chunk: Slot, done: Slot) -> Slot needs { Js } {
-    if !outgoing_make_head(mut vm, message, out) { return SLOT_UNDEF }
+    if !outgoing_implicit_head(mut vm, message, out) { return SLOT_UNDEF }
     let socket = own(mut vm, message, "socket")
     if !val_is_obj(socket) {
         js_set_field(mut vm, out, OUT_LEFT, chunk)
@@ -761,7 +780,7 @@ priv fn hex_long(value: u64) -> str {
 /// All of the body has been written: sends the head if there was none, and how a body in chunks ends.
 priv fn outgoing_final(mut vm: Vm, message: Slot, out: u64, done: Slot) -> Slot needs { Js } {
     if val_is_undef(js_field(mut vm, out, OUT_HEAD)) && val_is_undef(js_field(mut vm, out, OUT_LENGTH)) { js_set_field(mut vm, out, OUT_LENGTH, val_int(0)) }
-    if !outgoing_make_head(mut vm, message, out) { return SLOT_UNDEF }
+    if !outgoing_implicit_head(mut vm, message, out) { return SLOT_UNDEF }
     let socket = own(mut vm, message, "socket")
     if !val_is_obj(socket) {
         js_set_field(mut vm, out, OUT_DONE, done)
