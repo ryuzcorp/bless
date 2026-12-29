@@ -15,8 +15,9 @@ order: 2
 bless --setup-nub
 ```
 
-It writes `nodeExecutable` into `~/.config/nub/nub.jsonc`, and two lines for [build tools](#build-tools) into `~/.npmrc`. What is
-there already stays as it is. Run `nub install` again in projects that you have.
+It writes `nodeExecutable` into `~/.config/nub/nub.jsonc`. What is there already stays as it is. The static build also writes two
+lines for [build tools](#build-tools) into `~/.npmrc`; the one for glibc takes them out if an older Bless wrote them. Run
+`nub install` again in projects that you have.
 
 ## For one project
 
@@ -93,8 +94,9 @@ other 50, 48 did the same on Bless; `create-payload-app` and Storybook need nati
 
 ## Build tools
 
-Many build tools are native addons (`.node` files), which Bless does not load. Most have a build in WebAssembly too. Nub installs
-that beside the native one when `~/.npmrc` has these two lines, which `bless --setup-nub` writes:
+Many build tools are native addons (`.node` files), which load on systems with glibc. The static build for other systems loads
+none, but most have a build in WebAssembly too. Nub installs that beside the native one when `~/.npmrc` has these two lines,
+which `bless --setup-nub` of the static build writes:
 
 ```ini
 supportedArchitectures={"cpu":["current","wasm32"]}
@@ -105,9 +107,9 @@ The first is for packages that find their WebAssembly themselves, the second for
 Node still takes the native ones. `npm` says that it does not know these lines, and goes on. If a tool says that it cannot find its
 native binding, or `@rolldown/binding-wasm32-wasi`, the lines are missing, or `nub install` has not run since.
 
-| Works on Bless | With the build in WebAssembly | Needs Node |
+| On all systems | With the build in WebAssembly, or native on glibc | Only on glibc |
 |---|---|---|
-| `tsc`, `vue-tsc`, ESLint, Prettier, esbuild, tsx, `npm`, `pnpm` | Vite 8 with React, Vue or Svelte, React Router, Astro, SvelteKit, Hono on Cloudflare, Vitest, Rollup, Tailwind CSS | Next.js, oxlint, Storybook |
+| `tsc`, `vue-tsc`, ESLint, Prettier, esbuild, tsx, `npm`, `pnpm` | Vite 8 with React, Vue or Svelte, React Router, Astro, SvelteKit, Hono on Cloudflare, Vitest, Rollup, Tailwind CSS | Next.js, oxlint, Prisma, sharp, better-sqlite3 |
 
 Bless has no compiler for machine code, so builds take longer than on Node: a site of ten pages with Blume took a minute and a half
 instead of eight seconds. For a tool that needs Node, name it for that one command:

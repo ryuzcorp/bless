@@ -17,7 +17,9 @@ and `WebSocket` globals.
   `WebAssembly.Memory`: workers after that are threads that have it too, and take turns.
 - **`eval(...)`** sees and changes the variables around it. A `var` or function that is new in it becomes global, except in
   strict code, where it stays inside.
-- **Native addons** do not load. Many packages have a WebAssembly build for that case, as Rolldown, Vite's bundler, has.
+- **Native addons** (`.node` files) load on systems with glibc, by [Node-API](https://nodejs.org/api/n-api.html). Those that
+  use V8 or libuv themselves do not, and external buffers are refused, which Node-API allows: addons copy instead. The static
+  build for other systems, such as Alpine, loads none. Many packages have a WebAssembly build for that case.
 
 ## Modules of Node
 
