@@ -24,13 +24,19 @@ priv const CB_INTERRUPT: i64 = -101
 priv const CB_REPLY: i64 = -102
 priv const CB_BYTES: i64 = -103
 
+priv const STEP_TIMERS: u8 = 0
+priv const STEP_EVENTS: u8 = 1
+priv const STEP_IMMEDIATES: u8 = 2
+
 pub linear struct Host {
     /// Immediate timers (delay 0) and delayed timers, each ordered by `(at_ns, seq)`.
     immediates: TimerQueue
     delayed: TimerQueue
     timer_seq: u64
-    /// While immediates have their turn: the last `seq` of it.
-    turn: Option<u64>
+    /// Where the round of the event loop is, when its timers began, and the last immediate that is of it.
+    step: u8
+    began: u64
+    turn: u64
     /// An answer until the VM fetches it.
     reply: Vec<u8>
     files: Files
@@ -53,7 +59,7 @@ pub linear struct Host {
 /// `is_node`: whether it stands in for Node, and so has its rules for what is CommonJS.
 pub fn Host.new(is_node: bool, threads: std.sync.Shared<Threads>, move launch: Option<Launch>) -> Host {
     Host {
-        immediates: TimerQueue.new(), delayed: TimerQueue.new(), timer_seq: 0, turn: .None, reply: [], files: Files.new(), processes: Processes.new(), network: Network.new(), packages: Packages.new(is_node), tsconfigs: Tsconfigs.new(), codecs: compress.Table.new(1), digests: crypto.Md5Table.new(),
+        immediates: TimerQueue.new(), delayed: TimerQueue.new(), timer_seq: 0, step: STEP_TIMERS, began: 0, turn: 0, reply: [], files: Files.new(), processes: Processes.new(), network: Network.new(), packages: Packages.new(is_node), tsconfigs: Tsconfigs.new(), codecs: compress.Table.new(1), digests: crypto.Md5Table.new(),
         languages: intl.Tables.new(), threads: threads.share(), launch, exit: .None, held: 0,
     }
 }
@@ -69,22 +75,26 @@ pub fn Host.close(move h: Host) needs { World } {
 }
 
 /// Waits for what is next to do. There is nothing if the program waits for none of it.
-/// In a round come the timers that are due, what other processes and signals bring, and then the immediates that were
-/// there when it began: those that they make have to wait for the next one.
+/// A round has three steps, as in Node: the timers that are due when it begins, what one look at other processes and signals
+/// brings, and the immediates that are there after that. What any of them makes has to wait for the next round.
 pub fn Host.next_event(mut h: Host) -> Option<Event> needs { World } {
     while true {
-        let has_imm = !h.immediates.is_empty()
-        let later: Option<u64> = match h.delayed.peek() { .Some(t) => .Some(t.at_ns), .None => .None }
-        if h.turn is .Some(turn) {
-            match h.immediates.peek() {
-                .Some(top) if top.seq <= turn => return .Some(h.immediates.take()),
-                _ => { h.turn = .None; continue },
-            }
+        if h.step == STEP_TIMERS {
+            if h.began == 0 { h.began = std.sys.Clock.now() }
+            let later: Option<u64> = match h.delayed.peek() { .Some(t) => .Some(t.at_ns), .None => .None }
+            if later is .Some(at) && at <= h.began { return .Some(h.delayed.take()) }
+            h.began = 0
+            if !h.processes.is_awaited() && h.immediates.awaited + h.delayed.awaited == 0 && h.held == 0 { return .None }
+            h.processes.gather(if h.immediates.is_empty() { later } else { .Some(0) })
+            h.step = STEP_EVENTS
         }
-        if !h.processes.is_awaited() && h.immediates.awaited + h.delayed.awaited == 0 && h.held == 0 { return .None }
-        if later is .Some(at) && at <= std.sys.Clock.now() { return .Some(h.delayed.take()) }
-        if h.processes.next(if has_imm { .Some(0) } else { later }) is .Some(event) { return .Some(event) }
-        if has_imm { h.turn = .Some(h.timer_seq) }
+        if h.step == STEP_EVENTS {
+            if h.processes.take() is .Some(event) { return .Some(event) }
+            h.step = STEP_IMMEDIATES
+            h.turn = h.timer_seq
+        }
+        if h.immediates.peek() is .Some(top) && top.seq <= h.turn { return .Some(h.immediates.take()) }
+        h.step = STEP_TIMERS
     }
     .None
 }

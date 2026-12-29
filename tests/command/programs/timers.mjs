@@ -12,3 +12,8 @@ for (const [n, f] of Object.entries({ delay: () => tp.setTimeout("x"), options: 
 let k = 0; for await (const v of tp.setInterval(1, "every")) { log(v); if (++k === 3) break; }
 { const c = new AbortController(); try { let n = 0; for await (const v of tp.setInterval(1, "s", { signal: c.signal })) if (++n === 2) c.abort(); } catch (e) { log(e.name, e.code); } }
 { using x = setTimeout(() => log("never"), 1); } 
+// What an event makes: immediates come before timers that are due by then, and before the events of the next round.
+const stay = setInterval(() => {}, 1000);
+await new Promise((r) => { process.once("SIGUSR2", () => { const order = []; setTimeout(() => { order.push("timer"); log(order); r(); }, 1); setImmediate(() => order.push("immediate")); const until = Date.now() + 5; while (Date.now() < until); }); process.kill(process.pid, "SIGUSR2"); });
+await new Promise((r) => { let events = 0, is_over = false; const again = () => { if (++events === 1) setImmediate(() => { log("events before the immediate", events); is_over = true; r(); }); if (events < 50 && !is_over) process.kill(process.pid, "SIGUSR2"); }; process.on("SIGUSR2", again); again(); });
+clearInterval(stay);
