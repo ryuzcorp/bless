@@ -1152,3 +1152,34 @@ test "runtime: rejections left un-awaited after rt_resume_call become warnings" 
         assert e_done.warnings.len() == 0u64
     }
 }
+
+test "runtime: a host argument that is written directly is what the serializer writes" {
+    provide { bless.NoHost, bless.InternalSecrets, bless.NoCodeStore, bless.NoOs, std.sys.Clock.Live } {
+        // The value, and whether the direct writer takes it.
+        let cases: Vec<(str, bool)> = [
+            ("{ t: 'req', id: 1766973600000, headers: [['a', 'b'], ['c', 'x\"y']], body: true, none: undefined }", true),
+            ("[1, null, undefined, 'x', [], {}]", true),
+            ("{ n: 9007199254740991, m: -9007199254740991 }", true),
+            ("[1, , 3]", false),
+            ("{ n: 1.5 }", false),
+            ("Object.assign([1], { x: 1 })", false),
+            ("Object.assign([1], { toJSON: () => 7 })", false),
+            ("Array.from({ length: 300 }, (_, i) => i)", false),
+        ]
+        for (code, direct) in cases {
+            let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
+            vm_init_builtins(mut vm)
+            let comp: CompileResult = comp_compile("return ${code}", "<argument>", 262144u64, mut vm.strs)
+            assert comp.ok
+            vm_load_program(mut vm, move comp.program)
+            vm_run_program(mut vm)
+            let value: Slot = vm.program_result
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            assert host_write_fast_json(vm.heap, vm.strs, value, 0u32, 256u32, mut out) == direct
+            if direct {
+                let slow: Result<str, Diagnostic> = ops_value_to_json(mut vm, value, 256u32)
+                assert slow is .Ok(text) && text == std.text.from_utf8_lossy(out.view_of())
+            }
+        }
+    }
+}

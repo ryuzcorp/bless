@@ -87,6 +87,10 @@ priv const HOST_FAST_WRITE_DEPTH: u32 = 4u32
 /// [[host_write_fast_json]]: a host argument is a small record like `{ id, path }`.
 priv const HOST_FAST_WRITE_PROPS: u64 = 16u64
 
+/// How many items an array may have for the same: a list of headers, not a column of data, whose writing
+/// has to look at the limits of the run.
+priv const HOST_FAST_WRITE_ITEMS: u64 = 256u64
+
 // =========================================================================================
 // Public API
 // =========================================================================================
@@ -1233,7 +1237,7 @@ priv fn host_write_fast_json(heap: Heap, strs: StrTable, s: Slot, depth: u32, ma
     }
     if val_is_num(s) {
         let x: f64 = val_as_num(s)
-        if x >= -2147483648.0 && x <= 2147483647.0 && x.trunc() == x {
+        if x >= -9007199254740991.0 && x <= 9007199254740991.0 && x.trunc() == x {
             out.push_i64(x.to_i64())
             return true
         }
@@ -1251,9 +1255,11 @@ priv fn host_write_fast_json(heap: Heap, strs: StrTable, s: Slot, depth: u32, ma
     if !val_is_obj(s) { return false }
     let id: u32 = val_as_id(s)
     if id.to_u64() >= heap.objs.len() || !heap.objs[id.to_u64()].alive { return false }
-    if heap.objs[id.to_u64()].kind != KIND_ORDINARY { return false }
+    let kind: u8 = heap.objs[id.to_u64()].kind
+    if kind != KIND_ORDINARY && kind != KIND_ARRAY { return false }
     if depth > HOST_FAST_WRITE_DEPTH || depth >= max_depth { return false }
     if host_json_has_to_json(heap, id) { return false }
+    if kind == KIND_ARRAY { return host_write_fast_items(heap, strs, id, depth, max_depth, mut out) }
     let nprops: u64 = heap_props(heap, id.to_u64()).len()
     if nprops > HOST_FAST_WRITE_PROPS { return false }
     let k: u64 = 0u64
@@ -1282,6 +1288,22 @@ priv fn host_write_fast_json(heap: Heap, strs: StrTable, s: Slot, depth: u32, ma
     true
 }
 
+/// The items of an array for [[host_write_fast_json]]. One with holes, with properties of its own or with
+/// very many items goes to the serializer.
+priv fn host_write_fast_items(heap: Heap, strs: StrTable, id: u32, depth: u32, max_depth: u32, mut out: std.bytes.Bytes) -> bool {
+    let at: u64 = id.to_u64()
+    if (heap.objs[at].flags & OBJ_SPARSE) != 0u8 || heap_props(heap, at).len() != 0u64 { return false }
+    let items: [Slot] = heap.arrays[heap.objs[at].payload.to_u64()][0u64..heap.arrays[heap.objs[at].payload.to_u64()].len()]
+    if items.len() > HOST_FAST_WRITE_ITEMS { return false }
+    out.push_byte(0x5bu8)
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_byte(0x2cu8) }
+        if val_is_uninit(items[i]) || !host_write_fast_json(heap, strs, items[i], depth + 1u32, max_depth, mut out) { return false }
+    }
+    out.push_byte(0x5du8)
+    true
+}
+
 /// Whether a `toJSON` is reachable from `id` and its prototypes, so the value must go through the
 /// serializer that can call it. The walk stops at the first link it cannot read - a dead slot or a
 /// prototype that is not a plain object, whose own property table says nothing about its lookup - and
@@ -1292,7 +1314,7 @@ priv fn host_json_has_to_json(heap: Heap, id: u32) -> bool {
     while guard < 64u32 {
         if at >= heap.objs.len() { return true }
         if !heap.objs[at].alive { return true }
-        if heap.objs[at].kind != KIND_ORDINARY { return true }
+        if heap.objs[at].kind != KIND_ORDINARY && heap.objs[at].kind != KIND_ARRAY { return true }
         let got: Option<Prop> = obj_get_own(heap, at.to_u32(), ATOM_TO_JSON, false)
         if got is .Some(p) {
             if p.key == ATOM_TO_JSON { return true }
