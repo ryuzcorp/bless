@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds bin/bless. Needs Blood 0.0.25, clang and git.
+# Builds bin/bless. Needs Blood 0.0.30, clang and git.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ./scripts/prepare.sh

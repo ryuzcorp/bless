@@ -34,7 +34,7 @@ pub struct Linger { is_on: i32, seconds: i32 }
 pub linear struct Network {
     priv secured: Vec<Secured>
     /// What the servers of the program show, by number.
-    priv identities: Vec<tls.TlsServer>
+    priv identities: Vec<tls.Server>
     /// The certificates that the system trusts, read when the first connection needs them.
     priv roots: Option<tls.TrustStore>
 }
@@ -49,11 +49,11 @@ priv linear enum SecureState {
     Broken { fd: std.os.Fd, why: str },
 }
 
-pub fn Network.new() -> Network { Network { secured: Vec.new_linear<Secured>(), identities: Vec.new_linear<tls.TlsServer>(), roots: .None } }
+pub fn Network.new() -> Network { Network { secured: Vec.new_linear<Secured>(), identities: Vec.new_linear<tls.Server>(), roots: .None } }
 
 pub fn Network.close(move n: Network) needs { World } {
     let Network { secured, identities, roots: _ } = move n
-    std.Vec.drain_with<tls.TlsServer>(move identities) { move one => tls.TlsServer.close(move one) }
+    std.Vec.drain_with<tls.Server>(move identities) { move one => tls.Tls.close_server(move one) }
     std.Vec.drain_with<Secured>(move secured) { move one => {
         let Secured { fd: _, state } = move one
         end_state(move state)
@@ -263,15 +263,27 @@ priv fn Network.secure(mut n: Network, fd: i32, name: str, protocols: Vec<str>, 
     let seed: [u8; 32] = [0; 32]
     for i in 0..32 { seed[i] = drawn[i] }
     let config = tls.ClientConfig { server_name, roots: n.trusted(certificates), alpn: protocols.clone(), sig_schemes: [] }
-    let hs = tls.io.Handshake.client_manual(move config, std.os.from_raw(fd), seed, std.sys.Clock.wall())
+    let hs = tls.io.Handshake.client_manual(move config, std.os.from_raw(fd), seed, std.sys.Clock.wall()) catch { error => fail Refused { code: "${tls_failure(error).0} handshake failed" } }
     n.keep(fd, .Handshake { hs: move hs })
     n.handshake(fd)?
 }
 
 /// Certificates and their key, for a server to show.
-priv fn Network.identity(mut n: Network, chain: str, key: str, protocols: Vec<str>) -> Reply fails { Refused } {
+priv fn Network.identity(mut n: Network, chain: str, key: str, protocols: Vec<str>) -> Reply needs { World } fails { Refused } {
     let own = tls.ServerIdentity.from_pem(std.bytes.of_str(chain), std.bytes.of_str(key), []) catch { error => fail Refused { code: identity_failure(error) } }
-    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [move own], fallback: .Some(0), alpn: protocols.clone() }) catch { error => fail Refused { code: identity_failure(error) } }
+    let server = tls.Tls.open_server(tls.ServerConfig { identities: [move own], fallback: .Some(0), alpn: protocols.clone() }) catch {
+        tls.ServerConfigError.KeyMismatch => fail Refused { code: identity_failure(.KeyMismatch) },
+        tls.ServerConfigError.EncryptedKey => fail Refused { code: identity_failure(.EncryptedKey) },
+        tls.ServerConfigError.UnsupportedKey => fail Refused { code: identity_failure(.UnsupportedKey) },
+        tls.ServerConfigError.BadChain { fault, depth } => fail Refused { code: identity_failure(.BadChain { fault, depth }) },
+        tls.ServerConfigError.EmptyChain | tls.ServerConfigError.ChainTooLarge | tls.ServerConfigError.BadPem | tls.ServerConfigError.BadFallback | tls.ServerConfigError.BadName => fail Refused { code: identity_failure(.BadPem) },
+        tls.Error.Cert { fault, depth } => fail Refused { code: "${tls_failure(.Cert { fault, depth }).0} handshake failed" },
+        tls.Error.Alert { code, at } => fail Refused { code: "${tls_failure(.Alert { code, at }).0} handshake failed" },
+        tls.Error.Protocol { rule, at } => fail Refused { code: "${tls_failure(.Protocol { rule, at }).0} handshake failed" },
+        tls.Error.Truncated { at } => fail Refused { code: "${tls_failure(.Truncated { at }).0} handshake failed" },
+        tls.Error.Io { fault } => fail Refused { code: "${tls_failure(.Io { fault }).0} handshake failed" },
+        tls.Error.Disabled => fail Refused { code: "${tls_failure(.Disabled).0} handshake failed" },
+    }
     n.identities.push_linear(move server)
     .Json { text: "${n.identities.len() - 1}" }
 }
@@ -292,7 +304,7 @@ priv fn Network.secure_server(mut n: Network, fd: i32, which: u64) -> Reply need
     let drawn = std.sys.Random.bytes(32) catch { _ => fail Refused { code: "EIO" } }
     let seed: [u8; 32] = [0; 32]
     for i in 0..32 { seed[i] = drawn[i] }
-    let hs = tls.io.Handshake.server_manual(n.identities[which], std.os.from_raw(fd), seed)
+    let hs = tls.io.Handshake.server_manual(n.identities[which], std.os.from_raw(fd), seed) catch { error => fail Refused { code: "${tls_failure(error).0} handshake failed" } }
     n.keep(fd, .Handshake { hs: move hs })
     n.handshake(fd)?
 }

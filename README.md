@@ -67,7 +67,7 @@ proposals. `tests/test262/run.mjs` says which.
 
 ## Working on it
 
-Needs Blood 0.0.25, clang, git and Node 24. `./scripts/check.sh` checks and lints, `./scripts/test.sh` runs the tests of the
+Needs Blood 0.0.30, clang, git and Node 24. `./scripts/check.sh` checks and lints, `./scripts/test.sh` runs the tests of the
 packages. [Contributing](docs/contributing.md) has the other suites, release builds, and where things are. The
 documentation is in `docs`.
 
